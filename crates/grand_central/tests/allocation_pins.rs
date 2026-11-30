@@ -12,33 +12,93 @@
 //! dispatch and its completion handed to the file,
 //! and the sweep's pass. A host in process is pinned
 //! too, in a build
-//! with the `in-process` feature: a request held from its decision to its
-//! completion allocates nothing after the first ones. A separate
+//! with the `in-process` feature: after the first ones, a request held from
+//! its decision to its completion allocates nothing where it has no lease,
+//! and its lease's guard, once, where it has one. One decided inside a
+//! placement map its host lends allocates no more, but for the address of a
+//! holder the map newly writes. A keeper of worker
+//! objects is pinned in a build with the `worker-host` feature: a status
+//! tell copies each id of its worker's models once, and only for a store
+//! that tells a journal. A read of a row copies no model card. A separate
 //! executable, so it can declare the counting allocator the pins need.
+//!
+//! Two pins read frees: a decision that spans a write frees nothing on its
+//! thread, and a held request frees its lease's guard, once. The allocator
+//! here counts each thread's frees for them.
+//!
+//! One pin is of the token index: its fused walk of one page allocates one
+//! list. It stands here because this target declares the counting allocator.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
-    document::{PolicySpec, PRESETS},
+    document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
         AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, LoadRow,
         PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
     },
     stages::Lifecycle,
     store::{
-        GatewayId, Hand, LeaseRecord, LeaseState, LeasesStore, MemoryStore, PickRecord,
-        WorkerFacts, WorkerStatus, WorkersStore,
+        identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
+        PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
     },
     tracking::{Dispatch, Lease, LeaseId, Outcome, Said, Side, TransportClass},
 };
 
+thread_local! {
+    /// Frees this thread made. A constant without a destructor, so the
+    /// allocator reaches it without one.
+    static FREES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Frees the calling thread has made so far.
+fn frees() -> usize {
+    FREES.with(Cell::get)
+}
+
+/// The pins' counting allocator, which counts each thread's frees too. The
+/// count of frees is this executable's own. A bench registers [`Counting`]
+/// itself, and a count there would stand in every free the bench measures.
+struct CountingFrees(Counting);
+
+#[expect(
+    unsafe_code,
+    reason = "a counting global allocator is the only way to see what a decision freed"
+)]
+unsafe impl GlobalAlloc for CountingFrees {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the same layout contract as the caller's, forwarded to the allocator counted over.
+        unsafe { self.0.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the same layout contract as the caller's.
+        unsafe { self.0.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        FREES.with(|frees| frees.set(frees.get() + 1));
+        // SAFETY: `ptr` came from `alloc` with this layout.
+        unsafe { self.0.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
+        unsafe { self.0.realloc(ptr, layout, new_size) }
+    }
+}
+
 #[global_allocator]
-static GLOBAL: Counting = Counting(std::alloc::System);
+static GLOBAL: CountingFrees = CountingFrees(Counting(System));
 
 /// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
@@ -555,27 +615,48 @@ fn a_pair_decision_after_the_first_allocates_nothing() {
     assert_eq!(allocations, 0, "a pair decision allocated");
 }
 
+/// The row of `facts` as a registration by a control call leaves it. The
+/// stores here have no holder of worker objects: each takes a row as a
+/// decided change ([`MemoryStore::follow`]), and the test counts the
+/// epoch the write steps to.
+fn row_of(facts: WorkerFacts) -> WorkerRow {
+    WorkerRow {
+        id: identity(&facts.key, facts.incarnation),
+        facts,
+        status: WorkerStatus::Pending,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: Registrant::Control,
+    }
+}
+
 /// A store of two pools: `n` ready members serving `m` and one member
 /// serving another model, each published. The store and the members of
 /// `m`.
 fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
     let register = |key: String, model: &str| {
-        let id = store
-            .upsert(WorkerFacts {
-                key: key.clone(),
-                engine: key,
-                incarnation: 1,
-                models: vec![model.to_string()],
-                dp_size: 1,
-                ..WorkerFacts::default()
-            })
-            .id();
+        let row = row_of(WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            models: vec![model.to_string()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        });
+        let id = row.id;
+        let epoch = MemoryStore::epoch(&store) + 1;
+        let registered = MembershipChange::Registered { id };
+        store.follow(Position::default(), epoch, registered, Some(row));
         store.publish_now();
-        let revision = WorkersStore::get(&store, id).expect("the row").revision;
-        store
-            .set_status(id, WorkerStatus::Ready, revision)
-            .expect("ready");
+        let ready = MembershipChange::StatusChanged {
+            id,
+            from: WorkerStatus::Pending,
+            to: WorkerStatus::Ready,
+        };
+        store.follow(Position::default(), epoch + 1, ready, None);
+        let landed = MemoryStore::epoch(&store);
+        assert_eq!(landed, epoch + 1, "the member's two writes landed");
         id
     };
     let ids = (0..n)
@@ -605,7 +686,7 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
         let began = Instant::now();
         let gateway = GatewayId(7);
         let hand = Hand::new(gateway);
-        let term = LeasesStore::term(&store);
+        let term = MemoryStore::term(&store);
         let life = |request: u32| {
             let now = began + STEP * request;
             let worker = ids[request as usize % n];
@@ -678,16 +759,102 @@ fn a_registrations_allocations_do_not_follow_the_fleet() {
                 dp_size: 1,
                 ..WorkerFacts::default()
             };
-            allocations_during(|| {
-                store.upsert(facts);
+            // The row is stated ahead of the count: the count holds the
+            // store's write and the build it owes.
+            let row = row_of(facts);
+            let epoch = MemoryStore::epoch(&store) + 1;
+            let registered = MembershipChange::Registered { id: row.id };
+            let counted = allocations_during(|| {
+                store.follow(Position::default(), epoch, registered, Some(row));
                 store.publish_now();
-            })
-            .1
+            });
+            let landed = MemoryStore::epoch(&store);
+            assert_eq!(landed, epoch, "the registration landed");
+            counted.1
         };
         (0..8).map(one).min()
     };
     let (few, many) = (fewest(8), fewest(512));
     assert_eq!(many, few, "a registration's allocations follow the fleet");
+}
+
+/// A generation of the round-robin preset under `number`.
+fn generation(number: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = number;
+    AppliedSpec::validate(&document).expect("a preset validates")
+}
+
+/// A decision that spans a write frees nothing on its thread. The decision
+/// borrows the world of its instant ([`MemoryStore::deciding`]). A write
+/// that publishes meanwhile replaces that world, so the decision is its
+/// last reader. The writer keeps a replaced world a reader holds until a
+/// later publication finds nobody on it. So the decision's end frees
+/// neither the world, its vetoes, its derived tables nor its generation.
+#[test]
+fn a_decision_that_spans_a_write_frees_nothing_on_its_thread() {
+    let (store, ids) = store_of(64);
+    let gateway = GatewayId(7);
+    let until = Some(Instant::now() + Duration::from_secs(7_200));
+    let member = |key: String, incarnation: u64| WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation,
+        models: vec!["m".to_string()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    // Each membership write is a decided change the store takes
+    // ([`MemoryStore::follow`]), at the epoch it steps to.
+    let follow = |change: MembershipChange, row: Option<WorkerRow>| {
+        let epoch = MemoryStore::epoch(&store) + 1;
+        store.follow(Position::default(), epoch, change, row);
+        let landed = MemoryStore::epoch(&store);
+        assert_eq!(landed, epoch, "the store took {change:?}");
+    };
+    let write = |kind: usize, turn: usize| match kind {
+        // A veto of the asking gateway.
+        0 => store.gateway_veto(gateway, ids[10 + turn], until),
+        // A membership write, and the build it owes.
+        1 => {
+            let row = row_of(member(format!("http://new{turn}:8000"), 1));
+            follow(MembershipChange::Registered { id: row.id }, Some(row));
+            store.publish_now();
+        }
+        // A generation applied.
+        2 => store
+            .apply(generation(turn as u64 + 1))
+            .expect("above the standing one"),
+        // A leave: it pays its build at its answer.
+        3 => follow(MembershipChange::Removed { id: ids[40 + turn] }, None),
+        // A new incarnation: the write pays its build at its answer.
+        _ => {
+            let row = row_of(member(format!("http://w{}:8000", 20 + turn), 2));
+            let replaced = MembershipChange::Replaced {
+                old: ids[20 + turn],
+                new: row.id,
+            };
+            follow(replaced, Some(row));
+        }
+    };
+    for kind in 0..5 {
+        for turn in 0..3 {
+            // The decision holds its world across the write: it is the last
+            // reader of the world the write replaces.
+            let freed = store.deciding(|world| {
+                write(kind, turn);
+                let standing = store.snapshot();
+                assert!(!std::ptr::eq(world, &*standing), "write {kind} published");
+                drop(standing);
+                frees()
+            });
+            assert_eq!(
+                frees() - freed,
+                0,
+                "a decision that spanned write {kind} freed on its thread"
+            );
+        }
+    }
 }
 
 /// A validation builds an index key's error path at the key's refusal
@@ -711,20 +878,40 @@ fn index_keys_that_pass_add_no_allocation_to_a_validation() {
     assert_eq!(allocations(2_000), allocations(1_000));
 }
 
+/// The fused walk of the token tree keeps its path in one list: a prompt of
+/// one page that matches nothing in an empty tree allocates that list and
+/// nothing else.
+#[test]
+fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {
+    let tree = kv_index::TokenTree::new();
+    // One page of the tree, whatever its page size.
+    let page = vec![7u32; tree.page_size()];
+    let walk = || allocations_during(|| tree.match_and_insert_with(&page, |_| None)).1;
+    // The first call interns the tenant an empty tree answers with: unmeasured.
+    let _ = walk();
+    assert_eq!(walk(), 1);
+}
+
 /// The pin of a host in process: the engine over the host's own worker
 /// list, asked through the one call a host makes for a request.
 #[cfg(feature = "in-process")]
 mod in_process {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+    use std::{
+        borrow::Cow,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
     };
 
+    use kv_index::{record_in, PlacementMap};
     use smg_grand_central::{
-        document::{AppliedSpec, PolicySpec, ScoreSpec},
+        document::{AppliedSpec, IndexKind, IndexSpec, PolicySpec, ScoreSpec, ScoreStage},
         engine::{
-            Candidate, Decision, InProcess, LentList, ListCell, PairAdmission, PairLists,
-            PartnerClasses, PlaceRequest, RequestFacts, Scorer, Target, TieBand, WorkerLists,
+            CacheIndex, CacheIndexes, Candidate, Decision, InProcess, LentList, ListCell,
+            PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, PromptEntry,
+            RequestFacts, Scorer, Target, TieBand, TokenKey, WorkerLists,
         },
         stages::{Lifecycle, StageRegistry},
         tracking::{
@@ -737,7 +924,7 @@ mod in_process {
         worker::{WorkerSpec, WorkerStatus, WorkerType},
     };
 
-    use super::allocations_during;
+    use super::{allocations_during, frees};
 
     /// The model every worker of the list serves.
     const MODEL: &str = "m";
@@ -840,17 +1027,29 @@ mod in_process {
         Box::leak(Box::new(InProcess::new(spec)))
     }
 
-    /// A request a host in process holds from its decision to its completion
-    /// allocates nothing once the list's first requests have sized the
-    /// thread's scratch and the list's records: the one call that places
-    /// it, the word that it went out and the word of its end. Under the
-    /// preset alone a place answers the request, and nothing is owed of it.
-    /// Under a stage that takes every word of a lease the pick is leased:
-    /// the decision with its lease, the take, the dispatch and the
-    /// completion, each word told where it is said.
+    /// What a request a host in process holds from its decision to its
+    /// completion allocates and frees, once the list's first requests have
+    /// sized the thread's scratch and the list's records: the one call that
+    /// places it, the word that it went out and the word of its end. With
+    /// no lease it allocates nothing, on either road: under the preset
+    /// alone a place answers a first attempt, and an attempt that states a
+    /// tried worker is decided whole. Nothing is owed of either. With a
+    /// lease it allocates its guard, once, in the call that places it:
+    /// under a stage that takes every word of a lease the pick is leased on
+    /// both roads, and the decision with its lease, the take, the dispatch
+    /// and the completion are each told where they are said. A pair holds
+    /// one guard for its two sides under a document that takes a word of a
+    /// lease: the call that places it allocates that guard, and its two
+    /// dispatches and its two ends allocate nothing. Under the stock pair
+    /// document a pair holds no lease and allocates nothing, as a single
+    /// request does. Each request is counted alone, so a second
+    /// allocation of any one fails. Its frees are counted beside: a guard
+    /// is freed once, at its request's end, on the thread that held it.
     #[test]
-    fn a_request_held_from_its_decision_to_its_completion_allocates_nothing() {
+    fn a_held_request_allocates_its_guard_once_and_nothing_with_no_lease() {
+        let ok = || Outcome::reported(200, TransportClass::Ok);
         for leased in [false, true] {
+            let a_request = usize::from(leased);
             for n in [8usize, 64] {
                 let told = Arc::new(Told::default());
                 let engine = engine_of(leased.then_some(&told));
@@ -858,33 +1057,328 @@ mod in_process {
                     .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
                     .collect();
                 let cell = ListCell::default();
-                let lent = LentList {
-                    workers: &list,
-                    cell: &cell,
-                    facts: None,
-                };
+                let lent = LentList::of(&list, &cell);
                 let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
                 let serve = || {
                     let mut placement = engine.place(&request).expect("a worker of the list");
                     assert_eq!(placement.owes_events(), leased);
                     placement.sent(Side::Single);
-                    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+                    placement.ended(Side::Single, ok());
+                };
+                // An attempt that states a tried worker is decided whole,
+                // under either document, and goes to another worker.
+                let first = engine.place(&request).expect("a worker of the list");
+                let tried = [first.id()];
+                drop(first);
+                let mut again = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+                again.tried = &tried;
+                let whole = || {
+                    let mut placement = engine.place(&again).expect("a worker of the list");
+                    assert_eq!(placement.owes_events(), leased);
+                    assert_ne!(placement.id(), tried[0], "the tried worker is passed");
+                    placement.sent(Side::Single);
+                    placement.ended(Side::Single, ok());
                 };
                 // A rotation's first round names every worker once.
-                (0..2 * n).for_each(|_| serve());
+                for _ in 0..2 * n {
+                    serve();
+                    whole();
+                }
                 let before = told.read();
-                let ((), allocations) = allocations_during(|| (0..256).for_each(|_| serve()));
-                assert_eq!(
-                    allocations, 0,
-                    "{n} workers, leased {leased}: a held request allocated"
-                );
-                // What the stage was told of the 256 requests: each one's
+                for _ in 0..256 {
+                    for road in [&serve as &dyn Fn(), &whole] {
+                        let freed = frees();
+                        let ((), allocations) = allocations_during(road);
+                        let counted = (allocations, frees() - freed);
+                        assert_eq!(counted, (a_request, a_request), "{n} workers, {leased}");
+                    }
+                }
+                // What the stage was told of the 512 requests: each one's
                 // issue, dispatch and completion, and no release.
-                let (after, each) = (told.read(), if leased { 256 } else { 0 });
+                let (after, each) = (told.read(), 512 * a_request);
                 let since = [0, 1, 2, 3].map(|word| after[word] - before[word]);
                 assert_eq!(since, [each, each, each, 0], "{n} workers");
             }
         }
+        for hears in [false, true] {
+            let told = Arc::new(Told::default());
+            let document = PolicySpec::pair_presets("round_robin", "round_robin");
+            let document = document.expect("the pair presets");
+            let takes = hears.then_some((&told, EventSet::LEASE));
+            let engine = engine_under(document, "decode", takes);
+            let prefills: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
+            let decodes: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://decode:9000", WorkerType::Decode)]);
+            let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
+            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+            let lists = PairLists::of(
+                LentList::of(&prefills, &prefill_cell),
+                LentList::of(&decodes, &decode_cell),
+                &classes,
+                &Open,
+            );
+            let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            let guards = usize::from(hears);
+            let serve = || {
+                let mut placement = engine.place(&request).expect("a pair of the lists");
+                assert_eq!(placement.owes_events(), hears, "a pair's lease");
+                placement.sent(Side::Prefill);
+                placement.sent(Side::Decode);
+                placement.ended(Side::Prefill, ok());
+                placement.ended(Side::Decode, ok());
+            };
+            (0..16).for_each(|_| serve());
+            let before = told.read();
+            for _ in 0..256 {
+                let freed = frees();
+                let ((), allocations) = allocations_during(serve);
+                let counted = (allocations, frees() - freed);
+                assert_eq!(counted, (guards, guards), "hears {hears}: a held pair");
+            }
+            // Each side's issue is told once, and none is released.
+            let after = told.read();
+            let since = [0, 3].map(|word| after[word] - before[word]);
+            assert_eq!(since, [512 * usize::from(hears), 0], "hears {hears}");
+        }
+    }
+
+    /// A host that lends one placement map, whatever the model, and keeps
+    /// no index of cache events. It counts how often it was asked for the
+    /// map: the engine asks once where it reads a list's table.
+    struct LendsMap(Arc<PlacementMap>, AtomicUsize);
+
+    impl CacheIndexes for LendsMap {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn placement_map(&self, _: &str, _: Phase) -> Option<Arc<PlacementMap>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// A prompt's entry by its token ids, under no partition.
+    struct Ids<'a>(&'a [u32]);
+
+    impl PromptEntry for Ids<'_> {
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(Cow::Borrowed(self.0), 0))
+        }
+    }
+
+    /// The engine of the `cache_aware` preset under a hash index whose heads
+    /// end at 16 and at 48 tokens, over a host that lends `map`, and that
+    /// host. Its prefix stage follows a match of any share, as the settings'
+    /// translation writes the stage under that index.
+    fn engine_inside(map: &Arc<PlacementMap>) -> (&'static InProcess, Arc<LendsMap>) {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
+        document.view.boundaries = vec![16, 48];
+        let mut hashed = IndexSpec::default();
+        hashed.kind = IndexKind::Hash;
+        document.index.insert("*".to_owned(), hashed);
+        let profile = document.profiles.get_mut("cache_aware");
+        for stage in &mut profile.expect("the preset's profile").score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.threshold = Some(0.0);
+            }
+        }
+        let spec = AppliedSpec::validate(&document).expect("the document validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let host = Arc::new(LendsMap(Arc::clone(map), AtomicUsize::new(0)));
+        let lent = Arc::clone(&host) as Arc<dyn CacheIndexes>;
+        engine.affinity().set_indexes(lent);
+        (engine, host)
+    }
+
+    /// A list of `n` ready workers of the model.
+    fn ready_list(n: usize) -> Arc<[Arc<dyn Worker>]> {
+        (0..n)
+            .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
+            .collect()
+    }
+
+    /// A request of the prompt `ids` over `lent`, which names its entry.
+    fn asking<'a>(ids: &'a [u32], entry: &'a Ids<'a>, lent: LentList<'a>) -> PlaceRequest<'a> {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        request.prompt.tokens = Some(ids);
+        request.prompt.entry = Some(entry);
+        request
+    }
+
+    /// The sends a worker's count keeps between two of its reports
+    /// (`tracking::DispatchCredit`). The preset's load stages read that
+    /// count, and a worker that reports no load keeps every send up to it.
+    /// The send that finds the count full is the last that grows it: a pin
+    /// sends its worker this many behind the first, and what a later send
+    /// allocates is its decision's own.
+    const SENDS_KEPT: usize = 8_192;
+
+    /// Places `request`, holds it to its end, and says the place in `list`
+    /// of the worker it went to. The preset's load stages count sends, so
+    /// the request holds a lease, and allocates its guard.
+    fn served(
+        engine: &'static InProcess,
+        request: &PlaceRequest<'_>,
+        list: &[Arc<dyn Worker>],
+    ) -> usize {
+        let mut placement = engine.place(request).expect("a worker of the list");
+        assert!(placement.owes_events(), "a count takes its dispatch");
+        let went = placement.worker.url();
+        let at = list.iter().position(|worker| worker.url() == went);
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        at.expect("a worker of the list")
+    }
+
+    /// What `work` answers, and what it allocates where no table of the
+    /// list is read inside it. The engine reads a list's table again by one
+    /// decision a second, by the process's clock. That read allocates the
+    /// table, and it asks the host for its map, once ([`LendsMap`] counts
+    /// the asks). No count where the asks moved: what was counted holds a
+    /// table's read. The answer is handed back either way.
+    fn between_tables<T>(host: &LendsMap, work: impl FnOnce() -> T) -> (T, Option<usize>) {
+        let asks = host.1.load(Ordering::Relaxed);
+        let (answer, counted) = allocations_during(work);
+        let read = host.1.load(Ordering::Relaxed) != asks;
+        (answer, (!read).then_some(counted))
+    }
+
+    /// What each of 256 runs of `work` allocates, a run at a time: no count
+    /// of a run a table's read fell into ([`between_tables`]). A table read
+    /// in one run stands for a second, so a read falls into a few of the
+    /// runs at most. Where fewer than 192 are counted the case fails.
+    fn each_alone(host: &LendsMap, mut work: impl FnMut()) -> Vec<usize> {
+        let counted = (0..256).filter_map(|_| between_tables(host, &mut work).1);
+        let counted: Vec<usize> = counted.collect();
+        let bound = "a table's read fell into more than 64 of 256 runs";
+        assert!(counted.len() >= 192, "{bound}");
+        counted
+    }
+
+    /// Under a hash index a request decided inside the placement map its
+    /// host lends allocates its lease's guard, once, and nothing more once
+    /// its prompt has a holder. The read
+    /// names the holder, the pass's own test keeps it, the decision follows
+    /// it, and the write touches it where it stands. The first requests
+    /// size the thread's buffers and write the holder at both of the
+    /// prompt's heads: a holder's first write keeps its address, as the
+    /// classic policy's does (`crates/kv_index/src/placements.rs`,
+    /// `record_in`). They fill the holder's count of sends too
+    /// ([`SENDS_KEPT`]). Each request is counted alone, but one a table's
+    /// read fell into ([`each_alone`]).
+    #[test]
+    fn a_request_decided_inside_a_lent_placement_map_allocates_its_guard_alone() {
+        for n in [8usize, 64] {
+            let map = Arc::new(PlacementMap::default());
+            let (engine, host) = engine_inside(&map);
+            let list = ready_list(n);
+            let cell = ListCell::default();
+            let lent = LentList::of(&list, &cell);
+            let ids: Vec<u32> = (0..64).collect();
+            let entry = Ids(&ids);
+            let request = asking(&ids, &entry, lent);
+            // The first request writes its worker at both heads, and every
+            // later one goes back to it: as many as fill its count of sends.
+            let holder = served(engine, &request, &list);
+            for _ in 0..SENDS_KEPT {
+                assert_eq!(served(engine, &request, &list), holder, "{n} workers");
+            }
+            assert_eq!(map.len(), 2, "{n} workers: a key for each head");
+            let counted = each_alone(&host, || {
+                assert_eq!(served(engine, &request, &list), holder);
+            });
+            let guards = vec![1; counted.len()];
+            assert_eq!(counted, guards, "{n} workers: its guard and no more");
+            assert_eq!(map.len(), 2, "{n} workers: no key was added");
+        }
+    }
+
+    /// A request whose deepest head's one holder left the ready workers is
+    /// decided at its next head, where another holder stands. Beside its
+    /// lease's guard it allocates what the map's write of that holder at
+    /// the deepest head keeps, the holder's address, and nothing more: the
+    /// store's own write of a new holder beside one keeps as much
+    /// (`crates/kv_index/src/placements.rs`, `record_in`). The requests
+    /// behind it find that holder at the deepest head and allocate their
+    /// guards alone. The worker that stays has its
+    /// count of sends full ahead of the request ([`SENDS_KEPT`]). Three
+    /// prompts pass a head so, once each. Each count is held to the
+    /// write's, but one a table's read fell into ([`between_tables`]).
+    ///
+    /// The classic policy passes a boundary none of whose live holders is
+    /// among its available workers, and writes the worker it picks at every
+    /// boundary the request reaches (`select_worker_hash`,
+    /// `model_gateway/src/policies/cache_aware.rs`).
+    #[test]
+    fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_guard() {
+        let map = Arc::new(PlacementMap::default());
+        let (engine, host) = engine_inside(&map);
+        let list = ready_list(8);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        // Four prompts that share their first head alone.
+        let prompt = |tail: u32| -> Vec<u32> { (0..16).chain(tail..tail + 48).collect() };
+        let ones = [prompt(1_000), prompt(2_000), prompt(3_000)];
+        let other = prompt(9_000);
+        let firsts = ones.each_ref().map(|one| Ids(one));
+        let fourth = Ids(&other);
+        let asked = [0, 1, 2].map(|at| asking(&ones[at], &firsts[at], lent));
+        let shares = asking(&other, &fourth, lent);
+        // The first three prompts' holder, at the shared head and at each
+        // one's own.
+        let left = served(engine, &asked[0], &list);
+        for _ in 0..16 {
+            for asked in &asked {
+                assert_eq!(served(engine, asked, &list), left);
+            }
+        }
+        // It leaves the ready workers. The fourth prompt finds it alone at
+        // the head they share, is named nobody, and is written for a worker
+        // that stays.
+        list[left].set_status(WorkerStatus::NotReady);
+        let stays = served(engine, &shares, &list);
+        assert_ne!(stays, left);
+        for _ in 0..SENDS_KEPT {
+            assert_eq!(served(engine, &shares, &list), stays);
+        }
+        assert_eq!(map.len(), 5, "the shared head and each prompt's own");
+
+        // What the store's own write keeps for a new holder beside one, in
+        // a map written the same way.
+        let twin = PlacementMap::default();
+        let (now, ttl) = (Instant::now(), Duration::from_secs(3_600));
+        let (gone, kept) = (list[left].url(), list[stays].url());
+        record_in(&twin, None::<[u32; 2]>, &ones[0], &[16, 48], gone, now, ttl);
+        record_in(&twin, None::<[u32; 2]>, &other, &[16, 48], kept, now, ttl);
+        let ((), written) = allocations_during(|| {
+            record_in(&twin, None::<[u32; 2]>, &ones[0], &[16, 48], kept, now, ttl);
+        });
+        assert!(written > 0, "a new holder's address is kept");
+
+        // Each of the three prompts again, once. Its deepest head's one
+        // holder is refused, and the next head's other holder is kept and
+        // followed.
+        let passed = asked.each_ref().map(|asked| {
+            let (went, allocations) = between_tables(&host, || served(engine, asked, &list));
+            assert_eq!(went, stays, "whether a table was read inside it or not");
+            allocations
+        });
+        let counted: Vec<usize> = passed.into_iter().flatten().collect();
+        assert!(!counted.is_empty(), "a table was read inside each request");
+        let own = vec![written + 1; counted.len()];
+        assert_eq!(counted, own, "the decision's own, and its guard");
+        let behind = each_alone(&host, || {
+            assert_eq!(served(engine, &asked[0], &list), stays);
+        });
+        let guards = vec![1; behind.len()];
+        assert_eq!(behind, guards, "a guard each behind the new holder");
+        assert_eq!(map.len(), 5, "no key was added");
     }
 
     /// A ready worker of `worker_type` at `url`, with no health checker
@@ -923,6 +1417,9 @@ mod in_process {
     /// share: a handle is empty, and its report is told to nobody. Under a
     /// stage that takes an end each side allocates once more, for what it
     /// shares with its handles, and the stage hears each reported end.
+    /// Under a document that takes no word of a lease a pair holds none:
+    /// the same code of its host runs, its two sides share no value, and
+    /// nothing is allocated.
     #[test]
     fn a_side_allocates_nothing_for_an_end_no_stage_takes() {
         let no_end = EventSet::NONE.with(EventKind::Dispatched);
@@ -930,6 +1427,40 @@ mod in_process {
             let end = side.side_end();
             assert_eq!(end.is_empty(), empty);
             end.reported(Outcome::reported(200, TransportClass::Ok));
+        };
+        // What the two sides of 256 pairs allocate under `engine`: the one
+        // code of a host that sends a pair by its sides, under each document.
+        let pairs = |engine: &'static InProcess, empty: bool| -> usize {
+            let prefills: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
+            let decodes: Arc<[Arc<dyn Worker>]> =
+                Arc::from([typed("grpc://decode:9000", WorkerType::Decode)]);
+            let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
+            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+            let lists = PairLists::of(
+                LentList::of(&prefills, &prefill_cell),
+                LentList::of(&decodes, &decode_cell),
+                &classes,
+                &Open,
+            );
+            let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
+            let serve = || {
+                let placement = engine.place(&request).expect("a pair of the lists");
+                let placement = placement.kept();
+                let ((), allocations) = allocations_during(|| {
+                    let (mut prefill, decode) = placement.sides();
+                    let mut decode = decode.expect("a pair's decode side");
+                    prefill.sent();
+                    decode.sent();
+                    report(&prefill, empty);
+                    report(&decode, empty);
+                });
+                allocations
+            };
+            for _ in 0..16 {
+                serve();
+            }
+            (0..256).map(|_| serve()).sum()
         };
         for (takes, a_side) in [(no_end, 0), (EventSet::LEASE, 1)] {
             let empty = a_side == 0;
@@ -940,11 +1471,7 @@ mod in_process {
                 .map(|at| ready_worker(&format!("http://w{at}:8000"), MODEL))
                 .collect();
             let cell = ListCell::default();
-            let lent = LentList {
-                workers: &list,
-                cell: &cell,
-                facts: None,
-            };
+            let lent = LentList::of(&list, &cell);
             let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
             let serve = || {
                 let placement = engine.place(&request).expect("a worker of the list");
@@ -973,51 +1500,159 @@ mod in_process {
             let document = PolicySpec::pair_presets("round_robin", "round_robin");
             let document = document.expect("the pair presets");
             let engine = engine_under(document, "decode", Some((&told, takes)));
-            let prefills: Arc<[Arc<dyn Worker>]> =
-                Arc::from([typed("grpc://prefill:9000", WorkerType::Prefill)]);
-            let decodes: Arc<[Arc<dyn Worker>]> =
-                Arc::from([typed("grpc://decode:9000", WorkerType::Decode)]);
-            let (prefill_cell, decode_cell) = (ListCell::default(), ListCell::default());
-            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
-            let lists = PairLists {
-                prefill: LentList {
-                    workers: &prefills,
-                    cell: &prefill_cell,
-                    facts: None,
-                },
-                decode: LentList {
-                    workers: &decodes,
-                    cell: &decode_cell,
-                    facts: None,
-                },
-                classes: &classes,
-                admission: &Open,
-                prefill_places: None,
-                decode_places: None,
-                prefill_stalled: &[],
-                prefill_held: &[],
-                decode_stalled: &[],
-                decode_held: &[],
-            };
-            let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists));
-            let serve = || {
-                let placement = engine.place(&request).expect("a pair of the lists");
-                let placement = placement.kept();
-                let ((), allocations) = allocations_during(|| {
-                    let (mut prefill, decode) = placement.sides();
-                    let mut decode = decode.expect("a pair's decode side");
-                    prefill.sent();
-                    decode.sent();
-                    report(&prefill, empty);
-                    report(&decode, empty);
-                });
-                allocations
-            };
-            for _ in 0..16 {
-                serve();
-            }
-            let allocations: usize = (0..256).map(|_| serve()).sum();
+            let allocations = pairs(engine, empty);
             assert_eq!(allocations, 256 * (1 + 2 * a_side), "a pair's two sides");
         }
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let engine = engine_under(document.expect("the pair presets"), "decode", None);
+        assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
+    }
+}
+
+/// What a status tell copies of its worker's models, through a host's
+/// write call on the keeper of its worker objects.
+#[cfg(feature = "worker-host")]
+mod status_tells {
+    use std::sync::Arc;
+
+    use smg_grand_central::{
+        service::replication::Log,
+        store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::registry::WorkerRegistry;
+
+    use super::allocations_during;
+
+    /// The fewest allocation calls of one connect signal among a few rows
+    /// that each serve `models` models, over a store that tells a log or
+    /// tells none. The fewest, as the pin of a registration keeps it: a
+    /// tell that paid for a table's growth would not move the count. No
+    /// tell here pays for one: the log's ring is reserved whole where the
+    /// log is built, and the registry makes a worker's lock at its
+    /// registration.
+    fn a_connect_signal(journaled: bool, models: usize) -> usize {
+        let store = if journaled {
+            MemoryStore::journaled(Arc::new(Log::new(64)))
+        } else {
+            MemoryStore::new()
+        };
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        let one = |turn: usize| {
+            let key = format!("http://w{turn}:8000");
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                models: (0..models).map(|at| format!("m{at}")).collect(),
+                dp_size: 1,
+                ..WorkerFacts::default()
+            };
+            let laid = objects.upsert(&store, facts, Registrant::Control);
+            let id = laid.expect("a registration").id();
+            let row = objects.read_row(id).expect("the row");
+            let signal = || objects.connect_row(&store, id, row.revision);
+            let ((), allocations) = allocations_during(signal);
+            // The status the store holds: the holder's cut states it.
+            let cut = objects.checkpoint(&store).rows;
+            let stands = cut.iter().find(|row| row.id == id).map(|row| row.status);
+            assert_eq!(
+                stands,
+                Some(WorkerStatus::Ready),
+                "the signal readied the row"
+            );
+            allocations
+        };
+        (0..8).map(one).min().expect("eight rows")
+    }
+
+    /// A status tell copies each id of its worker's models once where its
+    /// store tells a journal: the list its entry holds, built by the
+    /// keeper. Neither the store nor the log copies an id again. A store
+    /// that tells no journal is handed no list and none is built: its tell
+    /// allocates the same whatever its worker serves.
+    #[test]
+    fn a_status_tell_copies_its_models_once_and_for_a_journal_alone() {
+        const MODELS: usize = 4;
+        for journaled in [false, true] {
+            let one = a_connect_signal(journaled, 1);
+            let many = a_connect_signal(journaled, MODELS);
+            let more = if journaled { MODELS - 1 } else { 0 };
+            assert_eq!(
+                many,
+                one + more,
+                "a journal {journaled}: {one} for one model, {many} for {MODELS}"
+            );
+        }
+    }
+}
+
+/// What a read of a row copies of its worker's models, through a host's
+/// read call on the keeper of its worker objects.
+#[cfg(feature = "worker-host")]
+mod row_reads {
+    use std::sync::Arc;
+
+    use smg_grand_central::{
+        store::{MemoryStore, Registrant, WorkerFacts},
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::{model_card::ModelCard, registry::WorkerRegistry};
+
+    use super::allocations_during;
+
+    /// The fewest allocation calls of one read of a row among a few reads.
+    /// The row's worker serves two models. Each card is as the keeper
+    /// builds it from the row, an id alone. Where `filled`, the test sets
+    /// cards that hold more beside their ids. Each holds a display name,
+    /// two aliases, a family, an architecture, a tokenizer path, a chat
+    /// template of 4 KiB and two parsers' names.
+    fn a_row_read(filled: bool) -> usize {
+        let store = MemoryStore::new();
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        let key = "http://w:8000".to_owned();
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            models: vec!["m0".to_owned(), "m1".to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        let laid = objects.upsert(&store, facts, Registrant::Control);
+        let id = laid.expect("a registration").id();
+        if filled {
+            let object = objects.object(id).expect("the row's object");
+            let worker = objects.registry().get(&object).expect("the object");
+            let card = |model: &str| {
+                ModelCard::new(model)
+                    .with_display_name("M")
+                    .with_aliases(["m-a", "m-b"])
+                    .with_hf_model_type("llama")
+                    .with_architectures(vec!["LlamaForCausalLM".to_owned()])
+                    .with_tokenizer_path(model)
+                    .with_chat_template("x".repeat(4096))
+                    .with_reasoning_parser("r")
+                    .with_tool_parser("t")
+            };
+            let cards = vec![card("m0"), card("m1")];
+            let changed = objects.registry().refresh_models(&worker, cards);
+            assert!(changed, "the object took the filled cards");
+        }
+        let one = |_| {
+            let (row, allocations) = allocations_during(|| objects.read_row(id));
+            assert_eq!(row.expect("the row").facts.models, ["m0", "m1"]);
+            allocations
+        };
+        (0..4).map(one).min().expect("four reads")
+    }
+
+    /// A read of a row copies each id of its worker's models and no card.
+    /// It allocates the same for cards that hold their ids alone and for
+    /// cards that hold what this case fills beside them.
+    #[test]
+    fn a_row_read_copies_a_models_id_and_no_card() {
+        let (built, filled) = (a_row_read(false), a_row_read(true));
+        assert_eq!(filled, built, "ids alone against filled cards");
     }
 }

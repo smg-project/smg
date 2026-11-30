@@ -5,10 +5,6 @@
 //! `policy_store/remove_with_health`. The writer takes the workers lock
 //! before the health lock, so a write landing after the worker's removal
 //! lands nowhere.
-#![expect(
-    clippy::expect_used,
-    reason = "a bench's setup has no caller to answer; a store that refuses its own registration is a bug the unit tests catch"
-)]
 
 #[path = "common/filled.rs"]
 mod filled;
@@ -20,8 +16,11 @@ use std::{
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use smg_grand_central::{
-    engine::{Role, WorkerId},
-    store::{GatewayId, HealthSink, MemoryStore, WorkerFacts, WorkersStore},
+    engine::WorkerId,
+    store::{
+        identity, GatewayId, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts,
+        WorkerRow, WorkerStatus,
+    },
 };
 
 const WORKERS: u64 = 64;
@@ -38,21 +37,45 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
     }
 }
 
-/// A store with `WORKERS` registered workers, and their ids in order.
+/// A store with `WORKERS` registered workers, and their ids in order. The
+/// store has no holder of worker objects: it takes each row as a decided
+/// change ([`MemoryStore::follow`]), stated as a registration leaves it.
 fn populated() -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
+    let now = Instant::now();
     let ids: Vec<WorkerId> = (0..WORKERS)
-        .map(|i| store.upsert(facts(&format!("http://w{i}:8000"), 1)).id())
+        .map(|i| {
+            let facts = facts(&format!("http://w{i}:8000"), 1);
+            let id = identity(&facts.key, facts.incarnation);
+            let row = WorkerRow {
+                id,
+                facts,
+                status: WorkerStatus::Pending,
+                revision: 1,
+                admitted_at: now,
+                maker: Registrant::Control,
+            };
+            let epoch = MemoryStore::epoch(&store) + 1;
+            let registered = MembershipChange::Registered { id };
+            store.follow(Position::default(), epoch, registered, Some(row));
+            id
+        })
         .collect();
+    // Each registration landed: the store's epoch counts the writes it took.
+    assert_eq!(
+        MemoryStore::epoch(&store),
+        WORKERS,
+        "a registration did not land"
+    );
     store.publish_now();
-    filled::filled(&store, "m", Role::Single, ids.len());
+    filled::filled(&store, &ids, "m");
     (store, ids)
 }
 
 fn health(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_store/health");
     let (store, ids) = populated();
-    let sink: &dyn HealthSink = &store;
+    let sink: &MemoryStore = &store;
     let gateway = GatewayId(1);
     let now = Instant::now();
     let mut turn = 0usize;
@@ -83,7 +106,7 @@ fn remove(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let (store, ids) = populated();
-                let sink: &dyn HealthSink = &store;
+                let sink: &MemoryStore = &store;
                 let now = Instant::now();
                 for id in &ids {
                     for gateway in [GatewayId(1), GatewayId(2)] {
@@ -91,11 +114,12 @@ fn remove(c: &mut Criterion) {
                     }
                 }
                 let id = ids[ids.len() / 2];
-                let revision = WorkersStore::get(&store, id).expect("the row").revision;
-                (store, id, revision)
+                let epoch = MemoryStore::epoch(&store) + 1;
+                (store, id, epoch)
             },
-            |(store, id, revision)| {
-                black_box(store.remove(black_box(id), revision).expect("removed"));
+            |(store, id, epoch)| {
+                let left = MembershipChange::Removed { id: black_box(id) };
+                store.follow(Position::default(), epoch, left, None);
                 store.publish_now();
                 // Returned, so criterion drops the store outside the timed section.
                 store

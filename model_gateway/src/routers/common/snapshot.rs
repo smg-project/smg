@@ -10,7 +10,10 @@ use std::{
 };
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
-use smg_grand_central::engine::{LentList, PublishedList};
+use smg_grand_central::{
+    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList},
+    store::{EncodeHandoff, EncodeOffer},
+};
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     load,
@@ -158,6 +161,42 @@ pub(crate) struct ModelLabels {
     pub(crate) grammar_start: GrammarStart,
     /// The structural-tag vocabulary every worker's compiler takes.
     pub(crate) vocabulary: TagVocabulary,
+    /// The table the facts of the model's cards mark, when they mark one
+    /// (`symphony::formats::table_for_card`).
+    pub(crate) table: Option<symphony::formats::Table>,
+}
+
+/// What the regular HTTP workers of a generation say together to the
+/// decision of a request's body path, before the body arrives
+/// ([`ModelWorkerSnapshot::body_facts`]). The HTTP router holds the rule
+/// that reads each from the workers; a snapshot keeps the answers.
+///
+/// The answers depend on the membership, never on a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BodyFacts {
+    /// A card of a worker names an alias.
+    pub(crate) aliased: bool,
+    /// A worker rewrites the body it is sent.
+    pub(crate) mutates: bool,
+}
+
+/// What an encode request's decision reads of a generation's encoders and
+/// prefills beside their lists, as Grand Central's class rule derives it
+/// ([`EncodeClasses`]): which encoders hand an item to which prefills. A
+/// snapshot keeps up to two ([`ModelWorkerSnapshot::encode_columns`]): one
+/// for the requests whose references carry per-item hints, and one for
+/// every other encode request. Each is made by the first request that
+/// reads it.
+#[derive(Debug)]
+pub(crate) struct EncodeColumns {
+    /// One entry an encoder of the gRPC encode pool, in the pool's order.
+    pub(crate) facts: Box<[EncoderFacts]>,
+    /// The encode class of each prefill of the gRPC prefill pool, in the
+    /// pool's order.
+    pub(crate) prefill_classes: Box<[u32]>,
+    /// Whether an encoder's end in this set is of the pushing form: only
+    /// such a fleet places a request's items as one.
+    pub(crate) pushes: bool,
 }
 
 /// Immutable membership snapshot. Route-specific projections are populated
@@ -200,9 +239,16 @@ pub struct ModelWorkerSnapshot {
     /// together (see [`Self::media`]). `MediaFacts` stays with the gates in
     /// `routers::grpc::multimodal`, so this module depends on that one.
     media: OnceLock<MediaFacts>,
+    /// What an encode request's decision reads of the encoders and the
+    /// prefills beside their lists (see [`Self::encode_columns`]): the
+    /// plain set, and the set of a request whose references carry hints.
+    encode_columns: [OnceLock<EncodeColumns>; 2],
     /// The consistent-hash ring over the URLs of this generation's members
     /// (see [`Self::hash_ring`]).
     hash_ring: OnceLock<Arc<HashRing>>,
+    /// What the regular HTTP workers of this generation say together to
+    /// the decision of a request's body path (see [`Self::body_facts`]).
+    body_facts: OnceLock<Option<BodyFacts>>,
 }
 
 impl ModelWorkerSnapshot {
@@ -216,7 +262,9 @@ impl ModelWorkerSnapshot {
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: OnceLock::new(),
             media: OnceLock::new(),
+            encode_columns: [OnceLock::new(), OnceLock::new()],
             hash_ring: OnceLock::new(),
+            body_facts: OnceLock::new(),
         }
     }
 
@@ -300,6 +348,70 @@ impl ModelWorkerSnapshot {
     /// the media gates.
     pub(crate) fn media(&self, read: impl FnOnce(&[Arc<dyn Worker>]) -> MediaFacts) -> &MediaFacts {
         self.media.get_or_init(|| read(&self.all))
+    }
+
+    /// What the regular HTTP workers of this generation say together to
+    /// the decision of a request's body path: `read` reads them at the first
+    /// such decision after the membership change, every decision after it
+    /// reads what `read` said, so it walks no worker here, however many
+    /// there are. The HTTP router asks the snapshot of the whole membership
+    /// alone. A built-in worker holds what the answers hang on from its
+    /// construction (the cards and the rank of its spec), so whatever
+    /// changes one publishes a new snapshot (see [`Self::harmony`]). A
+    /// worker of another type may change an answer on the handle this
+    /// snapshot holds: `read` says `None` for a pool with one, and a caller
+    /// that is told `None` reads that pool itself at every decision. The
+    /// rule stays with the HTTP router.
+    pub(crate) fn body_facts(
+        &self,
+        read: impl FnOnce(&[Arc<dyn Worker>]) -> Option<BodyFacts>,
+    ) -> Option<BodyFacts> {
+        *self
+            .body_facts
+            .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
+    }
+
+    /// What an encode request's decision reads of the gRPC encode pool and
+    /// the gRPC prefill pool beside their lists ([`EncodeColumns`]). A
+    /// generation keeps two sets: the plain one, and with `hinted` the one
+    /// of the requests whose references carry per-item hints, which the
+    /// stage reads by a rule of its own for them.
+    ///
+    /// `offer` reads each worker's end of the encode handoff for a set on
+    /// the first encode request that reads that set after the membership
+    /// change, placed or refused, and every request of the set after it
+    /// reads the kept columns. A worker states its end by its runtime, its labels
+    /// and its role, which it holds from its construction (see
+    /// [`Self::labels`]). The rule that reads an end stays with the encode
+    /// stage, and the rule that reads ends into classes is the engine's. A
+    /// gateway that starts no engine derives none.
+    pub(crate) fn encode_columns(
+        &self,
+        hinted: bool,
+        offer: impl Fn(&dyn Worker) -> EncodeOffer,
+    ) -> &EncodeColumns {
+        self.encode_columns[usize::from(hinted)].get_or_init(|| {
+            let encoders = self.pool(RoutingPool::GrpcEncode);
+            let prefills = self.pool(RoutingPool::GrpcPrefill);
+            let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {
+                pool.iter().map(|worker| offer(worker.as_ref())).collect()
+            };
+            let (of_encoders, of_prefills) = (offers(encoders), offers(prefills));
+            let classes = EncodeClasses::derive(
+                members(encoders, &of_encoders),
+                members(prefills, &of_prefills),
+            );
+            EncodeColumns {
+                facts: classes.encoder_facts(&of_encoders),
+                // One entry a prefill, whether or not a class stands.
+                prefill_classes: (0..prefills.len())
+                    .map(|at| classes.prefill_class(at))
+                    .collect(),
+                pushes: of_encoders
+                    .iter()
+                    .any(|offer| offer.handoff == EncodeHandoff::Push),
+            }
+        })
     }
 
     /// The consistent-hash ring over the URLs of this generation's members,
@@ -403,7 +515,9 @@ impl ModelWorkerSnapshot {
     /// the gateway states of each worker ([`stated_facts`]). The engine
     /// keeps its value of the list in that cell from the list's first
     /// request on, and the value falls with this snapshot, as the list
-    /// does: a membership change publishes the next one with none.
+    /// does: a membership change publishes the next one with none. A list
+    /// of no workers is lent on with a cell of its request's own
+    /// (`placed_by_engine`), so the cell here takes no value of it.
     ///
     /// The three are one [`PublishedList`], made at the list's first
     /// lending and read from one place at every later one: a lending reads
@@ -417,6 +531,17 @@ impl ModelWorkerSnapshot {
             })
             .lent()
     }
+}
+
+/// Each worker of `pool` as the encode class rule reads it: its runtime by
+/// name, and its end of the handoff at its place in `offers`.
+fn members<'a>(
+    pool: &'a [Arc<dyn Worker>],
+    offers: &'a [EncodeOffer],
+) -> impl Iterator<Item = EncodeMember<'a>> {
+    pool.iter().zip(offers).map(|(worker, offer)| {
+        EncodeMember::of(worker.metadata().spec.runtime_type.as_str(), offer)
+    })
 }
 
 impl Deref for ModelWorkerSnapshot {
@@ -521,4 +646,5 @@ impl WorkerRegistryExt for WorkerRegistry {
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/snapshot/tests.rs"]
 mod tests;

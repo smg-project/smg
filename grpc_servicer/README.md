@@ -28,6 +28,14 @@ For SGLang:
 pip install smg-grpc-servicer[sglang]
 ```
 
+Prepared-input SGLang EPD (`SMG_SGLANG_EPD=1`) uses the same `[sglang]` extra (no
+separate extra is required) together with a compatible SGLang engine and matching
+`smg`, `smg-grpc-proto`, and `smg-grpc-servicer` builds (when installing from a
+source checkout prior to a PyPI release, install `./bindings/python` or the
+matching `smg` wheel, `./crates/grpc_client/python`, and `./grpc_servicer[sglang]`
+— or `./grpc_servicer` into an environment that already has a source-installed
+SGLang with `pyzmq>=25.0.0` and `msgspec>=0.18.0`).
+
 ## Usage
 
 ### vLLM
@@ -75,6 +83,15 @@ router routes by and workers that share a host do not collide; an explicit
 configuration is kept as given, its endpoint and off included, and
 `SMG_VLLM_SERVICER_KV_EVENTS=0` leaves the publisher off.
 
+`GenerateRequest.cache_salt` is the request's prefix-cache salt, under either
+implementation. Requests with different salts share no cached blocks. A salt
+has 1 to 128 characters and none of `@`, `/`, `\` and NUL. The prefix `mm:` is
+reserved. The servicer refuses any other salt with `INVALID_ARGUMENT`. The
+engine gets the salt verbatim, with one exception: a PD decode side that has
+media hashes and no tensors. There it gets `mm:` and a SHA-256 digest of the
+salt, if any, and the hashes. The worker advertises
+`cache_partition_fields=cache_salt` through `GetServerInfo`.
+
 #### Worker-side multimodal processing (media refs)
 
 By default the smg router fetches and preprocesses images itself and sends
@@ -101,14 +118,12 @@ documented setting and logs nothing. The startup
 line `VllmEngineServicer initialized (mm_processor=inprocess, source=flag)` and
 the `mm_processor_source` label name where the value came from.
 
-A model family whose reference image processor raises a short side below a
-floor before its own resize (MiniMax-M3: 112 px) gets the same raise on the
-worker: `inprocess` and the sidecar raise such an image to the floor, bicubic,
-before the engine's processor sizes it, as the router's own pipeline does, so
-a tiny image costs the same visual tokens whichever component preprocessed it
-(video frames are not raised, as there). An engine started with
-`--mm-processor-kwargs '{"do_resize": false}'` raises nothing, as the pipeline
-raises nothing then.
+A worker that prepares media itself (`inprocess` or the sidecar) hands a
+fetched image to the engine's processor unchanged, so the image costs the
+visual tokens the installed engine release counts. The router's own pipeline
+sizes an image by the rule of the newest release it follows; a worker on an
+older release whose processor sizes a small image by another rule counts that
+image differently.
 
 The worker then advertises `mm_processor=inprocess` and `mm_media_ref_schemes`
 through `GetServerInfo`; a router with media-reference support forwards
@@ -183,7 +198,9 @@ Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not
 parse or names a host the policy refuses, an `fps` or `max_long_side_pixel`
 out of range) is a 400 `invalid_multimodal_request`, the media stage's own
-code, on the Router's pipeline and the vLLM Rust worker's alike. A fetch that
+code, on the Router's pipeline and the vLLM Rust worker's alike (the hints
+reach that worker under `--mm-processor smg` only, which bounds them as the
+Router's pipeline does). A fetch that
 was attempted and failed is answered under `media_fetch_failed` by whose fault
 it is: a host that cannot be resolved, refuses the connection or answers 4xx
 is a 400; a host that does not deliver within the budget, answers 5xx or
@@ -231,7 +248,9 @@ model whose workers report a vision encoder has no worker advertising
 and its other models, and each vision worker without a media processor is
 warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
-`auto_pipeline` name the forwarded-by-the-pipeline case), and the startup line
+`auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
+request whose per-item hints rode its references, `hint_fallback` one the
+router preprocessed for them), and the startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -723,8 +742,9 @@ Worker-side media processing uses the same `--mm-processor` /
   family: `VLLM_VIDEO_LOADER_BACKEND` never reaches that loader, while an
   explicit kwarg, `opencv` included, swaps it), the `--media-io-kwargs` rules
   alone; and none for the families with a sampler of their own, which never
-  followed the loader and start as before. An engine that normalizes pixels on
-  device
+  followed the loader and start as before, but for the interval walk, which
+  takes a `video.fps` kwarg from 0.2 to 5 as its rate. An engine that
+  normalizes pixels on device
   (vLLM's `mm_device_do_normalize`, on by default for the Qwen-VL family)
   takes raw `uint8` pixels, and the pipeline writes those for it; a model
   whose processor cannot emit raw pixels is refused at startup under that
@@ -737,6 +757,26 @@ An audio reference (a family whose audio the engine's own processor takes)
 reaches `inprocess` and `redis` on the Rust servicer as it does on the Python
 servicer; the `smg` pipeline takes image and video references and refuses an
 audio one before any work, naming the modes that take it.
+
+A reference may carry its item's per-item hints (`max_long_side_pixel`, an
+image's or each video frame's long-side cap, and a video's `fps`). The `smg`
+pipeline applies them as the router's own pipeline does and says so in
+`GetServerInfo`: `mm_item_hints` is true, and the worker label of the same
+name reads `"true"`. `inprocess`, `redis` and the Python servicer apply none,
+report `mm_item_hints` false, and refuse a hinted reference with
+`INVALID_ARGUMENT` naming the reason. Every vLLM worker carries the label: it
+reads `"false"` for those processors and for a servicer older than the hints,
+which drops them as unknown fields. Under `--mm-processing worker` the router
+forwards a hinted request's references only to a model whose
+media-processing workers all have the label `"true"`, and places it on those
+workers alone, first attempt and retries. A hinted request whose image sets
+its `detail` stays with the router, as a reference has no field for it, and
+so does one pinned to SGLang (a LoRA adapter, scoring), whose workers apply
+no hints.
+Otherwise it preprocesses the
+request itself (`hint_fallback`), or refuses one it cannot preprocess with
+`multimodal_hint_unsupported_in_worker_mode`. `auto` preprocesses every
+hinted request itself.
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's
@@ -751,24 +791,44 @@ the grammar xgrammar compiles), but it cannot run xgrammar's parser, so a regex
 or grammar that only guidance accepts fails that request at the engine's
 grammar compile instead of falling back. Pin `guidance` (or `xgrammar`)
 explicitly when that matters; the engine keeps the backend of its first
-structured request either way, as it does behind vLLM's own frontend.
+structured request either way, as it does behind vLLM's own frontend. A pinned
+`guidance` serves no tool call the gateway constrains by a structural tag, and
+it refuses more than tool calls (see the refusals below).
 
 A constraint the engine's backend cannot enforce is refused before the engine,
 the same way on every Rust servicer: a JSON-schema feature xgrammar drops
 (`multipleOf`, `uniqueItems`, a string `format` it lacks, ...) wherever
 xgrammar is the backend, whether the schema is a `response_format`'s or inside
 a forced tool call's structural tag; every kind of constraint on an engine with
-no grammar backend; a kind the backend does not compile. The vLLM servicer
+no grammar backend; a kind the backend does not compile; a structural tag
+without top-level `structures` and `triggers` where guidance is the backend
+(`guidance` pinned on vLLM, `llguidance` on SGLang), which reads a tag by those
+two keys alone. The gateway writes a tool call's tag under a `format` key, so
+under that backend a tool call it constrains by a tag (`tool_choice` `required`
+or a named function, for one) is refused, not served. The refusal takes more
+than tool calls. It takes a JSON answer the gateway wraps in a tag with more
+than the answer's schema: the way into the answer, its close, or a thought
+ahead of it. It takes a caller's own `structural_tag` too, where the servicer
+receives that tag without one of the two top-level keys, unless the tag goes
+to the engine as a schema (the next sentence). A structural tag that
+holds nothing but a JSON answer's schema goes to the engine as that schema
+where the backend is pinned to another name than `xgrammar`, or compiles a
+JSON schema and no structural tag. The vLLM servicer
 reads the backend off `--structured-outputs-config`, the SGLang and TokenSpeed
 servicers off their engine's `--grammar-backend` (see their sections); a
 backend the servicer does not know is left to the engine. The refusal is
 `INVALID_ARGUMENT` with the trailer `smg-constraint-refused: worker`, the
-message naming the constraint, the keyword and where it stands. Behind the
-servicers a router answers the client a 400 under the code
+message naming the constraint and why the engine cannot enforce it (for a
+JSON-schema feature xgrammar drops, the keyword and where it stands). Behind
+the servicers a router answers the client a 400 under the code
 `unsupported_constraint` with the servicer's message alone (not
 `start_generation_failed`, nor on a disaggregated pair the side's
-`prefill_worker_failed_to_start`), replays nothing (every worker of the kind
-refuses it alike) and samples no circuit breaker against the worker. On
+`prefill_worker_failed_to_start`), replays nothing and samples no circuit
+breaker against the worker. It replays nothing on the premise that every
+worker of the kind refuses the request alike. That need not hold in a pool
+that mixes backends for one model: the refusal of whichever worker an attempt
+picks is the client's answer, though another worker of the pool could serve
+the request. Pin one backend across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
@@ -1266,9 +1326,13 @@ its tokenizer. The Rust servicer refuses a constraint that backend cannot
 enforce before the scheduler, as the vLLM servicer does: every kind under
 `none` (the scheduler itself would admit the request and abort it with a 400),
 an EBNF grammar or a structural tag under `outlines`, which compiles JSON
-schemas and regular expressions only, and a JSON-schema feature xgrammar drops
-under `xgrammar`; a backend it does not know (a plugin of the scheduler's) is
-left to the engine.
+schemas and regular expressions only (a tag that holds nothing but a JSON
+answer's schema goes to it as that schema), a structural tag without
+top-level `structures` and `triggers` under `llguidance`, which reads a tag by
+those two keys alone (so it serves no tool call the gateway constrains by a
+tag, nor the JSON answers and the caller's own tags the vLLM section above
+names), and a JSON-schema feature xgrammar drops under `xgrammar`; a backend it
+does not know (a plugin of the scheduler's) is left to the engine.
 
 The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
@@ -1317,6 +1381,17 @@ IDs use their own isolated routing partition but do not match name-keyed
 KV events; use adapter names for cache-aware placement.
 Media-bearing gateway EPD requests remain unsupported for SGLang and are
 refused rather than falling back to another runtime's base model.
+
+#### Cache partition
+
+Both SGLang gRPC servicers give `GenerateRequest.cache_partition` to the
+scheduler as its two separate fields, `cache_salt` and `extra_key`. Two
+requests share prefix-cache blocks only when both values are equal. An empty
+string is unset. Send the same two values to both sides of a prefill/decode
+pair. The servicers advertise the fields they read as the
+`cache_partition_fields` key of `server_args` (`cache_salt,extra_key`). The
+Python servicer does not write the key when the installed `smg-grpc-proto` does
+not have the field.
 
 #### KV-event recovery
 

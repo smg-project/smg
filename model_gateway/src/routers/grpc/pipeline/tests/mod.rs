@@ -6,6 +6,7 @@ mod generate_body;
 mod glm53;
 mod model_label;
 mod outcome;
+mod pair_outcome;
 mod pretokenized;
 mod rate_limit_reserve;
 mod refusal_lines;
@@ -148,6 +149,19 @@ struct GatedScheduler {
     /// The call of this place, counted from zero, is refused as
     /// `fail_first` refuses the first: UNAVAILABLE, and no stream.
     fail_call: Option<usize>,
+    /// The call of the fan-out's sample of this index is refused the same
+    /// way, whenever it arrives: its request's id ends with the index.
+    fail_sample: Option<u32>,
+    /// The call of the fan-out's sample of this index ends its stream with
+    /// UNAVAILABLE a pace behind its last message: every sample's last
+    /// message has been read by then.
+    fail_behind_last: Option<u32>,
+    /// Every call is refused as `fail_always` refuses it, behind this wait:
+    /// a refusal that lands behind the answer of a call sent beside it.
+    fail_after: Option<Duration>,
+    /// Every call waits where it arrived until the flag is set, then
+    /// answers: a call whose answer the test times itself.
+    call_gate: Option<Arc<AtomicBool>>,
     started: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
@@ -295,8 +309,24 @@ impl TokenSpeedScheduler for GatedScheduler {
                     .unwrap_or_default(),
             );
         let place = self.started.fetch_add(1, Ordering::SeqCst);
+        // A fan-out names each sample's request by the sample's index.
+        let of_sample = |index: Option<u32>| {
+            index.is_some_and(|index| request.request_id.ends_with(&format!("-{index}")))
+        };
+        let fail_sample = of_sample(self.fail_sample);
+        let fail_behind_last = of_sample(self.fail_behind_last);
+        if let Some(wait) = self.fail_after {
+            tokio::time::sleep(wait).await;
+            return Err(Status::unavailable("release-test induced late failure"));
+        }
+        if let Some(gate) = &self.call_gate {
+            while !gate.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         if self.fail_always
             || self.fail_call == Some(place)
+            || fail_sample
             || (self.fail_first && self.calls.fetch_add(1, Ordering::SeqCst) == 0)
         {
             return Err(Status::unavailable("release-test induced failure"));
@@ -371,6 +401,11 @@ impl TokenSpeedScheduler for GatedScheduler {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
+            }
+            if fail_behind_last {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let failure = Status::unavailable("release-test induced failure behind the end");
+                let _ = tx.send(Err(failure)).await;
             }
         });
         Ok(TonicResponse::new(Box::pin(ReceiverStream::new(rx))))
@@ -938,7 +973,11 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
         }],
     });
     let model_dir = unreadable_model_dir();
-    for (runtime, refused) in [(RuntimeType::Mlx, true), (RuntimeType::Sglang, false)] {
+    for (runtime, refused, prepared) in [
+        (RuntimeType::Mlx, true, false),
+        (RuntimeType::Sglang, false, false),
+        (RuntimeType::Sglang, false, true),
+    ] {
         let seen_ids = Arc::new(Mutex::new(Vec::new()));
         let port = spawn_stub(GatedScheduler {
             seen_input_ids: Arc::clone(&seen_ids),
@@ -954,8 +993,11 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
             None,
             Duration::from_secs(60),
         );
-        let pipeline = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &deps)
+        let mut pipeline = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &deps)
             .expect("messages pipeline");
+        if prepared {
+            pipeline.prepared_input = true;
+        }
         let components = components_with_multimodal(worker_registry, Some(model_dir.path())).await;
         let request: Arc<CreateMessageRequest> =
             Arc::new(serde_json::from_value(request.clone()).expect("messages request"));
@@ -992,6 +1034,7 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
             // the config lookup the test's model directory cannot satisfy:
             // the deployment's fault, answered in the server's class.
             assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let _ = prepared;
             assert_eq!(
                 body["error"]["code"], "multimodal_processing_failed",
                 "{body}"
@@ -1056,6 +1099,13 @@ fn completion_pipeline_with_policy(
 /// that just refused: one call there, one on the other engine, 200.
 #[tokio::test]
 async fn a_pinned_retry_moves_to_another_engine_after_an_unavailable_start() {
+    for prepared in [false, true] {
+        text_retry_with_optional_prepared_adapter(prepared).await;
+    }
+}
+
+/// An installed media adapter must not suppress ordinary text failover.
+async fn text_retry_with_optional_prepared_adapter(prepared: bool) {
     let seen_refusing = Arc::new(Mutex::new(Vec::new()));
     let seen_serving = Arc::new(Mutex::new(Vec::new()));
     let refusing_port = spawn_stub(GatedScheduler {
@@ -1075,8 +1125,11 @@ async fn a_pinned_retry_moves_to_another_engine_after_an_unavailable_start() {
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, refusing_port, WorkerType::Regular);
     register_worker(&worker_registry, serving_port, WorkerType::Regular);
-    let pipeline =
+    let mut pipeline =
         completion_pipeline_with_policy(&worker_registry, PolicyConfig::ConsistentHashing);
+    if prepared {
+        pipeline.prepared_input = true;
+    }
     let components = components(worker_registry).await;
     let retry = fast_retry_config(3);
 

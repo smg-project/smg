@@ -19,6 +19,21 @@
 //! The paths `object` and `records` are refused by name: they are no
 //! longer part of this bench.
 //!
+//! On either path the bench makes, for each worker, the calls by which a
+//! gateway's registration tells its policies of the worker. Under the
+//! classic policies they give the model its policy and the worker its
+//! completion sink, and list the workers to the policies that keep a list
+//! of them: a cache-aware policy gives each listed worker a root in its
+//! string tree, and a pair gateway's `bucket` prefill policy splits the
+//! request sizes over its prefill workers. A `bucket` policy that was
+//! listed no worker draws one at random where it is asked: so do a pair's
+//! decode side and a single request under `bucket`, whose policies no
+//! registration lists. Under Grand Central the same calls find no classic
+//! policy. Beside its registrations a gateway keeps the hash rings filled
+//! by a task and may run a cache-event monitor. The bench runs neither:
+//! the first request that reads a ring fills it, and a cache-aware policy
+//! is told no cache event.
+//!
 //! A cell is one route, one policy, one fleet size and one count of
 //! callers. Each caller routes requests back to back: the placement, the
 //! worker's load guard, and what the request's end tells the model's
@@ -53,6 +68,21 @@
 //! placed as a pair, and the encode side places nothing. The cell counts
 //! what a pair pays for a side it does not use. Only a pair cell on the
 //! engine's path takes it.
+//!
+//! `--encode true` makes the cell an encode gateway's: the fleet is the
+//! cell's size of prefill workers and as many decode workers, and an eighth
+//! as many encoders, one at least, on the gRPC wire, each stating its end of
+//! the encode handoff. A request carries four images and is placed whole by the encode
+//! stage's own selection: the pair, and each image's encoder. On the classic
+//! path the pair is placed by its two side policies and each image by the
+//! encode side's policy: `--encode-policy`, and consistent hashing where the
+//! cell names none. On the engine's path one call places all of it. The
+//! cell sends no request: the answers are let go, which the engine hears as
+//! a release. Its requests hold no prompt and state no reference. A route
+//! whose encoders push places each image by itself only where it forwards
+//! references, so the cell counts that placement without a reference's own
+//! reads. It keeps `--prompts` at 1 and `--overloaded` at false: encoders
+//! all over their thresholds take no item.
 //!
 //! `--keys N` gives each request one of `N` routing keys in turn, in the
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
@@ -109,9 +139,12 @@
 //! shows the guard to an opaque reader and reports nothing. `answer` is an
 //! answer read whole: the route reports through the answer it keeps past
 //! its guard. It is counted against `kept`, which keeps that answer and
-//! reports nothing. A pair route tells no end yet: under `streamed` its
-//! decode's reader tests the empty handle it is handed, and a pair cell
-//! takes no other form but `passed`.
+//! reports nothing. A pair route tells each side through that side's own
+//! guard. `answer` is a pair read whole. Under `streamed` the prefill is
+//! told through its guard, and the decode's reader reports through the
+//! handle asked of the decode's guard. Both are counted against `passed`. A
+//! pair route keeps no answer, so a pair cell takes no `kept`, and none of
+//! the forms below, which are a single request's.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request
@@ -170,7 +203,7 @@ use smg::{
         RouterConfig,
     },
     observability::metrics::{start_prometheus, PrometheusConfig},
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, Side},
     routers::{
         common::{
             bench_support::{
@@ -179,7 +212,7 @@ use smg::{
             },
             snapshot::WorkerRegistry,
         },
-        grpc::backend_client::BasicWorkerBuilder,
+        grpc::{backend_client::BasicWorkerBuilder, SelectionBench},
     },
 };
 use smg_worker::{
@@ -230,6 +263,12 @@ struct Cell {
     /// A pair cell's settings name the encode mode: the engine's document
     /// plans an encode side beside the pair's two.
     encode_side: bool,
+    /// An encode gateway: `workers` prefill workers, as many decode workers
+    /// and an eighth as many encoders a model, one at least, and a request
+    /// of four images placed whole.
+    encode: bool,
+    /// The encode side's policy; `None` for the side's own default.
+    encode_policy: Option<String>,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
     /// The prompts the requests carry in turn.
@@ -263,6 +302,8 @@ fn cell() -> Cell {
         models: 1,
         pair: false,
         encode_side: false,
+        encode: false,
+        encode_policy: None,
         keys: 0,
         prompts: 1,
         text: false,
@@ -299,6 +340,8 @@ fn cell() -> Cell {
             "--models" => cell.models = value.parse().unwrap(),
             "--pair" => cell.pair = value.parse().unwrap(),
             "--encode-side" => cell.encode_side = value.parse().unwrap(),
+            "--encode" => cell.encode = value.parse().unwrap(),
+            "--encode-policy" => cell.encode_policy = Some(value),
             "--keys" => cell.keys = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
@@ -324,6 +367,13 @@ fn cell() -> Cell {
             other => panic!("no flag {other}"),
         }
     }
+    // An encode cell's requests hold no prompt, and encoders all over their
+    // thresholds take none of its items: the two flags keep their defaults
+    // there. Said here, ahead of the prompts and the fleet a cell builds.
+    assert!(
+        !cell.encode || (cell.prompts == 1 && !cell.overloaded),
+        "an encode cell keeps --prompts at 1 and --overloaded at false"
+    );
     cell
 }
 
@@ -404,6 +454,51 @@ fn side(model: &str, role: WorkerType, count: usize) -> Vec<Arc<dyn Worker>> {
                     .build(),
             ) as Arc<dyn Worker>
         })
+        .collect()
+}
+
+/// One role of an encode fleet of `model`: `count` ready workers of `role`
+/// on the gRPC wire, with no health checker behind them. Each states its end
+/// of the encode handoff on one connector: an encoder the producer's, a
+/// prefill worker the consumer's.
+fn encode_role(model: &str, role: WorkerType, count: usize) -> Vec<Arc<dyn Worker>> {
+    let (name, end) = match role {
+        WorkerType::Encode => ("encode", "ec_producer"),
+        WorkerType::Prefill => ("prefill", "ec_consumer"),
+        _ => ("decode", "ec_consumer"),
+    };
+    (0..count)
+        .map(|i| {
+            Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://{model}-{name}-{i:04}:9000"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .label("supports_ec_transfer", "true")
+                    .label("ec_connector", "ECCPUConnector")
+                    .label("ec_role", end)
+                    .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect()
+}
+
+/// The images of an encode cell's requests in turn, four a request: each
+/// image by a hash of its own, of the 32 bytes the gateway hashes an image
+/// to.
+fn encode_requests() -> Vec<Vec<Vec<u8>>> {
+    let image = |request: u64, item: u64| -> Vec<u8> {
+        (0..4u64)
+            .flat_map(|word| mix(request * 64 + item * 8 + word).to_le_bytes())
+            .collect()
+    };
+    (0..256u64)
+        .map(|request| (0..4u64).map(|item| image(request, item)).collect())
         .collect()
 }
 
@@ -645,8 +740,9 @@ struct Built {
 }
 
 /// A cell's path, built: a registry with the fleet, what a registration
-/// leaves (under the classic policies the model's policy and each worker's
-/// completion sink, under the engine neither), and the load feed the
+/// leaves (under the classic policies the model's policy, each worker's
+/// completion sink and the workers listed to the policies that keep a list
+/// of them, under the engine none of the three), and the load feed the
 /// monitor would publish. A classic pair cell's registry holds the two
 /// side policies a pair gateway's start sets, and each model's fleet is
 /// its two sides. On the engine's path the engine is started last.
@@ -684,10 +780,21 @@ fn build(cell: &Cell) -> Built {
         // document reads this.
         config.connection_mode = ConnectionMode::Grpc;
     }
+    if cell.encode {
+        config.mode = RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![],
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            encode_policy: cell.encode_policy.as_deref().map(policy_config),
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        config.connection_mode = ConnectionMode::Grpc;
+    }
     let policies = match cell.path.as_str() {
         "classic" => {
             let policies = PolicyRegistry::new(policy_config(&cell.policy));
-            if cell.pair {
+            if cell.pair || cell.encode {
                 set_pair_sides(&policies, &config);
             }
             Arc::new(policies)
@@ -704,10 +811,24 @@ fn build(cell: &Cell) -> Built {
         }
         other => panic!("no path {other}"),
     };
+    if cell.encode {
+        // The encode side as an encode gateway's start sets it on either
+        // path: its own policy, or consistent hashing. Where the engine
+        // places, the registry keeps the side's name alone, and an
+        // encoder's selection is counted under it.
+        let ring = PolicyConfig::ConsistentHashing;
+        policies.set_side_policy(Side::Encode, config.mode.get_encode_policy(&ring));
+    }
     let models = model_ids(cell.models);
     let mut every = Vec::with_capacity(models.len() * cell.workers);
     for model in &models {
-        let fleets = if cell.pair {
+        let fleets = if cell.encode {
+            vec![
+                encode_role(model, WorkerType::Encode, (cell.workers / 8).max(1)),
+                encode_role(model, WorkerType::Prefill, cell.workers),
+                encode_role(model, WorkerType::Decode, cell.workers),
+            ]
+        } else if cell.pair {
             vec![
                 side(model, WorkerType::Prefill, cell.workers),
                 side(model, WorkerType::Decode, cell.workers),
@@ -722,6 +843,10 @@ fn build(cell: &Cell) -> Built {
                 // The sink a registration gives a worker: the registry's own
                 // under the classic policies, none where the engine places.
                 worker.set_completion_sink(policies.worker_completion_sink());
+                // A registration then lists the model's workers, as they
+                // stand, to the model's policy: a cache-aware one gives
+                // each a root in its string tree, any other keeps no list.
+                policies.init_cache_aware_policy(model, &registry.get_by_model(model));
             }
             leave_not_ready(&fleet, cell.not_ready);
             leave_ready(&fleet, cell.ready);
@@ -731,6 +856,20 @@ fn build(cell: &Cell) -> Built {
             every.extend(fleet);
         }
     }
+    // A registration lists a pair gateway's two sides as well, to the side
+    // policies that keep a list: a cache-aware side gives its workers their
+    // roots, and a `bucket` prefill side splits the request sizes over the
+    // prefill workers. A gateway does so at each registration, and reads a
+    // side's workers only where its policy keeps a list. The bench makes
+    // the last registration's lists, once, and leaves that test to the two
+    // calls, which make it themselves. A list holds a worker whether it is
+    // ready or not.
+    let (prefill, decode) = (
+        registry.get_prefill_workers(),
+        registry.get_decode_workers(),
+    );
+    policies.init_pd_cache_aware_policies(&prefill, &decode);
+    policies.init_pd_bucket_policies(&prefill);
     // The feed's receiver goes to the registry's policies, and to the engine
     // on its path.
     let mut receiver = None;
@@ -772,13 +911,45 @@ fn build(cell: &Cell) -> Built {
         "a pair cell sends no routing key"
     );
     assert!(
-        !pair || matches!(end, None | Some(Ended::Passed | Ended::Streamed)),
-        "a pair cell reports through no answer and runs no single request's stage"
+        !pair
+            || matches!(
+                end,
+                None | Some(Ended::Passed | Ended::Streamed | Ended::Answer)
+            ),
+        "a pair cell keeps no answer and runs no single request's stage"
     );
     assert!(
         !(cell.grow > 0 && cell.models > 1),
         "a growing conversation is one model's"
     );
+    if cell.encode {
+        assert!(
+            !pair && cell.keys == 0 && end.is_none() && cell.grow == 0 && !cell.text,
+            "an encode cell is no pair's, and takes no key, no end, no conversation and no text"
+        );
+        // Its fleet is on the gRPC wire, and its line's route says so.
+        assert!(
+            matches!(route, Route::Grpc),
+            "an encode cell stands on the gRPC route"
+        );
+        let stage_of = |model: &String| {
+            SelectionBench::encode(Arc::clone(&registry), Arc::clone(&policies), model)
+        };
+        let stages: Vec<SelectionBench> = models.iter().map(stage_of).collect();
+        let requests = encode_requests();
+        let routing: Routing = Box::new(move |_tokens, turn| {
+            let stage = &stages[(turn % stages.len() as u64) as usize];
+            let images = &requests[(turn % requests.len() as u64) as usize];
+            let (prefill, encoders) = stage.place_encode(images)?;
+            assert_eq!(encoders, images.len(), "each image has its encoder");
+            Some(Arc::as_ptr(&prefill).addr())
+        });
+        return Built {
+            routing,
+            feed,
+            runtime,
+        };
+    }
     if cell.text {
         assert!(!pair, "a pair cell sends token ids");
         assert!(end.is_none(), "a cell of text takes no --end");
@@ -970,8 +1141,13 @@ fn main() {
         // it was before this flag.
         println!("prompt=text");
     }
+    if let Some(policy) = &cell.encode_policy {
+        // The encode side's policy where the cell names one, on a line of
+        // its own too: two encode cells' lines differ by nothing else.
+        println!("encode_policy={policy}");
+    }
     println!(
-        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
+        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
         cell.path,
         cell.route,
         cell.policy,
@@ -984,6 +1160,7 @@ fn main() {
         cell.models,
         cell.pair,
         cell.encode_side,
+        cell.encode,
         cell
             .end
             .map_or_else(|| "dropped".to_owned(), |end| format!("{end:?}").to_lowercase()),

@@ -3228,21 +3228,30 @@ fn fleet_with_config(
 const MAXIMAL_DIVERSION_PERIOD_CHILD: &str = "SMG_TEST_MAXIMAL_CACHE_AWARE_DIVERSION_PERIOD";
 
 /// Liveness budgets are first-set-wins process globals, so a child contains this test's value.
+/// The child's output is captured: its lines stay out of this run's own, and a failure shows them.
 #[test]
 fn a_maximal_cache_aware_diversion_period_does_not_overflow() {
     if std::env::var_os(MAXIMAL_DIVERSION_PERIOD_CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "policies::cache_aware::tests::a_maximal_cache_aware_diversion_period_does_not_overflow",
-                "--nocapture",
             ])
             .env(MAXIMAL_DIVERSION_PERIOD_CHILD, "1")
-            .status()
+            .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            status.success(),
-            "isolated regression test failed: {status}"
+            output.status.success(),
+            "isolated regression test failed: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A name that matches no test also exits with success: the child
+        // must have run this one case.
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "the isolated child ran no test:\n{stdout}"
         );
         return;
     }
@@ -3726,8 +3735,9 @@ async fn no_row_of_the_cache_trace_carries_a_registered_address_whole() {
 /// decision, the event-driven decision, the warm-up slice and diversion, and
 /// both hash decisions. Each names its worker masked.
 #[test]
-#[traced_test]
 fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     // What tells each line among the test's lines.
     const LINES: [(&str, &[&str]); 8] = [
         (
@@ -3828,7 +3838,7 @@ fn no_debug_line_of_a_decision_carries_a_registered_address_whole() {
     let novel: Vec<u32> = (100..116).collect();
     route_tokens(&policy, &workers, &novel);
 
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let written = |told_by: &[&str]| -> Vec<&str> {
             lines
                 .iter()
@@ -4754,6 +4764,37 @@ fn sweep_placement_index_drops_expired_and_empty_keys() {
         .is_some());
 }
 
+/// The sweep tells each model's gauge, `smg_cache_placement_entries`, the
+/// keys the model's map keeps, and returns their sum across models.
+#[test]
+fn the_sweep_sets_each_models_placement_gauge() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
+    let one: Vec<u32> = (0..16).collect();
+    let other: Vec<u32> = (500..516).collect();
+    let t0 = Instant::now();
+    for tokens in [&one, &other] {
+        policy.record_placement("m", None, tokens, &[16], "http://w1:8000", t0);
+    }
+    policy.record_placement("n", None, &one, &[16], "http://w1:8000", t0);
+    let ttl = Duration::from_secs(180);
+    let rendered = render_with_recorder(|| {
+        let live = CacheAwarePolicy::sweep_placement_index(&policy.placement_index, ttl, t0);
+        assert_eq!(live, 3);
+    });
+    // One line a model: each is found by its own label.
+    for (model, keys) in [("m", "2"), ("n", "1")] {
+        let label = format!("model=\"{model}\"");
+        let told = rendered.lines().any(|line| {
+            line.starts_with("smg_cache_placement_entries{")
+                && line.contains(&label)
+                && line.ends_with(&format!(" {keys}"))
+        });
+        assert!(told, "no line of {label} at {keys}:\n{rendered}");
+    }
+}
+
 #[test]
 fn live_holder_resolution_skips_dead_holders_and_unknown_keys() {
     let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
@@ -4780,6 +4821,23 @@ fn live_holder_resolution_skips_dead_holders_and_unknown_keys() {
     assert_eq!(
         policy.live_holder_candidates(&url_to_idx, "m", (32, 7), now),
         Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn live_holder_resolution_names_every_healthy_row_of_a_shared_url() {
+    let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
+    let workers = make_workers(&["http://w1:8000", "http://w1:8000", "http://w2:8000"]);
+    let tokens: Vec<u32> = (0..16).collect();
+    let now = Instant::now();
+    let key = (16usize, hash_token_head(None, &tokens[..16]));
+    policy.record_placement("m", None, &tokens, &[16], "http://w1:8000", now);
+
+    // Two healthy rows share the one live holder's URL: both are candidates.
+    let url_to_idx = CacheAwarePolicy::healthy_url_index(&workers, &[0, 1, 2]);
+    assert_eq!(
+        policy.live_holder_candidates(&url_to_idx, "m", key, now),
+        vec![0, 1]
     );
 }
 
@@ -5298,6 +5356,23 @@ fn accounting_books_the_dispatch_until_completion() {
 
     policy.on_request_complete("http://w1:8000");
     assert_eq!(accounting.pending_prefill_tokens("http://w1:8000"), 0);
+}
+
+/// The policy acts on a request's end only while it books dispatches. With
+/// no accounting, the default, its hook does nothing and it says so, which
+/// lets a registry report a request's end to no policy.
+#[test]
+fn the_policy_hears_a_request_end_only_while_it_books() {
+    assert_eq!(CacheAwareConfig::default().selection_accounting_ttl_ms, 0);
+    let quiet = CacheAwarePolicy::with_config(test_config());
+    assert!(quiet.accounting.is_none());
+    assert!(!quiet.hears_request_complete());
+
+    let booking = CacheAwarePolicy::with_config(CacheAwareConfig {
+        selection_accounting_ttl_ms: 60_000,
+        ..test_config()
+    });
+    assert!(booking.hears_request_complete());
 }
 
 #[test]
@@ -6240,6 +6315,244 @@ fn a_stale_table_is_rebuilt_by_one_decision_while_the_others_read_it() {
     }
     assert_eq!(policy.pool_tables.load().len(), 1);
     assert_eq!(policy.named_tables.load().len(), 1);
+}
+
+/// Three workers over one index for the tests of an id that changes hands:
+/// worker 0 holds `prompt` under the id `first`, worker 1 is interned and
+/// holds nothing, worker 2 is not interned yet. `request` opens with the
+/// prompt.
+struct IdHandOver {
+    policy: CacheAwarePolicy,
+    workers: Vec<Arc<dyn Worker>>,
+    indexer: Arc<KvIndex>,
+    prompt: Vec<u32>,
+    request: Vec<u32>,
+    first: u32,
+}
+
+impl IdHandOver {
+    /// The case, and what worker 0's stream holds in the index.
+    fn new() -> (Self, WorkerBlocks) {
+        let workers = make_workers(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let policy = CacheAwarePolicy::with_config(test_config());
+        policy.init_workers(&workers);
+        update_expected_wait_loads(&policy, &workers, &[0, 0, 0]);
+        let indexer = Arc::new(KvIndex::chain());
+        let first = indexer.intern_worker(workers[0].url()).unwrap();
+        indexer.intern_worker(workers[1].url()).unwrap();
+        let prompt: Vec<u32> = (0..4_400u32).map(|i| 100_000 + i).collect();
+        let held = Self::store(&indexer, first, &prompt, 1_000_000);
+        let monitor = Arc::new(KvEventMonitor::new());
+        monitor
+            .indexers
+            .insert("unknown".to_string(), Arc::clone(&indexer));
+        policy.set_kv_event_monitor(Some(monitor));
+        let mut request: Vec<u32> = prompt[..240].to_vec();
+        request.extend(90_000..90_016);
+        let case = Self {
+            policy,
+            workers,
+            indexer,
+            prompt,
+            request,
+            first,
+        };
+        (case, held)
+    }
+
+    /// The prompt's blocks stored for index worker `id`.
+    fn store(indexer: &KvIndex, id: u32, prompt: &[u32], seq_base: u64) -> WorkerBlocks {
+        let blocks: Vec<StoredBlock> = prompt
+            .chunks(4)
+            .enumerate()
+            .map(|(i, chunk)| StoredBlock {
+                seq_hash: SequenceHash(seq_base + i as u64),
+                content_hash: compute_content_hash(chunk),
+            })
+            .collect();
+        let mut held = WorkerBlocks::default();
+        indexer.apply_stored(id, &blocks, None, &mut held).unwrap();
+        held
+    }
+
+    /// Worker 0's stream ends, and worker 2 is interned and stores the
+    /// prompt: the id it was handed.
+    fn hand_on(&self, held: WorkerBlocks) -> u32 {
+        self.indexer.remove_worker(self.first, held);
+        let second = self.indexer.intern_worker(self.workers[2].url()).unwrap();
+        Self::store(&self.indexer, second, &self.prompt, 2_000_000);
+        second
+    }
+}
+
+/// A decision inside the rows' period reads them again once the index
+/// handed a removed worker's id to another: the prompt the new worker holds
+/// under the id goes to that worker, not to the id's former one.
+#[test]
+fn an_id_handed_on_inside_the_rows_period_names_its_new_worker() {
+    let (case, held) = IdHandOver::new();
+    // The first decision reads the rows while worker 0 holds the prompt.
+    let before = route_tokens(&case.policy, &case.workers, &case.request);
+    let second = case.hand_on(held);
+    assert_eq!(case.first, second, "the id changed hands");
+    let inside = route_tokens(&case.policy, &case.workers, &case.request);
+    assert_eq!((before, inside), (0, 2));
+}
+
+/// A decision that reads the standing rows while another reads them again
+/// maps no lookup through them once an id was handed on: the id's former
+/// worker is not named a holder of its new worker's blocks.
+#[test]
+fn a_lookup_behind_a_handed_on_id_names_nobody_through_the_standing_rows() {
+    let (case, held) = IdHandOver::new();
+    let hashes = compute_request_content_hashes(&case.request, 4);
+    let holders = |table: &PoolTable<'_>| -> Vec<usize> {
+        CacheAwarePolicy::overlap_holders(
+            &case.workers,
+            &hashes,
+            table,
+            &case.indexer,
+            4,
+            Gather::All { cap: None },
+            &SelectWorkerInfo::default(),
+        )
+        .iter()
+        .map(|candidate| candidate.idx)
+        .collect()
+    };
+    // The rows read while worker 0 holds the id.
+    let table = case
+        .policy
+        .pool_table(&case.workers, None, &case.indexer, liveness::now_ms());
+    assert_eq!(holders(&table), [0]);
+    let second = case.hand_on(held);
+    assert_eq!(case.first, second, "the id changed hands");
+    assert!(
+        holders(&table).is_empty(),
+        "the standing rows name no holder by an id that changed hands"
+    );
+}
+
+/// Three workers over one index for the warm-up's reads through standing
+/// rows: workers 0 and 1 hold a fleet-sized cache each, worker 2 a thin one
+/// under the id `third`.
+struct ThinThird {
+    policy: CacheAwarePolicy,
+    workers: Vec<Arc<dyn Worker>>,
+    indexer: Arc<KvIndex>,
+    third: u32,
+}
+
+impl ThinThird {
+    /// The fleet's level, in blocks.
+    const LEVEL: u32 = 1_100;
+    /// Worker 2's cache, in blocks.
+    const THIN: u32 = 100;
+
+    /// The case, and what worker 2's stream holds in the index.
+    fn new() -> (Self, WorkerBlocks) {
+        let workers = make_workers(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let policy = CacheAwarePolicy::with_config(test_config());
+        policy.init_workers(&workers);
+        update_expected_wait_loads(&policy, &workers, &[0, 0, 0]);
+        let indexer = Arc::new(KvIndex::chain());
+        let ids: Vec<u32> = workers
+            .iter()
+            .map(|worker| indexer.intern_worker(worker.url()).unwrap())
+            .collect();
+        Self::fill(&indexer, ids[0], Self::LEVEL, 100_000);
+        Self::fill(&indexer, ids[1], Self::LEVEL, 200_000);
+        let held = Self::fill(&indexer, ids[2], Self::THIN, 300_000);
+        let case = Self {
+            policy,
+            workers,
+            indexer,
+            third: ids[2],
+        };
+        (case, held)
+    }
+
+    /// `blocks` blocks of four tokens from `base` on, stored for index
+    /// worker `id`.
+    fn fill(indexer: &KvIndex, id: u32, blocks: u32, base: u32) -> WorkerBlocks {
+        let tokens: Vec<u32> = (base..base + 4 * blocks).collect();
+        IdHandOver::store(indexer, id, &tokens, u64::from(base) * 10)
+    }
+
+    /// Worker 2's stream ends, and a worker outside the list is interned:
+    /// the id it is handed, and it stores nothing.
+    fn hand_on(&self, held: WorkerBlocks) {
+        self.indexer.remove_worker(self.third, held);
+        let taker = self.indexer.intern_worker("http://w9:8000").unwrap();
+        assert_eq!(taker, self.third, "the id changed hands");
+    }
+}
+
+/// The warm-up slice through rows that stand while another decision reads
+/// them again books no block count under an id that changed hands: the thin
+/// worker's growth baseline stays the count of its own blocks, and the
+/// standing rows slice nothing.
+#[test]
+fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
+    let (case, held) = ThinThird::new();
+    let thin = ThinThird::THIN as usize;
+    // The rows read while worker 2 holds its id: its baseline is its count.
+    let table = case
+        .policy
+        .pool_table(&case.workers, None, &case.indexer, liveness::now_ms());
+    let grown_before = case.workers[2].warmup_growth(thin);
+    case.hand_on(held);
+    let slice = case.policy.warmup_slice(
+        &case.workers,
+        &table,
+        &case.indexer,
+        &SelectWorkerInfo::default(),
+        0.0,
+    );
+    let grown_behind = case.workers[2].warmup_growth(thin);
+    assert_eq!(
+        (grown_before, grown_behind),
+        (0, 0),
+        "worker 2's baseline stays the count of its own blocks"
+    );
+    assert_eq!(
+        slice, None,
+        "the standing rows slice nothing by an id that changed hands"
+    );
+}
+
+/// The hit diversion through standing rows reads no block count under an id
+/// that changed hands: a worker that came back under another id with a
+/// fleet-sized cache is not read thin by the count of the empty worker that
+/// took its old id.
+#[test]
+fn the_diversion_through_standing_rows_reads_no_count_of_a_handed_on_id() {
+    let (case, held) = ThinThird::new();
+    // The rows read while worker 2 is thin under its id.
+    let table = case
+        .policy
+        .pool_table(&case.workers, None, &case.indexer, liveness::now_ms());
+    case.hand_on(held);
+    let again = case.indexer.intern_worker(case.workers[2].url()).unwrap();
+    assert_ne!(again, case.third, "worker 2 came back under another id");
+    ThinThird::fill(&case.indexer, again, ThinThird::LEVEL, 900_000);
+    // Every hit up to the one a diversion is due at.
+    let diverted: Vec<usize> = (0..liveness::warmup().divert_every)
+        .filter_map(|_| {
+            case.policy.warmup_divert(
+                &case.workers,
+                &table,
+                &case.indexer,
+                &SelectWorkerInfo::default(),
+                &[],
+                0.0,
+            )
+        })
+        .collect();
+    assert!(
+        diverted.is_empty(),
+        "the standing rows divert no hit by an id that changed hands: {diverted:?}"
+    );
 }
 
 /// `count` workers that all hold the shared block `[1, 2, 3, 4]` (a chat

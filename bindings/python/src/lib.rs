@@ -558,6 +558,7 @@ struct Router {
     control_plane_api_keys_file: Option<String>,
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
+    debug_headers: bool,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
@@ -590,6 +591,7 @@ struct Router {
     epd_disaggregation: bool,
     eviction_interval_secs: u64,
     grand_central: String,
+    grand_central_address: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -728,6 +730,7 @@ struct Router {
     tenant_header_name: String,
     tenant_rate_limit_config: Option<String>,
     tenant_rate_limit_enabled: bool,
+    tenant_token_metrics_enabled: bool,
     tokenizer_cache_enable_l0: bool,
     tokenizer_cache_enable_l1: bool,
     tokenizer_cache_l0_max_entries: usize,
@@ -1403,10 +1406,13 @@ impl Router {
         };
 
         // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. HTTP/gRPC,
-        // and ZMQ without a backend, keep auto-detection (None). Mirrors
+        // backend additionally pins the startup workers' runtime. Explicit SGLang
+        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
+        // and ZMQ without a backend keep auto-detection (None). Mirrors
         // `to_router_config` in model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq) {
+        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
+        {
             self.backend
                 .as_ref()
                 .and_then(BackendType::startup_worker_runtime)
@@ -1467,6 +1473,7 @@ impl Router {
             .priority_scheduler_tenant_metric_top_n(self.priority_scheduler_tenant_metric_top_n)
             .tenant_rate_limit_enabled(self.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.tenant_rate_limit_config.clone())
+            .tenant_token_metrics_enabled(self.tenant_token_metrics_enabled)
             .prefill_max_inflight_requests_per_worker(self.prefill_max_inflight_requests_per_worker)
             .prefill_queue_size(self.prefill_queue_size)
             .prefill_queue_timeout_secs(self.prefill_queue_timeout_secs)
@@ -1549,6 +1556,7 @@ impl Router {
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .grand_central(grand_central)
+            .maybe_grand_central_address(self.grand_central_address.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
@@ -1581,6 +1589,7 @@ impl Router {
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
             .access_log_fields(access_log_fields)
+            .debug_headers(self.debug_headers)
             .routing_key_override(config::RoutingKeyOverrideConfig {
                 enabled: self.routing_key_override,
                 eviction_interval_secs: self.eviction_interval_secs,
@@ -1653,6 +1662,7 @@ impl Router {
         control_plane_api_keys_file = None,
         control_plane_auth = None,
         cors_allowed_origins = vec![],
+        debug_headers = false,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
@@ -1681,6 +1691,7 @@ impl Router {
         epd_disaggregation = false,
         eviction_interval_secs = 120,
         grand_central = String::from("off"),
+        grand_central_address = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1814,6 +1825,7 @@ impl Router {
         tenant_header_name = String::from("x-smg-tenant-id"),
         tenant_rate_limit_config = None,
         tenant_rate_limit_enabled = false,
+        tenant_token_metrics_enabled = false,
         tokenizer_cache_enable_l0 = false,
         tokenizer_cache_enable_l1 = false,
         tokenizer_cache_l0_max_entries = 10000,
@@ -1884,6 +1896,7 @@ impl Router {
         control_plane_api_keys_file: Option<String>,
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
+        debug_headers: bool,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
@@ -1912,6 +1925,7 @@ impl Router {
         epd_disaggregation: bool,
         eviction_interval_secs: u64,
         grand_central: String,
+        grand_central_address: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -2045,6 +2059,7 @@ impl Router {
         tenant_header_name: String,
         tenant_rate_limit_config: Option<String>,
         tenant_rate_limit_enabled: bool,
+        tenant_token_metrics_enabled: bool,
         tokenizer_cache_enable_l0: bool,
         tokenizer_cache_enable_l1: bool,
         tokenizer_cache_l0_max_entries: usize,
@@ -2128,7 +2143,12 @@ impl Router {
             all_urls.extend(decode_urls.clone());
         }
 
-        let connection_mode = Self::determine_connection_mode(&all_urls);
+        let connection_mode = if epd_disaggregation && matches!(backend, Some(BackendType::Sglang))
+        {
+            ConnectionMode::Grpc
+        } else {
+            Self::determine_connection_mode(&all_urls)
+        };
 
         Ok(Router {
             worker_urls,
@@ -2166,6 +2186,7 @@ impl Router {
             control_plane_api_keys_file,
             control_plane_auth,
             cors_allowed_origins,
+            debug_headers,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,
@@ -2194,6 +2215,7 @@ impl Router {
             epd_disaggregation,
             eviction_interval_secs,
             grand_central,
+            grand_central_address,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,
@@ -2327,6 +2349,7 @@ impl Router {
             tenant_header_name,
             tenant_rate_limit_config,
             tenant_rate_limit_enabled,
+            tenant_token_metrics_enabled,
             tokenizer_cache_enable_l0,
             tokenizer_cache_enable_l1,
             tokenizer_cache_l0_max_entries,
@@ -2635,10 +2658,10 @@ fn get_available_tool_call_parsers() -> Vec<String> {
 
 /// The choices of one parser flag: the names `legacy` picks from the two legacy registries (the
 /// flag's own kind), Symphony's tables' (`symphony::formats::Table::name`), which `--parser
-/// symphony` reads with when both flags name one, the names a table answers to that no legacy
-/// parser of either kind has (the gateway's `utils::ALIASES`: an engine's exact parser name for a
-/// family, or a launcher's name for one whose table has no older parser, which the gateway takes
-/// in either flag), and `hf`,
+/// symphony` reads with when both flags name one, the names a table answers to (the gateway's
+/// `utils::ALIASES`: a legacy parser's name of either kind, an engine's exact parser name for a
+/// family, or a launcher's name for one whose table has no older parser, each of which the
+/// gateway takes in either flag), and `hf`,
 /// the table a model's response template compiles into, sorted, each once.
 fn parser_choices(
     legacy: impl FnOnce(&tool_parser::ParserFactory, &reasoning_parser::ParserFactory) -> Vec<String>,
@@ -2654,9 +2677,7 @@ fn parser_choices(
     names.extend(
         routers::grpc::utils::ALIASES
             .iter()
-            .map(|(alias, _)| *alias)
-            .filter(|alias| !tools.has_parser(alias) && !reasoning.registry().has_parser(alias))
-            .map(str::to_string),
+            .map(|(alias, _)| (*alias).to_string()),
     );
     names.push(config::TEMPLATE_PARSER.to_string());
     names.sort();
@@ -2694,6 +2715,7 @@ fn smg_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVllmGrpcServer>()?;
     m.add_class::<PyTokenSpeedGrpcServer>()?;
     m.add_class::<PySglangGrpcServer>()?;
+    m.add_class::<servicer::PyManagedEncoderServer>()?;
     m.add_class::<PyTrtllmGrpcServer>()?;
     m.add_class::<PyTokenizer>()?;
     m.add_function(wrap_pyfunction!(get_version_string, m)?)?;

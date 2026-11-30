@@ -32,14 +32,20 @@
 //!   cargo test -p smg --lib routers::common::classic_pair_select_rows -- --ignored --nocapture
 //! ```
 //!
-//! That filter also runs this module's three child recorders
+//! That filter also runs this module's five child recorders
 //! ([`classic_pair_bound_rows`], [`classic_pair_runtime_rows`],
-//! [`classic_pair_named_rows`]), each of which writes a sheet of its own
-//! beside this one: their rows draw nothing. A row of the second is placed
+//! [`classic_pair_named_rows`], [`classic_pair_sticky_rows`],
+//! [`classic_sticky_families_rows`]), each of
+//! which writes a sheet of its own beside this one: the rows of the first
+//! three draw nothing. A row of the second is placed
 //! on the wire that carries one runtime's request, and names the runtime of
 //! a worker that is not on the sheet's own. A row of the third states the
 //! text its requests carry under `x-smg-target-worker`, and the pair a
-//! failed attempt was sent to where its requests are retries.
+//! failed attempt was sent to where its requests are retries. A row of the
+//! fourth is a list of steps under the sticky routing-key override, in a
+//! shape of its own. A row of the fifth is such a list where one key comes
+//! as a single request, as a token count and as a pair, over a pool of
+//! single workers beside the two.
 //!
 //! A sequence row is recorded twenty times from fresh pools and fresh
 //! policies and must come out the same each time; a drawn row records how
@@ -51,7 +57,7 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use axum::http::HeaderMap;
 use openai_protocol::{
     model_card::ModelCard,
-    worker::{WorkerSpec, WorkerStatus},
+    worker::{WorkerModels, WorkerSpec, WorkerStatus},
 };
 use serde::Serialize;
 use smg_worker::{
@@ -193,10 +199,10 @@ struct Row {
 }
 
 #[derive(Serialize)]
-struct Sheet {
+struct Sheet<R> {
     recorded_from: String,
     policy: &'static str,
-    rows: Vec<Row>,
+    rows: Vec<R>,
 }
 
 /// The policy's configuration, as the gateway's own configuration file
@@ -218,6 +224,7 @@ fn worker(
     role: WorkerType,
     member: Member,
     wire: PdWire,
+    models: &[&str],
 ) -> Arc<dyn Worker> {
     let (scheme, mode) = match wire {
         PdWire::Http => ("http", ConnectionMode::Http),
@@ -241,8 +248,17 @@ fn worker(
     if let Some(rooms) = member.rooms {
         labels.insert("max_running_requests".to_string(), rooms.window.to_string());
     }
-    let worker = BasicWorkerBuilder::from_spec(spec)
-        .model(ModelCard::new(MODEL))
+    // One model, as every sheet's rows state it, or the models a child
+    // recorder's sheet asks for.
+    let builder = BasicWorkerBuilder::from_spec(spec);
+    let builder = match models {
+        [one] => builder.model(ModelCard::new(*one)),
+        several => {
+            let cards = several.iter().copied().map(ModelCard::new).collect();
+            builder.models(WorkerModels::Multi(cards))
+        }
+    };
+    let worker = builder
         .worker_type(role)
         .connection_mode(mode)
         .labels(labels)
@@ -267,6 +283,13 @@ struct Bed {
 
 impl Bed {
     fn new(cell: &Cell) -> Self {
+        Self::serving(cell, &[MODEL])
+    }
+
+    /// [`Self::new`] with pools whose workers serve `models`: a child
+    /// recorder's sheet may place a pair of a second model, which the
+    /// gateway's own lookup gives only the workers that serve it.
+    fn serving(cell: &Cell, models: &[&str]) -> Self {
         let registry = WorkerRegistry::new();
         let wire = match cell.wire {
             None => PdWire::Http,
@@ -278,7 +301,7 @@ impl Bed {
                 .iter()
                 .enumerate()
                 .map(|(place, &member)| {
-                    let worker = worker(side, place, role, member, wire);
+                    let worker = worker(side, place, role, member, wire, models);
                     registry
                         .register(Arc::clone(&worker))
                         .expect("the worker registers");
@@ -360,6 +383,12 @@ impl Bed {
                     PlacementFailure::PrefillAtCapacity => "at_capacity",
                     PlacementFailure::PolicyDeclined(_) => "declined",
                     PlacementFailure::NoCompatiblePair { .. } => "other",
+                    // The recorder starts no Grand Central, so no row of
+                    // its sheet records these refusals. Each has its name
+                    // all the same, as in the encode pairs' recorder.
+                    PlacementFailure::NoPlanBound(_) => "no_plan_bound",
+                    PlacementFailure::DecisionFailed(_) => "decision_failed",
+                    PlacementFailure::ShedUnder(_) => "shed_under",
                 },
             },
         }
@@ -1004,8 +1033,9 @@ fn rows() -> Vec<Row> {
 }
 
 /// Writes `rows` as the sheet `file` of `policy` under `CLASSIC_ROWS_OUT`,
-/// naming `CLASSIC_ROWS_COMMIT` as the commit they were recorded from.
-fn write(file: &str, policy: &'static str, rows: Vec<Row>) {
+/// naming `CLASSIC_ROWS_COMMIT` as the commit they were recorded from. A
+/// child recorder's rows may be of a shape of its own.
+fn write<R: Serialize>(file: &str, policy: &'static str, rows: Vec<R>) {
     let out = PathBuf::from(
         std::env::var_os("CLASSIC_ROWS_OUT").expect("CLASSIC_ROWS_OUT names the output directory"),
     );
@@ -1041,3 +1071,11 @@ mod classic_pair_runtime_rows;
 /// The rows of a pair whose request names its worker, on a sheet of their
 /// own.
 mod classic_pair_named_rows;
+
+/// The rows of a pair under the sticky routing-key override, request after
+/// request, on a sheet of their own.
+mod classic_pair_sticky_rows;
+
+/// The rows of one key that comes as a single request, as a token count
+/// and as a pair under that override, on a sheet of their own.
+mod classic_sticky_families_rows;

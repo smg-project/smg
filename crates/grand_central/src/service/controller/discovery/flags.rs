@@ -11,6 +11,10 @@ use clap::{
     builder::{StringValueParser, TypedValueParser},
     ArgAction, ValueEnum,
 };
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer},
+    RootCertStore,
+};
 use smg_service_discovery::{
     ConsulDiscoveryConfig, DiscoveryConfig, DiscoveryConfigError, FileDiscoveryConfig,
     KubernetesDiscoveryConfig, ModelIdSource, Roles, SlurmDiscoveryConfig,
@@ -193,6 +197,21 @@ pub(crate) struct DiscoveryFlags {
     /// SMG_API_KEY_FILE). Surrounding whitespace is dropped
     #[arg(long, help_heading = "Service Discovery")]
     api_key_file: Option<PathBuf>,
+
+    /// Client certificate (PEM) presented to discovered workers for mTLS;
+    /// with --client-key-path, both or neither
+    #[arg(long, help_heading = "Service Discovery")]
+    client_cert_path: Option<PathBuf>,
+
+    /// Client private key (PEM) for mTLS with discovered workers; with
+    /// --client-cert-path
+    #[arg(long, help_heading = "Service Discovery")]
+    client_key_path: Option<PathBuf>,
+
+    /// CA certificates (PEM) the discovered workers' TLS certificates are
+    /// verified against; several paths per flag, and the flag repeats
+    #[arg(long, num_args = 0.., help_heading = "Service Discovery")]
+    ca_cert_paths: Vec<PathBuf>,
 }
 
 /// The key a discovered worker is called with.
@@ -200,11 +219,6 @@ pub(crate) struct DiscoveryFlags {
 pub(crate) struct Credential(String);
 
 impl Credential {
-    #[cfg(test)]
-    pub(super) fn for_test(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-
     pub(super) fn value(&self) -> &str {
         &self.0
     }
@@ -213,6 +227,54 @@ impl Credential {
 impl fmt::Debug for Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+/// The client identity and the private CAs a discovered worker is dialed
+/// with, as the files of the start held them.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(crate) struct ClientTls {
+    /// The certificate and its key in one PEM, the certificate first.
+    identity: Option<Vec<u8>>,
+    /// The PEM of each CA file.
+    ca_certificates: Vec<Vec<u8>>,
+}
+
+impl ClientTls {
+    /// Whether the start gave neither an identity nor a CA.
+    pub(super) fn is_empty(&self) -> bool {
+        self.identity.is_none() && self.ca_certificates.is_empty()
+    }
+
+    pub(super) fn identity(&self) -> Option<&[u8]> {
+        self.identity.as_deref()
+    }
+
+    pub(super) fn ca_certificates(&self) -> &[Vec<u8>] {
+        &self.ca_certificates
+    }
+
+    /// The flag a client that does not build from these files is refused
+    /// under: the certificate's, where an identity was given. A CA file is
+    /// held to its kind ahead of that build, where it is read
+    /// ([`read_ca`]).
+    pub(super) fn flag(&self) -> &'static str {
+        if self.identity.is_some() {
+            "--client-cert-path"
+        } else {
+            "--ca-cert-paths"
+        }
+    }
+}
+
+/// The identity holds a private key, so no PEM prints: the text says what
+/// was given.
+impl fmt::Debug for ClientTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientTls")
+            .field("identity", &self.identity.is_some())
+            .field("ca_certificates", &self.ca_certificates.len())
+            .finish()
     }
 }
 
@@ -234,8 +296,9 @@ impl DiscoveryFlags {
         }
     }
 
-    /// The selected provider with its roles and its key, or `None` where no
-    /// flag selects one. The key's two variables are read through `env`, and
+    /// The selected provider with its roles, its key and its client
+    /// identity, or `None` where no flag selects one. The identity's files
+    /// are read here, once. The key's two variables are read through `env`, and
     /// only for a selected provider: a variable left set for another program
     /// fails no start that has no use for it.
     pub(crate) fn configured(
@@ -246,7 +309,9 @@ impl DiscoveryFlags {
             return Ok(None);
         };
         let credential = self.credential_with_env(env)?;
-        DiscoverySettings::new(settings, self.roles(), credential).map(Some)
+        let dial = self.client_tls()?;
+        let found = DiscoverySettings::new(settings, self.roles(), credential)?;
+        Ok(Some(found.dialing_with(dial)))
     }
 
     /// The selected provider's settings, or `None` where no flag selects one.
@@ -348,7 +413,8 @@ impl DiscoveryFlags {
             ));
         }
         if provider.is_none() {
-            // The key is sent to discovered workers alone.
+            // The key and the client identity are for discovered workers
+            // alone.
             for (flag, given) in [
                 (
                     "--discovery-check-interval-secs",
@@ -356,6 +422,9 @@ impl DiscoveryFlags {
                 ),
                 ("--api-key", self.api_key.is_some()),
                 ("--api-key-file", self.api_key_file.is_some()),
+                ("--client-cert-path", self.client_cert_path.is_some()),
+                ("--client-key-path", self.client_key_path.is_some()),
+                ("--ca-cert-paths", !self.ca_cert_paths.is_empty()),
             ] {
                 if given {
                     return Err(refuse(flag, "needs a discovery provider"));
@@ -451,6 +520,86 @@ impl DiscoveryFlags {
             (None, Some(path)) => read_key(&path).map(Some),
         }
     }
+
+    /// The client identity and the CAs the discovered workers are dialed
+    /// with, read from the files the flags name. A certificate and its key
+    /// come together or not at all.
+    fn client_tls(&self) -> Result<ClientTls, ConfigError> {
+        let identity = match (&self.client_cert_path, &self.client_key_path) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => {
+                // One PEM, the certificate first, as the HTTP client takes
+                // an identity: each part ends its line.
+                let mut pem = read_pem("--client-cert-path", cert)?;
+                if !pem.ends_with(b"\n") {
+                    pem.push(b'\n');
+                }
+                pem.extend(read_pem("--client-key-path", key)?);
+                if !pem.ends_with(b"\n") {
+                    pem.push(b'\n');
+                }
+                Some(pem)
+            }
+            (Some(_), None) => {
+                return Err(refuse(
+                    "--client-key-path",
+                    "give the key of the --client-cert-path certificate",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(refuse(
+                    "--client-cert-path",
+                    "give the certificate of the --client-key-path key",
+                ));
+            }
+        };
+        let ca_certificates = self
+            .ca_cert_paths
+            .iter()
+            .map(|path| read_ca(path))
+            .collect::<Result<_, _>>()?;
+        Ok(ClientTls {
+            identity,
+            ca_certificates,
+        })
+    }
+}
+
+/// The bytes of a `--ca-cert-paths` file, held to their kind here, where
+/// the path is known: the file holds a certificate, and each certificate
+/// of it is one a root store takes. The HTTP client's build passes over a
+/// file that holds none and adds no CA for it, and its refusal of a
+/// certificate that does not read names no file.
+fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigError> {
+    const FLAG: &str = "--ca-cert-paths";
+    let pem = read_pem(FLAG, path)?;
+    let bad_file = |reason: &str| refuse(FLAG, format!("{}: {reason}", path.display()));
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(&pem) {
+        // The reader's error stays out of the text: it can quote a line of
+        // the file.
+        certificate
+            .ok()
+            .and_then(|certificate| roots.add(certificate).ok())
+            .ok_or_else(|| bad_file("a certificate of the file does not read"))?;
+    }
+    if roots.is_empty() {
+        return Err(bad_file("the file holds no certificate"));
+    }
+    Ok(pem)
+}
+
+/// The bytes of the file `path`, which `flag` names. One that cannot be
+/// read and an empty one are refused under the flag, with the path. An
+/// identity is held to its kind where the HTTP client is built, and a CA
+/// file where it is read ([`read_ca`]).
+fn read_pem(flag: &'static str, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    let bad_file = |reason: String| refuse(flag, format!("{}: {reason}", path.display()));
+    let content = fs::read(path).map_err(|error| bad_file(error.to_string()))?;
+    if content.iter().all(u8::is_ascii_whitespace) {
+        return Err(bad_file("the file is empty".to_owned()));
+    }
+    Ok(content)
 }
 
 fn read_key(path: &Path) -> Result<Credential, ConfigError> {
@@ -555,4 +704,5 @@ pub(super) fn refuse(flag: &'static str, reason: impl Into<String>) -> ConfigErr
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/service/controller/discovery/flags/tests.rs"]
 mod tests;

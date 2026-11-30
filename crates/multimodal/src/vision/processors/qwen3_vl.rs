@@ -533,6 +533,101 @@ mod tests {
         assert_eq!(grid(&batched), expected_grid);
     }
 
+    /// The reference tests a clip's volume with the frame count rounded half
+    /// to even to the temporal patch, so five, nine, thirteen, seventeen and
+    /// twenty-five frames count as four, eight, twelve, sixteen and
+    /// twenty-four and these clips keep the size the reference keeps. Seven
+    /// frames round up on both sides. Seventeen frames of 1920 x 1080 are
+    /// over the budget by sixteen and by eighteen, so that size was already
+    /// equal. The sizes are the reference's own `smart_resize`.
+    #[test]
+    fn a_frame_count_one_above_a_multiple_of_four_takes_the_references_volume() {
+        let processor = Qwen3VLProcessor::new();
+        for (frames, height, width, expected) in [
+            (13, 1080, 1920, (1088, 1920)),
+            (9, 1440, 2048, (1440, 2048)),
+            (25, 800, 1280, (800, 1280)),
+            (17, 1080, 1440, (1088, 1440)),
+            (7, 1080, 1920, (1088, 1920)),
+            (17, 1080, 1920, (896, 1600)),
+        ] {
+            assert_eq!(
+                processor
+                    .inner
+                    .smart_resize_video(frames, height, width)
+                    .unwrap(),
+                expected,
+                "{frames} frames of {width} x {height}"
+            );
+        }
+
+        let config = PreProcessorConfig::from_value(serde_json::json!({
+            "size": {"shortest_edge": 4096, "longest_edge": 400_000}
+        }))
+        .unwrap();
+        let named = Qwen3VLProcessor::from_config_for(&config, Modality::Video);
+        assert_eq!(
+            named.inner.smart_resize_video(5, 240, 320).unwrap(),
+            (256, 320)
+        );
+    }
+
+    /// A clip with a side under the factor is scaled up as the reference
+    /// scales it, both sides by the larger of `factor / height` and
+    /// `factor / width`, truncated, and sized from there, where it was
+    /// refused before: two frames of 1 x 1 reach the least volume from the
+    /// scaled size, and a side ratio past the bound stays refused (401 x 2
+    /// and 6201 x 31, beside 6200 x 31, which is at the bound). The sizes
+    /// are the reference's own `smart_resize`.
+    #[test]
+    fn a_clip_with_a_side_under_the_factor_takes_the_references_size() {
+        let processor = Qwen3VLProcessor::new();
+        for (frames, height, width, expected) in [
+            (4, 12, 20, (32, 64)),
+            (4, 31, 31, (32, 32)),
+            (4, 640, 16, (1280, 32)),
+            (4, 20, 100, (32, 160)),
+            (4, 7, 1300, (32, 5952)),
+            (2, 1, 1, (64, 64)),
+            (4, 31, 6200, (32, 6400)),
+        ] {
+            assert_eq!(
+                processor
+                    .inner
+                    .smart_resize_video(frames, height, width)
+                    .unwrap(),
+                expected,
+                "{frames} frames of {width} x {height}"
+            );
+        }
+        for (height, width) in [(2, 401), (31, 6201)] {
+            assert!(
+                matches!(
+                    processor.inner.smart_resize_video(4, height, width),
+                    Err(TransformError::InvalidShape { expected, actual })
+                        if expected.contains("aspect ratio") && actual == [height, width]
+                ),
+                "{width} x {height}"
+            );
+        }
+
+        // The whole road answers: four frames of 20 x 12 become 64 x 32, a
+        // grid of 2 x 2 x 4.
+        let config = PreProcessorConfig::default();
+        let video = Qwen3VLProcessor::from_config_for(&config, Modality::Video);
+        let frames: Vec<_> = (0..4)
+            .map(|level| create_test_image(20, 12, Rgb([60 * level + 30; 3])))
+            .collect();
+        let result = video
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+            .unwrap();
+        assert!(matches!(
+            result.model_specific.get("video_grid_thw"),
+            Some(ModelSpecificValue::IntTensor { data, shape })
+                if data == &vec![2, 2, 4] && shape == &vec![1, 3]
+        ));
+    }
+
     #[test]
     fn test_qwen3_vl_preprocess_video() {
         let config = PreProcessorConfig {

@@ -1,17 +1,18 @@
 //! The worker object a row makes: the module's one table, as code.
 
-use std::sync::Arc;
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    model_card::ModelCard,
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
     },
+    workflow::build_model_card,
 };
 
+use super::found::{KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::view::{Role, WireModes},
     store::{HealthPolicy, Overload, WorkerFacts, WorkerRow, WorkerStatus},
@@ -19,18 +20,19 @@ use crate::{
 
 /// The worker object of `row`: every fact of the row a collector or the
 /// connector reads, each in the field the module's table names, and the
-/// row's status as the object's first. It is built with no connector and no
-/// credential: neither is a row's fact.
+/// row's status as the object's first. It is built with no connector, no
+/// credential and no alias of a host's: none is a row's fact.
 ///
 /// The facts are taken apart with no rest pattern, so a fact added to the
 /// row does not build until this function and the table name it.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
-    Arc::new(builder(row).build())
+    Arc::new(builder(row, &HashMap::new()).build())
 }
 
-/// [`object`] before its build. The holder can give it the host's connector
-/// and credential.
-pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
+/// [`object`] before its build, each card with the aliases of `aliases` that
+/// name its model: an alias to its model, the host's own. The holder can
+/// give it the host's connector and credential.
+pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let WorkerFacts {
         key,
         engine: _,
@@ -58,7 +60,39 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         demand_facts: _,
     } = &row.facts;
     let mut spec = WorkerSpec::new(key.clone());
-    spec.models = models.iter().map(ModelCard::new).collect::<Vec<_>>().into();
+    spec.labels = labels
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    // A row holds its worker's KV connector and its KV transfer engine id
+    // as labels, where the reading of a worker wrote them. One that names
+    // something leaves the labels for the object's own field, as a
+    // registration takes it: a host's dispatch reads the fields. An empty
+    // one names nothing. A registration drops it. Here it stays a label,
+    // so the reading of the object states every label of the row again.
+    for (label, field) in [
+        (KV_CONNECTOR_LABEL, &mut spec.kv_connector),
+        (KV_ENGINE_ID_LABEL, &mut spec.kv_engine_id),
+    ] {
+        if spec
+            .labels
+            .get(label)
+            .is_some_and(|named| !named.is_empty())
+        {
+            *field = spec.labels.remove(label);
+        }
+    }
+    // Each card as a registration builds one, by the worker crate's own
+    // conversion: from the row's labels, with the host's aliases for its
+    // model. A row holds no card of an operator's and no alias.
+    let cards = {
+        let labels = card_labels(&spec.labels, models.len());
+        models
+            .iter()
+            .map(|model| build_model_card(model, &spec, &labels, aliases))
+            .collect::<Vec<_>>()
+    };
+    spec.models = cards.into();
     spec.worker_type = match role {
         Role::Single => WorkerType::Regular,
         Role::Prefill => WorkerType::Prefill,
@@ -67,10 +101,6 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
     };
     spec.connection_mode = wire(*wire_modes);
     spec.runtime_type = engine_kind.parse().unwrap_or_default();
-    spec.labels = labels
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
     spec.kv_block_size = kv_block_size.and_then(|size| usize::try_from(size).ok());
     spec.bootstrap_port = *bootstrap_port;
     let address = dial_address(&row.facts);
@@ -90,11 +120,41 @@ pub(super) fn builder(row: &WorkerRow) -> BasicWorkerBuilder {
         .status(status(row.status))
 }
 
+/// The most class labels the cards of one row hold together: the bytes a
+/// row's bound gives one label's value, so no label map a row states
+/// outright can pass it.
+const CLASS_LABELS_A_ROW: u64 = 4_096;
+
+/// The labels a row's cards are built from: the row's own, with
+/// `num_labels` only where it reads as the worker crate's conversion reads
+/// it and asks for at most [`CLASS_LABELS_A_ROW`] class labels over the
+/// row's `cards` cards together. That conversion writes a label map of
+/// that many entries on each card and holds the count to no bound, and a
+/// row's bound holds a value's bytes, not what the value counts. A row
+/// past the bound gets cards with no label map; the object's own labels
+/// stay the row's. The guard goes when that conversion bounds the count
+/// itself.
+fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMap<String, String>> {
+    let Some(count) = labels.get("num_labels") else {
+        return Cow::Borrowed(labels);
+    };
+    let cards = u64::try_from(cards).unwrap_or(u64::MAX);
+    let within = count
+        .parse::<u32>()
+        .is_ok_and(|asked| u64::from(asked).saturating_mul(cards) <= CLASS_LABELS_A_ROW);
+    if within {
+        return Cow::Borrowed(labels);
+    }
+    let mut held = labels.clone();
+    held.remove("num_labels");
+    Cow::Owned(held)
+}
+
 /// [`builder`] with the checks off, whatever the row's policy says: what
 /// the holder builds from for a row its host cannot dial.
-pub(super) fn unchecked(row: &WorkerRow) -> BasicWorkerBuilder {
+pub(super) fn unchecked(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let facts = &row.facts;
-    builder(row).health_config(HealthCheckConfig {
+    builder(row, aliases).health_config(HealthCheckConfig {
         disable_health_check: true,
         ..checks(&facts.health, facts.drain_settle_secs)
     })
@@ -117,25 +177,53 @@ pub(super) fn thresholds(overload: &Overload) -> OverloadUpdate {
     }
 }
 
-/// Whether `facts` state the external runtime: an endpoint of another
+/// Whether `engine_kind` names the external runtime: an endpoint of another
 /// party's API. A host's default thresholds are no such row's
 /// ([`Objects::with_overload_thresholds`](super::Objects::with_overload_thresholds)).
-pub(super) fn external(facts: &WorkerFacts) -> bool {
-    facts.engine_kind.parse() == Ok(smg_worker::worker::RuntimeType::External)
+pub(super) fn external(engine_kind: &str) -> bool {
+    engine_kind.parse() == Ok(smg_worker::worker::RuntimeType::External)
 }
 
-/// Whether an object built from `facts` states a threshold of `defaults`:
+/// The runtime a row that names `engine_kind` is read as, by the worker
+/// crate's own reader of a name. Four readers take it. The pair rule and
+/// the encode rule take it from the host's two derivations. A controller's
+/// store takes it for its count of the members outside a generation's list
+/// of engine families, and a controller's registration takes it to hold a
+/// scrape's family to the row's runtime.
+///
+/// A kind that reader takes for a runtime is the worker crate's one name
+/// of it, so every spelling the reader knows of a runtime is one name. A
+/// kind it takes for no runtime is no name: the empty string. A kind it
+/// does not know stays as the row states it, and an empty one is no name
+/// either. One thing stays apart there: the four hold such a kind, unless
+/// it is empty, for a runtime, and two spellings of it for two, where the
+/// row's object holds no runtime ([`builder`]).
+#[cfg(feature = "in-process")]
+pub(crate) fn runtime(engine_kind: &str) -> &str {
+    match engine_kind.parse::<smg_worker::worker::RuntimeType>() {
+        Ok(read) if read.is_specified() => read.as_str(),
+        Ok(_) => "",
+        Err(_) => engine_kind,
+    }
+}
+
+/// Whether an object built from a row that states `overload` and
+/// `engine_kind` states a threshold of `defaults`:
 /// an engine's row that names none for a signal `defaults` state. The rows
 /// a host's overload switch changes
 /// ([`Objects::state_overload_switch`](super::Objects::state_overload_switch)).
-pub(super) fn takes_default(facts: &WorkerFacts, defaults: OverloadThresholds) -> bool {
+pub(super) fn takes_default(
+    overload: Overload,
+    engine_kind: &str,
+    defaults: OverloadThresholds,
+) -> bool {
     let Overload {
         kv_usage_permille,
         waiting_requests,
-    } = facts.overload;
+    } = overload;
     let waiting = waiting_requests.is_none() && defaults.waiting_requests.is_some();
     let usage = kv_usage_permille.is_none() && defaults.token_usage.is_some();
-    !external(facts) && (waiting || usage)
+    !external(engine_kind) && (waiting || usage)
 }
 
 /// The store's role for a worker object.
@@ -211,251 +299,5 @@ pub(super) fn row_status(status: ObjectStatus) -> WorkerStatus {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        time::Instant,
-    };
-
-    use smg_worker::worker::RuntimeType;
-
-    use super::*;
-    use crate::{
-        engine::view::threshold_permille,
-        store::{identity, Registrant},
-    };
-
-    const URL: &str = "http://w:8000";
-
-    fn row(facts: WorkerFacts) -> WorkerRow {
-        WorkerRow {
-            id: identity(&facts.key, facts.incarnation),
-            facts,
-            status: WorkerStatus::Pending,
-            revision: 1,
-            admitted_at: Instant::now(),
-            maker: Registrant::Control,
-        }
-    }
-
-    fn at(key: &str) -> WorkerFacts {
-        WorkerFacts {
-            key: key.to_string(),
-            ..WorkerFacts::default()
-        }
-    }
-
-    fn ids(object: &Arc<dyn Worker>) -> Vec<String> {
-        object.models().into_iter().map(|card| card.id).collect()
-    }
-
-    /// A row's own thresholds as an object states them read back as the row
-    /// stated them: every permille from one to a thousand comes back from
-    /// its ratio, and 800 permille is the 0.8 an engine reports, not a value
-    /// beside it. A row that names none states none.
-    #[test]
-    fn a_rows_thresholds_read_back_from_the_ratio_an_object_states() {
-        for permille in 1..=1_000_u16 {
-            let stated = thresholds(&Overload {
-                kv_usage_permille: Some(permille),
-                waiting_requests: Some(u32::from(permille)),
-            });
-            assert_eq!(stated.waiting_requests, Some(usize::from(permille)));
-            let usage = stated.token_usage.expect("a usage");
-            assert_eq!(threshold_permille(usage), permille);
-        }
-        let stated = thresholds(&Overload {
-            kv_usage_permille: Some(800),
-            waiting_requests: None,
-        });
-        assert_eq!(stated.token_usage, Some(0.8));
-        assert_eq!(thresholds(&Overload::default()), OverloadUpdate::default());
-    }
-
-    /// A threshold a row states as none is one on the object: its state
-    /// machine moves a worker at the first outcome there, and never by a
-    /// count of zero.
-    #[test]
-    fn a_threshold_of_none_is_one_on_the_object() {
-        let policy = HealthPolicy {
-            failure_threshold: 0,
-            success_threshold: 0,
-            ..HealthPolicy::default()
-        };
-        let checks = checks(&policy, None);
-        assert_eq!((checks.failure_threshold, checks.success_threshold), (1, 1));
-    }
-
-    /// The table, row by row: each fact the object carries reads back from
-    /// the field the table names, and what no row states stays unsaid.
-    #[test]
-    fn every_fact_the_table_carries_reads_back_from_the_objects_field() {
-        let facts = WorkerFacts {
-            engine: "grpc://engine:9000".to_string(),
-            incarnation: 3,
-            role: Role::Prefill,
-            wire_modes: WireModes::GRPC,
-            engine_kind: "generic".to_string(),
-            models: vec!["m".to_string(), "n".to_string()],
-            dp_rank: 1,
-            dp_size: 2,
-            labels: BTreeMap::from([("tier".to_string(), "gold".to_string())]),
-            kv_block_size: Some(32),
-            bootstrap_port: Some(8_998),
-            health: HealthPolicy {
-                failure_threshold: 4,
-                success_threshold: 5,
-                check_interval_ms: 7_000,
-                timeout_ms: 2_000,
-                probes: true,
-            },
-            ..at("grpc://engine:9000@1")
-        };
-        let made = object(&WorkerRow {
-            status: WorkerStatus::Ready,
-            ..row(facts)
-        });
-        let spec = &made.metadata().spec;
-        assert_eq!(made.url(), "grpc://engine:9000@1");
-        assert_eq!(spec.dp_base_url.as_deref(), Some("grpc://engine:9000"));
-        assert_eq!(made.base_url(), "grpc://engine:9000");
-        assert_eq!(made.worker_type(), &WorkerType::Prefill);
-        assert_eq!(made.connection_mode(), &ConnectionMode::Grpc);
-        assert_eq!(spec.runtime_type, RuntimeType::Generic);
-        assert_eq!(ids(&made), ["m", "n"]);
-        assert_eq!((made.dp_rank(), made.dp_size()), (Some(1), Some(2)));
-        let labels = HashMap::from([("tier".to_string(), "gold".to_string())]);
-        assert_eq!(spec.labels, labels);
-        assert_eq!(spec.kv_block_size, Some(32));
-        assert_eq!(made.bootstrap_port(), Some(8_998));
-        let checks = &made.metadata().health_config;
-        assert_eq!((checks.failure_threshold, checks.success_threshold), (4, 5));
-        assert_eq!((checks.check_interval_secs, checks.timeout_secs), (7, 2));
-        assert!(!checks.disable_health_check);
-        assert_eq!(made.status(), ObjectStatus::Ready);
-        assert_eq!(made.api_key(), None);
-        assert!(made.engine_connector().is_none());
-    }
-
-    /// A row under its engine's own address that states a width is the
-    /// engine whole: the object holds the width and no rank.
-    #[test]
-    fn a_row_under_its_engines_address_holds_its_width_and_no_rank() {
-        let made = object(&row(WorkerFacts {
-            engine: URL.to_string(),
-            dp_size: 4,
-            ..at(URL)
-        }));
-        assert_eq!(made.metadata().spec.dp_base_url, None);
-        assert_eq!((made.dp_rank(), made.dp_size()), (None, Some(4)));
-    }
-
-    /// A row that is its own engine, and one that names none, dials its key
-    /// and holds no rank; what the row leaves unsaid the object does too.
-    #[test]
-    fn a_row_of_one_rank_dials_its_key_and_holds_no_rank() {
-        for (engine, dp_size) in [(URL, 1), ("", 1), (URL, 0)] {
-            let made = object(&row(WorkerFacts {
-                engine: engine.to_string(),
-                dp_size,
-                ..at(URL)
-            }));
-            let spec = &made.metadata().spec;
-            assert_eq!(spec.dp_base_url, None, "engine {engine:?}");
-            assert_eq!(made.base_url(), URL);
-            assert_eq!((made.dp_rank(), made.dp_size()), (None, None));
-            assert_eq!((spec.kv_block_size, made.bootstrap_port()), (None, None));
-            assert!(spec.labels.is_empty());
-        }
-    }
-
-    #[test]
-    fn an_object_speaks_one_wire_of_its_rows_set() {
-        let (http, grpc, local) = (WireModes::HTTP, WireModes::GRPC, WireModes::ZMQ);
-        for (modes, wire) in [
-            (WireModes::NONE, ConnectionMode::Http),
-            (http, ConnectionMode::Http),
-            (grpc, ConnectionMode::Grpc),
-            (local, ConnectionMode::Zmq),
-            (http.union(grpc), ConnectionMode::Grpc),
-            (http.union(local), ConnectionMode::Http),
-            (grpc.union(local), ConnectionMode::Grpc),
-            (http.union(grpc).union(local), ConnectionMode::Grpc),
-        ] {
-            let made = object(&row(WorkerFacts {
-                wire_modes: modes,
-                ..at(URL)
-            }));
-            assert_eq!(made.connection_mode(), &wire, "{modes:?}");
-        }
-    }
-
-    #[test]
-    fn a_rows_role_and_its_status_are_the_objects_own() {
-        for (role, kind) in [
-            (Role::Single, WorkerType::Regular),
-            (Role::Prefill, WorkerType::Prefill),
-            (Role::Decode, WorkerType::Decode),
-            (Role::Encode, WorkerType::Encode),
-        ] {
-            let made = object(&row(WorkerFacts { role, ..at(URL) }));
-            assert_eq!(made.worker_type(), &kind);
-        }
-        for (status, first) in [
-            (WorkerStatus::Pending, ObjectStatus::Pending),
-            (WorkerStatus::Ready, ObjectStatus::Ready),
-            (WorkerStatus::NotReady, ObjectStatus::NotReady),
-            (WorkerStatus::Failed, ObjectStatus::Failed),
-            (WorkerStatus::Draining, ObjectStatus::Draining),
-        ] {
-            let made = object(&WorkerRow {
-                status,
-                ..row(at(URL))
-            });
-            assert_eq!(made.status(), first);
-        }
-    }
-
-    /// And a row whose checks are off keeps the status its row holds: the
-    /// object's own rule for one (ready at once) is not the store's.
-    #[test]
-    fn a_policy_in_milliseconds_is_checked_in_whole_seconds_and_never_none() {
-        for (milliseconds, seconds) in [(0, 1), (1, 1), (1_000, 1), (1_001, 2), (60_000, 60)] {
-            let made = object(&row(WorkerFacts {
-                health: HealthPolicy {
-                    check_interval_ms: milliseconds,
-                    timeout_ms: milliseconds,
-                    probes: false,
-                    ..HealthPolicy::default()
-                },
-                ..at(URL)
-            }));
-            let checks = &made.metadata().health_config;
-            assert_eq!(
-                (checks.check_interval_secs, checks.timeout_secs),
-                (seconds, seconds),
-                "{milliseconds} ms"
-            );
-            assert!(checks.disable_health_check);
-            assert_eq!(
-                checks.drain_settle_secs,
-                HealthCheckConfig::default().drain_settle_secs
-            );
-            assert_eq!(made.status(), ObjectStatus::Pending);
-        }
-    }
-
-    #[test]
-    fn a_row_of_no_model_is_a_wildcard_and_a_runtime_unknown_is_unspecified() {
-        let made = object(&row(at(URL)));
-        assert!(made.metadata().spec.models.is_wildcard());
-        assert_eq!(made.metadata().spec.runtime_type, RuntimeType::Unspecified);
-        let made = object(&row(WorkerFacts {
-            models: vec!["m".to_string()],
-            engine_kind: "no-such-runtime".to_string(),
-            ..at(URL)
-        }));
-        assert_eq!(ids(&made), ["m"]);
-        assert_eq!(made.metadata().spec.runtime_type, RuntimeType::Unspecified);
-    }
-}
+#[path = "../../tests/unit/worker_host/object/tests.rs"]
+mod tests;

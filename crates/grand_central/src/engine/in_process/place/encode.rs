@@ -5,11 +5,18 @@
 //! the first of them, and behind a first decision that sheds the request
 //! as saturated over a list of its pair, a rule the request states is
 //! asked of the pair's two lists once, and the call's later decisions are
-//! held to the workers it takes on each, as a pair's are and by the pair's
-//! own routine ([`pair::again`]). The rule is asked of no encoder there
-//! either, and no item is held to places of the rule's. So a shed made
-//! over the encoders stands, and no rule is asked behind it: the routine
-//! reads the decision's word of the list it shed over.
+//! held to the workers it takes on each, as a pair's are and by the
+//! pair's own routine ([`pair::again`]). A request the encode pass is not
+//! laid for states no item and holds its decode to no images. Its rule is
+//! asked behind a shed with no endpoint for a side of its pair too, where
+//! it states no hard demand and a prefill of the lists pairs with a
+//! decode. The rule is asked of no encoder there either, and no item is
+//! held to places of the rule's. So a shed made for the encoders stands,
+//! and no rule is asked behind it.
+//! One as saturated is told by the decision's word of the list it shed
+//! over, which the routine reads. One with no endpoint names no side of
+//! the pair, and such a shed goes to no rule
+//! ([`pair::goes_to_the_rule`]).
 //!
 //! The engine's entry for an encode request decides the pair and each
 //! item's encoder in one call ([`Loaded::decide_encode_at`]). The
@@ -35,6 +42,13 @@
 //! Three lists with no item stated are placed as their pair
 //! ([`super::pair`]), and name no encoder.
 //!
+//! Under a document that names a target source, a request that names its
+//! worker has its pair held to that worker on each side that reads the
+//! number ([`super::target::encode`]): its asks are these, lent the three
+//! lists with the pair held to the places its number reached. A pair held
+//! on both sides is asked again behind an encoder alone, held as it was,
+//! and no rule is asked of a list there.
+//!
 //! [`RequestMaker::sends_to_encoder`]: crate::engine::decision_engine::RequestMaker::sends_to_encoder
 
 use std::{
@@ -49,7 +63,6 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::ShedReason,
         framework::{EncodeItems, EncodePlaced},
         in_process::Loaded,
         prefills_full, EncodeLists, WorkerLists,
@@ -59,7 +72,8 @@ use crate::{
 
 thread_local! {
     /// Where a thread's encode decisions put each item's encoder. Its room
-    /// is kept: a placement allocates for the encoders it names alone.
+    /// is kept: beside its lease's guard, a placement allocates for the
+    /// encoders it names alone.
     pub(super) static PLACED: RefCell<EncodePlaced> = RefCell::new(EncodePlaced::new());
 }
 
@@ -83,9 +97,15 @@ thread_local! {
 ///
 /// # Errors
 ///
-/// The decision's shed, its queue or its refusal. Prefills with an open
-/// partner that are all at the caller's admission limit answer
-/// [`Unplaced::PrefillsFull`], as a pair's do.
+/// The decision's shed, its queue or its refusal. Where the prefill
+/// side's filters leave its run nobody and a prefill with an open
+/// partner stands but for the caller's admission limit, the answer is
+/// [`Unplaced::PrefillsFull`], as for a pair. So it is where the pair's
+/// default takes a prefill at that limit, under a profile that lists it
+/// as a hard filter. Behind a call's first ask that answers so, a rule
+/// the request states is asked before the call waits, where the request
+/// names no worker and the encode pass is not laid for it
+/// ([`pair::goes_to_the_rule`]).
 pub(super) fn ask<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -167,15 +187,20 @@ fn asked<'a>(
     // reads each target's sides all the same, notes the ones that cannot be
     // sent to, and gives the decision up.
     let read = OnceCell::new();
+    // Whether a target's two sides could be sent to and an encoder could
+    // not: the call's word of an ask given up for an encoder alone.
+    let past_encoder = Cell::new(false);
     let mut taken = walk(engine, decided, later, now, &mut call.missed, |target| {
         let (_, down) = read.get_or_init(&encoders);
         let sides = sides(request, &lists.pair, target, &kept)?;
         if down.is_empty() {
             Ok(sides)
         } else {
+            past_encoder.set(true);
             Err([None; 2])
         }
     });
+    call.past_encoder = past_encoder.get();
     let Ok(walked) = &mut taken else {
         return taken;
     };
@@ -185,8 +210,8 @@ fn asked<'a>(
             call.missed.push(id);
         }
     }
-    // The placement is finished where the walk wrote it: a placement is
-    // several hundred bytes, and every hand of it is a copy.
+    // The placement is finished where the walk wrote it: every hand of a
+    // placement is a copy.
     if let Some(placement) = walked {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label(engine, request.model));
@@ -207,8 +232,9 @@ fn asked<'a>(
 /// What an ask answers, and [`Unplaced::NoWorkers`] where the call's last
 /// ask takes no placement. A rule that takes no worker of one of the
 /// pair's two lists sheds the request with no endpoint, under `admits`
-/// ([`super::hold_to_rule`]), or leaves it its first decision's shed as
-/// saturated ([`pair::again`]).
+/// ([`super::hold_to_rule`]), leaves it its first decision's shed, or,
+/// where no pass is laid for it, sheds it by one decision more over the
+/// rule's prefills ([`pair::again`]).
 pub(super) fn place<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -227,13 +253,32 @@ pub(super) fn place<'a>(
 /// lent the three lists with each side's places of the pair beside it: the
 /// pair's own routine does both ([`pair::again`]), whatever kept the ask
 /// from a placement, a side of the pair or an encoder. An ask that sheds
-/// the request as saturated goes there too. One made over a list of its
-/// pair judged the overload over the lists it was lent, which a rule may
-/// narrow. One made over the encoders stands there, and no rule is asked
-/// behind it. The routine tells the two by the decision's own word of the
-/// list it shed over ([`ShedOver`](crate::engine::framework::ShedOver)),
-/// whatever profiles the request's sides are decided under.
-fn asks<'a>(
+/// the request or says the wait goes there too, by the pair's own test
+/// ([`pair::goes_to_the_rule`]). A shed as saturated made over a list of
+/// its pair judged the overload over the lists it was lent, which a rule
+/// may narrow. One made over the encoders stands there, and no rule is
+/// asked behind it. The routine tells the two by the decision's own word
+/// of the list it shed over
+/// ([`ShedOver`](crate::engine::framework::ShedOver)), whatever profiles
+/// the request's sides are decided under. A first ask's shed with no
+/// endpoint goes there under a rule where it names a side of the pair
+/// and a prefill of the pair's lists pairs with a decode, for a request
+/// that states no hard demand and that the pass is not laid for: one
+/// with no item whose decode is held to no images, which is its pair's
+/// alone. One the pass is laid for keeps such a shed, as it did before a
+/// pair's decision asked its one question, and so does one that states a
+/// hard demand. One made for the encoders names no side.
+///
+/// The call of a request that names its worker asks so too, lent the
+/// three lists with its pair held to the places its number reached
+/// ([`super::target::encode`]). A pair held to the two workers the request
+/// names is asked no second time for a shed, nor behind a side that could
+/// not be sent to, as a pair's own call is not ([`pair::again`]). Behind
+/// an ask given up for an encoder alone ([`Call::past_encoder`]) it is
+/// asked again, lent what that ask was: an item's encoder is no part of
+/// the name, and the next decision is told the one that could not be sent
+/// to.
+pub(super) fn asks<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
@@ -244,28 +289,37 @@ fn asks<'a>(
     let shed = match ask(engine, request, lists, items, lent, call) {
         Ok(Some(placement)) => return Ok(placement),
         Ok(None) => None,
-        Err(
-            shed @ Unplaced::Shed {
-                reason: ShedReason::Saturated,
-                ..
-            },
-        ) => Some(shed),
+        Err(shed) if pair::goes_to_the_rule(request, &lists.pair, call, &shed) => Some(shed),
         Err(unplaced) => return Err(unplaced),
     };
     let next =
         |lent: &WorkerLists<'_>, call: &mut Call| asks(engine, request, lists, items, lent, call);
+    // The pair a request names on both sides is the call's one pair, and
+    // an item's encoder is no part of that name: behind an ask given up
+    // for an encoder alone the call asks again, held as it was.
+    if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
+        return call.again(|call| next(lent, call));
+    }
     pair::again(request, &lists.pair, lent, call, shed, &next)
+}
+
+/// The `items` a request states, as its call lends them: with the ring
+/// the request states ([`PlaceRequest::ring`]), whatever their caller
+/// wrote into them ([`EncodeItems::ring`]). A caller of the placing call
+/// states its ring once. The encode profile's word alone says whether
+/// that ring is asked for an item, so a request whose own profile reads
+/// no ring lends its items one.
+pub(super) fn ringed<'r>(request: &PlaceRequest<'r>, items: EncodeItems<'r>) -> EncodeItems<'r> {
+    EncodeItems {
+        ring: request.ring,
+        ..items
+    }
 }
 
 /// A request that hands an encode request's three lists: placed with the
 /// items it carries ([`place`]), and as its pair where it states none.
-/// Out of line: a request with other lists runs none of it.
-///
-/// The items are lent the ring the request states
-/// ([`PlaceRequest::ring`]), whatever their caller wrote into them
-/// ([`EncodeItems::ring`]): a caller of this call states its ring once.
-/// The encode profile's word alone says whether that ring is asked for an
-/// item, so a request whose own profile reads no ring lends its items one.
+/// Out of line: a request with other lists runs none of it. Its items are
+/// lent the ring the request states ([`ringed`]).
 ///
 /// # Errors
 ///
@@ -278,10 +332,7 @@ pub(super) fn three<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     match request.encode {
         Some(items) => {
-            let items = EncodeItems {
-                ring: request.ring,
-                ..items
-            };
+            let items = ringed(request, items);
             place(engine, request, lists, items, &mut Call::default())
         }
         // No item stated: the three lists are placed as their pair.

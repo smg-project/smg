@@ -21,23 +21,26 @@ use smg_service_discovery::{
     start_service_discovery, DiscoveryConfig, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-use smg_worker::health::overload::OverloadThresholds;
+use smg_worker::{health::overload::OverloadThresholds, worker::HttpPoolConfig};
 use tokio::{sync::watch, task::JoinHandle, time};
 use tracing::error;
 
 pub(super) use self::flags::DiscoveryFlags;
 use self::{
-    flags::{refuse, refuse_settings, Credential},
+    flags::{refuse, refuse_settings, ClientTls, Credential},
     host::Host,
     jobs::Jobs,
 };
-use super::{election::ElectionObservation, readiness::reached, ConfigError};
+use super::{
+    election::ElectionObservation, readiness::reached, worker_objects::FoundDial, ConfigError,
+};
 use crate::{
     service::elector::Fence,
     worker_host::{Members, MembershipWriter, Objects},
 };
 
-/// The selected worker discovery provider and the credential it stamps.
+/// The selected worker discovery provider, the credential it stamps and the
+/// client identity its workers are dialed with.
 #[derive(Clone)]
 pub struct DiscoverySettings(Box<Settings>);
 
@@ -47,6 +50,7 @@ struct Settings {
     roles: Roles,
     runtime: RuntimeDiscoveryConfig,
     credential: Option<Credential>,
+    dial: ClientTls,
 }
 
 impl DiscoverySettings {
@@ -64,7 +68,15 @@ impl DiscoverySettings {
             roles,
             runtime,
             credential,
+            dial: ClientTls::default(),
         })))
+    }
+
+    /// The settings with `dial`: the client identity and the private CAs
+    /// the replica dials a found worker with.
+    pub(super) fn dialing_with(mut self, dial: ClientTls) -> Self {
+        self.0.dial = dial;
+        self
     }
 
     pub(super) fn runtime(&self) -> &RuntimeDiscoveryConfig {
@@ -74,6 +86,18 @@ impl DiscoverySettings {
     pub(super) fn credential(&self) -> Option<&Credential> {
         self.0.credential.as_ref()
     }
+
+    /// What the replica's start gives for the workers its discovery finds:
+    /// the worker key, and HTTP clients that present the client identity
+    /// and trust the private CAs. The replica's holder hands them to the
+    /// object of each such worker's row.
+    pub(super) fn found_dial(&self) -> FoundDial {
+        let dial = &self.0.dial;
+        FoundDial {
+            credential: self.credential().map(|key| key.value().to_owned()),
+            clients: (!dial.is_empty()).then(|| Arc::new(jobs::clients(dial))),
+        }
+    }
 }
 
 impl fmt::Debug for DiscoverySettings {
@@ -82,6 +106,7 @@ impl fmt::Debug for DiscoverySettings {
             .field("runtime", self.runtime())
             .field("roles", &self.0.roles)
             .field("credential", &self.credential())
+            .field("dial", &self.0.dial)
             .finish()
     }
 }
@@ -93,6 +118,7 @@ impl PartialEq for DiscoverySettings {
         self.0.config == other.0.config
             && self.0.roles == other.0.roles
             && self.0.credential == other.0.credential
+            && self.0.dial == other.0.dial
     }
 }
 
@@ -110,22 +136,6 @@ pub(crate) struct Discovery {
 }
 
 impl Discovery {
-    /// A discovery over a host its case built, which hands that host a
-    /// queue of its own.
-    #[cfg(test)]
-    pub(crate) fn new(
-        settings: RuntimeDiscoveryConfig,
-        host: Arc<Host>,
-        fence: Arc<Fence>,
-    ) -> Self {
-        Self {
-            settings,
-            host,
-            fence,
-            _jobs: None,
-        }
-    }
-
     /// The discovery of a replica that registers what its passes find. The
     /// host reads the registry of `objects`, and its queue runs each job
     /// with the store's write at `door` ([`Jobs`]): the door reads the term
@@ -133,9 +143,18 @@ impl Discovery {
     /// overload thresholds the replica's start states, which a registration's
     /// own object states too.
     ///
-    /// A configured worker key is refused. The replica keeps no key of a
-    /// worker it finds yet: dropped, it would leave the worker's object
-    /// calling its engine with none.
+    /// A configured worker key is stamped on each worker a pass finds, so
+    /// its registration calls the worker with it. No row holds the key:
+    /// the replica's holder hands it to the object of each row a
+    /// discovery made
+    /// ([`WorkerObjects::stating`](super::worker_objects::WorkerObjects::stating)),
+    /// on the replica that found the worker and on every other one that
+    /// was started with the key.
+    ///
+    /// A registration dials its worker with the client identity and the
+    /// private CAs of the start, where it gave any, and so does the object
+    /// of each row a discovery made. A certificate and a key that make no
+    /// identity are refused here, under the certificate's flag.
     pub(crate) fn registering(
         settings: &DiscoverySettings,
         objects: &Arc<Objects<Members>>,
@@ -143,15 +162,20 @@ impl Discovery {
         fence: Arc<Fence>,
         overload: OverloadThresholds,
     ) -> Result<Self, ConfigError> {
-        if settings.credential().is_some() {
-            return Err(refuse(
-                "--api-key",
-                "a controller keeps no key of a worker its discovery finds yet: start it with no \
-                 worker key",
-            ));
+        let host = Arc::new(Host::new(
+            Arc::clone(objects.registry()),
+            settings.credential().cloned(),
+        ));
+        // A client is built here from the start's identity and CAs, before
+        // a pass runs: a certificate and a key that make no identity are
+        // refused. Each CA file was held to its kind where it was read.
+        let dial = &settings.0.dial;
+        if !dial.is_empty() {
+            jobs::clients(dial)
+                .get(&HttpPoolConfig::default(), false)
+                .map_err(|reason| refuse(dial.flag(), reason))?;
         }
-        let host = Arc::new(Host::new(Arc::clone(objects.registry()), None));
-        let jobs = Jobs::new(objects, door, overload).map_err(|error| {
+        let jobs = Jobs::new(objects, door, overload, dial).map_err(|error| {
             refuse(
                 "--discovery-provider",
                 format!("the jobs of a pass do not run: {error}"),
@@ -359,4 +383,5 @@ impl Drop for ProviderTask {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/service/controller/discovery/tests.rs"]
 mod tests;

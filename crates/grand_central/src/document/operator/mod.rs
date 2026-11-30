@@ -13,13 +13,15 @@
 mod answers;
 mod document_manager;
 pub(crate) mod reader;
-pub mod snapshot;
+#[cfg(feature = "controller")]
+pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod spec_store;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[path = "no_spec_store.rs"]
 pub(crate) mod spec_store;
 #[cfg(test)]
+#[path = "../../../tests/unit/document/operator/test_support.rs"]
 pub(crate) mod test_support;
 mod turn;
 
@@ -27,15 +29,11 @@ pub use answers::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, NeedsRow, NotHeld,
     OnFile, SpecRejected, Status,
 };
-#[cfg(all(test, feature = "controller"))]
-pub(crate) use document_manager::needs_rows;
-#[cfg(all(test, feature = "controller"))]
-pub(crate) use document_manager::Validate;
+#[cfg(feature = "client")]
+pub(crate) use document_manager::pushed_against;
 #[cfg(feature = "controller")]
 pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line};
 pub use document_manager::{dry_run_against, DocumentManager};
-#[cfg(feature = "controller")]
-pub(crate) use document_manager::{DRY_RUNS_WAITING, WRITES_WAITING};
 #[cfg(feature = "controller")]
 pub(crate) use reader::over_bound;
 pub use reader::{Format, MAX_DOCUMENT_BYTES};

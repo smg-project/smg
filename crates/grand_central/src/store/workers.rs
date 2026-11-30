@@ -16,7 +16,7 @@ use crate::{
         view::{fingerprint, Role, WireModes, WorkerId},
     },
     store::{encoding::EncodeOffer, pairing::PairingDescriptor, GatewayId},
-    tracking::{in_flight::HostCount, lease::Membership},
+    tracking::lease::Membership,
 };
 
 /// The stable identity of a registration: the key (the URL today) and the
@@ -139,7 +139,10 @@ pub struct WorkerFacts {
     pub dp_size: u16,
     /// The labels of record: the registration's, over those discovered from
     /// the engine (`policy`, zone, the discovery provenance, the pairing
-    /// descriptor's fields).
+    /// descriptor's fields). One label stands beside them: the engine's KV
+    /// transfer id, `kv_engine_id`, which a registration's door keeps where a
+    /// registration in place is silent of it: a worker host's door, and a
+    /// served controller's registration call.
     pub labels: BTreeMap<String, String>,
     pub zone: Option<String>,
     /// What the worker offers a prefill-decode partner, when the handshake
@@ -150,8 +153,8 @@ pub struct WorkerFacts {
     /// shared pointer: a worker that reports none holds one word for it,
     /// and every copy of a row shares the one its worker reported.
     pub pairing: Option<Arc<PairingDescriptor>>,
-    /// The worker's end of the encode handoff, as the handshake learned it;
-    /// the default states none. A worker host derives its encode classes
+    /// The worker's end of the encode handoff, as its registration states
+    /// it; the default states none. A worker host derives its encode classes
     /// from it by the engine's rule, with the engine kind as the runtime
     /// ([`EncodeClasses`](crate::engine::EncodeClasses)). The door drops a
     /// blank connector and reads its name past its blanks.
@@ -172,9 +175,13 @@ pub struct WorkerFacts {
     pub signals: Signals,
     pub health: HealthPolicy,
     pub overload: Overload,
-    /// The seconds a removal waits behind a drain, where the worker's
-    /// registration states another window than the default. A host that
-    /// builds the worker's object from the row gives the object this window.
+    /// The seconds a removal waits behind a drain, where the row states a
+    /// window: a control call's registration states any, and a found
+    /// worker's is a fact of its row where it is not the default. At the
+    /// default a found worker's row keeps the number where the standing
+    /// row states it, and states none at a replacement by id. A host that
+    /// builds the worker's object from the row gives the object this
+    /// window.
     pub drain_settle_secs: Option<u32>,
     /// What the worker states for a request's hard demands beside its
     /// vision ([`DemandFacts`]), in its registering host's own numbers. A
@@ -183,13 +190,18 @@ pub struct WorkerFacts {
     pub demand_facts: DemandFacts,
 }
 
+/// The bytes of a URL: the bound of a worker's URL and of a provider's key.
+const URL_BYTES: usize = 2_048;
+/// The bytes of a label's key: its bound, and the bound of a provider's name.
+const LABEL_KEY_BYTES: usize = 128;
+
 impl WorkerFacts {
     /// A URL's bytes.
-    pub const URL_BYTES: usize = 2_048;
+    pub const URL_BYTES: usize = URL_BYTES;
     /// The bytes of a name: a runtime, a zone, a model id.
     pub const NAME_BYTES: usize = 256;
     /// A label's key, in bytes.
-    pub const LABEL_KEY_BYTES: usize = 128;
+    pub const LABEL_KEY_BYTES: usize = LABEL_KEY_BYTES;
     /// A label's value, in bytes.
     pub const LABEL_VALUE_BYTES: usize = 4_096;
     /// The labels of one row.
@@ -230,9 +242,9 @@ pub enum Registrant {
 
 impl Registrant {
     /// The bytes of a provider's name: a label key's bound.
-    pub const NAME_BYTES: usize = WorkerFacts::LABEL_KEY_BYTES;
+    pub const NAME_BYTES: usize = LABEL_KEY_BYTES;
     /// The bytes of a provider's key for one worker: a URL's bound.
-    pub const KEY_BYTES: usize = WorkerFacts::URL_BYTES;
+    pub const KEY_BYTES: usize = URL_BYTES;
 
     /// The maker `provider` is for the worker it knows by `key`, or the part
     /// that breaks its rule. The rules are checked here and nowhere else, so
@@ -408,118 +420,5 @@ impl MembershipChange {
             | Self::Resized { id } => id,
             Self::Replaced { new, .. } => new,
         }
-    }
-}
-
-/// A watcher's tail since the epoch it last saw.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MembershipTail {
-    /// The changes after the epoch, each with the epoch it made.
-    Changes(Vec<(u64, MembershipChange)>),
-    /// The epoch is past the store's buffer: re-read a snapshot, then tail
-    /// from its epoch (a lagged registry subscriber reconciles the same way
-    /// today).
-    SnapshotRequired,
-}
-
-/// The membership store's write side and its watch.
-///
-/// Every write moves the store's epoch; a write of a row's facts moves the
-/// row's revision, a status change does not. A watcher
-/// reads a snapshot with its epoch, then the changes since it; past the
-/// store's buffer it is told to snapshot again, and it snapshots again
-/// where the store took another store's rows ([`Self::history`]). The
-/// snapshot carries the
-/// facts the gateways' pools derive from (role, wire modes, engine kind,
-/// reachability), never a pool list.
-///
-/// A write is answered once its row is written, told to the journal and
-/// counted in the epoch. What a decision reads follows it. The crate's
-/// store builds its pools from the membership once a publication window
-/// ([`crate::store::PUBLISH_WINDOW`]), however many writes the window
-/// took. The build of a registration, its refresh and a patch starts
-/// within one window of their answer, where the store's host pays the due
-/// instant ([`crate::store::MemoryStore::publish_due`]), and they are in force
-/// for decisions when it ends. A caller that needs its own write in force
-/// at once, or whose host runs no loop, asks for the build
-/// ([`crate::store::MemoryStore::publish_now`]). A removal and a replaced
-/// incarnation pay the build before they answer, and so does a
-/// registration that takes its worker off a model, for the pools it
-/// leaves. A status change builds no pool and publishes nothing: a
-/// decision reads a worker's status on its worker object, which the holder
-/// of the objects moves with the row's.
-pub trait WorkersStore: Send + Sync {
-    /// A registration or its refresh. A new key is `Registered`; the same key
-    /// with another incarnation is `Replaced` (the old id leaves with its
-    /// state); the same key and incarnation refresh the facts in place
-    /// (`Resized` when the data-parallel width moved, else `Relabelled`).
-    /// A new key's row is a control call's ([`Registrant::Control`]).
-    fn upsert(&self, facts: WorkerFacts) -> MembershipChange {
-        self.upsert_by(facts, Registrant::Control)
-    }
-
-    /// [`Self::upsert`] from `maker`: a new key's row is made by it. A row
-    /// that stands under the key keeps the maker it has, through a refresh
-    /// and through a new incarnation, whoever calls. Who may write a row is
-    /// the membership door's test, not the store's.
-    ///
-    /// The store takes the incarnation as stated. A caller numbers a new
-    /// life of a key with a number no life of the key had: the membership
-    /// doors do ([`life`](super::membership::life)), and a row they made
-    /// never comes back under its id.
-    fn upsert_by(&self, facts: WorkerFacts, maker: Registrant) -> MembershipChange;
-
-    /// Change a row's mutable facts; `None` when the row is gone or
-    /// `revision` moved.
-    fn patch(&self, id: WorkerId, patch: WorkerPatch, revision: u64) -> Option<MembershipChange>;
-
-    /// Remove a row; `None` when it is gone already or `revision` moved (a
-    /// removal never takes a newer incarnation of the same key).
-    fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange>;
-
-    /// Move a row's status; `None` when the row is gone, `revision` moved or
-    /// the status already stood (nothing is emitted then, as today).
-    fn set_status(
-        &self,
-        id: WorkerId,
-        status: WorkerStatus,
-        revision: u64,
-    ) -> Option<MembershipChange>;
-
-    fn get(&self, id: WorkerId) -> Option<WorkerRow>;
-
-    /// The row under a registration key, whatever its incarnation.
-    fn by_key(&self, key: &str) -> Option<WorkerRow>;
-
-    /// The epoch of the last write.
-    fn epoch(&self) -> u64;
-
-    /// Every row with the epoch it stands at.
-    fn all_rows(&self) -> (u64, Vec<WorkerRow>);
-
-    /// The changes after `epoch`, or the instruction to snapshot again.
-    fn changes_since(&self, epoch: u64) -> MembershipTail;
-
-    /// Which history of rows the store holds: it moves when the rows are
-    /// replaced from a snapshot
-    /// ([`MemoryStore::restore_from`](super::MemoryStore::restore_from) or
-    /// [`MemoryStore::watch_from`](super::MemoryStore::watch_from)).
-    /// An epoch names a place in one history, and a row
-    /// under one id and one revision may state other facts in the next, so
-    /// a watcher that keeps its place keeps this beside it and starts again
-    /// from a snapshot, trusting nothing it held, when it moves. A store
-    /// that never takes another's rows stays at `0`.
-    fn history(&self) -> u64 {
-        0
-    }
-
-    /// Takes the count the store's host keeps for the row `id`
-    /// ([`HostCount`]): the store keeps it equal to the count its leases
-    /// on file book on that worker. Whether the store keeps it: `false`
-    /// for a row that is gone. The holder of a host's worker objects hands
-    /// one as it lays a row's object. A store that books no count keeps
-    /// none, which is the default.
-    fn host_count(&self, _id: WorkerId, _count: Box<dyn HostCount>) -> bool {
-        false
     }
 }

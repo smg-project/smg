@@ -33,15 +33,17 @@
 //!
 //! Locks, in one order: the holder's, then the table's, then a lane's. The
 //! table's is taken under the holder's lock where a row is stated or
-//! leaves, and alone by a batch, each for as long as it takes to find or to
-//! change an entry; then the lane's own, so two rows apply at once. Nothing
-//! here calls the holder, and what runs in a lane's turn reads neither the
-//! holder nor the adapter's list of rows: a holder that waits for a lane's
-//! turn waits for one batch and no more. No product path holds the table's
-//! lock while it asks for a lane's: a leaving row's blocks go out under its
-//! lane's lock alone, and no batch of another row waits behind them. The
-//! cases' reader of overlaps takes each lane's lock under the table's, an
-//! order no path inverts.
+//! leaves, and outside it by a batch, each for as long as it takes to find
+//! or to change an entry; then the lane's own, so two rows apply at once.
+//! Through its admission the adapter's batch holds its own state of the
+//! row around both, a lock nothing here asks for. Nothing here calls the
+//! holder, and what runs in a lane's turn reads neither the holder nor the
+//! adapter's list of rows: a holder that waits for a lane's turn waits for
+//! one batch and no more. No product path holds the table's lock while it
+//! asks for a lane's: a leaving row's blocks go out under its lane's lock
+//! alone, and no batch of another row waits behind them. The cases' reader
+//! of overlaps takes each lane's lock under the table's, an order no path
+//! inverts.
 
 use std::{
     collections::HashMap,
@@ -61,6 +63,7 @@ use super::kv_cursor::{BatchAdmission, RankCursor};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 
 #[cfg(test)]
+#[path = "../../tests/unit/worker_host/kv_tables/tests.rs"]
 mod tests;
 
 /// Workers one model's index holds at once: the chain index's own ceiling.
@@ -636,11 +639,15 @@ impl KvTables {
 
     /// The block size of record for `model`, in tokens: the size a request
     /// of the model is hashed by. A registration names it, provisionally
-    /// and only upward. A stored block confirms it: from then it is the
-    /// engines' own size, the widest block the model's indexed stores
-    /// named, which the next stored block puts back where a registration
-    /// raised it. It is dropped with the model's last events subscription.
-    /// `None` where none was named.
+    /// and only upward, while its worker host has learned no size for the
+    /// model from a stored block. A stored block confirms it: the host that
+    /// took the block puts the size to the engines' own, the widest block
+    /// the model's indexed stores named to it. From then that host passes
+    /// registrations over.
+    ///
+    /// The host drops the size when the model's last events subscription
+    /// leaves. A collector's stop tells no such leaving. `None` where none
+    /// was named.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         self.table.lock().block_sizes.get(model).copied()
     }
@@ -669,13 +676,6 @@ impl KvTables {
         self.resyncs[slot(reason)].load(Ordering::Relaxed)
     }
 
-    /// How many rows hold a lane, for the cases: the rows that ask for
-    /// events less these are the rows an index had no place for.
-    #[cfg(test)]
-    pub(super) fn lanes(&self) -> usize {
-        self.table.lock().lanes.len()
-    }
-
     /// Blocks the index holds for the row of `id` at `rank`; `0` for a row
     /// that holds no lane there.
     pub fn indexed_blocks(&self, id: WorkerId, rank: u16) -> usize {
@@ -686,61 +686,5 @@ impl KvTables {
         lane.held
             .as_ref()
             .map_or(0, |held| held.index.chain.worker_block_count(held.worker))
-    }
-
-    /// Whether the row of `id` holds a lane at `rank`, for the cases.
-    #[cfg(test)]
-    pub(crate) fn holds_lane(&self, id: WorkerId, rank: u16) -> bool {
-        self.lane(id, Some(rank)).is_some()
-    }
-
-    /// The rows holding a prefix of the request's blocks in `model`'s
-    /// index, each with the leading blocks it holds, by id: every holder
-    /// listed, for the cases.
-    #[cfg(test)]
-    pub(crate) fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {
-        let (index, rows) = {
-            let table = self.table.lock();
-            let Some(ModelIndex { index, .. }) = table.indexes.get(model) else {
-                return Vec::new();
-            };
-            let rows: FxHashMap<u32, WorkerId> = table
-                .lanes
-                .iter()
-                .filter(|(_, entry)| &*entry.model == model)
-                .filter_map(|(id, entry)| Some((entry.lane.lock().held.as_ref()?.worker, *id)))
-                .collect();
-            (Arc::clone(index), rows)
-        };
-        let mut held = Vec::new();
-        index.chain.score_into(
-            hashes,
-            |hash| *hash,
-            false,
-            |worker, blocks| {
-                if let Some(id) = rows.get(&worker) {
-                    held.push((*id, blocks));
-                }
-            },
-        );
-        held.sort_unstable();
-        held
-    }
-
-    /// How many models hold an index.
-    #[cfg(test)]
-    pub(super) fn indexes(&self) -> usize {
-        self.table.lock().indexes.len()
-    }
-
-    /// Blocks `model`'s index holds across its workers (a block two hold
-    /// counts twice).
-    #[cfg(test)]
-    pub(super) fn held_blocks(&self, model: &str) -> usize {
-        let table = self.table.lock();
-        table
-            .indexes
-            .get(model)
-            .map_or(0, |held| held.index.chain.current_size())
     }
 }

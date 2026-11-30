@@ -8,17 +8,18 @@
 //! four characters an id. Every prompt and every shared prefix of the rows
 //! is whole blocks.
 //!
-//! What a worker holds of a request reaches the decision as the affinity
-//! column a host lends beside its rows. The matchers read apart, and the
-//! row's matcher says which reading the replay hands the engine:
+//! What a worker holds of a request reaches the decision as a host lends
+//! it. The matchers read apart, and the row's matcher says which reading
+//! the replay hands the engine:
 //!
-//! - the index: every worker holds its own depth, by the blocks the row's
-//!   `stored` and `removed` steps wrote for it;
+//! - the index: the affinity column, every worker holding its own depth,
+//!   by the blocks the row's `stored` and `removed` steps wrote for it;
 //! - a tree: the classic's tree names the holders of the deepest match over
-//!   the whole pool and nobody else. The replay gives those holders their
-//!   depth as a predicted placement and every other worker nothing, from
-//!   the row's own history: each request wrote its prompt for the worker it
-//!   was placed on.
+//!   the whole pool and nobody else, and reads the match by two numbers,
+//!   its size and the prompt's in the tree's own unit. The replay names
+//!   those holders as the rows of a tree's match, with the two numbers,
+//!   from the row's own history: each request wrote its prompt for the
+//!   worker it was placed on.
 //!
 //! A row under the index is handed that column by the replay's own count
 //! of the blocks each worker stored.
@@ -34,8 +35,9 @@ use serde::Deserialize;
 use smg_grand_central::{
     document::PolicySpec,
     engine::{
-        AffinityFacts, Candidate, Constraints, Decision, Engine, HashKind, Health, LoadRow,
-        PoolFacts, RequestFacts, Role, Scratch, ShedReason, SignalSource, Target, WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Decision, Engine,
+        HashKind, Health, LoadRow, PoolFacts, RequestFacts, Role, Scratch, ShedReason,
+        SignalSource, Target, TreeMatch, WorkerId,
     },
     stages::Lifecycle,
     tracking::{Lease, Side, TransportClass},
@@ -65,7 +67,8 @@ enum Matcher {
 }
 
 /// The classic policy's configuration, each field in the spelling of the
-/// gateway's configuration file.
+/// gateway's configuration file. A row states a selection temperature only
+/// where it sets one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Config {
     cache_threshold: f32,
@@ -74,6 +77,8 @@ struct Config {
     block_size: u32,
     balance_token_usage_threshold: f32,
     overload_token_usage_threshold: f32,
+    #[serde(default)]
+    selection_temperature: f32,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -168,6 +173,7 @@ const NAMED: Config = Config {
     block_size: 16,
     balance_token_usage_threshold: 1.0,
     overload_token_usage_threshold: 1.0,
+    selection_temperature: 0.0,
 };
 
 /// Whether two numbers of a configuration are the same number as written.
@@ -218,6 +224,12 @@ impl Row {
                         "abs": config.balance_abs_threshold,
                         "rel": config.balance_rel_threshold
                     });
+                }
+                // The classic policy draws under its temperature among
+                // the holders: the stage's own number, as the gateway's
+                // settings write it.
+                if !same(config.selection_temperature, NAMED.selection_temperature) {
+                    affinity["temperature"] = config.selection_temperature.into();
                 }
             }
             // A stage at its defaults is stated by its bare name.
@@ -349,52 +361,66 @@ impl Bed {
         })
     }
 
-    /// The affinity column of a request for `prompt`: the replay's own
-    /// count, under the row's matcher.
+    /// The affinity column of a request for `prompt` under the index: the
+    /// replay's own count. Every worker by its own depth: the leading
+    /// blocks of the prompt it holds, each as the prefix that ends at it.
     fn column(&self, prompt: &[u32]) -> Vec<AffinityFacts> {
         let per = self.ids_per_block;
-        match self.matcher {
-            // Every worker by its own depth: the leading blocks of the
-            // prompt it holds, each as the prefix that ends at it.
-            Matcher::Events => self
-                .held
-                .iter()
-                .map(|held| {
-                    let overlap = (1..=prompt.len() / per)
-                        .take_while(|&blocks| held.iter().any(|h| h[..] == prompt[..blocks * per]))
-                        .count();
-                    let mut affinity = AffinityFacts::default();
-                    affinity.overlap_blocks = overlap as u32;
-                    affinity.indexed_growth = held.len() as u32;
-                    affinity.indexed_blocks = held.len() as u32;
-                    affinity
-                })
-                .collect(),
-            // The holders of the deepest match alone, by the prompts
-            // placed on each worker.
-            Matcher::Text | Matcher::Tokens => {
-                let depths: Vec<u32> = self
-                    .held
-                    .iter()
-                    .map(|placed| {
-                        placed
-                            .iter()
-                            .map(|other| shared_blocks(prompt, other, per))
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .collect();
-                let deepest = depths.iter().copied().max().unwrap_or(0);
-                depths
-                    .iter()
-                    .map(|&depth| {
-                        let mut affinity = AffinityFacts::default();
-                        affinity.predicted_blocks = if depth == deepest { depth } else { 0 };
-                        affinity
-                    })
-                    .collect()
+        let depth = |held: &Vec<Vec<u32>>| {
+            let overlap = (1..=prompt.len() / per)
+                .take_while(|&blocks| held.iter().any(|h| h[..] == prompt[..blocks * per]))
+                .count();
+            let mut affinity = AffinityFacts::default();
+            affinity.overlap_blocks = overlap as u32;
+            affinity.indexed_growth = held.len() as u32;
+            affinity.indexed_blocks = held.len() as u32;
+            affinity
+        };
+        self.held.iter().map(depth).collect()
+    }
+
+    /// What a tree's match of a request for `prompt` names: the holders of
+    /// the deepest match alone, by the prompts placed on each worker, and
+    /// the match's two numbers in the tree's own unit. The tree of token
+    /// ids walks whole pages, a page a block. The tree of text matches
+    /// character by character, each id spelled as the recorder spells it.
+    /// A holder's row counts the whole blocks of its match.
+    fn tree_rows(&self, prompt: &[u32]) -> (Vec<AffinityHolder>, TreeMatch) {
+        let text = self.matcher == Matcher::Text;
+        let asked = spelled(prompt);
+        let shared = |other: &Vec<u32>| {
+            if text {
+                let other = spelled(other);
+                let alike = asked.bytes().zip(other.bytes());
+                alike.take_while(|(a, b)| a == b).count() as u32
+            } else {
+                shared_blocks(prompt, other, self.ids_per_block) * self.block_size
             }
-        }
+        };
+        let depths: Vec<u32> = self
+            .held
+            .iter()
+            .map(|placed| placed.iter().map(shared).max().unwrap_or(0))
+            .collect();
+        let deepest = depths.iter().copied().max().unwrap_or(0);
+        let holders = (0u32..)
+            .zip(&depths)
+            .filter(|&(_, &depth)| deepest > 0 && depth == deepest)
+            .map(|(row, _)| {
+                let mut holder = AffinityHolder::default();
+                holder.row = row;
+                holder.predicted_blocks = deepest / self.block_size;
+                holder
+            })
+            .collect();
+        let mut tree = TreeMatch::default();
+        tree.matched = deepest;
+        tree.of = if text {
+            asked.len() as u32
+        } else {
+            prompt.len() as u32
+        };
+        (holders, tree)
     }
 
     /// One request decided and, when it is placed, dispatched as a host
@@ -404,7 +430,16 @@ impl Bed {
     fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize], seed: u64) -> usize {
         self.clock += 1_000;
         let prompt = ids(prompt);
-        let column = self.column(&prompt);
+        // The index's column, or the rows a tree's match names.
+        let (column, (holders, tree)) = if self.matcher == Matcher::Events {
+            (self.column(&prompt), (Vec::new(), None))
+        } else {
+            let (holders, tree) = self.tree_rows(&prompt);
+            (Vec::new(), (holders, Some(tree)))
+        };
+        let mut named = AffinityRows::default();
+        named.holders = &holders;
+        named.tree = tree;
         let tried: Vec<WorkerId> = tried.iter().map(|&i| id(i)).collect();
         let text = self.matcher == Matcher::Text;
         let mut facts = RequestFacts::default();
@@ -423,6 +458,7 @@ impl Bed {
         facts.seed = seed;
         facts.now_micros = self.clock;
         facts.affinity = &column;
+        facts.named = tree.map(|_| named);
         let mut pool_facts = PoolFacts::default();
         pool_facts.pool_size = self.pool.len() as u32;
         pool_facts.generation = 1;
@@ -525,6 +561,12 @@ impl Bed {
     }
 }
 
+/// A prompt carried as text, as the recorder spells it: four hex digits an
+/// id.
+fn spelled(prompt: &[u32]) -> String {
+    prompt.iter().map(|id| format!("{id:04x}")).collect()
+}
+
 /// The leading whole blocks two prompts share.
 fn shared_blocks(a: &[u32], b: &[u32], ids_per_block: usize) -> u32 {
     let shared = a.iter().zip(b).take_while(|(x, y)| x == y).count();
@@ -607,10 +649,11 @@ impl Recorded for Row {
 /// Rows copied from the recorded sheet: under the tree of token ids a holder
 /// kept, the count gate with its spill, a match at the threshold, the deepest
 /// holder tried and a KV gate; under the index the deepest holder and equal
-/// holders, the deepest holder tried, a removed block and a drawn pair of
-/// holders; under the tree of text a match at the threshold.
+/// holders, the deepest holder tried, a removed block, a drawn pair of
+/// holders and holders of two depths drawn under a temperature; under the
+/// tree of text a match at the threshold.
 pub const INLINE: &str = r#"{
-  "recorded_from": "bfe189b332349c44cf7e3b6e1102a9b5a2699d9d",
+  "recorded_from": "94aa3cae609300d3ae9dc2039884b2fad77c1240",
   "policy": "cache_aware",
   "rows": [
     {
@@ -768,7 +811,24 @@ pub const INLINE: &str = r#"{
         {"stored": {"worker": 1, "prompt": [[1000, 64]]}},
         {"pick": {"prompt": [[1000, 64]], "tried": []}}
       ],
-      "outcome": {"counts": {"draws": 6000, "counts": [3013, 2987, 0]}}
+      "outcome": {"counts": {"draws": 6000, "counts": [3003, 2997, 0]}}
+    },
+    {
+      "name": "events-at-a-temperature-of-0.3-holders-of-two-depths-are-drawn-by-depth",
+      "matcher": "events",
+      "config": {"cache_threshold": 0.3, "balance_abs_threshold": 64, "balance_rel_threshold": 1.5, "block_size": 16, "balance_token_usage_threshold": 1.0, "overload_token_usage_threshold": 1.0, "selection_temperature": 0.3},
+      "workers": [
+        {"in_flight": 3, "state": "free", "report": null},
+        {"in_flight": 1, "state": "free", "report": null},
+        {"in_flight": 0, "state": "free", "report": null},
+        {"in_flight": 0, "state": "free", "report": null}
+      ],
+      "steps": [
+        {"stored": {"worker": 0, "prompt": [[1000, 64]]}},
+        {"stored": {"worker": 1, "prompt": [[1000, 32]]}},
+        {"pick": {"prompt": [[1000, 64]], "tried": []}}
+      ],
+      "outcome": {"counts": {"draws": 6000, "counts": [5785, 215, 0, 0]}}
     },
     {
       "name": "text-a-match-at-the-threshold-is-a-miss",
@@ -814,7 +874,8 @@ fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
             && same(
                 config.overload_token_usage_threshold,
                 NAMED.overload_token_usage_threshold,
-            );
+            )
+            && same(config.selection_temperature, NAMED.selection_temperature);
         if !at_defaults {
             continue;
         }

@@ -40,6 +40,7 @@ mod factory;
 pub mod hash_ring;
 mod kept_rings;
 pub mod kv_index;
+mod labels;
 mod least_load;
 mod lent_trees;
 mod manual;
@@ -62,6 +63,7 @@ pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;
 pub use dp_min_token::MinimumTokensPolicy;
 pub use factory::PolicyFactory;
+pub(crate) use labels::{cut_mark, Respec};
 pub use least_load::LeastLoadPolicy;
 pub(crate) use lent_trees::{EngineCaches, LentTrees};
 pub use manual::{ManualConfig, ManualPolicy};
@@ -90,6 +92,27 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// * `info` - Additional information for routing decisions
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize>;
 
+    /// Select a single worker as [`Self::select_worker`] does, and keep the
+    /// policy's load bound where the policy has one.
+    ///
+    /// A caller that spreads the parts of one request over several workers
+    /// asks this pick: a policy that places by a key and bounds the load of
+    /// its workers answers the next worker with room where the owner of the
+    /// key is full. A policy with no such bound answers its plain pick, which
+    /// is the default. A policy that wraps another forwards both picks.
+    ///
+    /// The consistent hashing policy differs in one more answer: for a
+    /// request with no key under a lifted overload veto its bounded pick
+    /// draws among the workers eligible ignoring overload, where its plain
+    /// pick draws among the healthy and eligible alone.
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.select_worker(workers, info)
+    }
+
     /// Update policy state when a request ends.
     ///
     /// Called when the request's load guard on `_worker_url` drops, whatever
@@ -97,8 +120,29 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// outcome itself is not carried here: it reaches the worker's circuit
     /// breaker through `record_outcome`, and a policy that wants a failure
     /// signal reads the worker's breaker state.
+    ///
+    /// A policy that gives this a body answers `true` from
+    /// [`Self::hears_request_complete`] (the default): while no policy of a
+    /// registry hears, the registry calls this on no policy.
     fn on_request_complete(&self, _worker_url: &str) {
         // Default: no-op for stateless policies
+    }
+
+    /// Whether this policy acts on a request's end
+    /// ([`Self::on_request_complete`]).
+    ///
+    /// The registry asks where a policy enters it, and while none of its
+    /// policies hears, a request's end is reported to no policy. Yes by
+    /// default, so a policy that says nothing is told of every end as before;
+    /// a policy that leaves `on_request_complete` empty says no.
+    ///
+    /// A policy's answer is a constant for its lifetime: the registry reads
+    /// it once, where the policy enters, so a policy that says no and acts
+    /// on an end later may never be told of one. Once one policy of a
+    /// registry hears, the registry reports every end again, to the policies
+    /// that say no as well.
+    fn hears_request_complete(&self) -> bool {
+        true
     }
 
     /// Get policy name for metrics and debugging

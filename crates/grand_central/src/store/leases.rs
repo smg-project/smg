@@ -1,29 +1,20 @@
 //! The leases store: every issued decision, per gateway, with the term of
 //! the leader that issued it (design 4.3, 5.1 the leases row, 5.3 fencing).
 
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
 use std::{mem, time::Instant};
 
-/// The table of counts the leases on file book and a member's place in
-/// it, named here for the store's files that write it: their home is the
-/// counts' own module.
-pub(super) use crate::tracking::in_flight::{HostCount, InFlightCounts, WorkerSlot};
 use crate::{
     engine::{
         decision::{
             Decision, LiftedVeto, Pair, Pick, Survivors, Target, Targets, Trace, MAX_TARGETS,
             TRACE_TOP,
         },
-        decision_engine::{DecodeRefused, HeldDecision, HeldDecode},
+        decision_engine::{HeldDecision, HeldDecode},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{Session, WorkerId},
     },
     store::GatewayId,
-    tracking::lease::{Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Said, Side},
+    tracking::lease::{Lease, ReleaseReason, Said, Side},
 };
 
 /// The state of a single's lease or of one side of a pair's lease.
@@ -126,7 +117,15 @@ impl PickRecord {
 /// The decode side of a pair's lease, as the store keeps it beside the
 /// lease's record ([`Sides`]). The sides share the lease's id and generation.
 /// Each has its own target, session verdict, state, and, when live, booking.
+///
+/// The record is closed: a store's door takes one whole and books by its
+/// fields, so a field that joins stops each writer's build until the writer
+/// states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "closed by its doc: a store's door takes one whole, and each writer states every field"
+)]
 pub struct DecodeSide {
     /// The first decode target of the pick, or the worker the side moved
     /// to at dispatch.
@@ -187,7 +186,15 @@ pub struct DecodeMark;
 
 /// One lease as the store holds it: a single's whole, or the prefill part
 /// of a pair's.
+///
+/// The record is closed: a store's door takes one whole and books by its
+/// fields, so a field that joins stops each writer's build until the writer
+/// states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "closed by its doc: a store's door takes one whole, and each writer states every field"
+)]
 pub struct LeaseRecord {
     pub lease: Lease,
     /// The gateway the lease was issued to; the pair (gateway, lease id) is
@@ -202,7 +209,8 @@ pub struct LeaseRecord {
     pub picked: PickRecord,
     /// The mark of a pair's lease. `None` marks a single's lease and no
     /// pair's: a pair is filed with its decode side
-    /// ([`LeasesStore::issue_pair`]), and the door that files it sets the
+    /// ([`MemoryStore::issue_pair`](crate::store::MemoryStore::issue_pair)),
+    /// and the door that files it sets the
     /// mark, as a door that files a record alone clears it. The mark says
     /// that a decode side stands beside the record and nothing of that
     /// side: its worker, its state and its booking are the side's own
@@ -223,7 +231,8 @@ pub struct LeaseRecord {
     /// No replication entry of a lease's record exists yet, so none is
     /// written for the word: the entry that carries a record will carry
     /// it. A record a gateway's `Hello` page lists is filed with the word
-    /// its caller wrote ([`LeasesStore::restore`]).
+    /// its caller wrote
+    /// ([`MemoryStore::restore`](crate::store::MemoryStore::restore)).
     ///
     /// [`RulePlaced::Untold`]: crate::document::spec::RulePlaced::Untold
     pub untold: bool,
@@ -267,7 +276,14 @@ impl LeaseRecord {
 /// the record and, where the record carries the mark of a pair's lease,
 /// its decode side. The prefill side of a pair is the record's own lease,
 /// target and state. What a frame on a side names is read here.
+///
+/// The record is closed: a store builds it as its answer, so a part that
+/// joins stops each store's build until the store states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "closed by its doc: a store builds it as its answer and states every part"
+)]
 pub struct Sides {
     pub record: LeaseRecord,
     /// The decode side of a pair's lease; `None` for a single's.
@@ -444,8 +460,8 @@ impl Sides {
     /// on the worker it claimed, and no claim behind a dispatch on another
     /// worker. Behind that dispatch the side's claim stands no more, and a
     /// claim that stands on the key is another decision's. A release for a
-    /// commit that failed takes back the claim it states: there it takes
-    /// back none.
+    /// commit that failed, or one that says a late decision, takes back
+    /// the claim it states: there it takes back none.
     pub fn with_held_pair(&self, said: Said, mut told: impl FnMut(&HeldDecision<'_>, Said)) {
         let Some(decode) = &self.decode else {
             return;
@@ -638,118 +654,19 @@ pub enum LeaseRefused {
     /// same id is taken once a claim settles its file. A store of one
     /// file refuses none by it: there every id names that file.
     Unclaimed,
-}
-
-/// Where leases are recorded.
-///
-/// A lease carries the term of the leader that issued it; a record whose term
-/// is above the store's own is refused, one below is kept (a lease the old
-/// leader issued keeps its lifetime on the new one, learned from the gateway's
-/// `Hello` pages, which restore exactly what they list and release what they
-/// omit). A gateway gone past its grace period releases every lease of its
-/// own. Reservations and pins are replicated; credits are rebuilt from
-/// `Hello`.
-pub trait LeasesStore: Send + Sync {
-    /// The store's term: the leader's, from the elector; `0` before any.
-    fn term(&self) -> u64;
-
-    /// The elector's new term; never below the current one.
-    fn set_term(&self, term: u64);
-
-    /// Files `record`, a single's lease. A record alone is a single's: the
-    /// mark of a pair's lease is cleared on it.
-    fn issue(&self, record: LeaseRecord) -> Result<(), LeaseRefused>;
-
-    /// Files a pair's lease: `record`, its prefill part, with `decode`,
-    /// its decode side, under one hold. The record takes the mark of a
-    /// pair's lease. A chosen decode side is filed without a booking or
-    /// a dispatch deadline of its own. A pair that is handed to another
-    /// store travels by this door, with its decode side.
-    fn issue_pair(&self, record: LeaseRecord, decode: DecodeSide) -> Result<(), LeaseRefused>;
-
-    /// Issues the pair's chosen decode side once, while its prefill is
-    /// dispatched and still held. The side takes `decode`'s targets,
-    /// session, and tokens, books its first target, and has a new dispatch
-    /// deadline starting at `now`.
-    ///
-    /// If `decode` carries an issued state's session TTL, the new side
-    /// keeps it.
-    fn issue_decode(
-        &self,
-        gateway: GatewayId,
-        lease: LeaseId,
-        decode: DecodeSide,
-        now: Instant,
-    ) -> Result<(), DecodeRefused>;
-
-    /// The gateway dispatched the lease as `dispatch` says, at `at`;
-    /// `false` when the lease is unknown. A first dispatch that names
-    /// another target of the pick moves the lease to it: the record's
-    /// index, and where that target is another worker the record's target
-    /// and the count the lease books. On a pair's lease the dispatch moves
-    /// the side it names and no other: a decode's on another target moves
-    /// the decode's booking alone, and a side the lease does not hold
-    /// changes nothing. A dispatch on a chosen decode side books the
-    /// target it names. At an index the pick holds no target at, that
-    /// side stays chosen and books none.
-    fn dispatched(
-        &self,
-        gateway: GatewayId,
-        lease: LeaseId,
-        dispatch: Dispatch,
-        at: Instant,
-    ) -> bool;
-
-    /// A side completed. Returns `false` when the lease is unknown. A
-    /// pair's live side ends alone and gives its count back. The lease
-    /// and any chosen side leave the file at the last live side's end.
-    fn completed(&self, gateway: GatewayId, lease: LeaseId, outcome: &Outcome) -> bool;
-
-    /// The gateway gave the lease up, on `side` or, with `None`, on every
-    /// side (a pair's leases share an id); `false` when the lease is
-    /// unknown. A second release of one lease changes nothing.
-    fn released(
-        &self,
-        gateway: GatewayId,
-        lease: LeaseId,
-        side: Option<Side>,
-        reason: ReleaseReason,
-    ) -> bool;
-
-    /// The record of the lease: a single's whole, or the prefill part of
-    /// a pair's ([`Self::sides`] reads both parts).
-    fn get(&self, gateway: GatewayId, lease: LeaseId) -> Option<LeaseRecord>;
-
-    /// Both parts of the lease, read under one hold: its record and, for
-    /// a pair's, its decode side.
-    fn sides(&self, gateway: GatewayId, lease: LeaseId) -> Option<Sides>;
-
-    /// Releases issued sides past their dispatch deadline at `now` as
-    /// abandoned and returns both parts of each lease as the call left
-    /// them. A pair's decode side that was issued with its prefill is not
-    /// released while that prefill is dispatched, nor at the first
-    /// deadline behind the prefill's end: it has a whole deadline from
-    /// there. A file whose decider is at work is left to its decider, who
-    /// ends due leases at its issues. The store tells the lifecycle of
-    /// each end itself.
-    fn expire(&self, now: Instant) -> Vec<Sides>;
-
-    /// Restore what a gateway's `Hello` pages list, releasing what they
-    /// omit; a record above the store's term is skipped, and so is one
-    /// whose id names no file yet ([`LeaseRefused::Unclaimed`]).
-    /// Returns how many stand after it. A record alone is a single's: a
-    /// page lists no decode side, and the mark of a pair's lease is
-    /// cleared on what it lists.
-    fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize;
-
-    /// The gateways are gone past their grace: every lease of each released
-    /// as client gone, and with them what the store holds of each gateway's
-    /// own about a worker: its vetoes. One write
-    /// a table for them all: one pass over the leases, one over the vetoes
-    /// and one publication. Returns how many leases each held, in the order
-    /// of `gone`. It is the store's one door for a gone gateway.
-    fn drop_gateways(&self, gone: &[GatewayId]) -> Vec<usize>;
-
-    /// The leases of a gateway that are issued or dispatched.
-    fn live(&self, gateway: GatewayId) -> usize;
+    /// A side the decision issues is no member of the store: the
+    /// decision's world does not list that side's worker, and neither
+    /// does the store's slower lookup, in its table of joined members
+    /// and in its standing world. A controller's issuer answers
+    /// so with nothing filed and no id minted. A single's pick and either
+    /// side of a pair that is issued are answered so where the store
+    /// stands under the decision's term, and a decode call's pick where
+    /// the call's lease still takes a decode. It picked a worker object
+    /// that no row stands for. One stands inside a removal, behind the
+    /// store's write and ahead of the object's end: a decision whose world
+    /// is older than the worker's first build can still pick it there. One
+    /// stands too where the store's table was written around the holder
+    /// of the worker objects. No public door of the store's leases answers
+    /// so.
+    NoMember,
 }

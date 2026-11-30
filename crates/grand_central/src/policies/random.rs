@@ -5,14 +5,13 @@ use crate::{
     document::spec::ProfileSpec,
     engine::{
         decision::{Targets, MAX_TARGETS},
-        framework::{Picker, PoolWord, TieBand, DRAW_BOUND},
+        framework::{Picker, PoolWord, TieBand},
         view::{Candidate, PoolFacts, RequestFacts},
     },
-    fresh_seed,
     policies::standard_filters,
     stages::{
         lifecycle::Lifecycle,
-        pickers::{draw_kept, push_drawn, target_of},
+        pickers::{draw_alone, draw_among, draw_kept, push_drawn, target_of},
     },
     Draw,
 };
@@ -30,8 +29,9 @@ pub(crate) fn profile() -> ProfileSpec {
 }
 
 /// A uniform draw over the survivors from the decision's seed, then further
-/// distinct draws as alternates. A place's pick is one draw of the calling
-/// thread's own and names no alternate ([`Picker::pick_alone`]).
+/// distinct draws as alternates. A place's pick is draws of the calling
+/// thread's own, drawn again while the worker drawn is refused,
+/// `DRAW_BOUND` at most, and names no alternate ([`Picker::pick_alone`]).
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Random;
@@ -58,28 +58,25 @@ impl Picker for Random {
     }
 
     /// One uniform draw over the pool, drawn again while its worker is
-    /// refused, [`DRAW_BOUND`] draws at most: a uniform draw over the
-    /// workers `keep` keeps. The draws are the calling thread's own
-    /// (`fresh_seed`), as the seed of a request that states none is: no
-    /// word is shared, and two processes draw apart. Past the bound the
-    /// pool is left to its caller's pass ([`Self::pick_among`]).
+    /// refused, `DRAW_BOUND` draws at most: a uniform draw over the
+    /// workers `keep` keeps, of the calling thread's own (`draw_alone`).
+    /// Past the bound the pool is left to its caller's pass
+    /// ([`Self::pick_among`]).
+    ///
+    /// In line: a caller that knows the picker builds the first draw in,
+    /// and a pool whose first draw lands runs no draw behind it.
+    #[inline]
     fn pick_alone(
         &self,
         pool: &PoolWord<'_>,
         keep: &mut dyn FnMut(usize) -> bool,
     ) -> Option<usize> {
-        if pool.rows == 0 {
-            return None;
-        }
-        let mut draw = Draw::new(fresh_seed());
-        (0..DRAW_BOUND)
-            .map(|_| draw.below(pool.rows))
-            .find(|&at| keep(at))
+        draw_alone(pool, keep)
     }
 
     /// A uniform draw among the workers a pass kept.
     fn pick_among(&self, _: u64, passed: usize) -> usize {
-        Draw::new(fresh_seed()).below(passed)
+        draw_among(passed)
     }
 
     /// The pick is a uniform draw over the pool, drawn again while its row
@@ -171,72 +168,5 @@ fn step_over(taken: &mut [usize; MAX_TARGETS], len: usize, j: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stages::scorers::tests::{candidate, kept};
-
-    #[test]
-    fn random_draws_distinct_alternates_and_spreads_across_seeds() {
-        let pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
-        let mut picks = [0usize; 3];
-        for seed in 0..300u64 {
-            let facts = RequestFacts {
-                seed,
-                ..RequestFacts::default()
-            };
-            let mut out = Targets::new();
-            Random.pick(
-                &facts,
-                &pool,
-                &kept(3),
-                &[0.0; 3],
-                TieBand::NORMALIZED,
-                &mut out,
-            );
-            let positions: Vec<u32> = out.iter().map(|t| t.position).collect();
-            let mut distinct = positions.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            assert_eq!(distinct.len(), 3, "{positions:?}");
-            picks[positions[0] as usize] += 1;
-        }
-        assert!(picks.iter().all(|&n| n > 50), "{picks:?}");
-    }
-
-    /// Random's pick and its draw name the row the loops they replace
-    /// named: the j-th position not taken yet, found by stepping over the
-    /// positions taken, which stand ascending behind each step. Every
-    /// pool size the whole pass and the draw meet, over many seeds.
-    #[test]
-    fn a_random_draw_steps_over_the_positions_taken_as_the_loop_did() {
-        for n in 1..=40usize {
-            for seed in 0..400u64 {
-                let mut draw = Draw::new(seed);
-                let mut taken = [usize::MAX; MAX_TARGETS];
-                let mut looped = [usize::MAX; MAX_TARGETS];
-                for slot in 0..MAX_TARGETS.min(n) {
-                    let j = draw.below(n - slot);
-                    let stepped = step_over(&mut taken, slot, j);
-                    // The loop as it stood: the j-th position not taken.
-                    let (mut seen, mut chosen) = (0usize, 0usize);
-                    for i in 0..n {
-                        if looped[..slot].contains(&i) {
-                            continue;
-                        }
-                        if seen == j {
-                            chosen = i;
-                            break;
-                        }
-                        seen += 1;
-                    }
-                    looped[slot] = chosen;
-                    assert_eq!(stepped, chosen, "{n} rows, seed {seed}, slot {slot}");
-                    assert!(taken[..=slot].is_sorted(), "{n} rows, seed {seed}");
-                    let mut ascending = looped;
-                    ascending[..=slot].sort_unstable();
-                    assert_eq!(taken, ascending, "{n} rows, seed {seed}");
-                }
-            }
-        }
-    }
-}
+#[path = "../../tests/unit/policies/random/tests.rs"]
+mod tests;

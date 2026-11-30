@@ -2,9 +2,10 @@
 //! until the stage says its word of the pick.
 //!
 //! The `prefix-affinity` stage of the `cache_aware` policy keeps it and takes
-//! it through the calls of this file, and nothing else reads or writes it.
-//! No entry of the engine asks the stage's word now, so the slot is written
-//! and not read outside the stage's own cases.
+//! it through the calls of this file, and no other product code reads or
+//! writes it. A pass reads which stage holds the slot before it writes. No
+//! entry of the engine asks the stage's word now, so the numbers that a pass
+//! keeps are read back in cases alone.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -33,9 +34,9 @@ impl PrefixStageId {
 /// that runs on one thread from its priced pass to its end, which holds
 /// while the engine's decision never waits.
 ///
-/// The slot and this type are private to the file. A stage reaches the slot
-/// by three calls ([`keep_prefix_pass`], [`withdraw_prefix_pass`],
-/// [`take_prefix_pass`]). A
+/// The slot and this type are private to the module: beside this file, its
+/// cases alone name them. A stage reaches the slot by three calls
+/// ([`keep_prefix_pass`], [`withdraw_prefix_pass`], [`take_prefix_pass`]). A
 /// pass keeps its numbers only where it prices the held prefix, and one that
 /// orders nothing under the fleet's KV gate withdraws them, so what the slot
 /// holds is of the stage's last pass.
@@ -64,13 +65,6 @@ impl PrefixPass {
 
 thread_local! {
     static LAST_PASS: std::cell::Cell<PrefixPass> = const { std::cell::Cell::new(PrefixPass::NONE) };
-}
-
-/// Forgets what a pass on this thread measured: a case's way to a slot no
-/// earlier case wrote.
-#[cfg(test)]
-pub(crate) fn forget_prefix_pass() {
-    LAST_PASS.set(PrefixPass::NONE);
 }
 
 /// Keeps what a pass of `stage` measured: the deepest match of its rows, in
@@ -109,46 +103,5 @@ pub(crate) fn take_prefix_pass(stage: PrefixStageId) -> Option<(u32, f32)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A take empties the slot whichever stage wrote it, and answers only
-    /// the stage that wrote.
-    #[test]
-    fn a_take_clears_whoever_wrote_and_answers_only_the_writer() {
-        let (writer, other) = (PrefixStageId::next(), PrefixStageId::next());
-        forget_prefix_pass();
-        keep_prefix_pass(writer, 3, 1.5);
-        // Another stage's take reads nothing, and the slot is empty behind it.
-        assert_eq!(take_prefix_pass(other), None);
-        assert_eq!(take_prefix_pass(writer), None);
-        // The writer's own take answers what it kept, once.
-        keep_prefix_pass(writer, 3, 1.5);
-        assert_eq!(take_prefix_pass(writer), Some((3, 1.5)));
-        assert_eq!(take_prefix_pass(writer), None);
-    }
-
-    /// The first stage to keep holds the slot: a later stage neither writes
-    /// over it nor withdraws it, and the stage's own withdrawal empties it.
-    #[test]
-    fn the_first_stage_to_keep_holds_the_slot() {
-        let (first, later) = (PrefixStageId::next(), PrefixStageId::next());
-        forget_prefix_pass();
-        keep_prefix_pass(first, 2, 0.5);
-        keep_prefix_pass(later, 9, 9.0);
-        withdraw_prefix_pass(later);
-        assert_eq!(take_prefix_pass(first), Some((2, 0.5)));
-        keep_prefix_pass(first, 2, 0.5);
-        withdraw_prefix_pass(first);
-        assert_eq!(take_prefix_pass(first), None);
-    }
-
-    /// No two stages are handed one number, and none is handed zero.
-    #[test]
-    fn a_new_stage_takes_a_number_of_its_own() {
-        let (one, two) = (PrefixStageId::next(), PrefixStageId::next());
-        assert_ne!(one, two);
-        assert_ne!(one.0, 0);
-        assert_ne!(two.0, 0);
-    }
-}
+#[path = "../../tests/unit/engine/prefix_pass/tests.rs"]
+pub(crate) mod tests;

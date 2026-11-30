@@ -207,18 +207,29 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for UpdatePolicie
             }
         }
 
-        // Under Grand Central a `policy` label names no policy. Each
-        // registration that carries one says so, behind the step's last
-        // wait, so a step tried again writes no second line. The label's
-        // value is free text and is not written.
-        if policy_hint.is_some() && !app_context.policy_registry.keeps_classic_policies() {
+        // Under Grand Central a `policy` label names the policy that
+        // places its model's single requests in the policy spec in force.
+        // The model's first registration decides it, and the registry's
+        // call above put that spec in force. A registration whose label is
+        // not what places its model says so here, behind the step's last
+        // wait, so a step tried again writes no second line: a later worker
+        // of a model another label decided, a name that is no policy's, a
+        // label the spec refused, a label beside a supplied spec that gives
+        // the model another profile, and a label of a model whose single
+        // requests no profile places. One refused label writes no line
+        // here: the settings' own policy's, whose model the main profile
+        // places under that policy. The label's value is free text and is
+        // not written.
+        if let Some(hint) = policy_hint {
+            let policies = &app_context.policy_registry;
             for model_id in &updated_models {
-                let long = model_id.chars().nth(64).is_some();
-                let cut = if long { "..." } else { "" };
-                warn!(
-                    "Worker label policy of model {model_id:.64}{cut} names no policy: the \
-                     policy document in force places the model"
-                );
+                if policies.label_places(model_id, hint) == Some(false) {
+                    let cut = crate::policies::cut_mark(model_id);
+                    warn!(
+                        "Worker label policy of model {model_id:.64}{cut} is not what places \
+                         the model under the policy spec in force"
+                    );
+                }
             }
         }
 
@@ -367,18 +378,40 @@ mod tests {
     /// worker of any role, whatever policy its label names, and gives the
     /// worker no completion sink. Under the classic policies the same
     /// workers make the labelled model's policy beside the default, and
-    /// each is given the registry's sink. The engine's step names the
-    /// label at each registration that carries it, whichever worker heads
-    /// the model's list, and the classic step, which follows it, at none.
-    #[traced_test]
+    /// each is given the registry's sink.
+    ///
+    /// Under the engine the label of the model's first registration names
+    /// the profile that places the model, whatever that worker's role, and
+    /// a registration that carries that label writes no line. A later one
+    /// whose label names another policy says so once, and so does one whose
+    /// label names no policy. The classic step, which follows the engine's
+    /// here, writes none of these lines.
     #[tokio::test]
     async fn under_the_engine_a_worker_of_any_role_gets_no_classic_policy() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        use crate::{app_context::AppContextBuilder, routers::common::snapshot::WorkerMonitor};
+
         let roles = [
             ("grpc://127.0.0.1:1", WorkerType::Regular),
             ("grpc://127.0.0.1:2", WorkerType::Prefill),
             ("grpc://127.0.0.1:3", WorkerType::Decode),
             ("grpc://127.0.0.1:4", WorkerType::Encode),
         ];
+        let others = [
+            ("grpc://127.0.0.1:5", "random"),
+            ("grpc://127.0.0.1:6", "no-such-policy"),
+        ];
+        let wanted = format!("Worker label policy of model {MODEL} is not what places");
+        let written = |count: usize| {
+            logs.assert(|lines: &[&str]| {
+                let named = lines.iter().filter(|line| line.contains(&wanted));
+                match named.filter(|line| line.contains("WARN")).count() {
+                    found if found == count => Ok(()),
+                    found => Err(format!("the lines that name the label: {found}")),
+                }
+            });
+        };
         for (grand_central, made) in [(true, 0), (false, 2)] {
             let mut config = RouterConfig::builder()
                 .policy(PolicyConfig::RoundRobin)
@@ -390,8 +423,13 @@ mod tests {
                 None,
             ));
             context.policy_registry = Arc::new(PolicyRegistry::of_config(&config));
+            let (policies, workers) = (&context.policy_registry, &context.worker_registry);
+            let monitor =
+                WorkerMonitor::new(Arc::clone(workers), Arc::clone(policies), 1, false, true);
+            AppContextBuilder::start_engine_by_hand(&config, None, policies, workers, &monitor)
+                .expect("the settings' own spec");
             let app_context = Arc::new(context);
-            for (nth, (url, role)) in roles.into_iter().enumerate() {
+            for (url, role) in roles {
                 let worker = grpc_worker_at(url, role);
                 register(
                     &app_context,
@@ -400,19 +438,24 @@ mod tests {
                 )
                 .await;
                 assert_eq!(worker.completion_sink().is_some(), !grand_central);
-                // Each of the engine's registrations writes the line once,
-                // and the classic ones behind them add none.
-                let written = if grand_central { nth + 1 } else { roles.len() };
-                let wanted = format!("Worker label policy of model {MODEL} names no policy");
-                logs_assert(|lines: &[&str]| {
-                    let named = lines.iter().filter(|line| line.contains(&wanted));
-                    match named.filter(|line| line.contains("WARN")).count() {
-                        count if count == written => Ok(()),
-                        count => Err(format!("the lines that name the label: {count}")),
-                    }
-                });
             }
-            assert_eq!(app_context.policy_registry.classic_made_or_asked(), made);
+            let policies = &app_context.policy_registry;
+            assert_eq!(policies.classic_made_or_asked(), made);
+            // The first registration's label places the model, and none of
+            // the four that carried it wrote the line: the engine's two
+            // lines below stand alone behind the classic pass too.
+            let placing = policies.placing_profile(MODEL);
+            let named = grand_central.then(|| {
+                smg_grand_central::document::RoutingSettings::label_profile("power_of_two", MODEL)
+            });
+            assert_eq!(placing, named);
+            written(if grand_central { 0 } else { others.len() });
+            for (nth, (url, label)) in others.into_iter().enumerate() {
+                let worker = grpc_worker_at(url, WorkerType::Regular);
+                register(&app_context, worker, &[("policy", label)]).await;
+                written(if grand_central { nth + 1 } else { others.len() });
+            }
+            assert_eq!(policies.placing_profile(MODEL), named);
         }
     }
 
@@ -645,9 +688,10 @@ mod tests {
         assert!(logs_contain("ipc:///tmp/smg-zmq/a.ipc"));
     }
 
-    #[traced_test]
     #[test]
     fn kv_event_capable_and_non_cache_aware_workers_stay_quiet() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // gRPC has the KV-event stream, so cache_aware is served in full...
         UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
             "glm-5.2",
@@ -661,7 +705,7 @@ mod tests {
             false,
         );
 
-        assert!(!logs_contain("has no KV-event stream"));
+        assert!(!logs.contain("has no KV-event stream"));
     }
 
     /// One value per side of a pair: the prefill side's, then the decode
@@ -737,21 +781,26 @@ mod tests {
         }
     }
 
-    #[traced_test]
     #[test]
     fn a_width_of_its_own_is_a_conflict_only_off_the_room() {
-        only_the_warned_pairs_log("has conflicting dp_size", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has conflicting dp_size", |text| logs.contain(text));
     }
 
-    #[traced_test]
     #[test]
     fn a_method_of_its_own_is_a_conflict_only_off_the_room() {
-        only_the_warned_pairs_log("has conflicting load_balance_method", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has conflicting load_balance_method", |text| {
+            logs.contain(text)
+        });
     }
 
-    #[traced_test]
     #[test]
     fn several_prefill_ranks_are_warned_about_only_off_the_room() {
-        only_the_warned_pairs_log("has dp_size > 1", logs_contain);
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
     }
 }

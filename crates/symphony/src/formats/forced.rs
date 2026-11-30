@@ -857,9 +857,17 @@ mod tests {
                 .map(|(_, on, _)| format.terminal_text(on).to_string())
                 .collect()
         };
+        // The row listed first reads a marker out of a state, so a row another one shadows is
+        // no way into its thought.
+        let first = |on| {
+            format
+                .transitions()
+                .find(|&(from, marker, _)| from == 0 && marker == on)
+                .map(|(_, _, to)| to)
+        };
         let mut found = Vec::new();
         for (from, on, to) in format.transitions() {
-            if from == 0 && thought(to) {
+            if from == 0 && thought(to) && first(on) == Some(to) {
                 for close in closes(to) {
                     found.push((String::new(), format.terminal_text(on).to_string(), close));
                 }
@@ -1020,9 +1028,9 @@ mod tests {
     /// first token. A request whose every tool the table's syntax cannot write leaves that table
     /// without a tag in every cell: a name with a space, a quote or a newline on `kimi_k2` and
     /// `kimi`; a name or a required key with a quote and a bracket, or an empty required key, on
-    /// `muse_spark`; a tool with no name on every table. One tool the syntax writes keeps the
-    /// tag. A table that gains or loses a tag moves this list, and with it the outputs the
-    /// variant reads.
+    /// `muse_spark`; a name with a space, a newline or an opening bracket on `gpt_oss`; a tool
+    /// with no name on every table. One tool the syntax writes keeps the tag. A table that gains
+    /// or loses a tag moves this list, and with it the outputs the variant reads.
     #[test]
     fn a_forced_call_has_its_own_tag_but_on_three_tables_and_for_tools_a_table_cannot_write() {
         use serde_json::json;
@@ -1082,17 +1090,17 @@ mod tests {
             (
                 "a name with a space",
                 vec![tool("look up", city())],
-                &["kimi_k2", "kimi"],
+                &["kimi_k2", "kimi", "gpt_oss"],
             ),
             (
                 "a name with a newline",
                 vec![tool("look\nup", city())],
-                &["kimi_k2", "kimi"],
+                &["kimi_k2", "kimi", "gpt_oss"],
             ),
             (
                 "a name with a quote and a bracket",
                 vec![tool("look\"up<", city())],
-                &["kimi_k2", "kimi", "muse_spark"],
+                &["kimi_k2", "kimi", "muse_spark", "gpt_oss"],
             ),
             (
                 "a name with a space beside a tool every syntax writes",

@@ -18,48 +18,43 @@
 //!
 //! **Who holds the prompt.** Each side of the pair is handed its own
 //! list's column and writes its pick behind the decision, as a pair's
-//! first decision does ([`side_columns`], [`record_sides`]).
+//! first decision does ([`overlap::decide_by_columns`]).
 //!
 //! **The entries.** A host asks through
 //! [`InProcess::decide_encode_at`]: the three lists' decision, with the
 //! pair's lease a pick is issued. No lease is issued for an encoder.
 
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
-use std::{cell::OnceCell, sync::Arc, time::Instant};
+use std::{
+    cell::{OnceCell, RefCell},
+    sync::Arc,
+    time::Instant,
+};
 
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
+    overlap,
     pair::{
-        issued, not_decided, record_sides, said_apart, side_columns, stamp, tried_engines, Buffers,
-        PairLists, BUFFERS,
+        issued, listed, not_decided, said_apart, stamp, tried_engines, Buffers, PairLists, BUFFERS,
     },
-    signals, single, InProcess, Loaded, PoolMembers,
+    signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
+// The maker's trait is named only by doc links of this module.
+#[cfg(doc)]
+use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
-    decision::{shed, Decision, ShedReason, Target, WIRES},
-    decision_engine::{DecideOutcome, DecisionRefused, Request, RequestMaker, WorkerLists},
-    demands::Demands,
+    decision::{shed, Decision, PairSide, ShedReason, Target, DECODE_LATER, WIRES},
+    decision_engine::{DecideOutcome, DecisionRefused, Request},
+    demands::{Demands, UnmetDemand},
     framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
-    list_cell::LentList,
+    in_process::lists::LentList,
     records::{HeldCells, Live, PoolRecords},
-    view::{Constraints, Phase, RequestFacts},
+    view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
 };
 
 #[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/encode/tests/mod.rs"]
 mod tests;
-
-/// What a request that states the later decode is declined under where its
-/// decode is held to the ones that take images, by its demand or by
-/// references beside an image or a video: a decode asked again takes no
-/// items, so nothing there holds it to a decode that takes images. So is
-/// one that leaves a part of its hard demand to its encoders
-/// ([`splits`]): a decode asked again would hold the decode to the whole.
-const DECODE_LATER: &str = "decode-later";
 
 /// Whether an encode request leaves a part of its hard demand to its
 /// encoders: it carries items, and `demands` name its media, which the
@@ -83,6 +78,7 @@ pub(super) fn splits(items: &EncodeItems<'_>, demands: Demands) -> bool {
 /// applies no rule of a runtime's own: a host that holds only some of its
 /// decodes to a label says of the others that they take images.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct EncodeLists<'a> {
     /// The pair's two lists, with their pair classes and the host's reads
     /// of its admission.
@@ -115,6 +111,34 @@ pub struct EncodeLists<'a> {
     /// place in the prefill list
     /// ([`EncodeClasses::prefill_class`](crate::engine::EncodeClasses::prefill_class)).
     pub prefill_classes: &'a [u32],
+}
+
+impl<'a> EncodeLists<'a> {
+    /// An encode request's pair, its encoders, what the encode side reads of
+    /// each encoder and the class each prefill names, with every place of the
+    /// encoder list open and none masked. It takes the two tables: one entry a
+    /// worker has no neutral value. A host that holds the request to some
+    /// encoders or masks one assigns it. It checks nothing. Code outside this
+    /// crate starts here: the record gains fields, so no literal of it builds
+    /// there.
+    #[inline]
+    #[must_use]
+    pub const fn of(
+        pair: PairLists<'a>,
+        encoders: LentList<'a>,
+        facts: &'a [EncoderFacts],
+        prefill_classes: &'a [u32],
+    ) -> Self {
+        Self {
+            pair,
+            encoders,
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts,
+            prefill_classes,
+        }
+    }
 }
 
 impl EncodeLists<'_> {
@@ -152,12 +176,15 @@ impl EncodeLists<'_> {
     /// [`Demands::held_by`]). A request with no item takes no encoder: its
     /// pair's sides are held as a pair's own, and no encoder is judged.
     ///
-    /// Each side of the pair is judged ahead of the engine's pass, as a
+    /// Each side of the pair is held ahead of the engine's pass, as a
     /// pair's own request is a side at a time: it is held to the places
     /// whose worker meets its part of the demand, among the places its
     /// host states for it, and a side left nobody sheds the request with
     /// no endpoint under the stage of the demand that took its last
-    /// worker, the prefills' first. The encoders' part is the pass's own
+    /// worker, the prefills' first. Where the pair's other list holds no
+    /// worker, the request is shed as its pair alone is: one side alone
+    /// is no pair, and the engine answers over no candidate, for the side
+    /// of the list with no worker. The encoders' part is the pass's own
     /// to keep, in its one test of an encoder: one that fails a part of
     /// it is no member of its class, and what the encoders lack is named
     /// in the pass's order, a demand's part with the request's own facts
@@ -249,6 +276,7 @@ impl EncodeLists<'_> {
             placed,
             |_| true,
             |_| true,
+            SessionCountedUnder::default,
         )
     }
 
@@ -266,9 +294,9 @@ impl EncodeLists<'_> {
     /// under the hard demand it states: the prefills', the decodes', the
     /// encoders'. Each side of the pair is held to the places whose worker
     /// meets what the side is held to, among the places its host states
-    /// ([`PairLists::sides_meeting`]): `kept` takes the places, the
-    /// prefills' first. The two sides state no demand: theirs is judged
-    /// here.
+    /// ([`PairLists::sides_meeting`]): `kept` takes the places of each side
+    /// that is judged, the prefills' first. The two sides state no demand:
+    /// theirs is judged here.
     ///
     /// `items` says the request carries items. An encoder then takes its
     /// media: the encoders are held to the runtime and the media's demands
@@ -279,11 +307,13 @@ impl EncodeLists<'_> {
     /// with no item takes no encoder: its pair's sides are held as a
     /// pair's own, and the encoders state no demand.
     ///
-    /// With them comes the stage of the demand that left a side of the
-    /// pair nobody, the prefills' first, where one did: that side's
-    /// constraints are then its host's own and decide nothing. Out of
-    /// line: its code stays off the path of a request that states no
-    /// demand.
+    /// With them comes the demand that left a side of the pair nobody,
+    /// the prefills' first, where one did, and that side. Each side's
+    /// constraints are then the request's own less its demand, with no
+    /// list's places or mask, as a pair's records are handed them: they
+    /// are read for a list of the pair that holds no worker alone.
+    /// Out of line: its code stays off the path of a request that states
+    /// no demand.
     #[inline(never)]
     fn meeting<'s>(
         &self,
@@ -291,7 +321,7 @@ impl EncodeLists<'_> {
         lists: (&PoolRecords, &PoolRecords),
         items: bool,
         kept: &'s mut [Vec<u32>; 2],
-    ) -> ([Constraints<'s>; 3], Option<&'static str>)
+    ) -> ([Constraints<'s>; 3], Option<(UnmetDemand, PairSide)>)
     where
         Self: 's,
     {
@@ -317,10 +347,7 @@ impl EncodeLists<'_> {
         let kept = [prefill_kept, decode_kept];
         match self.pair.sides_meeting(&spent, sides, lists, kept) {
             Ok([prefill_cx, decode_cx]) => ([prefill_cx, decode_cx, encode_cx], None),
-            Err(unmet) => {
-                let [prefill_cx, decode_cx] = self.pair.sides_of(&spent);
-                ([prefill_cx, decode_cx, encode_cx], Some(unmet.stage()))
-            }
+            Err(unmet) => ([spent, spent, encode_cx], Some(unmet)),
         }
     }
 
@@ -331,10 +358,20 @@ impl EncodeLists<'_> {
     /// cell it does not read. `sends_to` says whether the request's caller
     /// sends it to a target of the pick: each side's record of sent
     /// prefixes is written for the first target it takes, as a pair's is
-    /// ([`record_sides`]). `sends_to_encoder` says the same of an encoder
-    /// the decision placed, by its place in the encoders' list: the record
-    /// is written for no target where the caller sends to one of them no
-    /// more, since it then sends the request to no target of the pick.
+    /// ([`overlap::decide_by_columns`]). `sends_to_encoder` says the same
+    /// of an encoder the decision placed, by its place in the encoders'
+    /// list: the record is written for no target where the caller sends to
+    /// one of them no more, since it then sends the request to no target
+    /// of the pick.
+    ///
+    /// `counted` says where a worker's object counts the requests of the
+    /// request's session key ([`RequestMaker::session_counted_under`]). It
+    /// is asked under a document one of whose stages reads that count. Each
+    /// side of the pair then reads it under the name of the side's own
+    /// session, as a pair's own decision does. The encoders' records read
+    /// it under no name: an item goes by its side's policy, whatever the
+    /// request's key. Every entry hands its maker's word, and the lists' own
+    /// decision, which holds no maker, the key's own text ([`Self::decide`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "a pair's inputs and the encode side's"
@@ -351,12 +388,13 @@ impl EncodeLists<'_> {
         placed: &mut EncodePlaced,
         sends_to: impl Fn(&Target) -> bool,
         sends_to_encoder: impl Fn(u32) -> bool,
+        counted: impl FnOnce() -> SessionCountedUnder,
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         let pair = &self.pair;
-        // A hard demand is judged below for the pair's two sides, and
-        // kept by the pass for the encoders. What these lists do not
-        // decide beside it is the pair's to answer: a subset hint, and
+        // A hard demand is judged below for each side of the pair that it
+        // holds, and kept by the pass for the encoders. What these lists do
+        // not decide beside it is the pair's to answer: a subset hint, and
         // places or a mask of the request's own.
         let demanded = !request.constraints.demands.is_none();
         if not_decided(&request.constraints).is_some() {
@@ -369,9 +407,21 @@ impl EncodeLists<'_> {
                 return pair.decide_over(engine, (prefill, decode), loads, now, request, None);
             }
         }
+        // The name each side of the pair reads the count of the key's
+        // requests under, as a pair's own decision names it. It is the one
+        // its side's session is counted under, as the request's maker
+        // states it. Named under a document that reads the count and under
+        // no other, by the one function that names a pair's sides.
+        let mut names;
+        let [prefill_key, decode_key] = if spec.engine().needs().session_in_flight {
+            names = [[0; Session::TEXT_LEN]; 2];
+            counted().sides(&request.facts, &mut names)
+        } else {
+            [None; 2]
+        };
         // One value for the three lists' records, as a pair's decision
         // takes one for its two.
-        let live = Live::at(spec.engine(), clock, now, loads, None);
+        let live = Live::at(spec.engine(), clock, now, loads, prefill_key);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         // Each side reads the places and the mask its host states beside
@@ -412,8 +462,17 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             // The rows are filled with no read of a worker object where
             // the three lists are wholly available and the host states no
-            // veto beside any.
-            let live = live.rested_where(spec.engine(), |word| {
+            // veto beside any. A request the encode side lays no pass for
+            // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
+            // no stage of the encode profile, and is asked the pair's word.
+            // The engine asks which only where a binding answers. The word
+            // the lists were asked under is kept for the encoders, which
+            // are written behind the host's admission.
+            let laid = || items.lays_a_pass(facts.media.holds_pixels());
+            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let mut asked_under = 0;
+            let live = live.rested_where(stands, |word| {
+                asked_under = word;
                 pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
@@ -422,13 +481,44 @@ impl EncodeLists<'_> {
                     && records.stands(encode_workers, word)
             });
             let (prefills, pool) = prefill_records.write(workers, &live, prefills);
-            let (decodes, _) = decode_records.write(decode_workers, &live, decodes);
+            // The decodes' records read the key's count under their own
+            // name, and the encoders' under none. A request that names no
+            // count reads its three lists by the one value. Each is
+            // written at rest where the prefills' are.
+            let named;
+            let [decode_live, encode_live] = if prefill_key.is_some() || decode_key.is_some() {
+                named = [live.counted_under(decode_key), live.counted_under(None)];
+                [&named[0], &named[1]]
+            } else {
+                [&live; 2]
+            };
+            let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
-            let (rows, _) = records.write(encode_workers, &live, &mut buffers.encoders);
-            // A hard demand the request states is judged here for the
-            // pair's two sides, and the engine's pass is handed the places
-            // that meet it. The encoders' part is the pass's to keep. A
-            // request that states none pays one test.
+            // The host's admission was asked between the word's read and
+            // this write: where a published state moved meanwhile, the
+            // encoders are read whole.
+            let moved;
+            let encode_live = if encode_live.stands_still(asked_under) {
+                encode_live
+            } else {
+                moved = encode_live.read_whole();
+                &moved
+            };
+            let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
+            // An encoder's limit of running requests, as its registration
+            // states it: the worker object's own, read in place where the
+            // pass holds an encoder of a prepared input to it, and for no
+            // other request.
+            let limit = |at: usize| {
+                let stated = encode_workers
+                    .get(at)
+                    .and_then(|worker| worker.max_running_requests());
+                stated.map_or(u32::MAX, u32::from)
+            };
+            // A hard demand the request states is judged here for each side
+            // of the pair that it holds, and the engine's pass is handed the
+            // places that meet it. The encoders' part is the pass's to keep.
+            // A request that states none pays one test.
             let met;
             let mut unmet = None;
             let [prefill_cx, decode_cx, encode_cx] = if demanded {
@@ -438,12 +528,22 @@ impl EncodeLists<'_> {
                 (met, unmet) = judged;
                 // A request with no item reads no encoder: a side its
                 // demand leaves nobody sheds it here, as its pair alone
-                // is shed. With items the pass says the side's stage,
-                // behind its answers for the encoders.
-                if let Some(stage) = unmet.filter(|_| !carries) {
+                // is shed, and the shed names that side. One list alone is
+                // no pair, whatever the demand left of the other: the
+                // answer is then its pair's own over no candidate, under
+                // the constraints its judge hands for such a side. With
+                // items the pass says either, behind its answers for the
+                // encoders.
+                if let Some((demand, side)) = unmet.filter(|_| !carries) {
                     placed.clear();
-                    let (seed, generation) = (facts.seed, pool.generation);
-                    return shed(ShedReason::NoEndpoints, stage, seed, generation);
+                    if prefills.is_empty() || decodes.is_empty() {
+                        let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
+                        let (prefills, own) = (!prefills.is_empty(), &met[0]);
+                        return engine
+                            .decide_over_an_empty_list(facts, &pool, prefills, own, scratch);
+                    }
+                    let (stage, seed, generation) = (demand.stage(), facts.seed, pool.generation);
+                    return shed(ShedReason::NoEndpoints, stage, seed, generation).of_side(side);
                 }
                 met.each_ref()
             } else {
@@ -462,37 +562,45 @@ impl EncodeLists<'_> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 3],
             };
-            // Each side of the pair is handed its own list's column of who
-            // holds the prompt, as a pair's first decision is. The engine
-            // keeps a column's entries beside the rows it admits.
-            let sides = (Some((prefill, prefill_records)), (decode, decode_records));
-            let read = side_columns(engine, facts, sides.0, sides.1, &mut buffers.columns);
-            let [prefill_column, decode_column] = &buffers.columns;
-            let pools = PairPools {
-                prefills,
-                decodes,
-                prefill_signal_cells,
-                decode_signal_cells,
-                prefill_affinity: prefill_column.as_slice(),
-                decode_affinity: decode_column.as_slice(),
-                table: pair.classes.table(),
-                first: pair.classes.first(),
+            // The pass writes the encoders it placed, and the caller's
+            // word of an encoder reads them behind the pick: one at a time,
+            // so the two hold the list by a cell.
+            let placed = RefCell::new(&mut *placed);
+            let scratch = &mut buffers.scratch;
+            // The decision over the two columns of who holds the prompt.
+            // The engine keeps a column's entries beside the rows it admits.
+            let over_columns = |prefill_column: &[AffinityFacts],
+                                decode_column: &[AffinityFacts]| {
+                let pools = PairPools {
+                    prefills,
+                    decodes,
+                    prefill_signal_cells,
+                    decode_signal_cells,
+                    prefill_affinity: prefill_column,
+                    decode_affinity: decode_column,
+                    table: pair.classes.table(),
+                    first: pair.classes.first(),
+                    // A demand left each side the workers that meet it.
+                    part: demanded,
+                };
+                let encode = EncodePool {
+                    encoders: rows,
+                    signal_cells,
+                    facts: self.facts,
+                    prefill_classes: self.prefill_classes,
+                    // What each encoder states for a demand, as its list
+                    // keeps it: read where the encode side states one.
+                    demands: records.demand_facts(),
+                    limit: Some(&limit),
+                    ..EncodePool::default()
+                };
+                let mut placed = placed.borrow_mut();
+                let (engine, placed) = (spec.engine(), &mut **placed);
+                engine.decide_encode_pair_judged(
+                    facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
+                    scratch, placed,
+                )
             };
-            let encode = EncodePool {
-                encoders: rows,
-                signal_cells,
-                facts: self.facts,
-                prefill_classes: self.prefill_classes,
-                // What each encoder states for a demand, as its list keeps
-                // it: read where the encode side states one.
-                demands: records.demand_facts(),
-                ..EncodePool::default()
-            };
-            let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
-            let decision = engine.decide_encode_pair_judged(
-                facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
-                scratch, placed,
-            );
             // Behind the pick, each side's record keeps where the prompt
             // went, as behind a pair's: nowhere, where the request's caller
             // cannot send to an encoder the decision placed. The encoders
@@ -500,6 +608,7 @@ impl EncodeLists<'_> {
             let every_encoder = OnceCell::new();
             let sends = |target: &Target| {
                 let asked = || {
+                    let placed = placed.borrow();
                     let encoders = placed.encoders();
                     encoders.iter().enumerate().all(|(at, encoder)| {
                         let place = encoder.position;
@@ -509,15 +618,20 @@ impl EncodeLists<'_> {
                 };
                 *every_encoder.get_or_init(asked) && sends_to(target)
             };
-            record_sides(
-                &decision,
+            // Each side of the pair is handed its own list's column of who
+            // holds the prompt, as a pair's first decision is.
+            overlap::decide_by_columns(
+                &engine.affinity,
+                spec,
                 facts,
-                (prefill, decode),
-                read,
-                &buffers.columns,
+                Some(|| listed(prefill, prefill_records)),
+                || listed(decode, decode_records),
+                &mut buffers.columns,
                 sends,
-            );
-            decision
+                over_columns,
+                // An encode request turns nothing in its pick here.
+                |_, _| {},
+            )
         };
         let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => decide(&mut buffers),
@@ -582,7 +696,7 @@ impl InProcess {
     /// panicked. `placed` is left empty where no decision is made.
     pub fn decide_encode_at(
         &self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
@@ -600,6 +714,12 @@ impl Loaded<'_, '_> {
     /// is for a single request and for a pair, under the document this
     /// value holds. The wires' test stands in it.
     ///
+    /// It hands its maker's word of where a key's requests are counted, as
+    /// the entry that issues a lease does. Under a document that reads the
+    /// count each side's records carry it, and an encoder's carry none. A
+    /// host that serves no request counts by the leases it holds on file
+    /// ([`RequestMaker::session_counted_under`]).
+    ///
     /// # Errors
     ///
     /// As [`Self::decide_encode_at`].
@@ -612,7 +732,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_encode_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         now: Instant,
@@ -620,8 +740,9 @@ impl Loaded<'_, '_> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
+            let counted = || maker.session_counted_under();
             decide(
-                self, lists, request, items, loads, placed, now, sends_to, encoder,
+                self, lists, request, items, loads, placed, now, sends_to, encoder, counted,
             )
         })
     }
@@ -631,7 +752,7 @@ impl Loaded<'_, '_> {
     /// decision, as the call that places a request does.
     pub(super) fn decide_encode_at(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
@@ -640,6 +761,7 @@ impl Loaded<'_, '_> {
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
+            let counted = || maker.session_counted_under();
             let decided = decided(
                 self,
                 lists,
@@ -650,6 +772,7 @@ impl Loaded<'_, '_> {
                 clock(),
                 sends_to,
                 encoder,
+                counted,
             );
             (decided, later)
         })
@@ -662,7 +785,7 @@ impl Loaded<'_, '_> {
     /// its own. `placed` is left empty where no decision is made.
     fn over_three<R>(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
@@ -742,6 +865,7 @@ pub(super) fn decide(
     now: Instant,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
+    counted: impl FnOnce() -> SessionCountedUnder,
 ) -> Decision {
     // The engine's own value of each of the pair's lists, asked of the
     // list's cell once. The encoders' is asked where it is read: here
@@ -789,6 +913,7 @@ pub(super) fn decide(
         placed,
         sends_to,
         sends_to_encoder,
+        counted,
     )
 }
 
@@ -813,6 +938,7 @@ pub(super) fn decided(
     now: Instant,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
+    counted: impl FnOnce() -> SessionCountedUnder,
 ) -> DecideOutcome {
     let decision = decide(
         own,
@@ -824,6 +950,8 @@ pub(super) fn decided(
         now,
         sends_to,
         sends_to_encoder,
+        counted,
     );
-    issued(own, request, decision, None, now)
+    // An encode request's pair always takes its lease.
+    issued(own, request, decision, None, now, true)
 }

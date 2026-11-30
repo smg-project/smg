@@ -15,10 +15,15 @@ use crate::format::{Emits, Format, Whitespace};
 /// out, the whitespace between tokens as JSON has it. Every JSON spelling's call puts this grammar
 /// after the tool's name, and so does the shaped syntax's JSON arguments.
 pub(super) fn arguments(tool: &Tool) -> Grammar {
+    arguments_without(tool, &[])
+}
+
+/// The same arguments, their strings and keys holding none of `excludes`.
+pub(super) fn arguments_without(tool: &Tool, excludes: &[String]) -> Grammar {
     Grammar::JsonSchema {
         schema: Arc::new(tool.function.parameters_schema().clone()),
         style: None,
-        excludes: Vec::new(),
+        excludes: excludes.to_vec(),
         whitespace: Whitespace::Free,
     }
 }

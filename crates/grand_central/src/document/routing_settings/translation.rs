@@ -3,7 +3,7 @@
 //! configuration's settings written over them ([`written`]), a side at a
 //! time, with what the sides of a document and of a binding share.
 
-use std::collections::btree_map::Entry;
+use std::cmp::Ordering;
 
 use serde::Serialize;
 
@@ -13,11 +13,11 @@ use super::{
 };
 use crate::{
     document::spec::{
-        Assignment, BestWithTemperatureParams, BindingSpec, BoundedLoadParams, BucketParams,
-        ConsistentHashParams, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams,
-        LeastLoadParams, OverloadSpec, PickStage, PolicySpec, PrefixAffinityParams, ProfileSpec,
-        Recovery, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec, SpecError,
-        SpillParams, WarmupSliceParams, MANUAL_SESSION_HEADER, MAX_HEADERS, MAX_KEY_SOURCES,
+        Assignment, BindingSpec, BoundedLoadParams, BucketParams, ConsistentHashParams, IndexKind,
+        IndexSpec, KeySourceSpec, KvPressureParams, LeastLoadParams, OverloadSpec, PolicySpec,
+        PrefixAffinityParams, ProfileSpec, Recovery, RoutingKeySpec, RulePlaced, ScoreSpec,
+        ScoreStage, SessionsSpec, SpecError, SpillParams, ViewSpec, WarmupSliceParams,
+        MANUAL_SESSION_HEADER, MAX_HEADERS, MAX_KEY_SOURCES,
     },
     engine::view::Phase,
     policies::{
@@ -89,9 +89,10 @@ type Planned<'a> = (PolicySpec, Vec<Vec<Side<'a>>>);
 /// self-hosted workers.
 ///
 /// A pair mode's document binds two families ([`both_families`]), and the
-/// encode mode's does in a gateway of many routers. The mode's arm here is
-/// then reached only where the main policy's single binding has no
-/// document, and plans the mode's own family alone.
+/// encode mode's does in a gateway of many routers. A gateway of many
+/// routers plans its three sides ahead of both ([`three_sided`]). The mode's
+/// arm here is then reached only where the main policy's single binding has
+/// no document, and plans the mode's own family alone.
 pub(super) fn presets(config: &RoutingSettings) -> Result<Planned<'_>, RoutingSettingsError> {
     let (mode, main) = (&config.mode, &config.policy);
     let (prefill, decode) = (mode.prefill_policy(main), mode.decode_policy(main));
@@ -150,22 +151,23 @@ pub(super) fn presets(config: &RoutingSettings) -> Result<Planned<'_>, RoutingSe
 /// sides over their three phases.
 ///
 /// `None` where the document plans one family: a regular configuration of
-/// one router, the encode mode of one router, a pair mode of one router
-/// over gRPC or ZMQ, and a regular configuration under the manual policy.
-/// Its picker leaves the placement to the binding's session rule, and this
-/// module does not plan its pairs beside its single requests yet: a pair
-/// mode whose two sides are manual is planned, under the one rule. A
-/// gateway of one router in the encode mode counts tokens with no worker,
-/// so its document binds no single request.
+/// one router, the encode mode of one router, and a pair mode of one router
+/// over gRPC or ZMQ. A gateway of one router in the encode mode counts
+/// tokens with no worker, so its document binds no single request.
+///
+/// The manual policy is planned as every other is. On both sides of a pair
+/// it runs under the binding's one rule, in a regular configuration of many
+/// routers too, where each side takes the main policy.
+///
+/// A gateway of many routers outside the encode mode plans its three sides
+/// ahead of this plan ([`three_sided`]), and this one stands where that
+/// plan has no document.
 pub(super) fn both_families(
     config: &RoutingSettings,
 ) -> Result<Option<Planned<'_>>, RoutingSettingsError> {
     let (mode, main) = (&config.mode, &config.policy);
     let (both, encode) = match mode {
-        ModeSettings::Regular | ModeSettings::Provider(_) => (
-            config.enable_igw && !matches!(main, PolicySettings::Manual { .. }),
-            None,
-        ),
+        ModeSettings::Regular | ModeSettings::Provider(_) => (config.enable_igw, None),
         ModeSettings::PrefillDecode {
             prefill_policy: _,
             decode_policy: _,
@@ -182,6 +184,53 @@ pub(super) fn both_families(
     if !both {
         return Ok(None);
     }
+    families(mode, main, encode).map(Some)
+}
+
+/// The document of a gateway of many routers outside the encode mode, with
+/// an encode side: the three sides under one binding over their three
+/// phases, and the single binding behind it. Such a gateway mounts the
+/// three-sided router in every mode, and a model with an encode pool goes
+/// to it. Its encode side runs under the encode side's default policy, and
+/// its pair's two sides under the mode's side policies, as the pair plan's
+/// do ([`both_families`]): the pair's two profiles are that plan's.
+///
+/// `None` for a gateway of one router, which mounts that router under the
+/// encode mode alone, and for the encode mode, whose plan of two families
+/// is this one already. A setting with no document under three sides
+/// leaves the plan where it is written.
+///
+/// The manual policy on both sides of the pair is planned. Its rule places
+/// the pair's two sides, each by its own session, and the encode side
+/// places an item by its own policy. A regular configuration under the
+/// manual policy is such a pair: each side takes the main policy, as the
+/// gateway's own routing gives it to a side that names none. On one side
+/// of the two the policy is planned too: its rule names that side and
+/// covers it alone.
+///
+/// The plan reads three of the settings and takes them as they are: the
+/// mode, the main policy, and whether the gateway is one of many routers.
+pub(super) fn three_sided<'a>(
+    mode: &'a ModeSettings,
+    main: &'a PolicySettings,
+    many_routers: bool,
+) -> Result<Option<Planned<'a>>, RoutingSettingsError> {
+    let encode_mode = matches!(mode, ModeSettings::EncodePrefillDecode { .. });
+    if !many_routers || encode_mode {
+        return Ok(None);
+    }
+    families(mode, main, Some(&ENCODE_DEFAULT)).map(Some)
+}
+
+/// The plan of two families: the pair's sides under one binding over their
+/// phases, with `encode` as a third side ahead of them where one is named,
+/// and the main policy's single binding behind it. The sides' policies are
+/// the mode's own, or `main` where the mode names none.
+fn families<'a>(
+    mode: &'a ModeSettings,
+    main: &'a PolicySettings,
+    encode: Option<&'a PolicySettings>,
+) -> Result<Planned<'a>, RoutingSettingsError> {
     let (prefill, decode) = (mode.prefill_policy(main), mode.decode_policy(main));
     let mut sides = vec![("prefill", prefill), ("decode", decode)];
     let mut phases = vec![Phase::Prefill, Phase::Decode];
@@ -199,7 +248,17 @@ pub(super) fn both_families(
     let single = PolicySpec::preset(main.name())?;
     document.profiles.extend(single.profiles);
     document.bindings.extend(single.bindings);
-    Ok(Some((document, vec![sides, vec![(main.name(), main)]])))
+    Ok((document, vec![sides, vec![(main.name(), main)]]))
+}
+
+/// Whether `document` was written from `plan`. The settings try their plans
+/// in turn and write the first that stands. A plan of two families binds two
+/// bindings and the mode's own plan one, and the two plans of two families
+/// lead with two plans' names: the count of bindings and the first one's
+/// plan say which plan a document came from.
+pub(super) fn written_from((planned, bindings): &Planned<'_>, document: &PolicySpec) -> bool {
+    let leads = |spec: &PolicySpec| spec.bindings.first().map(|binding| binding.plan);
+    bindings.len() == document.bindings.len() && leads(planned) == leads(document)
 }
 
 /// Writes the configuration's settings over a planned document: each side's
@@ -239,43 +298,73 @@ pub(super) fn label_refused(
     }
 }
 
-/// One label's side of the document, written as a side of the settings is:
-/// its policy's preset as a profile of the policy's name, the policy's
-/// settings in that profile and in the places the document's sides share,
-/// and what its one binding holds. Models that name one policy share its
-/// profile, which a second write leaves as the first left it.
+/// One label's side of the document, written as a side of the settings is.
+/// Its policy's preset is its profile. The policy's settings are written
+/// into that profile and into the places the document's sides share, with
+/// what its one binding holds. The profile stands under the label's own
+/// name ([`RoutingSettings::label_profile`]). So each labelled model has a
+/// profile of its own, and no two models run one stage.
+///
+/// The spec holds a bounded count of profiles. Its own check holds that
+/// bound for the whole spec and names no model. So a label whose profile
+/// would pass the bound is refused here, in that check's words, and costs
+/// no other model its spec.
+///
+/// The index its policy names is answered beside the side and shared with
+/// no other. The document's index is a map by model, so a label's stands
+/// under its own model's id. The settings' sides keep the one they share.
 fn label_side<'a>(
+    model: &str,
     policy: &'a PolicySettings,
     config: &RoutingSettings,
     document: &mut PolicySpec,
     shared: &mut Shared<'a>,
-) -> Result<Bound, RoutingSettingsError> {
+) -> Result<(Bound, Option<IndexNumbers>), RoutingSettingsError> {
     let name = policy.name();
-    let profile = match document.profiles.entry(name.to_owned()) {
-        Entry::Occupied(held) => held.into_mut(),
-        Entry::Vacant(place) => {
-            let preset = PolicySpec::preset(name)?.profiles.remove(name);
-            place.insert(preset.ok_or(RoutingSettingsError::NoPart {
-                policy: name,
-                part: "profile",
-            })?)
-        }
-    };
-    write_policy(policy, config, profile, shared)?;
+    let count = document.profiles.len() + 1;
+    if count > usize::from(u16::MAX) {
+        let bound = SpecError::TooManyProfiles {
+            count,
+            max: u16::MAX,
+        };
+        return Err(RoutingSettingsError::Label {
+            model: model.to_owned(),
+            policy: name.to_owned(),
+            reason: bound.to_string(),
+        });
+    }
+    let preset = PolicySpec::preset(name)?.profiles.remove(name);
+    let preset = preset.ok_or(RoutingSettingsError::NoPart {
+        policy: name,
+        part: "profile",
+    })?;
+    let own_name = RoutingSettings::label_profile(name, model);
+    let profile = document.profiles.entry(own_name).or_insert(preset);
+    let of_settings = shared.index.take();
+    let written = write_policy(policy, config, profile, shared);
+    let own = std::mem::replace(&mut shared.index, of_settings);
+    written?;
+    if matches!(policy, PolicySettings::Manual { .. }) {
+        shared.bound.manual_sides.push("single");
+    }
     if let Some(sources) = key_sources(policy, config)? {
         shared.bound.keys.push((name, sources));
     }
-    shared.bound.overridden |= override_places(policy, config);
-    Ok(std::mem::take(&mut shared.bound))
+    if override_places(policy, config) {
+        shared.bound.overridden.push("single");
+    }
+    Ok((std::mem::take(&mut shared.bound), own))
 }
 
 /// The binding of one label's model: its policy's preset binding, for that
-/// model alone, with what its side holds written as a plan of one side. The
+/// model alone and its own profile ([`RoutingSettings::label_profile`]).
+/// What its side holds is written into it as a plan of one side. The
 /// headers its side lists in the view join the view's list behind the ones
-/// that stand there, each once. The list holds a bounded count, which the
-/// document's own check holds for every model at once: a label whose
-/// headers would pass it is refused here, in that check's words, so it
-/// costs no other model its document.
+/// that stand there, each once.
+///
+/// The list holds a bounded count, which the document's own check holds
+/// for every model at once. A label whose headers would pass it is refused
+/// here, in that check's words, so it costs no other model its document.
 fn label_binding(
     model: &str,
     policy: &PolicySettings,
@@ -293,6 +382,7 @@ fn label_binding(
                 part: "binding",
             })?;
     model.clone_into(&mut binding.matcher.model);
+    binding.profile = Some(RoutingSettings::label_profile(name, model));
     // A side lists each of its headers once. The ones the view holds stay
     // where they stand, and a list the settings' own sides took past the
     // bound is theirs: a label that adds no header is not refused for it.
@@ -315,13 +405,17 @@ fn label_binding(
     Ok(binding)
 }
 
-/// [`written`] with the labels' sides: each label is one more side of one,
-/// written by its policy as the main policy's side is, and bound for its
-/// model alone right ahead of the binding of every model's single requests.
-/// A plan with no such binding binds no label. The settings' own sides are
-/// written first and their bindings first, so a label changes none of them
-/// but the view's headers, which it adds to. A label's ring keeps its
-/// blocks under every gateway: no document of a label's stood before it.
+/// [`written`] with the labels' sides. Each label is one more side of one,
+/// written by its policy as the main policy's side is. It is bound for its
+/// model alone, right ahead of the binding of every model's single
+/// requests. A plan with no such binding binds no label.
+///
+/// The settings' own sides are written first and their bindings first, so
+/// a label changes none of them. It adds to the view's headers, and writes
+/// its model's own entry of the index. A label's ring keeps its depths
+/// under every gateway: no document of a label's stood before it. A label
+/// of the main policy is the exception: it writes the settings' own side
+/// again, and keeps what that side keeps.
 pub(super) fn written_with<'a>(
     config: &'a RoutingSettings,
     (mut document, bindings): Planned<'a>,
@@ -343,14 +437,32 @@ pub(super) fn written_with<'a>(
                         policy: policy.name(),
                         part: "profile",
                     })?;
+            // The encode side places an item by its own policy: it reads no
+            // key of the request's, the override never places it and no
+            // session rule does. So the manual policy is no encode side's, as
+            // the gateway's own check holds: `validate_encode_policy`
+            // (`model_gateway/src/config/validation.rs`).
+            if side == ENCODE_SIDE {
+                if matches!(policy, PolicySettings::Manual { .. }) {
+                    return Err(unsupported(
+                        "encode_policy",
+                        policy.name(),
+                        "a session rule places no item: an item goes to its encoder by its side's policy",
+                    ));
+                }
+                shared.bound.encode_side = true;
+            }
             write_policy(policy, config, profile, &mut shared)?;
-            // The encode side places an item by the item's content: it reads
-            // no key, and the override never places it.
             if side != ENCODE_SIDE {
+                if matches!(policy, PolicySettings::Manual { .. }) {
+                    shared.bound.manual_sides.push(side);
+                }
                 if let Some(sources) = key_sources(policy, config)? {
                     shared.bound.keys.push((policy.name(), sources));
                 }
-                shared.bound.overridden |= override_places(policy, config);
+                if override_places(policy, config) {
+                    shared.bound.overridden.push(side);
+                }
             }
         }
         bound.push((sides.len(), std::mem::take(&mut shared.bound)));
@@ -359,32 +471,55 @@ pub(super) fn written_with<'a>(
     // route, a token count: that binding leaves the pairs' keys where they
     // were. Many routers serve each family as a fleet of its own, and keep
     // the document's one size for both, as they did. The encode mode of
-    // many routers had its own document alone: its rings keep their blocks
-    // too, so the single binding costs it no document that was taken.
+    // many routers had its own document alone: its rings keep their depths
+    // too, so the single binding costs it no document that was taken. The
+    // sticky override changes none of this: its rule reads no block, so
+    // the plan of three sides keeps under it the size it has without it,
+    // and so does the plan of two families where that one stands.
     let encode_mode = matches!(config.mode, ModeSettings::EncodePrefillDecode { .. });
     if !config.enable_igw || encode_mode {
-        rings_keep_their_blocks(shared.block_size, &bound)?;
+        rings_keep_their_depths(&shared, &document.view, &bound)?;
     }
     // The binding of every model's single requests: the last plan of one
     // side. A label's side shares the document's one view with the sides
-    // above, and a label's ring keeps its blocks beside the size they
+    // above, and a label's ring keeps its depths beside the size they
     // name, in a gateway of many routers too: a label's ring is a new one.
-    // A label names the size a silent ring counts in, so it moves no ring
-    // of theirs and none of a label before it: its own side is the one to
-    // read.
+    // A label of the main policy is the exception, below. A label names
+    // the size a silent ring counts in, so it moves no ring of theirs and
+    // none of a label before it: its own side is the one to read.
     let single = bindings.iter().rposition(|sides| sides.len() == 1);
     let mut sides_of_labels = Vec::with_capacity(labels.len());
+    let mut indexes_of_labels = Vec::with_capacity(labels.len());
     if single.is_some() {
         for (model, policy) in labels {
             let refused = |refusal: RoutingSettingsError| label_refused(model, policy, refusal);
-            let side = label_side(policy, config, &mut document, &mut shared).map_err(refused)?;
+            let (side, index) =
+                label_side(model, policy, config, &mut document, &mut shared).map_err(refused)?;
             let side = (1, side);
-            rings_keep_their_blocks(shared.block_size, std::slice::from_ref(&side))
-                .map_err(refused)?;
+            // A label of the main policy writes the settings' own side
+            // again: what the settings' sides keep, it keeps.
+            if policy.name() != config.policy.name() {
+                rings_keep_their_depths(&shared, &document.view, std::slice::from_ref(&side))
+                    .map_err(refused)?;
+            }
             sides_of_labels.push(side);
+            indexes_of_labels.push((*model, index));
         }
     }
     shared.write(&mut document)?;
+    // A label's index stands under its model's own id. It is written only
+    // where it says another thing than the document answers for that model
+    // without it. That answer is the settings' one entry, or the defaults
+    // where they wrote none.
+    for (model, index) in indexes_of_labels {
+        let Some(index) = index.map(index_spec) else {
+            continue;
+        };
+        let answered = document.index_for(model).map(|(_, held)| held.clone());
+        if answered.unwrap_or_default() != index {
+            document.index.insert(model.to_owned(), index);
+        }
+    }
     if document.bindings.is_empty() || document.bindings.len() != bound.len() {
         return Err(RoutingSettingsError::NoPart {
             policy: config.policy.name(),
@@ -408,32 +543,55 @@ pub(super) fn written_with<'a>(
     Ok(document)
 }
 
-/// A prefix ring keeps the blocks of its own binding's document, in a
-/// gateway of one router and in the encode mode of many routers. The view
-/// holds one block size for every profile. A ring names none: its key ends
-/// with the last whole block at or under its depth, counted in the view's
-/// size. So a size another binding's policy names would end the key at
-/// another token, or leave it no whole block, which the controller's check
+/// A prefix ring keeps the depths its key ends at, in a gateway of one
+/// router and in the encode mode of many routers. The view holds one block
+/// size for every profile. A ring names none: its key ends with the last
+/// whole block at or under its depth, counted in the view's size, and at
+/// each of the view's boundaries the same way. Where another binding's
+/// policy names a size, the ring counts in it if each of those depths ends
+/// on a whole block of that size, one the view carries, as the document's
+/// own check reads it ([`ViewSpec::compare_depth`]): the key of a prompt
+/// that reaches a depth then ends at that depth. The refusal says the two
+/// ways a size fails. A depth or a boundary ends on no whole block of it:
+/// the key would end at another token, or hold no block. Or a depth is
+/// more blocks of it than a request carries, which the controller's check
 /// refuses. Such settings are an unsupported setting of the other family,
-/// and the document plans the mode's own family alone. Sides of one binding
-/// that name a size beside a ring say one document together, as they did.
-fn rings_keep_their_blocks(
-    block_size: Option<usize>,
+/// and the document plans the mode's own family alone.
+/// Sides of one binding that name a size beside a ring say one document
+/// together, as they did.
+fn rings_keep_their_depths(
+    shared: &Shared<'_>,
+    view: &ViewSpec,
     bound: &[(usize, Bound)],
 ) -> Result<(), RoutingSettingsError> {
-    let Some(named) = block_size else {
+    let Some(named) = shared.block_size else {
         return Ok(());
     };
     let silent = usize::try_from(Gates::default().block_size).unwrap_or(usize::MAX);
     let own = |binding: &Bound| binding.block_size.unwrap_or(silent);
-    match bound
-        .iter()
-        .find(|(_, binding)| binding.rings && own(binding) != named)
-    {
+    let ends_whole = |depth: u32| {
+        u32::try_from(named).is_ok_and(|named| {
+            depth.checked_rem(named) == Some(0)
+                && view.compare_depth(depth, named) == Ordering::Equal
+        })
+    };
+    // The depths the document's own check holds a ring to: the ring's own
+    // and each of the view's boundaries.
+    let boundaries = shared.boundaries.unwrap_or_default();
+    let counts_in = |binding: &Bound| {
+        let rings = binding.rings.iter().map(|&depth| Some(depth));
+        let boundaries = boundaries.iter().map(|&at| u32::try_from(at).ok());
+        rings
+            .chain(boundaries)
+            .all(|depth| depth.is_some_and(ends_whole))
+    };
+    match bound.iter().find(|(_, binding)| {
+        !binding.rings.is_empty() && own(binding) != named && !counts_in(binding)
+    }) {
         Some((_, binding)) => Err(unsupported(
             "block_size",
             format!("{} and {named}", own(binding)),
-            "a prefix ring counts its key in the document's one block size, and another binding's policy names another size than the ring's own",
+            "a prefix ring counts its key in the document's one block size, and its depth or a cache boundary ends on no whole block of the size another binding's policy names, or holds more of those blocks than a request carries",
         )),
         None => Ok(()),
     }
@@ -531,9 +689,9 @@ fn write_policy<'a>(
             max_idle_secs,
             assignment_mode,
         } => {
-            // The manual preset places by the binding's session rule, which
-            // every side shares: its settings land there.
-            shared.bound.manual_sides += 1;
+            // The manual preset places by the binding's session rule: its
+            // settings land there, one set for the sides that run it. The
+            // caller lists the side by its name.
             share(
                 &mut shared.bound.manual,
                 (*eviction_interval_secs, *max_idle_secs, *assignment_mode),
@@ -548,8 +706,9 @@ fn write_policy<'a>(
         } => {
             // The preset names the ring's three numbers itself, so they are
             // written whatever they are.
-            let prefix_tokens = Some(narrow("prefix_token_count", *prefix_token_count)?);
-            shared.bound.rings = true;
+            let depth = narrow("prefix_token_count", *prefix_token_count)?;
+            shared.bound.rings.push(depth);
+            let prefix_tokens = Some(depth);
             let bounded_load = Some(BoundedLoadParams {
                 factor: Some(*load_factor),
                 abs_margin: Some(threshold(*balance_abs_threshold)),
@@ -606,9 +765,20 @@ fn write_policy<'a>(
                 ),
                 uncached_credit: unless(*balance_uncached_credit, false),
             };
+            // The classic hash index reads no match threshold: a holder at
+            // any boundary is its hit, however small its share of the
+            // request. The record of the kind hash states a holder at its
+            // boundary, so its stage counts a holder at every share.
+            let match_threshold = match cache_index {
+                IndexKind::Hash => 0.0,
+                IndexKind::Tree => *cache_threshold,
+            };
             let affinity = PrefixAffinityParams {
-                threshold: unless(*cache_threshold, DEFAULT_THRESHOLD),
+                threshold: unless(match_threshold, DEFAULT_THRESHOLD),
                 decay: unless(*overlap_decay, 0.0),
+                // The classic policy draws under its temperature among the
+                // workers that hold the prefix: the stage's own draw.
+                temperature: unless(*selection_temperature, 0.0),
                 accounting_ttl_ms: unless(*selection_accounting_ttl_ms, 0),
                 spill: unless(spill, SpillParams::default()),
                 ..PrefixAffinityParams::default()
@@ -634,20 +804,29 @@ fn write_policy<'a>(
                     ScoreStage::KvPressure(KvPressureParams { weight, ..pressure })
                 })?;
             }
+            // The classic hash index calls no warm-up slice: a worker
+            // admitted beside older ones takes no share of the requests,
+            // so a turn of a conversation stays with its holder. A window
+            // and a thin ratio of zero keep nobody young and nobody thin.
+            let (warmup_secs, warmup_thin_ratio) = match cache_index {
+                IndexKind::Hash => (0, 0.0),
+                IndexKind::Tree => (config.worker_warmup_secs, config.worker_warmup_thin_ratio),
+            };
             let warmup = WarmupSliceParams {
-                secs: unless(config.worker_warmup_secs, DEFAULT_WARMUP_SECS),
+                secs: unless(warmup_secs, DEFAULT_WARMUP_SECS),
                 share: unless(config.worker_warmup_share, DEFAULT_WARMUP_SHARE),
                 blocks: unless(
                     narrow("worker_warmup_blocks", config.worker_warmup_blocks)?,
                     DEFAULT_WARMUP_BLOCKS,
                 ),
-                thin_ratio: unless(config.worker_warmup_thin_ratio, DEFAULT_WARMUP_THIN_RATIO),
+                thin_ratio: unless(warmup_thin_ratio, DEFAULT_WARMUP_THIN_RATIO),
                 divert_every: unless(
                     config.worker_warmup_divert_every,
                     DEFAULT_WARMUP_DIVERT_EVERY,
                 ),
-                // The slice counts a hit as a miss by the affinity's own
-                // threshold: the one setting is written in both stages.
+                // The slice counts a hit as a miss by the settings' match
+                // threshold under an index of either kind: it judges what
+                // the cache events hold, which no boundary keys.
                 miss_share: unless(*cache_threshold, DEFAULT_THRESHOLD),
                 ..WarmupSliceParams::default()
             };
@@ -655,12 +834,6 @@ fn write_policy<'a>(
                 restage(profile, name, "warmup-slice", warmup.weight, |weight| {
                     ScoreStage::WarmupSlice(WarmupSliceParams { weight, ..warmup })
                 })?;
-            }
-            if *selection_temperature != 0.0 {
-                profile.pick = PickStage::BestWithTemperature(BestWithTemperatureParams {
-                    temperature: *selection_temperature,
-                })
-                .into();
             }
             share(&mut shared.block_size, *block_size, "block_size")?;
             shared.bound.block_size = Some(*block_size);
@@ -759,15 +932,20 @@ fn pin_times(
     ))
 }
 
+/// An index as a side names it: its kind, entry lifetime, size and sweep
+/// interval.
+type IndexNumbers = (IndexKind, u32, u64, u32);
+
 /// What the sides of a document share. The document holds each once, so the
 /// first side to name one sets it, and a side that names another value is
-/// refused.
+/// refused. A label's side shares no index: its own stands under its model
+/// ([`label_side`]).
 #[derive(Default)]
 struct Shared<'a> {
     block_size: Option<usize>,
     boundaries: Option<&'a [usize]>,
-    /// The index's kind, entry lifetime, size and sweep interval.
-    index: Option<(IndexKind, u32, u64, u32)>,
+    /// The index of the settings' own sides.
+    index: Option<IndexNumbers>,
     /// What the sides of the binding being written share.
     bound: Bound,
 }
@@ -777,18 +955,27 @@ struct Shared<'a> {
 struct Bound {
     /// The manual policy's sweep interval, idle time and assignment.
     manual: Option<(u64, u64, Assignment)>,
-    manual_sides: usize,
-    /// The sticky override places a side's keyed requests
-    /// ([`override_places`]).
-    overridden: bool,
+    /// The sides the manual policy runs, by name. Its rule names the one
+    /// side of a pair that runs it where the other runs another policy.
+    manual_sides: Vec<&'static str>,
+    /// The plan has an encode side. No session rule places an item, so
+    /// the manual policy's rule and the sticky override's each place the
+    /// plan's other sides alone.
+    encode_side: bool,
+    /// The sides whose keyed requests the sticky override places
+    /// ([`override_places`]), by name. With the override on, a side that
+    /// is not among them reads the routing key itself, or is the encode
+    /// side, which reads none.
+    overridden: Vec<&'static str>,
     /// The sources each keyed side reads a request's key from, under the
     /// side's policy.
     keys: Vec<(&'static str, RoutingKeySpec)>,
     /// The block size a side of the binding names.
     block_size: Option<usize>,
-    /// A side of the binding places by a prefix ring, which counts its key
-    /// in the view's blocks and names no size ([`rings_keep_their_blocks`]).
-    rings: bool,
+    /// The depth in tokens of each prefix ring a side of the binding
+    /// places by. A ring counts its key in the view's blocks and names no
+    /// size ([`rings_keep_their_depths`]).
+    rings: Vec<u32>,
 }
 
 /// A value as the configuration spells it.
@@ -829,25 +1016,7 @@ impl Shared<'_> {
                 .map(|at| narrow("cache_boundaries", *at))
                 .collect::<Result<_, _>>()?;
         }
-        let index = self.index.map(|(kind, ttl_s, max_size, sweep_s)| {
-            // The gateway's own policy trims its index at its sweep alone,
-            // and sweeps nothing at an interval of zero: that index is never
-            // trimmed.
-            // The document's cadence and size both start at one, so its
-            // longest cadence and its largest size say it. No sweep falls
-            // inside a process's life, and no write meets the bound.
-            let (max_size, sweep_s) = if sweep_s == 0 {
-                (u64::MAX, u32::MAX)
-            } else {
-                (max_size, sweep_s)
-            };
-            IndexSpec {
-                kind,
-                ttl_s,
-                max_size,
-                sweep_s,
-            }
-        });
+        let index = self.index.map(index_spec);
         if let Some(index) = index.and_then(|index| unless(index, IndexSpec::default())) {
             document.index.insert("*".to_string(), index);
         }
@@ -855,10 +1024,50 @@ impl Shared<'_> {
     }
 }
 
+/// The index a side names, as the document says it.
+fn index_spec((kind, ttl_s, max_size, sweep_s): IndexNumbers) -> IndexSpec {
+    // The gateway's own policy trims its index at its sweep alone, and
+    // sweeps nothing at an interval of zero: that index is never trimmed.
+    // The document's cadence and size both start at one, so its longest
+    // cadence and its largest size say it. No sweep falls inside a
+    // process's life, and no write meets the bound.
+    // An index of kind hash keeps its named size at that interval too: its
+    // record of sent prefixes is trimmed at its own write, the least used
+    // end first, and waits for no sweep. The size is the record's alone. A
+    // placement map a host lends in the record's place is held to no
+    // size. Its host's periodic sweep drops the keys whose holders are
+    // all past their lifetime, and the gateway starts no sweep at that
+    // cadence.
+    let (max_size, sweep_s) = match (sweep_s, kind) {
+        (0, IndexKind::Hash) => (max_size, u32::MAX),
+        (0, _) => (u64::MAX, u32::MAX),
+        _ => (max_size, sweep_s),
+    };
+    IndexSpec {
+        kind,
+        ttl_s,
+        max_size,
+        sweep_s,
+    }
+}
+
 impl Bound {
     /// Writes what the sides named into their binding, a plan of `sides`
     /// profiles. The headers the manual policy reads are the view's too,
     /// and so are the headers of a key the sticky override places.
+    ///
+    /// The manual policy's rule places every side of the plan the policy
+    /// runs, and never an encode side: a single request's side, the two
+    /// sides of a pair, or one of the two, with an encode side ahead of
+    /// them or with none. Where the policy runs one side of a pair, the
+    /// rule names that side and covers it alone. The other side is placed
+    /// by its own profile, as the gateway's own routing places each side
+    /// by its own policy. Beside a side the sticky override places, one
+    /// manual side is refused: a binding holds one rule.
+    ///
+    /// The sticky override's rule places the sides the override places,
+    /// and never an encode side either: a single request's side, or a
+    /// pair's, with an encode side ahead of them or with none.
     fn write(
         self,
         config: &RoutingSettings,
@@ -873,51 +1082,87 @@ impl Bound {
             if let Some(key) = &key {
                 within_a_block(key, config)?;
             }
-            if self.overridden {
-                if sides != 1 {
-                    return Err(unsupported(
-                        "routing_key_override.enabled",
-                        true,
-                        "the sticky sessions' rule places single requests alone, and this plan places a pair",
-                    ));
-                }
-                binding.sessions = Some(override_rule(config)?);
+            if !self.overridden.is_empty() {
+                // The gateway's sticky map places a role at a time. It
+                // asks the role's policy, and leaves the role to one
+                // that keeps the key's handling to itself: `manual` and
+                // `consistent_hashing`
+                // (`model_gateway/src/policies/registry.rs`,
+                // `sticky_for`). No side is `manual` here, and a pair
+                // with one such side is refused below. Beside a side
+                // under `consistent_hashing` the rule names the side
+                // the override places, and covers it alone.
+                //
+                // The map has no role for an encoder, so the rule
+                // places every side of the plan but an encode side, as
+                // the manual policy's does.
+                let placed = sides - usize::from(self.encode_side);
+                let named = (self.overridden.len() < placed).then(|| {
+                    self.overridden
+                        .iter()
+                        .map(|&side| side.to_owned())
+                        .collect()
+                });
+                binding.sessions = Some(SessionsSpec {
+                    sides: named,
+                    ..override_rule(config)?
+                });
                 // The rule's cap counts a key's requests on a worker by
                 // the key's text, which a header hands where the view
-                // lists it.
+                // lists it. The view lists the session's sources alone.
+                // Beside a side left to its own policy the binding's
+                // list holds that side's client sources and its target
+                // source too ([`one_list`]). The rule reads none of
+                // them, and the check refuses `cookie` in the view.
                 *view_headers = key
                     .iter()
                     .flat_map(|key| &key.sources)
+                    .filter(|source| !source.client && !source.target)
                     .filter_map(|source| source.header.clone())
                     .collect();
             }
             binding.routing_key = key;
             return Ok(());
         };
-        if self.manual_sides != sides {
-            return Err(unsupported(
-                "policy",
-                "manual",
-                "the manual policy places by the binding's one session rule, so every side of a plan is manual or none is",
-            ));
-        }
+        // The rule covers every side the manual policy runs. One of a
+        // pair's two is named in it, and the other side reads its key,
+        // where it reads one, by its own profile.
+        let pair = sides - usize::from(self.encode_side);
+        let named = if self.manual_sides.len() < pair {
+            if !self.overridden.is_empty() {
+                return Err(unsupported(
+                    "routing_key_override.enabled",
+                    true,
+                    "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                ));
+            }
+            let named = self.manual_sides.iter().map(|&side| side.to_owned());
+            Some(named.collect())
+        } else {
+            None
+        };
         let key = one_list(self.keys)?.ok_or(RoutingSettingsError::NoPart {
             policy: "manual",
             part: "key sources",
         })?;
+        // The rule reads the session's sources alone, and the view lists
+        // them alone. Beside a side under the hash ring the binding's list
+        // holds that side's client sources and its target source too
+        // ([`one_list`]). The rule reads none of them.
         let headers: Vec<String> = key
             .sources
             .iter()
+            .filter(|source| !source.client && !source.target)
             .filter_map(|source| source.header.clone())
             .collect();
         // The rule's own two fields say a list of headers, each at the
-        // default length. The request's id and the stripped suffixes take
-        // the binding's block, and the rule then names no header.
+        // default length. The request's id, the stripped suffixes and the
+        // hash ring's own sources take the binding's block, and the rule
+        // then names no header.
         let by_rule = !key.strip_lineage
-            && key
-                .sources
-                .iter()
-                .all(|source| !source.rid && source.max_bytes.is_none());
+            && key.sources.iter().all(|source| {
+                !source.rid && source.max_bytes.is_none() && !source.client && !source.target
+            });
         if !by_rule {
             within_a_block(&key, config)?;
         }
@@ -935,8 +1180,8 @@ impl Bound {
         // one the settings are written into. It keeps the preset's word of
         // a request the rule places, the profile's own: the gateway's
         // `manual` policy places a keyed request itself
-        // (`model_gateway/src/policies/registry.rs:701`), and no stage
-        // counts under its picker.
+        // (`model_gateway/src/policies/registry.rs`, `sticky_for`), and
+        // no stage counts under its picker.
         let preset = match binding.sessions.take() {
             Some(rule) => Some(rule),
             None => PolicySpec::preset("manual")?
@@ -956,6 +1201,7 @@ impl Bound {
             ttl_s,
             sweep_s,
             assignment: assignment_mode,
+            sides: named,
             ..preset.ok_or(RoutingSettingsError::NoPart {
                 policy: "manual",
                 part: "session rule",
@@ -1036,11 +1282,12 @@ const CLIENT_HEADERS: [&str; 2] = ["x-forwarded-for", "cookie"];
 ///   turn and retry suffixes. The binding's session rule pins that key
 ///   ([`override_rule`]).
 ///
-/// Two reads have no document yet and are refused by the setting's name.
-/// In a gateway of many routers the override's rule would plan single
-/// requests alone, beside pairs the gateway serves too. And under the
-/// override the gateway reads the routing key header as sent where no
-/// configured header names it, while a block strips every source or none.
+/// One read has no document yet and is refused by the setting's name:
+/// under the override the gateway reads the routing key header as sent
+/// where no configured header names it, while a block strips every source
+/// or none. A gateway of many routers reads a key as a gateway of one
+/// router does: its routers share one sticky map
+/// (`model_gateway/src/routers/factory.rs`, `create_igw_routers`).
 ///
 /// `consistent_hashing` also names its two client headers as client
 /// sources: a key from them places a request that carries no session key,
@@ -1060,16 +1307,7 @@ fn key_sources(
     let hint = match policy {
         PolicySettings::Manual { .. } | PolicySettings::ConsistentHashing => true,
         PolicySettings::PrefixHash { .. } if !overridden => false,
-        _ if override_places(policy, config) => {
-            if config.enable_igw {
-                return Err(unsupported(
-                    "routing_key_override.enabled",
-                    true,
-                    "the sticky sessions' rule places single requests alone, and a gateway of many routers serves pairs beside them",
-                ));
-            }
-            false
-        }
+        _ if override_places(policy, config) => false,
         // Each kind is named: a new one builds once its answer is written.
         // The override places every kind listed here (`override_places`),
         // so one lands here with the override off, where it reads no key.
@@ -1143,8 +1381,7 @@ fn key_sources(
 /// sticky map places the policy's keyed requests. It does for every
 /// policy but `manual` and `consistent_hashing`, which place by the key
 /// themselves. Of the others `prefix_hash` alone has a stage that reads a
-/// key, and every other places a single request by nothing its key hands
-/// it.
+/// key, and every other places a request by nothing its key hands it.
 ///
 /// - `prefix_hash` hashes the key a header handed in its prompt's place,
 ///   and no key the request's own id handed: it places that request by
@@ -1180,25 +1417,36 @@ fn key_sources(
 ///   controller keeps the rule's word on the lease it files, and tells no
 ///   stage that dispatch either.
 /// - `passthrough` sends every request to the first worker that takes one.
-/// - `bucket` draws for a single request, and the rule plans single
-///   requests alone. Its stage places a prefill decision by the sizes it
-///   booked and draws for every other. The gateway's policy holds a bucket
-///   of sizes for the prefill workers of a pair alone, and draws among
-///   single workers (`model_gateway/src/policies/registry.rs:1698-1709`,
-///   `model_gateway/src/policies/bucket.rs:186-191`).
+/// - `bucket` draws for a single request. Its stage places a prefill
+///   decision by the sizes it booked and draws for every other. The
+///   gateway's policy holds a bucket of sizes for the prefill workers of a
+///   pair alone, and draws among single workers
+///   (`model_gateway/src/policies/registry.rs:1716-1727`,
+///   `model_gateway/src/policies/bucket.rs:186-191`). It books a
+///   request's size where it is asked for the prefill (`:178-181`), and
+///   it is not asked behind a pin (`registry.rs:794-797`). The stage books
+///   a decision it hears issued, and it hears none the rule placed alone
+///   ([`override_rule`]).
 /// - `cache_aware` reads who was sent a prompt. The gateway's policy writes
 ///   a prompt where it placed the request, and it is not asked behind a pin
 ///   its sticky map followed nor for a key the map's own assignment placed
 ///   (`model_gateway/src/policies/registry.rs:794-797`, `:814`, `:840`).
 ///   In a gateway's own process the record of sent prefixes, or a token
-///   tree the host lends, takes a prompt behind a request the profile's
-///   stages place, as under the policy alone, and behind none the rule
-///   places alone: the rule keeps those from the profile
-///   ([`override_rule`]), and the record's writes read that word
+///   tree or a placement map the host lends, takes a prompt behind a
+///   request the profile's stages place, as under the policy alone, and
+///   behind none the rule places alone: the rule keeps those from the
+///   profile ([`override_rule`]), and the record's writes read that word
 ///   (`lease_events::stages_hear`). A controller's decision is this
 ///   engine's, so its record follows the word too.
 fn override_places(policy: &PolicySettings, config: &RoutingSettings) -> bool {
-    let placed = matches!(
+    config.routing_key_override.enabled && placed_by_the_rule(policy)
+}
+
+/// Whether `policy` is one the sticky override's rule places a keyed
+/// request for, where the override is on ([`override_places`] says why of
+/// each).
+fn placed_by_the_rule(policy: &PolicySettings) -> bool {
+    matches!(
         policy,
         PolicySettings::PrefixHash { .. }
             | PolicySettings::Random
@@ -1208,8 +1456,30 @@ fn override_places(policy: &PolicySettings, config: &RoutingSettings) -> bool {
             | PolicySettings::Passthrough
             | PolicySettings::Bucket { .. }
             | PolicySettings::CacheAware { .. }
-    );
-    config.routing_key_override.enabled && placed
+    )
+}
+
+/// Whether the sticky override places one of the settings' own policies
+/// in a gateway of many routers: the override is on there, and the main
+/// policy or a side of the pair is one its rule places. Before the rule
+/// had a document under many routers such a gateway said its mode's own
+/// document, or none. So the plan of two families binds more there than
+/// the gateway's document bound before it, and that plan is checked: the
+/// controller's check takes its document, or the mode's own plan stands
+/// ([`RoutingSettings::policy_document`]).
+///
+/// It answers for the settings' own policies: a label is written into the
+/// plan that stands, and decides none. It reads four of the settings and
+/// takes them as they are: the mode, the main policy, whether the override
+/// is on, and whether the gateway is one of many routers.
+pub(super) fn override_lands(
+    mode: &ModeSettings,
+    main: &PolicySettings,
+    overridden: bool,
+    many_routers: bool,
+) -> bool {
+    let policies = [main, mode.prefill_policy(main), mode.decode_policy(main)];
+    many_routers && overridden && policies.into_iter().any(placed_by_the_rule)
 }
 
 /// The requests of one key a worker carries under the sticky override
@@ -1238,7 +1508,14 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 ///   these settings write says so.
 ///
 /// The rule names no header: the binding's `routing_key` block lists the
-/// key's sources ([`key_sources`]).
+/// key's sources ([`key_sources`]). It stands on a single request's
+/// binding, on a pair's, and on a binding of three sides, where it places
+/// the pair's two sides and no item. A pair may hold one side under
+/// `consistent_hashing`, which keeps the key's handling to itself. The
+/// binding's rule then names the other side and covers it alone
+/// (`sessions.sides`, written where the binding is), under either plan. A
+/// pair with that policy on both sides gets no rule, and one with a
+/// `manual` side beside a side the override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {
     let sticky = &config.routing_key_override;
     let (ttl_s, sweep_s) = pin_times(
@@ -1261,6 +1538,7 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
             Assignment::Random | Assignment::MinLoad | Assignment::MinGroup => Recovery::Original,
         },
         rule_placed: RulePlaced::Untold,
+        sides: None,
     })
 }
 
