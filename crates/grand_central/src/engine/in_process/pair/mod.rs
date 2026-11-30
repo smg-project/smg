@@ -143,6 +143,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Phase, PoolFacts, RequestFacts, Role, Session,
             SessionCountedUnder, WorkerId,
         },
+        TokenKey,
     },
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -542,13 +543,15 @@ impl<'a> PairLists<'a> {
         held: Option<&Target>,
     ) -> Decision {
         let counted = SessionCountedUnder::default;
-        self.decide_sides(
+        // No maker names an entry in a tree here: no tree is asked for.
+        self.decide_sides::<false>(
             engine,
             sides,
             loads,
             now,
             request,
             held,
+            |_| None,
             |_| true,
             counted,
             None,
@@ -583,7 +586,7 @@ impl<'a> PairLists<'a> {
         clippy::too_many_arguments,
         reason = "a pair's decision over its two lists, where its caller sends it, and its shadows' room"
     )]
-    fn decide_sides(
+    fn decide_sides<'p, const TREES: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -591,6 +594,7 @@ impl<'a> PairLists<'a> {
         now: Instant,
         request: &mut Request<'_>,
         held: Option<&Target>,
+        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
@@ -833,7 +837,10 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
-            // The decision over the two columns of who holds the prompt.
+            // The decision over the two columns of who holds the prompt. A
+            // side that walks its lent tree asks it inside the walk, so it
+            // is lent its shadows' room and takes none.
+            let mut said = said;
             let over_columns = |prefill_column: &[AffinityFacts],
                                 decode_column: &[AffinityFacts]| {
                 let pools = PairPools {
@@ -848,6 +855,7 @@ impl<'a> PairLists<'a> {
                     // A demand left each side the workers that meet it.
                     part: demanded,
                 };
+                let said = said.as_mut().map(|(said, lends)| (&mut **said, *lends));
                 match (held, said) {
                     (None, None) => {
                         let sides = (cx, [prefill_side, decode_side]);
@@ -907,6 +915,23 @@ impl<'a> PairLists<'a> {
             let first = held
                 .is_none()
                 .then_some(|| listed(prefill, prefill_records));
+            // The road that asks each side's tree is an instance of this
+            // function of its own: on the other, each closure handed here
+            // is called at one place, as before.
+            if TREES {
+                return overlap::decide_in_trees(
+                    &loaded.affinity,
+                    spec,
+                    facts,
+                    first,
+                    || listed(decode, decode_records),
+                    &mut buffers.columns,
+                    token_key,
+                    &sends_to,
+                    over_columns,
+                    turned,
+                );
+            }
             overlap::decide_by_columns(
                 &loaded.affinity,
                 spec,
@@ -1502,18 +1527,19 @@ fn issue_decode_caught(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, and its maker's two words"
 )]
-pub(super) fn decide(
+pub(super) fn decide<'p>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     target: Option<&Target>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
 ) -> Decision {
     decide_with(
-        own, lists, request, target, loads, now, sends_to, counted, None,
+        own, lists, request, target, loads, now, token_key, sends_to, counted, None,
     )
 }
 
@@ -1527,13 +1553,14 @@ pub(super) fn decide(
     clippy::too_many_arguments,
     reason = "a pair's decision as its entries ask it, and its shadows' room"
 )]
-fn decide_with(
+fn decide_with<'p>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     target: Option<&Target>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
@@ -1545,8 +1572,19 @@ fn decide_with(
     if !wires.is_empty() && !wires.contains(dialed) {
         return single::declined(own, request, WIRES);
     }
-    lists.decide_sides(
-        own, sides, loads, now, request, target, sends_to, counted, said,
+    // A side that may be decided inside a token tree its host lends is
+    // asked for its tree on a road of its own, which the lists' tables
+    // open for a request of token ids: a pair they do not open it for
+    // pays their two words.
+    let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
+    let kind = request.facts.hash_kind;
+    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+        return lists.decide_sides::<true>(
+            own, sides, loads, now, request, target, token_key, sends_to, counted, said,
+        );
+    }
+    lists.decide_sides::<false>(
+        own, sides, loads, now, request, target, token_key, sends_to, counted, said,
     )
 }
 
@@ -1654,13 +1692,14 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, and its maker's three words"
 )]
-pub(super) fn decided(
+pub(super) fn decided<'p>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     held: Option<&HeldDecision<'_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
@@ -1670,7 +1709,7 @@ pub(super) fn decided(
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let decision = decide_with(
-        own, lists, request, target, loads, now, sends_to, counted, room,
+        own, lists, request, target, loads, now, token_key, sends_to, counted, room,
     );
     if shadowed {
         count_sides(own, said, held.is_some());

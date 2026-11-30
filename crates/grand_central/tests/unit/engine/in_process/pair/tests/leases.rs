@@ -634,6 +634,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             None,
             None,
             now,
+            |_| None,
             |_| true,
             SessionCountedUnder::default,
         );
@@ -644,6 +645,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             None,
             None,
             now,
+            |_| None,
             |_| true,
             SessionCountedUnder::default,
             &|_| None,
@@ -662,6 +664,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         None,
         None,
         now,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
     );
@@ -672,6 +675,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         None,
         None,
         now,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
@@ -700,6 +704,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         Some(&ours),
         None,
         call,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
     );
@@ -710,6 +715,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         Some(&held),
         None,
         call,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
@@ -727,6 +733,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         None,
         None,
         now,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
     ) {
@@ -748,6 +755,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             behind,
             None,
             call,
+            |_| None,
             |_| true,
             SessionCountedUnder::default,
             &|_| None,

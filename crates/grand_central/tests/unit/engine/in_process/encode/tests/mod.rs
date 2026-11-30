@@ -44,6 +44,7 @@ use crate::{
 mod prepared_input;
 mod rested;
 mod signals;
+mod trees;
 
 /// A host's reads of its own admission, as two tests of a place: whether
 /// the prefill there has capacity, then whether the decode there has a room.
@@ -349,7 +350,7 @@ impl Host {
                     true
                 };
                 let sides = lists.asked(own);
-                lists.decide_over(
+                lists.decide_over::<false>(
                     own,
                     sides,
                     None,
@@ -358,6 +359,7 @@ impl Host {
                     &mut request,
                     items,
                     placed,
+                    |_| None,
                     |_| true,
                     noted,
                     SessionCountedUnder::default,

@@ -41,6 +41,7 @@ mod binding_rest;
 mod decode_again;
 mod leases;
 mod selection;
+mod trees;
 
 const MODEL: &str = "model-a";
 
