@@ -4,7 +4,7 @@
 //! shape it comes. Such a handle asks its decode again over that link by
 //! its own call ([`DecisionGuard::asked_decode`]).
 
-use std::pin::pin;
+use std::{pin::pin, task::Poll};
 
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
@@ -373,6 +373,27 @@ async fn a_linked_decode_call_that_issues_nothing_leaves_the_decode_chosen() {
         pair_completion(first, 28),
     ];
     reports(&mut peer, heard).await;
+}
+
+/// A decode call made while no session stands sends nothing and leaves the
+/// decode chosen: its frame did not leave. The link reads a session that is
+/// gone as one that ended under the call, and the handle reads the link
+/// first, as the placing call's first half does. The host may ask again.
+#[tokio::test(start_paused = true)]
+async fn a_linked_decode_call_with_no_session_leaves_the_decode_chosen() {
+    let now = Instant::now();
+    let mut peer = Peer::speaking(4, 2);
+    let ask = later();
+    let mut handle = sent_prefill(&mut peer, &ask, now).await;
+    reports(&mut peer, [pair_dispatch(proto::Side::Prefill, 0, 0)]).await;
+    peer.end_session().await;
+    assert!(!peer.link.stands());
+    for _ in 0..2 {
+        assert_eq!(handle.asked_decode(&ask, now, PATIENCE).await, Ok(None));
+        assert!(handle.decode_chosen(), "the side stands chosen again");
+    }
+    let sent = poll(pin!(peer.requests.next()));
+    assert!(!matches!(sent, Poll::Ready(Some(_))), "nothing sent");
 }
 
 /// A decode call whose pick is not taken gives the side up. A pick held

@@ -1210,14 +1210,18 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     ///   dispatch still says its span since the first decision.
     /// - `None`, and the decode stands chosen again: no issue stands. The
     ///   frame did not leave, or the controller refused the call, shed it
-    ///   or queued it. The first answer's decode is sent, and its send
-    ///   books it. The host may ask again first.
+    ///   or queued it. No frame leaves while no session stands. None leaves
+    ///   for a request [`Self::asked`] refuses before it sends, as one
+    ///   whose budget is 0: a call that states it again sends nothing
+    ///   either. The first answer's decode is sent, and its send books it.
+    ///   The host may ask again first.
     /// - `None`, and the decode stands chosen no more: the side is given
-    ///   up. The answer was lost, the pick was held past its dispatch
-    ///   deadline at the clock's read behind the wait, or none of its
-    ///   targets names the held prefill. What the call issued is released
-    ///   by name. The first answer's decode is sent with no word said of
-    ///   it, and no call asks the side again.
+    ///   up. The answer was lost or its session ended under the call, the
+    ///   pick was held past its dispatch deadline at the clock's read
+    ///   behind the wait, or none of its targets names the held prefill.
+    ///   What the call issued is released by name. The first answer's
+    ///   decode is sent with no word said of it, and no call asks the side
+    ///   again.
     ///
     /// Between the frame and its answer the side stands chosen for nobody.
     /// A call dropped at its wait leaves the side given up, as a lost
@@ -1238,14 +1242,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Option<Target>, DecodeRefused> {
         let (link, lease) = self.decode_out()?;
-        let answer = match Self::sendable(&link, request) {
-            Ok(()) => {
-                let (mut asked, left_out) = wire::request(request, None);
-                asked.decode_of = Some(lease.0);
-                DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
-            }
-            // A frame that is not written did not leave.
-            Err(_) => DecodeAnswer::Kept(None),
+        // A frame that is not written did not leave: no session stands, or
+        // the handle sends nobody the request. The link reads a session
+        // that is gone as one that ended under the call, so it is read
+        // here first, as the placing call's first half reads it.
+        let unsent = !link.stands() || Self::sendable(&link, request).is_err();
+        let answer = if unsent {
+            DecodeAnswer::Kept(None)
+        } else {
+            let (mut asked, left_out) = wire::request(request, None);
+            asked.decode_of = Some(lease.0);
+            DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
         };
         let taken = self.decode_answered(answer, Instant::now(), |_| true)?;
         Ok(taken.then_some(self.target))
