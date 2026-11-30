@@ -215,6 +215,18 @@ mock's `mock-worker: ` prefix, ahead of the request's media batches. A worker
 that states no `enable_lora` serves every selector, where an engine with no
 adapters refuses them all; no answer differs by its adapter.
 
+A request that asks hidden states (`return_hidden_states`) on the SGLang wire
+is held to the cap the worker's server args state, by the two entries the
+engine reads from its own launch (the admin API's info patch,
+`/admin/info/{port}`, states them): a `return_hidden_states_mode` of `last`
+refuses the ask, `full` or a true `enable_return_hidden_states` passes it, and
+any other stated value refuses it, `INVALID_ARGUMENT` with the engine's text
+behind the mock's `mock-worker: ` prefix, ahead of the request's media
+batches. The flag is true as a boolean `true` and as the string `true` or `1`
+in any case; any other string is false. A worker that states neither entry
+passes the ask, as an engine without the cap does; no answer of the mock
+carries hidden states.
+
 **ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I]`):
 mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
