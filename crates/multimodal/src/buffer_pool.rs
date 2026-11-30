@@ -69,7 +69,8 @@ use std::{
 use bytes::Bytes;
 use image::DynamicImage;
 
-/// The shortest buffer the pool serves; a shorter one is allocated as before.
+/// The shortest buffer the pool serves. A shorter one is allocated as before,
+/// except a decoded JPEG frame, which this lowest class serves and keeps.
 /// The smallest image wire a processor emits per request, a single 336x336
 /// tile in bfloat16 (677,376 bytes), sits in the 1 MiB class above this floor.
 /// The pool keeps at most 64 MiB of idle buffers of this lowest class,
@@ -146,7 +147,8 @@ fn class_capacity(len: usize) -> Option<usize> {
         .then(|| len.next_power_of_two())
 }
 
-/// The capacity a buffer of `len` bytes will retain.
+/// The capacity a buffer of `len` bytes will retain. A decoded JPEG frame
+/// under [`SMALLEST`] is the exception: it retains [`SMALLEST`].
 pub fn allocation_capacity(len: usize) -> usize {
     class_capacity(len).unwrap_or(len)
 }
