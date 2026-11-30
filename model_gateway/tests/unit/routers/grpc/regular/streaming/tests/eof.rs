@@ -3138,6 +3138,7 @@ fn gemma4_resolver_and_prefill(
         model,
         prompt,
         false,
+        None,
     )
     .unwrap_or(false);
     (resolver, reasoning_in_prefill)

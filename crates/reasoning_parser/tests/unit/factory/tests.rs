@@ -57,26 +57,57 @@ fn explicit_reasoning_parsers_read_their_openers_in_prefill() {
     ] {
         let parser = factory.registry().create_parser(name).unwrap();
         assert_eq!(
-            parser.reasoning_in_prefill(&format!("assistant\n{opener}\n\n")),
+            parser.reasoning_in_prefill(&format!("assistant\n{opener}\n\n"), None),
             Some(true),
             "{name}"
         );
         assert_eq!(
-            parser.reasoning_in_prefill(&format!("assistant\n{opener}{closer}\n")),
+            parser.reasoning_in_prefill(&format!("assistant\n{opener}{closer}\n"), None),
             Some(false),
             "{name}"
         );
         assert_eq!(
-            parser.reasoning_in_prefill("assistant\n"),
+            parser.reasoning_in_prefill("assistant\n", None),
             Some(false),
             "{name}"
         );
+        for (header, continuation, expected) in [
+            ("assistant\n".to_string(), format!("{opener}partial"), true),
+            (
+                format!("assistant\n{opener}\n"),
+                "partial".to_string(),
+                true,
+            ),
+            (
+                "assistant\n".to_string(),
+                format!("{opener}reasoning{closer}answer"),
+                false,
+            ),
+            (
+                format!("user\n{opener}quoted\nassistant\n"),
+                "answer".to_string(),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                parser.reasoning_in_prefill(
+                    &format!("{header}{continuation}\n"),
+                    Some(&continuation),
+                ),
+                Some(expected),
+                "{name}: {header:?} {continuation:?}"
+            );
+        }
     }
 
     for name in ["deepseek_r1", "kimi_thinking"] {
         let parser = factory.registry().create_parser(name).unwrap();
         assert!(parser.is_in_reasoning(), "{name}");
-        assert_eq!(parser.reasoning_in_prefill("assistant\n"), None, "{name}");
+        assert_eq!(
+            parser.reasoning_in_prefill("assistant\n", None),
+            None,
+            "{name}"
+        );
     }
 }
 

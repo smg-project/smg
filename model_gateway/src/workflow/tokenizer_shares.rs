@@ -183,9 +183,10 @@ impl TokenizerShares {
         let slot = Arc::clone(&self.slots.entry(files.clone()).or_default());
         let mut held = slot.lock().await;
         if let Some(tokenizer) = held.as_ref().and_then(Weak::upgrade).filter(|tokenizer| {
-            tokenizer
-                .python_chat_renderer()
-                .is_none_or(|renderer| !renderer.is_closed())
+            !tokenizer.python_chat_startup_failed()
+                && tokenizer
+                    .python_chat_renderer()
+                    .is_none_or(|renderer| !renderer.is_closed())
         }) {
             return Ok(tokenizer);
         }

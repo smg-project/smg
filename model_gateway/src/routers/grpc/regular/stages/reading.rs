@@ -9,12 +9,13 @@
 //! keeps what differs between the APIs, the tokenizer-driven reasoning switch
 //! and the request the `auto` tag derives for.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use ::symphony::formats::json::required_calls_schema;
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
+    chat::{ChatMessage, MessageContent},
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
 };
@@ -30,8 +31,8 @@ use crate::{
             common::stages::helpers::TagForStart,
             context::RequestContext,
             regular::symphony::{
-                self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay,
-                PromptThought, Reading, ToolConstraint,
+                self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
+                ToolConstraint,
             },
             utils::{self, Names},
         },
@@ -66,6 +67,8 @@ pub(crate) struct Prepared {
     /// and request building's reasoning decision reads it in place of a second replay of the
     /// same prompt.
     pub prompt_thought: PromptReplay,
+    /// Initial reasoning state found by the legacy parser in a Python chat prompt.
+    pub python_reasoning_open: Option<bool>,
     /// The table decision for the request (`regular::symphony::reading`: which table reads the
     /// response under the parser, or why the legacy parsers do), read here once for the replay,
     /// the constraint and the decoder's special tokens: the stage stores it
@@ -93,7 +96,7 @@ pub(crate) struct Prepared {
 /// call follows the reasoning instead of preempting it: `switch` is the API's
 /// tokenizer-driven answer, and where a table reads the response its replay
 /// of the rendered prompt decides by the rule request building asks
-/// (`PromptThought::or_switch` over `regular::symphony::reasoning_open`): a
+/// (over `regular::symphony::reasoning_open`): a
 /// turn the prompt leaves unopened starts inside the thought whatever the
 /// switch says, a prompt that closed the thought is past it whatever the
 /// switch says, and where the family's rule sets the switch aside the replay
@@ -146,17 +149,33 @@ pub(crate) fn prepare(
     let prompt_thought = reading
         .as_ref()
         .ok()
-        .and_then(|read| symphony::reasoning_open_for(read, processed_text))
-        .or_else(|| {
-            let Asks::Chat(request) = asks else {
-                return None;
-            };
-            if !matches!(&reading, Ok(Reading::Legacy | Reading::Fallback(_)))
-                || tokenizer.python_chat_renderer().is_none()
-                || !(request.adds_generation_prompt() || request.continues_final_assistant())
-            {
-                return None;
-            }
+        .and_then(|read| symphony::reasoning_open_for(read, processed_text));
+    let python_reasoning_open = match asks {
+        Asks::Chat(request)
+            if matches!(&reading, Ok(Reading::Legacy | Reading::Fallback(_)))
+                && tokenizer.python_chat_renderer().is_some()
+                && (request.adds_generation_prompt() || request.continues_final_assistant()) =>
+        {
+            let continuation =
+                request
+                    .continues_final_assistant()
+                    .then(|| match request.messages.last() {
+                        Some(ChatMessage::Assistant {
+                            content: Some(MessageContent::Text(text)),
+                            ..
+                        }) => Cow::Borrowed(text.as_str()),
+                        Some(ChatMessage::Assistant {
+                            content: Some(MessageContent::Parts(parts)),
+                            ..
+                        }) => Cow::Owned(
+                            parts
+                                .iter()
+                                .filter_map(|part| part.text())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => Cow::Borrowed(""),
+                    });
             utils::rendered_prompt_reasoning_in_prefill(
                 &ctx.components.reasoning_parser_factory,
                 ctx.components
@@ -166,21 +185,21 @@ pub(crate) fn prepare(
                 model,
                 processed_text,
                 true,
+                continuation.as_deref(),
             )
-            .map(|open| PromptThought {
-                open,
-                closed: false,
-                alone: true,
-            })
-        });
+        }
+        _ => None,
+    };
     // The prompt closed the thought itself and wrote the template's text
     // after it (thinking switched off): the calls' tag owes none of it, and
     // no thought stands in front of the calls.
     let thought_closed = prompt_thought.is_some_and(|thought| thought.closed);
-    // The one rule request building asks (`reasoning_decision`): the replay's
-    // answer, with the switch only where the replay does not decide alone; the
-    // switch itself where no table replays the prompt.
-    let reasoning = prompt_thought.map_or(switch, |thought| thought.or_switch(|| switch));
+    // Match request building's precedence for the table's replay, the
+    // Python prompt observation, and the tokenizer's thinking switch.
+    let reasoning = prompt_thought.map_or_else(
+        || python_reasoning_open.unwrap_or(switch),
+        |thought| thought.or_switch(|| switch),
+    );
     let from_the_table = reading.as_ref().map_err(Clone::clone).and_then(|read| {
         symphony::constraint_for(
             read,
@@ -288,6 +307,7 @@ pub(crate) fn prepare(
         keeps_special_tokens,
         names: names.labels,
         prompt_thought,
+        python_reasoning_open,
         reading: reading.ok(),
     })
 }
@@ -366,8 +386,8 @@ fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels
 /// native Gemma4 channels follow the rendered prompt
 /// when that parser decides, and other parsers keep their tokenizer-driven
 /// preference for the engine's reasoning gate. With it, whether the prompt
-/// closed the thought itself and wrote the template's text after it
-/// (`PromptThought::closed`), which the `auto` tag then owes nothing of.
+/// closed the thought itself and wrote the template's text after it,
+/// which the `auto` tag then owes nothing of.
 pub(crate) fn reasoning_decision(
     ctx: &RequestContext,
     model: &str,
@@ -379,11 +399,9 @@ pub(crate) fn reasoning_decision(
             .is_some_and(|tokenizer| switch(tokenizer.as_ref()))
     };
     let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
-    // Reuse the state read at preparation, including a legacy parser's
-    // inspection of a Python-rendered prompt.
+    // Keep the table's replay with the Symphony reader.
     let replay = match (parser, ctx.state.prompt_thought) {
         (ParserChoice::Symphony, Some(replayed)) => replayed,
-        (ParserChoice::Legacy, Some(Some(thought))) => Some(thought),
         _ => symphony::reasoning_open(
             parser,
             &ctx.components
@@ -397,17 +415,22 @@ pub(crate) fn reasoning_decision(
     match replay {
         Some(thought) => (thought.or_switch(switch), thought.closed),
         None => (
-            utils::rendered_prompt_reasoning_in_prefill(
-                &ctx.components.reasoning_parser_factory,
-                ctx.components
-                    .parser_resolver
-                    .reasoning_parser_for(ctx.state.parser_names.as_ref(), model)
-                    .as_deref(),
-                model,
-                processed_text,
-                false,
-            )
-            .unwrap_or_else(switch),
+            ctx.state
+                .python_reasoning_open
+                .or_else(|| {
+                    utils::rendered_prompt_reasoning_in_prefill(
+                        &ctx.components.reasoning_parser_factory,
+                        ctx.components
+                            .parser_resolver
+                            .reasoning_parser_for(ctx.state.parser_names.as_ref(), model)
+                            .as_deref(),
+                        model,
+                        processed_text,
+                        false,
+                        None,
+                    )
+                })
+                .unwrap_or_else(switch),
             false,
         ),
     }

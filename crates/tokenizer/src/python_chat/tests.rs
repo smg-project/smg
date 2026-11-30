@@ -1,8 +1,3 @@
-#![expect(
-    clippy::unwrap_used,
-    reason = "a failed renderer fixture must fail the test"
-)]
-
 use serde_json::json;
 
 use super::*;

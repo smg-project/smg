@@ -1247,6 +1247,7 @@ fn gemma4_rendered_prompt_state_follows_actual_parser_selection() {
                     "google/gemma-4-serve",
                     prompt,
                     false,
+                    None,
                 ),
                 Some(expected),
                 "configured={configured:?}, prompt={prompt:?}"
@@ -1262,6 +1263,7 @@ fn gemma4_rendered_prompt_state_follows_actual_parser_selection() {
                 model,
                 "<|channel>thought\n",
                 false,
+                None,
             ),
             None
         );
@@ -1289,11 +1291,25 @@ fn qwen3_uses_the_python_prompt_to_start_reasoning() {
     let factory = ReasoningParserFactory::new();
     let prompt = "assistant\n<think>\n\n";
     assert_eq!(
-        rendered_prompt_reasoning_in_prefill(&factory, Some("qwen3"), "fixture", prompt, false),
+        rendered_prompt_reasoning_in_prefill(
+            &factory,
+            Some("qwen3"),
+            "fixture",
+            prompt,
+            false,
+            None
+        ),
         None
     );
     assert_eq!(
-        rendered_prompt_reasoning_in_prefill(&factory, Some("qwen3"), "fixture", prompt, true),
+        rendered_prompt_reasoning_in_prefill(
+            &factory,
+            Some("qwen3"),
+            "fixture",
+            prompt,
+            true,
+            None
+        ),
         Some(true)
     );
     assert_eq!(
@@ -1303,6 +1319,7 @@ fn qwen3_uses_the_python_prompt_to_start_reasoning() {
             "fixture",
             "assistant\n<think>\n</think>\n",
             true,
+            None,
         ),
         Some(false)
     );

@@ -557,32 +557,54 @@ async fn legacy_parsers_read_reasoning_started_by_python() {
         let state = register(&app, dir.path(), None).await;
         assert_eq!(state["status"], "completed", "{parser}: {state}");
 
-        for stream in [false, true] {
-            let mut request = user_prompt();
-            request["chat_template_kwargs"] = json!({"marker":"reasoning"});
-            request["stream"] = json!(stream);
-            let (status, body) = call(&app, "POST", CHAT, request).await;
-            assert_eq!(status, StatusCode::OK, "{parser}: {body}");
-            let (mut thought, mut answer) = (String::new(), String::new());
-            if stream {
-                for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
-                    if data == "[DONE]" {
-                        continue;
-                    }
-                    let chunk: Value = serde_json::from_str(data).unwrap();
-                    let delta = &chunk["choices"][0]["delta"];
-                    thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
-                    answer.push_str(delta["content"].as_str().unwrap_or_default());
+        for (continuation, starts_in_reasoning) in [
+            (None, true),
+            (Some("<think>partial thought"), true),
+            (Some("<think>done</think>partial answer"), false),
+        ] {
+            for stream in [false, true] {
+                let mut request = user_prompt();
+                if let Some(content) = continuation {
+                    request["messages"] = json!([
+                        {"role":"user", "content":"hello"},
+                        {"role":"assistant", "content":content},
+                    ]);
+                    request["continue_final_message"] = json!(true);
+                } else {
+                    request["chat_template_kwargs"] = json!({"marker":"reasoning"});
                 }
-            } else {
-                let response: Value = serde_json::from_str(&body).unwrap();
-                let message = &response["choices"][0]["message"];
-                thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
-                answer.push_str(message["content"].as_str().unwrap_or_default());
+                request["stream"] = json!(stream);
+                let (status, body) = call(&app, "POST", CHAT, request).await;
+                assert_eq!(status, StatusCode::OK, "{parser}: {body}");
+                let (mut thought, mut answer) = (String::new(), String::new());
+                if stream {
+                    for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                        if data == "[DONE]" {
+                            continue;
+                        }
+                        let chunk: Value = serde_json::from_str(data).unwrap();
+                        let delta = &chunk["choices"][0]["delta"];
+                        thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+                        answer.push_str(delta["content"].as_str().unwrap_or_default());
+                    }
+                } else {
+                    let response: Value = serde_json::from_str(&body).unwrap();
+                    let message = &response["choices"][0]["message"];
+                    thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
+                    answer.push_str(message["content"].as_str().unwrap_or_default());
+                }
+                if starts_in_reasoning {
+                    assert_eq!(thought.trim(), "thought", "{parser}: {body}");
+                    assert_eq!(answer.trim(), "answer", "{parser}: {body}");
+                } else {
+                    assert!(thought.is_empty(), "{parser}: {body}");
+                    assert!(
+                        answer.contains("thought") && answer.contains("answer"),
+                        "{parser}: {body}"
+                    );
+                }
             }
-            assert_eq!(thought.trim(), "thought", "{parser}: {body}");
-            assert_eq!(answer.trim(), "answer", "{parser}: {body}");
         }
-        assert_eq!(forwarded_ids(&requests).len(), 2);
+        assert_eq!(forwarded_ids(&requests).len(), 6);
     }
 }

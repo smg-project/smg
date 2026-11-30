@@ -91,8 +91,10 @@ pub trait ReasoningParser: Send + Sync {
     fn set_json_mode(&mut self, _enabled: bool) {}
 
     /// Whether the rendered assistant prefix opened a reasoning block.
+    /// For a continued turn, `continuation` is the assistant text to locate
+    /// at the end of the rendered prompt.
     /// None leaves the decision to the renderer's usual metadata.
-    fn reasoning_in_prefill(&self, _prompt: &str) -> Option<bool> {
+    fn reasoning_in_prefill(&self, _prompt: &str, _continuation: Option<&str>) -> Option<bool> {
         None
     }
 

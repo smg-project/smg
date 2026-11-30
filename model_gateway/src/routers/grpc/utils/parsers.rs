@@ -1003,12 +1003,13 @@ pub(crate) fn rendered_prompt_reasoning_in_prefill(
     model: &str,
     prompt: &str,
     python_rendered: bool,
+    continuation: Option<&str>,
 ) -> Option<bool> {
     let parser = create_reasoning_parser(reasoning_parser_factory, configured_parser, model)?;
     if parser.model_type() == "gemma4" {
         Some(reasoning_parser::parsers::Gemma4Parser::prompt_ends_in_reasoning(prompt))
     } else if python_rendered {
-        parser.reasoning_in_prefill(prompt)
+        parser.reasoning_in_prefill(prompt, continuation)
     } else {
         None
     }

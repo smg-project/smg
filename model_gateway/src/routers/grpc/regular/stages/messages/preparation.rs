@@ -175,6 +175,7 @@ impl MessagePreparationStage {
             names: parser_names,
             prompt_thought,
             reading,
+            ..
         } = reading::prepare(
             ctx,
             symphony::Asks::Messages {

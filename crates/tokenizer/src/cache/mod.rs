@@ -510,6 +510,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.python_chat_renderer()
     }
 
+    fn python_chat_startup_failed(&self) -> bool {
+        self.inner.python_chat_startup_failed()
+    }
+
     fn apply_chat_template(
         &self,
         messages: &[serde_json::Value],

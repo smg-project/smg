@@ -1,11 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use hf_hub::{
     api::{
         tokio::{Api, ApiBuilder, ApiError, ApiRepo},
         Siblings,
     },
-    Repo, RepoType,
+    Cache, Repo, RepoType,
 };
 
 /// Environment variable for HuggingFace token
@@ -93,12 +93,14 @@ impl TokenizerSnapshot {
 
         for file in &self.files {
             if file.rfilename.ends_with(".py") {
-                self.repo.get(&file.rfilename).await.with_context(|| {
-                    format!(
-                        "failed to fetch Python tokenizer module '{}'",
-                        file.rfilename
-                    )
-                })?;
+                snapshot_file(&self.repo, Some(&self.dir), &file.rfilename)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to fetch Python tokenizer module '{}'",
+                            file.rfilename
+                        )
+                    })?;
             }
         }
         Ok(())
@@ -125,11 +127,20 @@ pub(crate) async fn download_tokenizer_snapshot(
         ));
     }
 
-    let repo = api.repo(Repo::with_revision(
-        model_name.clone(),
-        RepoType::Model,
-        info.sha,
-    ));
+    let pinned = Repo::with_revision(model_name.clone(), RepoType::Model, info.sha);
+    // Other Hub clients may leave the snapshot and refs/main without
+    // writing refs/<commit>, which the Rust client's get() requires.
+    let revision = pinned.revision();
+    let cached_snapshot = (!revision.is_empty()
+        && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then(|| {
+        Cache::from_env()
+            .path()
+            .join(pinned.folder_name())
+            .join("snapshots")
+            .join(revision)
+    });
+    let repo = api.repo(pinned);
     let mut cache_dir = None;
 
     // First, identify all tokenizer files to download
@@ -152,7 +163,7 @@ pub(crate) async fn download_tokenizer_snapshot(
 
     // Download all tokenizer files
     for sib in tokenizer_files {
-        match repo.get(&sib.rfilename).await {
+        match snapshot_file(&repo, cached_snapshot.as_deref(), &sib.rfilename).await {
             Ok(path) => {
                 if cache_dir.is_none() {
                     // A matched file may be nested (for example
@@ -182,7 +193,7 @@ pub(crate) async fn download_tokenizer_snapshot(
     // Downloaded separately by name to avoid matching nested files like
     // 1_Pooling/config.json that would break cache_dir resolution.
     for config_file in ["config.json", "generation_config.json"] {
-        if let Err(error) = repo.get(config_file).await {
+        if let Err(error) = snapshot_file(&repo, cache_dir.as_deref(), config_file).await {
             if !is_absent(&error) {
                 tracing::warn!(
                     model = %model_name,
@@ -201,6 +212,26 @@ pub(crate) async fn download_tokenizer_snapshot(
         repo,
         files: info.siblings,
     })
+}
+
+async fn snapshot_file(
+    repo: &ApiRepo,
+    dir: Option<&Path>,
+    filename: &str,
+) -> Result<PathBuf, ApiError> {
+    if let Some(dir) = dir {
+        let relative = Path::new(filename);
+        if relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        {
+            let file = dir.join(relative);
+            if file.is_file() {
+                return Ok(file);
+            }
+        }
+    }
+    repo.get(filename).await
 }
 
 /// `true` when the Hub answered that the file is not in the repository (HTTP

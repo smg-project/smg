@@ -10,7 +10,8 @@ use tracing::debug;
 
 use crate::{
     chat_template::{
-        load_chat_template_from_file, ChatTemplateLoadError, ChatTemplateState, ConfigChatTemplates,
+        load_chat_template_from_file, ChatTemplateLoadError, ChatTemplateState,
+        ConfigChatTemplates, PythonChatFailure,
     },
     hub::{download_tokenizer_snapshot, TokenizerSnapshot},
     huggingface::HuggingFaceTokenizer,
@@ -604,10 +605,10 @@ async fn load_python_fallback(
         return;
     };
     if !trust_remote_code {
-        state.set_python_fallback(Err(
+        state.set_python_fallback(Err(PythonChatFailure::Unavailable(
             "Python chat rendering requires --trust-remote-code and the startup tokenizer source (set by --tokenizer-path or --model-path)"
                 .to_string(),
-        ));
+        )));
         return;
     }
     let template_dir = dir.to_path_buf();
@@ -638,7 +639,14 @@ async fn load_python_fallback(
         }
     }
     // The tokenizer remains available for plain encoding.
-    state.set_python_fallback(result.map_err(|error| format!("{error:#}")));
+    state.set_python_fallback(result.map_err(|error| {
+        let message = format!("{error:#}");
+        if error.is::<NoCustomRenderer>() || error.is::<ChatTemplateLoadError>() {
+            PythonChatFailure::Unavailable(message)
+        } else {
+            PythonChatFailure::Startup(message)
+        }
+    }));
 }
 
 /// Only a checkpoint with no Jinja can attempt Python. A configured value
@@ -708,7 +716,7 @@ pub fn note_worker_bundle(tokenizer: &dyn traits::Tokenizer, dir: &Path) {
             Ok(()) => "worker tokenizer bundles do not carry Python modules; make the checkpoint available to the gateway".to_string(),
             Err(error) => error.to_string(),
         };
-        state.set_python_fallback(Err(reason));
+        state.set_python_fallback(Err(PythonChatFailure::Unavailable(reason)));
     }
 }
 

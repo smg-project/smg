@@ -4517,6 +4517,14 @@ impl ConfigChatTemplates {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PythonChatFailure {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Startup(String),
+}
+
 /// Chat template state that can be embedded in any tokenizer struct.
 /// Eliminates duplicated apply/set/format methods across tokenizer backends.
 ///
@@ -4531,7 +4539,7 @@ pub struct ChatTemplateState {
     /// Cached, fully-configured environment. `None` when no template is set.
     env: Option<Environment<'static>>,
     /// Set during gateway registration when a checkpoint has no Rust renderer.
-    python_fallback: OnceLock<Result<PythonChatRenderer, String>>,
+    python_fallback: OnceLock<Result<PythonChatRenderer, PythonChatFailure>>,
     content_format: ChatTemplateContentFormat,
     /// The template's thinking switch and its default: what the template
     /// renders with the switch absent, or the text matcher's answer where
@@ -4779,12 +4787,22 @@ impl ChatTemplateState {
         self.env.is_some() || self.tool_use.is_some() || self.processor.is_some()
     }
 
-    pub(crate) fn set_python_fallback(&self, result: Result<PythonChatRenderer, String>) {
+    pub(crate) fn set_python_fallback(
+        &self,
+        result: Result<PythonChatRenderer, PythonChatFailure>,
+    ) {
         let _ = self.python_fallback.set(result);
     }
 
     pub(crate) fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
         self.python_fallback.get()?.as_ref().ok()
+    }
+
+    pub(crate) fn python_chat_startup_failed(&self) -> bool {
+        matches!(
+            self.python_fallback.get(),
+            Some(Err(PythonChatFailure::Startup(_)))
+        )
     }
 
     pub fn apply(

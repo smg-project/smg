@@ -1878,6 +1878,10 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.chat_template.python_chat_renderer()
     }
 
+    fn python_chat_startup_failed(&self) -> bool {
+        self.chat_template.python_chat_startup_failed()
+    }
+
     fn apply_chat_template_with_encoding(
         &self,
         messages: &[serde_json::Value],

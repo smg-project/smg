@@ -452,6 +452,11 @@ pub trait Tokenizer: Encoder + Decoder {
         None
     }
 
+    /// Whether a registration could retry a failed attempt to start Python.
+    fn python_chat_startup_failed(&self) -> bool {
+        false
+    }
+
     /// Apply chat template to messages. Default returns an error for tokenizers without template support.
     fn apply_chat_template(
         &self,
