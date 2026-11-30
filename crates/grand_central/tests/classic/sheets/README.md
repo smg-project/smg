@@ -537,7 +537,7 @@ fails once the reason no longer holds.
 - `pair_index.json`: none. All 23 rows replay.
 - `encode_pair.json`: all 66 rows replay. In the twenty that place items by consistent hashing a key's encoder
   is not held to the recorded one on the engine's own ring: two rings place no key alike. There the replay holds
-  each key to the encoders it was offered and equal keys to one encoder. Nineteen of the twenty replay a second
+  each key to the encoders it was offered and equal keys to one encoder. Each of the twenty replays a second
   time on a lent ring, and there every key is held to its recorded encoder. Ten of them are of the
   `prepared_input` form, and their lent ring is the gateway's own, as the row records it.
 

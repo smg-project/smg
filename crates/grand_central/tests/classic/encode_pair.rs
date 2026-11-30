@@ -55,7 +55,11 @@
 //! Each placement is told sent on both sides and then ended, as its host
 //! tells it. The pair replays pick for pick. An item's encoder replays
 //! pick for pick too, or on the ring as the encoder its key took first in
-//! the row, whatever routing key the requests carry.
+//! the row, whatever routing key the requests carry. A row that places
+//! its items on the ring replays a second time, with a ring lent as the
+//! request's own and built from the row's answers: there an item is held
+//! to its recorded encoder, which the walk reaches first from the item's
+//! own key and from no routing key.
 //!
 //! A row records the handoff's form on its encoders. The gateway reads a
 //! prefill's form as it reads an encoder's, from the runtime, so a prefill
@@ -401,7 +405,15 @@ fn replay(row: &Row) -> Vec<String> {
         }
     }
     if let Some(assignment) = row.assignment {
-        found.extend(decided_sticky(row, assignment, &classes, &of_encoders));
+        let sticky = |lent| decided_sticky(row, assignment, &classes, &of_encoders, lent);
+        found.extend(sticky(false));
+        if row.encode_policy != FEWEST {
+            found.extend(
+                sticky(true)
+                    .into_iter()
+                    .map(|why| format!("on a ring lent for the items: {why}")),
+            );
+        }
         return found;
     }
     found.extend(decided(row, &classes, &of_encoders, false));
@@ -870,12 +882,16 @@ fn sticky_spec(row: &Row, assignment: Assignment) -> Result<PolicySpec, String> 
 
 /// What of the answers of a row under the sticky routing-key override does
 /// not replay, request by request, through the one call of a host in
-/// process under the settings' own document ([`sticky_spec`]).
+/// process under the settings' own document ([`sticky_spec`]). With
+/// `lent`, each request whose answer placed keys states a ring built from
+/// that answer ([`ByAnswer`]) as its own, and every key is held to its
+/// recorded encoder.
 fn decided_sticky(
     row: &Row,
     assignment: Assignment,
     classes: &EncodeClasses,
     offers: &[EncodeOffer],
+    lent: bool,
 ) -> Vec<String> {
     let applied = sticky_spec(row, assignment)
         .and_then(|spec| AppliedSpec::validate(&spec).map_err(|err| err.to_string()));
@@ -922,9 +938,29 @@ fn decided_sticky(
             .map(|item| Identity::plain(item))
             .collect();
         let digest = Identity::hashed(fingerprint(request.items.concat().as_bytes()));
+        // On a lent ring the answer's keys are the ring's, and the one key
+        // carries the text the gateway placed it by.
+        let of_answer = match answer {
+            Answer::Placed {
+                keys: placed_by,
+                encoders: recorded,
+                ..
+            } if lent && !placed_by.is_empty() => Some(ByAnswer {
+                keys: placed_by,
+                encoders: recorded,
+                listed: row.encoders.len(),
+            }),
+            _ => None,
+        };
+        let one_text = (of_answer.as_ref())
+            .filter(|ring| ring.keys != request.items.as_slice())
+            .and_then(|ring| ring.keys.first());
         let mut items = EncodeItems::default();
         items.keys = &keys;
-        items.one = (!request.fanout && !keys.is_empty()).then_some(digest);
+        items.one = match one_text {
+            Some(text) => Some(Identity::plain(text)),
+            None => (!request.fanout && !keys.is_empty()).then_some(digest),
+        };
         items.references = request.references;
         items.decode_images = request.decode_images;
         let keyed;
@@ -938,6 +974,7 @@ fn decided_sticky(
         let mut asked = PlaceRequest::of(MODEL, WorkerLists::Encode(lists));
         asked.headers = headers;
         asked.media.images = u16::from(request.images);
+        asked.ring = of_answer.as_ref().map(|ring| ring as &dyn LentRing);
         asked.encode = Some(items);
         let mut placement = match (engine.place(&asked), answer) {
             (Ok(placement), Answer::Placed { .. }) => placement,
@@ -993,7 +1030,7 @@ fn decided_sticky(
             .filter_map(|encoder| place(2, encoder))
             .filter_map(|at| u32::try_from(at).ok())
             .collect();
-        let same = if ring {
+        let same = if ring && !lent {
             // A ring's owner is not one identity in the gateway's ring and
             // this crate's: a key is held to the encoders it was offered,
             // and to the encoder it took first in the row.
