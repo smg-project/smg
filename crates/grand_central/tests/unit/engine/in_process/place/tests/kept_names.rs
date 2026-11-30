@@ -1,5 +1,6 @@
 //! The cases of how the engine's own call reads a request's headers: by
-//! the names its document keeps parsed, and each header once a request.
+//! the names its document keeps parsed, and the header a routing value came
+//! from once a request.
 
 use super::*;
 
