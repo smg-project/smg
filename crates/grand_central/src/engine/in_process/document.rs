@@ -99,6 +99,10 @@ pub(in crate::engine) struct InForce {
     /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
+    /// What the one call for a request asks first for a single request over
+    /// a list ([`SingleFirst`]), read once, here: that call tests this word
+    /// and no other of the document ahead of its first ask.
+    pub(super) single_first: SingleFirst,
     /// The profiles' labels, by their positions in the document
     /// ([`Self::label_at`]): a labelled model's policy, and any other
     /// profile's name ([`labels::of`]), as strings that live as long as
@@ -207,6 +211,32 @@ struct Named {
 #[derive(Debug)]
 pub(super) struct NoSuchProfile;
 
+/// What the one call for a request ([`InProcess::place`]) asks first for a
+/// single request over a list, under one document. It is decided once,
+/// where the document is put in force ([`InForce::of`]). A document held
+/// for a profile a request names ([`InForce::named`]) says its own, which
+/// the call for such a request reads ([`InProcess::place_overriding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SingleFirst {
+    /// A decision: the request is handed to it as its maker, and a plain
+    /// one of a place one pick decides is answered that place inside it,
+    /// ahead of its making.
+    Decision,
+    /// The request's place, ahead of the request's maker. One pick decides
+    /// every single place the document names
+    /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)),
+    /// and the pick is the whole of what the document asks of a plain
+    /// request ([`InForce::leases_or_samples`]). So nothing of such a
+    /// request is built for its pick. A request that is not plain, or that
+    /// states a route's rule, is asked a decision, and so is one whose
+    /// pick keeps nobody, behind that pick.
+    Place,
+    /// The worker the request names: a binding of the document names a
+    /// target source ([`AppliedSpec::names_target`]), and the request's
+    /// number is read ahead of a decision.
+    Target,
+}
+
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -237,10 +267,19 @@ impl InForce {
             && !any_shadow
             && !samples
             && !hears.contains(EventKind::Issued);
+        let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
+        let single_first = if spec.names_target() {
+            SingleFirst::Target
+        } else if !leases_or_samples && engine.singles_alone() {
+            SingleFirst::Place
+        } else {
+            SingleFirst::Decision
+        };
         Self {
             hears,
             hears_beside_table,
-            leases_or_samples: hears.intersects(EventSet::LEASE) || samples,
+            leases_or_samples,
+            single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             keepers_read_signals: engine.keepers_read_signals(),

@@ -99,6 +99,7 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 #[cfg(feature = "client")]
 pub use self::asked::{Asked, DecodeAsked};
 use super::{
+    document::SingleFirst,
     encode::{splits, EncodeLists},
     InProcess, LendsLists, Loaded, WorkerLists,
 };
@@ -1294,6 +1295,35 @@ impl Places {
     }
 }
 
+/// What `request` states where one ask of its call finds it plain
+/// ([`RequestMaker::plain`]), and `None` where it does not. `missed` are the
+/// targets the call's earlier asks could not send to, and `places` the
+/// places of its list the ask is held to ([`Call::admitted`]).
+///
+/// A first attempt that names nothing tried or missed, is held to no place
+/// of its list, demands nothing, carries no encode item and asks no decode
+/// again ([`PlaceRequest::asks_decode_again`]) is plain. Its size is the
+/// one the request made would state.
+///
+/// The one test of it: the request made answers by it ([`Made`]), and so
+/// does the ask that picks a place ahead of a making ([`place_ahead`]).
+#[inline]
+fn plain_of(
+    request: &PlaceRequest<'_>,
+    missed: &[WorkerId],
+    places: Option<&[u32]>,
+) -> Option<Plain> {
+    let first = request.attempt == 0 && request.tried.is_empty() && missed.is_empty();
+    let first = first && places.is_none();
+    let again = request.asks_decode_again();
+    let asks_more = !request.demands.is_none() || request.encode.is_some() || again;
+    (first && !asks_more).then(|| Plain {
+        phase: request.phase(),
+        wires: WireModes::NONE,
+        prompt_tokens: prompt_tokens_of(request.prompt.tokens),
+    })
+}
+
 impl RequestMaker for Made<'_, '_> {
     fn model(&self) -> &str {
         self.request.model
@@ -1460,21 +1490,11 @@ impl RequestMaker for Made<'_, '_> {
         Some((ring?, places))
     }
 
-    // A first attempt that names nothing tried or missed, is held to no
-    // place of its list, demands nothing, carries no encode item and asks
-    // no decode again ([`PlaceRequest::asks_decode_again`]) is plain. Its
-    // size is the one the request made would state.
+    // What its ask finds the request to state ([`plain_of`]): the ask's
+    // missed targets and its places are the ones this request is made
+    // with.
     fn plain(&self) -> Option<Plain> {
-        let request = self.request;
-        let first = request.attempt == 0 && request.tried.is_empty() && self.missed.is_empty();
-        let first = first && self.places.is_none();
-        let again = request.asks_decode_again();
-        let asks_more = !request.demands.is_none() || request.encode.is_some() || again;
-        (first && !asks_more).then(|| Plain {
-            phase: request.phase(),
-            wires: WireModes::NONE,
-            prompt_tokens: prompt_tokens_of(request.prompt.tokens),
-        })
+        plain_of(self.request, self.missed, self.places)
     }
 
     // By the sources its binding names in the decision's document, read
@@ -1829,10 +1849,17 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// stated among the pairs. An encode request's items are decided with its
 /// pair in one call ([`Loaded::decide_encode_at`]), and a decode decided
 /// again is asked through its guard ([`decode_again`]).
+///
+/// `plain` is what the ask found the request to state ([`plain_of`]),
+/// where the decision is to ask one pick for the request's place first.
+/// `None` asks no such pick: the request is not plain, its ask picked for
+/// the place ahead of this decision ([`place_ahead`]), or it is a pair's,
+/// whose place no one pick decides.
 #[inline]
 pub(super) fn decide(
     engine: Loaded<'_, '_>,
     made: &Made<'_, '_>,
+    plain: Option<Plain>,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> Result<(Option<AlonePick>, Option<Instant>), DecisionRefused> {
     let dated = Cell::new(None);
@@ -1841,7 +1868,7 @@ pub(super) fn decide(
         dated.set(Some(now));
         now
     };
-    let alone = engine.decide_into(made, Some(made), clock, whole)?;
+    let alone = engine.decide_into(made, Some(made), || plain, clock, whole)?;
     Ok((alone, dated.get()))
 }
 
@@ -2410,6 +2437,107 @@ fn raise(
     resume_unwind(panic)
 }
 
+/// The worker at the place `pick` names in `list`, the list its ask was
+/// lent: `None` where the list holds no worker there. The engine picked
+/// the place on the read of the worker that found it eligible, and under a
+/// document whose session table alone takes a word on a lease read it
+/// ready a second time: the worker is not read again here.
+#[inline]
+fn worker_picked<'l>(
+    engine: Loaded<'_, '_>,
+    list: Option<LentList<'l>>,
+    pick: AlonePick,
+) -> Option<&'l Arc<dyn Worker>> {
+    let worker = list?.workers.get(pick.place as usize)?;
+    // A caller of this call states no worker id of its own: where its
+    // list's records stand, they name the worker by its address, as the
+    // placement of a place does. The pick filled the list's cell, so a
+    // debug build's ask fills nothing.
+    debug_assert!(
+        list.and_then(|list| engine.members_of(list).records.get())
+            .is_none_or(|rows| rows.ids()[pick.place as usize] == worker_id(&**worker)),
+        "a caller of `place` states no worker id of its own"
+    );
+    Some(worker)
+}
+
+/// The first ask of a call for a single request over `list`, under a
+/// document that asks such a request's place first
+/// ([`SingleFirst::Place`]). The place of a plain request that states no
+/// route's rule ([`plain_of`], [`PlaceRequest::admits`]) is picked ahead
+/// of the request's maker ([`Made`]), which is not built for it. The pick
+/// is the request's whole answer: no decision is made, and no clock read
+/// but a budget's.
+///
+/// The pick runs under the engine's catch, as a decision does: a picker
+/// that panics costs its request alone, and so does a list lent with
+/// facts of another count than its workers
+/// ([`DecisionRefused::Faulted`]).
+///
+/// Every other request is asked as under any document. One that is not
+/// plain is asked a decision at once ([`single`]), and so is one that
+/// states a rule: where its rule is asked is its call's asks' to say. One
+/// whose pick keeps nobody is asked its first decision behind the pick
+/// ([`behind_pick`]), which asks no pick again: a rotation hands a request
+/// one turn of its list.
+///
+/// A request that states a budget has the budget's instant read ahead of
+/// the pick, where its first ask reads it under any document
+/// ([`Call::left`]): the asks behind the pick count the budget from there.
+///
+/// Out of line, as the read of a worker a request names is
+/// ([`target::single`]): a request that is asked a decision first pays
+/// nothing for this function.
+#[inline(never)]
+fn place_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    let unruled = request.admits.is_none();
+    let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
+        return single(engine, request, Some(list), &mut Call::default());
+    };
+    let began = (request.budget_micros != 0).then(Instant::now);
+    let pick = engine.caught(|| {
+        let members = engine.members_of(list);
+        // No place of such a document asks a key: the word is not asked.
+        Ok(super::single::alone_by(
+            engine,
+            request.model,
+            plain,
+            members,
+            |_, _| true,
+        ))
+    });
+    let Some(pick) = pick.map_err(Unplaced::Refused)? else {
+        return behind_pick(engine, request, list, began);
+    };
+    let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
+    let label = engine.label_at(pick.profile);
+    Ok(Placement::alone(Arc::clone(worker), label))
+}
+
+/// The first decision of a call whose pick ahead of it kept nobody
+/// ([`place_ahead`]), over `list`. The call's budget is counted from
+/// `began`, the instant that pick's ask read. The decision is given all of
+/// the budget and asks no pick for the request's place again ([`ask`]).
+/// Out of line: a pick that keeps nobody is no request's first path.
+#[cold]
+#[inline(never)]
+fn behind_pick<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+    began: Option<Instant>,
+) -> Result<Placement<'a>, Unplaced> {
+    let mut call = Call {
+        began,
+        ..Call::default()
+    };
+    ask::<false, true>(engine, request, Some(list), &mut call)
+}
+
 /// One ask for a single request over `list`, the list its caller lent:
 /// one decision, and the first of its targets that can be sent to
 /// ([`walk`]): ready ([`ready`]) and admitted by its route's rule. At a
@@ -2427,18 +2555,29 @@ fn raise(
 /// ([`single`]): such a request pays no test for a rule at its pick or
 /// at a target of its walk. A walk that takes no target tests once
 /// whether a rule is stated ([`hold_to_rule`]), in both instances.
-fn ask<'a, const RULE: bool>(
+///
+/// `ASKED_AHEAD` is set for one ask: the call's first decision behind the
+/// pick that [`place_ahead`] asked for the request's place and that kept
+/// nobody ([`behind_pick`]). That ask is given all of the request's
+/// budget, and its decision asks no pick for the place again
+/// ([`decide`]). Every other ask leaves it unset.
+fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: Option<LentList<'_>>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     let mut made = Made {
-        budget_micros: call.left(request)?,
+        budget_micros: if ASKED_AHEAD {
+            request.budget_micros
+        } else {
+            call.left(request)?
+        },
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;
-    let decided = decide(engine, &made, &mut whole);
+    let plain = if ASKED_AHEAD { None } else { made.plain() };
+    let decided = decide(engine, &made, plain, &mut whole);
     if let Some(panic) = made.panicked.take() {
         raise(engine.object, panic, whole, decided);
     }
@@ -2453,23 +2592,14 @@ fn ask<'a, const RULE: bool>(
         // worker is not read again here, and its route's rule is asked of
         // it.
         Some(pick) => {
-            let worker = at(pick.place).ok_or(Unplaced::NoWorkers)?;
-            // A caller of this call states no worker id of its own: where
-            // its list's records stand, they name the worker by its
-            // address, as the placement of a place does. The decision
-            // filled the list's cell, so a debug build's ask fills nothing.
-            debug_assert!(
-                list.and_then(|list| engine.members_of(list).records.get())
-                    .is_none_or(|rows| rows.ids()[pick.place as usize] == worker_id(&**worker)),
-                "a caller of `place` states no worker id of its own"
-            );
+            let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
             if RULE && !admitted(request, worker.as_ref()) {
                 let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
                 call.missed.push(id);
                 // The pick read the worker ready, and a place holds no
                 // decision: the rule is asked of the list at once.
                 hold_to_rule(request, list, None, &mut call.admitted)?;
-                return call.again(|call| ask::<RULE>(engine, request, list, call));
+                return call.again(|call| ask::<RULE, false>(engine, request, list, call));
             }
             let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
             placement.routing_key = made.key();
@@ -2514,7 +2644,7 @@ fn ask<'a, const RULE: bool>(
                     // The walk gave the decision up: a rule is asked of
                     // the list while the call holds none.
                     hold_to_rule(request, list, None, &mut call.admitted)?;
-                    call.again(|call| ask::<RULE>(engine, request, list, call))
+                    call.again(|call| ask::<RULE, false>(engine, request, list, call))
                 }
                 Err(unplaced) => Err(unplaced),
             }
@@ -2537,7 +2667,7 @@ fn single<'a>(
     if request.admits.is_some() {
         return ruled(engine, request, list, call);
     }
-    ask::<false>(engine, request, list, call)
+    ask::<false, false>(engine, request, list, call)
 }
 
 /// The first ask of a call for a single request that states a route's
@@ -2586,7 +2716,7 @@ fn ruled<'a>(
             hold_ahead(engine, request, list, &mut call.admitted)?;
         }
     }
-    ask::<true>(engine, request, list, call)
+    ask::<true, false>(engine, request, list, call)
 }
 
 impl InProcess {
@@ -2916,10 +3046,14 @@ impl InProcess {
                 target::pair(own, request, lists, None)
             }
             WorkerLists::Pair(ref lists) => pair::place(own, request, lists, &mut Call::default()),
-            WorkerLists::Single(list) if own.document.spec.names_target() => {
-                target::single(own, request, list)
-            }
-            WorkerLists::Single(list) => single(own, request, Some(list), &mut Call::default()),
+            // What a single request over a list is asked first was decided
+            // where the document was put in force: a request pays this one
+            // test of it.
+            WorkerLists::Single(list) => match own.document.single_first {
+                SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
+                SingleFirst::Place => place_ahead(own, request, list),
+                SingleFirst::Target => target::single(own, request, list),
+            },
             WorkerLists::None => single(own, request, None, &mut Call::default()),
             // A pair's lists and an encode request's are read where the
             // request holds them: a copy of either here costs every request

@@ -5,9 +5,10 @@
 //! The engine holds, for each such binding and each profile the binding
 //! could name, the document in force with that binding's `profile` written
 //! as that profile ([`InForce::named`]). The request is placed under that
-//! document by a single request's own road ([`super::single`]). So every
-//! step of its decision reads one profile, and its facts are made by the
-//! named profile's word. Its sessions rule, the sources of its routing
+//! document by a single request's own road ([`super::single`]), behind
+//! what that document has such a request asked first ([`SingleFirst`]). So
+//! every step of its decision reads one profile, and its facts are made by
+//! the named profile's word. Its sessions rule, the sources of its routing
 //! value, its overload block and its shadow are the binding's. The
 //! binding's canary is left out of that document: the named profile
 //! decides every request that names it.
@@ -23,7 +24,7 @@
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
-use super::{declined, single, target, Call, PlaceRequest, Unplaced};
+use super::{declined, place_ahead, single, target, Call, PlaceRequest, SingleFirst, Unplaced};
 use crate::{
     engine::{decision::PROFILE_OVERRIDE, InProcess, WorkerLists},
     tracking::Placement,
@@ -119,9 +120,13 @@ impl InProcess {
         // profile.
         let decides = named.unwrap_or(&document);
         let own = self.under(decides);
-        match list {
-            Some(list) if decides.spec.names_target() => target::single(own, request, list),
-            list => single(own, request, list, &mut Call::default()),
+        // What the document that decides has a single request over a list
+        // asked first, its own word: a named profile's document says it of
+        // its own places.
+        match (list, decides.single_first) {
+            (Some(list), SingleFirst::Target) => target::single(own, request, list),
+            (Some(list), SingleFirst::Place) => place_ahead(own, request, list),
+            (list, _) => single(own, request, list, &mut Call::default()),
         }
     }
 }

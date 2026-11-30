@@ -105,7 +105,7 @@ use self::{
 use super::{
     decision_engine::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
-        Request, RequestMaker,
+        Plain, Request, RequestMaker,
     },
     explain::shadow::Shadowed,
     framework::{
@@ -1112,9 +1112,9 @@ impl InProcess {
     ) -> Result<Decided, DecisionRefused> {
         let mut whole = None;
         let document = self.in_force();
-        let alone = self
-            .under(&document)
-            .decide_into(maker, None, clock, &mut whole);
+        let alone =
+            self.under(&document)
+                .decide_into(maker, None, || maker.plain(), clock, &mut whole);
         // The document is let go ahead of the answer's making: an answer
         // made while it is held is moved once more behind its release.
         drop(document);
@@ -1142,14 +1142,21 @@ impl Loaded<'_, '_> {
     /// holders asks it for the block hashes its making left to the road
     /// that reads them ([`Made::hashed_whole`]). A host's own maker hashes
     /// its request itself and hands none.
+    ///
+    /// `plain` says what the request states where it is plain and its
+    /// place is still to be asked ([`Self::placed_or`]). It is asked under
+    /// the catch, once: a host's maker answers it
+    /// ([`RequestMaker::plain`]), and the engine's own call says what its
+    /// ask found ([`place::decide`]).
     fn decide_into(
         self,
         maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
+        plain: impl FnOnce() -> Option<Plain>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<Option<AlonePick>, DecisionRefused> {
-        self.caught(|| self.placed_or(maker, late, clock, whole))
+        self.caught(|| self.placed_or(maker, late, plain, clock, whole))
     }
 }
 
@@ -1436,10 +1443,16 @@ impl Loaded<'_, '_> {
     /// The decision's pass: the place it answers, or its whole decision
     /// written into `whole` with whether the request made stated the later
     /// decode.
+    ///
+    /// `plain` is asked once, ahead of the request's making: what the
+    /// request states where it is plain ([`Plain`]). `None` asks no pick
+    /// for the request's place: the request is not plain, or its caller
+    /// asked that pick itself ahead of this pass and it kept nobody.
     fn placed_or(
         self,
         maker: &impl LendsLists,
         late: Option<&Made<'_, '_>>,
+        plain: impl FnOnce() -> Option<Plain>,
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<Option<AlonePick>, DecisionRefused> {
@@ -1449,7 +1462,7 @@ impl Loaded<'_, '_> {
         let mut picked = None;
         // The cell the pick asked, with the value it gave.
         let mut asked = None;
-        match (maker.plain(), maker.workers()) {
+        match (plain(), maker.workers()) {
             (Some(plain), WorkerLists::Single(lent)) if plain.phase == Phase::Single => {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);

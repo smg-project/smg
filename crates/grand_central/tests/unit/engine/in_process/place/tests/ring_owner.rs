@@ -51,7 +51,7 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
 fn named_by(engine: &'static InProcess, request: &PlaceRequest<'_>, call: &Call) -> Vec<u32> {
     let made = Made::asked(engine.loaded(), request, call);
     let mut whole = None;
-    let decided = decide(engine.loaded(), &made, &mut whole);
+    let decided = decide(engine.loaded(), &made, made.plain(), &mut whole);
     assert!(matches!(decided, Ok((None, _))), "a whole decision");
     let (outcome, _) = whole.expect("the decision");
     let pick = outcome.decision.pick().expect("a pick");

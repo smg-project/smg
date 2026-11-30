@@ -1812,6 +1812,14 @@ scorer and under another picker.
    told nothing of such a pick, whose binding states no sessions rule or whose request states no
    key.
 
+   The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that
+   nothing of the request is gathered for it. It does so where one pick decides every single place
+   of the document, no binding names a target source, no stage, count of sends or session table
+   takes a lease's events and no sample is kept. Under any other document the call reads a named
+   target or asks a decision first, and that decision asks the pick, as every other entry's does.
+   A request that names its profile (`InProcess::place_overriding`) is asked what the document
+   that decides it asks.
+
    Under a document that keeps a sample (decision 7) the engine asks the maker the request's id
    behind the pick, and reads the clock for a place it keeps. A maker that answers the id itself
    builds no request for it, as the maker inside `InProcess::place` and a request stated ahead do.
