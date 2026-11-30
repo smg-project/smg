@@ -654,6 +654,44 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
     assert_eq!(forced.forcing.as_deref(), Some("lookup"));
 }
 
+/// Several required calls on the DeepSeek V3 table, whose layout says what its template writes
+/// between two calls: the tag takes the blocks alone, with no trigger, so no free text stands
+/// after a block, and the template's newline stands inside the block before every call after
+/// the first.
+#[test]
+fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_text() {
+    let Ok(Prepared::Constraint {
+        constraint: ToolConstraint::StructuralTag(tag),
+        ..
+    }) = super::constraint(
+        ParserChoice::Symphony,
+        &names(Some("deepseek_v3"), Some("deepseek_v3")),
+        Asks::Chat(&request(json!({
+            "model": "deepseek-ai/DeepSeek-V3-0324",
+            "tool_choice": "required",
+        }))),
+        &tools(),
+        false,
+        false,
+        symphony::GrammarStart::AfterReasoning,
+        TagVocabulary::Current,
+        &templates(),
+    )
+    else {
+        panic!("the table's tag, not the older registry's schema");
+    };
+    let format = serde_json::from_str::<Value>(&tag).expect("JSON");
+    let format = &format["format"];
+    assert_eq!(format["type"], "tags_with_separator");
+    assert_eq!(format["separator"], "");
+    assert_eq!(format["triggers"], Value::Null);
+    assert_eq!(format["at_least_one"], true);
+    assert_eq!(format["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+    assert_eq!(format["tags"][0]["end"], "<｜tool▁calls▁end｜>");
+    let more = &format["tags"][0]["content"]["elements"][1]["content"];
+    assert_eq!(more["elements"][0]["value"], "\n");
+}
+
 /// The model's workers name the start when they all carry the same label; none or a missing
 /// label leaves it unknown, as does a pool of workers that start after their reasoning parser
 /// beside ones that do not say, and a first-token worker beside another kind names either
