@@ -2149,7 +2149,7 @@ impl Tree {
                 .is_some();
 
             // Track char counts: once a membership, also where the snapshot
-            // lists a tenant twice on one node (the later epoch stands).
+            // lists a tenant twice on one node (the entry listed last stands).
             if !listed_before {
                 self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
             }
