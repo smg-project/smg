@@ -9,10 +9,10 @@ use crate::{
 /// document's engine read a worker's count of a key's requests, the
 /// schema's default cap as one that is written. A rule that keeps what
 /// it places from the profile runs under a pair in the build of either
-/// host. One that makes the lifecycle's calls tells each side by the pick
-/// in its hand, where each side states its own word. One that makes some
-/// only tells a lease's words off a file, which keeps a word for each
-/// side of a pair.
+/// host. A host that makes the lifecycle's calls by the decision in its
+/// own hand tells each side by the pick it holds, where each side states
+/// its own word. One that tells a lease's words off a file of leases
+/// tells each side by the word its file keeps for that side.
 ///
 /// Under `epd` the rule runs on the pair's two sides, under either word,
 /// in the build of either host: an encode request's pair is filed as a

@@ -1378,6 +1378,7 @@ fn the_leases_slice_tells_each_side_in_flight() {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     store.issue_pair(prefill, decode).expect("filed");
     let on_decode = Dispatch {

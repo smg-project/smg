@@ -1316,10 +1316,11 @@ fn session_sides(
 /// time for ever sweeps nothing). The rule runs under the `single` plan, and
 /// on the sides of a `pd-pair` plan it covers: each side of a pair's pick states
 /// its own word for whether its stages hear of it. A rule that keeps what
-/// it places from the profile runs in the build of either host. One that
-/// makes the lifecycle's calls tells each side by the pick in its hand.
-/// One that makes some only tells a lease's words off a file, and its file
-/// keeps a word for each side of a pair.
+/// it places from the profile runs in the build of either host. A host
+/// that makes the lifecycle's calls by the decision in its own hand tells
+/// each side by the pick it holds. One that tells a lease's words off a
+/// file of leases, as the standalone controller does, tells each side by
+/// the word its file keeps for that side.
 /// Under a cap each side's records carry the count of its key's requests
 /// in flight, as a single's do.
 ///

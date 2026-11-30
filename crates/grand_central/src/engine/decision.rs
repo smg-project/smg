@@ -197,8 +197,10 @@ impl Targets {
 
     /// No target, of a pick the binding's sessions rule placed alone and
     /// keeps from the profile (`Pick::untold`): the pick a file of leases
-    /// lends with the words of such a request's lease, which lists no
-    /// target (`Sides::with_held_single`).
+    /// lends with the words of such a single's lease, which lists no
+    /// target (`Sides::with_held_single`). A pair's lent pick starts from
+    /// this list where the rule keeps the prefill side, and its targets
+    /// are pushed on it (`Sides::with_held_pair`).
     pub(crate) const fn untold() -> Self {
         Self {
             placing: Placing::RuleUntold,
