@@ -16,7 +16,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
 - A world holds each gateway's vetoes whole, by worker. A veto holds its worker back under every model the worker serves, and under one it takes later.
 - So a veto holds on a worker that list names ahead of the world, and for a decision in flight across a write that gives the worker one more model.
-- A deciding thread of a controller remembers which of a gateway's vetoes are on a list's workers, until those vetoes change or the list does. So a request pays nothing for a veto on a worker of another list.
+- A deciding thread of a controller remembers, in a bounded table, which of a gateway's vetoes are on a list's workers, until those vetoes change or the list does. A request whose thread holds that join reads no veto on a worker of another list.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.

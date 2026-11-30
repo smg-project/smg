@@ -200,8 +200,10 @@ impl GatewayPlaces {
     /// [`Self::taken`] under the asking gateway's `vetoes` as the
     /// decision's world lends them, over `list`: the vetoes that stand at
     /// `now` on the list's workers. A gateway that holds no veto pays one
-    /// test here. Any other is read through the thread's join of its run
-    /// to the list ([`Self::remembered`]).
+    /// test here. Under one that holds a veto, a list that holds no worker
+    /// reads no table ([`Self::taken_of_no_worker`]), and any other is read
+    /// through the thread's join of its run to the list
+    /// ([`Self::remembered`]).
     #[inline]
     pub(crate) fn taken_under<'a>(
         &'a mut self,
@@ -215,7 +217,22 @@ impl GatewayPlaces {
         if vetoes.is_none() {
             return self.taken(reach, asking, std::iter::empty());
         }
+        if list.ids.is_empty() {
+            return self.taken_of_no_worker(reach, asking);
+        }
         self.remembered(joins, reach, asking, vetoes, list, now)
+    }
+
+    /// [`Self::taken`] over a list that holds no worker, for a gateway that
+    /// holds a veto: no veto is on a worker of it. Every empty list's ids
+    /// read one address, which names no join: two of them would share one
+    /// name under a gateway, and each ask would make its join again. Out of
+    /// line and cold, so the test stays behind the test of no veto: a
+    /// gateway that holds none pays nothing for it.
+    #[cold]
+    #[inline(never)]
+    fn taken_of_no_worker<'a>(&'a mut self, reach: &ListReach, asking: Asking) -> Taken<'a> {
+        self.taken(reach, asking, std::iter::empty())
     }
 
     /// [`Self::taken_under`] for a gateway that holds a veto: through the
