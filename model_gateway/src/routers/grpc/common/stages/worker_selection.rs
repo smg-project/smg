@@ -3148,14 +3148,15 @@ impl WorkerSelectionStage {
     /// encoder. They name the gap as they name it for a classic request.
     /// Where they name none, the engine is asked the request once more with
     /// their filter of the pair in the place of the arm's two rules, and
-    /// what it places is the answer. Where it places nobody again, that
-    /// failure is dropped and they ask for the pair alone, as they ask for
-    /// a classic request's ahead of its encoders: the engine places that
-    /// pair, by one more call ([`placement::select_pair`]). A failure of
-    /// the pair is said again by that call, under the same filter, and it
-    /// is the answer. A pair that is placed is let go, which the engine
-    /// hears as a release. The answer is then no role's own: the stage
-    /// judges each role.
+    /// what it places is the answer. The spec's verdict and a decision the
+    /// engine refused are that ask's answer too, as they are the first's.
+    /// Any other failure of it is dropped, and they ask for the pair alone,
+    /// as they ask for a classic request's ahead of its encoders: the
+    /// engine places that pair, by one more call
+    /// ([`placement::select_pair`]). A failure of the pair is said again by
+    /// that call, under the same filter, and it is the answer. A pair that
+    /// is placed is let go, which the engine hears as a release. The answer
+    /// is then no role's own: the stage judges each role.
     ///
     /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
@@ -3393,8 +3394,25 @@ impl WorkerSelectionStage {
         };
         // The engine placed nobody under the arm's two rules, and these
         // lines named no gap: it is asked once more under their own filter.
-        if let Some(Ok(placed)) = again.map(|ask| ask(&eligible)) {
-            return Ok(placed);
+        if let Some(ask) = again {
+            match ask(&eligible) {
+                Ok(placed) => return Ok(placed),
+                // The spec's verdict and a decision the engine refused are
+                // this ask's answer as they are the first's: no pool
+                // explains them, and the pair alone, asked below, is no
+                // encode request and would not say them again.
+                Err(failure)
+                    if matches!(
+                        failure.verdict,
+                        PlacementFailure::NoPlanBound(_) | PlacementFailure::DecisionFailed(_)
+                    ) =>
+                {
+                    return Err(EpdSelectionFailure::Placement(failure));
+                }
+                // Any other failure is dropped: the pair alone says it
+                // again, under the same filter.
+                Err(_) => {}
+            }
         }
         let pair = placement::select_pair(
             &self.worker_registry,
@@ -6964,19 +6982,11 @@ mod tests {
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
     }
 
-    /// A decision the engine refuses for a request's encoders is the 500 a
-    /// pair's is, on a fleet whose every worker is open: no retry hint, and
-    /// the retry layer does not replay it. Under a policy spec whose encode
-    /// side ranks its encoders by a scorer that panics, the engine refuses
-    /// the decision of a request with media, and places the pair of a
-    /// request with none. So the stage's classic lines are asked nothing:
-    /// they would ask the engine for that pair alone, let it go, and answer
-    /// that no worker is available. The verdict is the refused decision's
-    /// own, for no side, and its words name the request's model. No classic
-    /// policy is made or asked. A classic selection has no like case: it
-    /// has no engine to refuse.
-    #[tokio::test]
-    async fn an_item_requests_decision_the_engine_refuses_is_a_500_as_a_pairs_is() {
+    /// The registry of a gateway whose engine refuses each decision that
+    /// ranks an encoder: its policy spec's encode side ranks its encoders
+    /// by a scorer of a host's own build, which panics where it is asked.
+    /// The pair's two sides are the stock presets'.
+    fn policies_refusing_at_the_encoders() -> PolicyRegistry {
         use smg_grand_central::{
             document::{AppliedSpec, PolicySpec},
             engine::{Candidate, RequestFacts, Scorer, TieBand},
@@ -7030,6 +7040,23 @@ mod tests {
             RoutingKeyOverrideConfig::default(),
         );
         engine_on(&policies, spec.expect("the stages hold the scorer"));
+        policies
+    }
+
+    /// A decision the engine refuses for a request's encoders is the 500 a
+    /// pair's is, on a fleet whose every worker is open: no retry hint, and
+    /// the retry layer does not replay it. Under a policy spec whose encode
+    /// side ranks its encoders by a scorer that panics, the engine refuses
+    /// the decision of a request with media, and places the pair of a
+    /// request with none. So the stage's classic lines are asked nothing:
+    /// they would ask the engine for that pair alone, let it go, and answer
+    /// that no worker is available. The verdict is the refused decision's
+    /// own, for no side, and its words name the request's model. No classic
+    /// policy is made or asked. A classic selection has no like case: it
+    /// has no engine to refuse.
+    #[tokio::test]
+    async fn an_item_requests_decision_the_engine_refuses_is_a_500_as_a_pairs_is() {
+        let policies = policies_refusing_at_the_encoders();
 
         let model = "epd-refused";
         let registry = ec_registry(
@@ -8677,18 +8704,18 @@ mod tests {
         }
     }
 
-    /// The stage of either arm over a fleet of one encoder and two pairs
-    /// for a request with an image whose decode must take images. The
-    /// encoder hands to both prefills. The first prefill pairs with the
-    /// first decode alone, which takes no images. The second pair takes
-    /// images, and its prefill stands under a liveness doubt.
+    /// A fleet of one encoder and two pairs, for a request with an image
+    /// whose decode must take images. The encoder hands to both prefills.
+    /// The first prefill pairs with the first decode alone, which takes no
+    /// images. The second pair takes images, and its prefill stands under
+    /// a liveness doubt.
     ///
     /// With `other_runtime` the second decode stands under that doubt too,
     /// and the fleet holds an idle decode of another runtime that takes
     /// images. No encoder is of that runtime, and its encode handoff is no
     /// prepared input: the route's two rules take that decode
     /// ([`states_runtime`], [`prepared_decode_is_served`]).
-    fn doubted_pair_stage(model: &str, engine: bool, other_runtime: bool) -> WorkerSelectionStage {
+    fn doubted_pair_fleet(model: &str, other_runtime: bool) -> Arc<WorkerRegistry> {
         use smg_worker::identity::basic::StallReason;
 
         let url = |port: u16| format!("grpc://127.0.0.1:{port}");
@@ -8724,8 +8751,13 @@ mod tests {
             let worker = registry.get_by_url(&url(port)).expect("registered");
             worker.set_stall(Some(StallReason::Wedged));
         }
+        registry
+    }
+
+    /// The stage of either arm over that fleet ([`doubted_pair_fleet`]).
+    fn doubted_pair_stage(model: &str, engine: bool, other_runtime: bool) -> WorkerSelectionStage {
         WorkerSelectionStage::new(
-            registry,
+            doubted_pair_fleet(model, other_runtime),
             Arc::new(epd_policies(None, engine, true)),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
@@ -8802,6 +8834,61 @@ mod tests {
             answers[0], answers[1],
             "classic's answer, then the engine's"
         );
+    }
+
+    /// A decision the engine refuses at its second ask is the 500 it is at
+    /// the first ([`doubted_pair_fleet`], two runtimes). The engine's
+    /// policy spec ranks the encoders by a scorer that panics
+    /// ([`policies_refusing_at_the_encoders`]). Its first ask sheds at the
+    /// pair, where the idle decode keeps it from crossing the doubt, and
+    /// ranks no encoder. The classic lines name no gap. The second ask,
+    /// under their filter, places the pair and ranks the encoder, and the
+    /// engine refuses that decision. The pair alone is no encode request:
+    /// asked behind a failure that was dropped it is placed and let go, and
+    /// the request reads a 503 that invites a retry.
+    #[tokio::test]
+    async fn a_decision_the_engine_refuses_at_its_second_ask_is_a_500_too() {
+        let model = "epd-refused-again";
+        let stage = WorkerSelectionStage::new(
+            doubted_pair_fleet(model, true),
+            Arc::new(policies_refusing_at_the_encoders()),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let typed = stage.select_encode_prefill_decode_workers(
+            model,
+            PlacementInputs::default(),
+            &[vec![1]],
+            IMAGE_FOR_A_SEEING_DECODE,
+            None,
+        );
+        let Err(EpdSelectionFailure::Placement(failure)) = typed else {
+            panic!("the placement's own verdict");
+        };
+        assert!(matches!(
+            failure.verdict,
+            PlacementFailure::DecisionFailed(_)
+        ));
+        assert!(matches!(failure.role, WorkerRole::Single));
+        let refusal = stage
+            .admit_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                None,
+                &[vec![1]],
+                IMAGE_FOR_A_SEEING_DECODE,
+                || pictured(1),
+            )
+            .await
+            .err()
+            .expect("the decision is refused");
+        assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            placement::DECISION_FAILED_CODE
+        );
+        assert_eq!(retry_after(&refusal), None);
+        assert!(!is_retryable_response(&refusal));
     }
 
     /// An encoder that applies no hints serves no pair of a request whose

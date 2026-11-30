@@ -3680,7 +3680,7 @@ request ──> route (HTTP or gRPC, any family)
 
   A request the engine places nobody for is answered by the stage's classic lines. They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves. Where they name none, they ask the engine the whole request once more, with their own filter of the pair in the two rules' place. That filter leaves out a worker no encoder they may use serves, and such a worker can stand in the way of a pair they place (section 8.2).
 
-  What the engine places then is the answer. Where it places nobody again, they ask it for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
+  What the engine places then is the answer. A plan the document does not bind and a decision the engine refused are answered at that ask as at the first (below). Where it places nobody otherwise, they ask it for the pair alone, by one more call, and let a placed pair go. The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
 
   That second ask is a stopgap, as the route's two rules are. Which decode an encoder serves is the class rule's to know, and its read of a decode is **[planned]**: it ends the three.
 

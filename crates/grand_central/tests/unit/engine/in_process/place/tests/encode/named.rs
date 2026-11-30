@@ -912,13 +912,13 @@ fn a_named_worker_that_cannot_take_an_encode_request_after_all_is_missed_on_its_
 /// prefill and refuses every decode behind the count is answered alike:
 /// the request with its item is missed on the decodes' side.
 ///
-/// The last legs make that prefill not ready as the count takes it, so
-/// the first decision sheds the request with the prefill's side. No leg
-/// states a hard demand, so that shed goes to the rule
+/// The last requests make that prefill not ready as the count takes it,
+/// so the first decision sheds each with the prefill's side. None of
+/// them states a hard demand, so that shed goes to the rule
 /// (`pair::goes_to_the_rule`): with its item, with no items stated and
 /// with an empty list of them. The rule takes nobody at the one place,
 /// and the miss names the prefills' side again, the rule's list. The rule
-/// is asked of that prefill twice in each leg.
+/// is asked of that prefill twice for each of them.
 ///
 /// The classic router asks its filter of the workers it gathers as
 /// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`). A
