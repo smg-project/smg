@@ -21,23 +21,26 @@ use smg_service_discovery::{
     start_service_discovery, DiscoveryConfig, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-use smg_worker::health::overload::OverloadThresholds;
+use smg_worker::{health::overload::OverloadThresholds, worker::HttpPoolConfig};
 use tokio::{sync::watch, task::JoinHandle, time};
 use tracing::error;
 
 pub(super) use self::flags::DiscoveryFlags;
 use self::{
-    flags::{refuse, refuse_settings, Credential},
+    flags::{refuse, refuse_settings, ClientTls, Credential},
     host::Host,
     jobs::Jobs,
 };
-use super::{election::ElectionObservation, readiness::reached, ConfigError};
+use super::{
+    election::ElectionObservation, readiness::reached, worker_objects::FoundDial, ConfigError,
+};
 use crate::{
     service::elector::Fence,
     worker_host::{Members, MembershipWriter, Objects},
 };
 
-/// The selected worker discovery provider and the credential it stamps.
+/// The selected worker discovery provider, the credential it stamps and the
+/// client identity its workers are dialed with.
 #[derive(Clone)]
 pub struct DiscoverySettings(Box<Settings>);
 
@@ -47,6 +50,7 @@ struct Settings {
     roles: Roles,
     runtime: RuntimeDiscoveryConfig,
     credential: Option<Credential>,
+    dial: ClientTls,
 }
 
 impl DiscoverySettings {
@@ -64,7 +68,15 @@ impl DiscoverySettings {
             roles,
             runtime,
             credential,
+            dial: ClientTls::default(),
         })))
+    }
+
+    /// The settings with `dial`: the client identity and the private CAs
+    /// the replica dials a found worker with.
+    pub(super) fn dialing_with(mut self, dial: ClientTls) -> Self {
+        self.0.dial = dial;
+        self
     }
 
     pub(super) fn runtime(&self) -> &RuntimeDiscoveryConfig {
@@ -75,11 +87,16 @@ impl DiscoverySettings {
         self.0.credential.as_ref()
     }
 
-    /// The key the replica calls the workers its discovery finds with,
-    /// where its start gave one: what the replica's holder hands the
+    /// What the replica's start gives for the workers its discovery finds:
+    /// the worker key, and HTTP clients that present the client identity
+    /// and trust the private CAs. The replica's holder hands them to the
     /// object of each such worker's row.
-    pub(super) fn worker_key(&self) -> Option<String> {
-        self.credential().map(|key| key.value().to_owned())
+    pub(super) fn found_dial(&self) -> FoundDial {
+        let dial = &self.0.dial;
+        FoundDial {
+            credential: self.credential().map(|key| key.value().to_owned()),
+            clients: (!dial.is_empty()).then(|| Arc::new(jobs::clients(dial))),
+        }
     }
 }
 
@@ -89,6 +106,7 @@ impl fmt::Debug for DiscoverySettings {
             .field("runtime", self.runtime())
             .field("roles", &self.0.roles)
             .field("credential", &self.credential())
+            .field("dial", &self.0.dial)
             .finish()
     }
 }
@@ -100,6 +118,7 @@ impl PartialEq for DiscoverySettings {
         self.0.config == other.0.config
             && self.0.roles == other.0.roles
             && self.0.credential == other.0.credential
+            && self.0.dial == other.0.dial
     }
 }
 
@@ -131,6 +150,11 @@ impl Discovery {
     /// ([`WorkerObjects::stating`](super::worker_objects::WorkerObjects::stating)),
     /// on the replica that found the worker and on every other one that
     /// was started with the key.
+    ///
+    /// A registration dials its worker with the client identity and the
+    /// private CAs of the start, where it gave any, and so does the object
+    /// of each row a discovery made. A certificate and a key that make no
+    /// identity are refused here, under the certificate's flag.
     pub(crate) fn registering(
         settings: &DiscoverySettings,
         objects: &Arc<Objects<Members>>,
@@ -142,7 +166,16 @@ impl Discovery {
             Arc::clone(objects.registry()),
             settings.credential().cloned(),
         ));
-        let jobs = Jobs::new(objects, door, overload).map_err(|error| {
+        // A client is built here from the start's identity and CAs, before
+        // a pass runs: a certificate and a key that make no identity are
+        // refused. Each CA file was held to its kind where it was read.
+        let dial = &settings.0.dial;
+        if !dial.is_empty() {
+            jobs::clients(dial)
+                .get(&HttpPoolConfig::default(), false)
+                .map_err(|reason| refuse(dial.flag(), reason))?;
+        }
+        let jobs = Jobs::new(objects, door, overload, dial).map_err(|error| {
             refuse(
                 "--discovery-provider",
                 format!("the jobs of a pass do not run: {error}"),

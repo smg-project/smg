@@ -48,6 +48,7 @@ use smg_worker::{
 };
 use wfaas::{ValidationError, WorkflowEngine, WorkflowId};
 
+use super::flags::ClientTls;
 use crate::worker_host::{
     registration_into_store, removal_from_store, Members, MembershipWriter, Objects,
 };
@@ -104,6 +105,19 @@ fn settings(overload: OverloadThresholds) -> RegistrationSettings {
     }
 }
 
+/// The HTTP clients a controller dials a found worker with, at its
+/// registration and behind it: over HTTP/1.1, with the client identity and
+/// the private CAs of `dial` where the start gave any.
+pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
+    WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: dial.identity().map(<[u8]>::to_vec),
+        ca_certificates: dial.ca_certificates().to_vec(),
+        upstream_http2: false,
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        pool_idle_timeout_secs: 0,
+    })
+}
+
 /// The host of a controller's job queue: what runs a discovery pass's jobs.
 pub(crate) struct Jobs {
     registry: Arc<WorkerRegistry<Members>>,
@@ -120,14 +134,16 @@ pub(crate) struct Jobs {
 impl Jobs {
     /// The host of a queue whose jobs write at `door`, over the worker
     /// objects of `objects`, each registration under the start's default
-    /// thresholds `overload`. A definition that does not validate is a fault
-    /// of this file and is answered as it is.
+    /// thresholds `overload` and dialing its worker with `dial`. A
+    /// definition that does not validate is a fault of this file and is
+    /// answered as it is.
     pub(crate) fn new(
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         overload: OverloadThresholds,
+        dial: &ClientTls,
     ) -> Result<Arc<Self>, ValidationError> {
-        Self::swept(objects, door, overload, ENDED_RUN_KEPT)
+        Self::swept(objects, door, overload, dial, ENDED_RUN_KEPT)
     }
 
     /// [`Self::new`] with `kept`, how long an ended run's state stands
@@ -143,6 +159,7 @@ impl Jobs {
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         overload: OverloadThresholds,
+        dial: &ClientTls,
         kept: Duration,
     ) -> Result<Arc<Self>, ValidationError> {
         let settings = settings(overload);
@@ -169,13 +186,7 @@ impl Jobs {
         removal.start_cleanup_task(Some(kept), Some(ENDED_RUN_SWEEP));
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
-            clients: WorkerHttpClientCache::new(WorkerHttpClientSettings {
-                client_identity: None,
-                ca_certificates: Vec::new(),
-                upstream_http2: settings.upstream_http2,
-                request_timeout_secs: settings.request_timeout_secs,
-                pool_idle_timeout_secs: 0,
-            }),
+            clients: clients(dial),
             settings,
             registration,
             removal,

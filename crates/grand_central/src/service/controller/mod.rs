@@ -498,16 +498,18 @@ impl Controller {
         let (standing, stood) = watch::channel(ElectionObservation::default());
         let steps = stood.clone();
         let journal = replication::journaled(&config.election.lease, config.decide_shards);
-        // The key of the workers this replica's discovery finds, where its
-        // start gave one: every replica holds it by its own start, so the
-        // object of a found row takes it whichever replica found the row.
+        // What this replica's start gives for the workers its discovery
+        // finds, the key and the client identity: every replica holds them
+        // by its own start, so the object of a found row takes them
+        // whichever replica found the row.
         #[cfg(feature = "discovery")]
         let found = config
             .discovery
             .as_ref()
-            .and_then(DiscoverySettings::worker_key);
+            .map(DiscoverySettings::found_dial)
+            .unwrap_or_default();
         #[cfg(not(feature = "discovery"))]
-        let found = None;
+        let found = worker_objects::FoundDial::default();
         let workers = Arc::new(worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
