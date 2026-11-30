@@ -57,7 +57,7 @@ use tonic::{
 use tracing::info;
 
 use super::{
-    config::Scope,
+    config::{self, Scope},
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
     election::{
@@ -132,6 +132,18 @@ const STANDBY_REGIME: &str =
 /// The longest a `StepDown` waits for a standby to hold the log's head: a
 /// `wait_ms` above it is refused by the field's name.
 const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
+
+/// The refusal of a `StepDown` whose successor's name no standby can
+/// state ([`names_a_standby`]). It does not say the name back.
+const SUCCESSOR_FORM: &str = "successor: a standby's controller id holds letters, digits, '.', '_' and '-' alone, in 253 bytes at most";
+
+/// Whether `name` can be a standing standby's. A standby's stream stands
+/// under its principal, which its hello states again as its controller
+/// id. So the name has a controller id's form ([`config::id_formed`])
+/// and a principal's length at the most ([`principal::NAME_MAX`]).
+fn names_a_standby(name: &str) -> bool {
+    name.len() <= principal::NAME_MAX && config::id_formed(name)
+}
 
 /// The path the transport routes the `Decide` call by.
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
@@ -434,6 +446,30 @@ impl Shared {
     pub(crate) fn hand_over(&self, term: u64) {
         if let Some(door) = self.election.get() {
             door.hand_over(term);
+        }
+    }
+
+    /// The same hand-over for the successor a `StepDown` named. The name
+    /// is kept for the ends of the standbys' streams, and the word is said
+    /// in that one step ([`Replication::names`]). The election answers the
+    /// word behind its leave ([`ElectionNotifier::hand_over_told`]). So a
+    /// stream ends with the name once the release is written, or its write
+    /// failed. A second name under the term says no word: the first stands.
+    pub(crate) fn hand_over_to(&self, term: u64, successor: String) {
+        if let Some(door) = self.election.get() {
+            let say = |left| door.hand_over_told(term, left);
+            self.replication.names(term, successor, say);
+        }
+    }
+
+    /// A stream this standby stood on ended under `ended`. Where the
+    /// leader that left names a successor there ([`successor`]), the
+    /// election is told whether the name is this replica's own
+    /// ([`ElectionNotifier::named`]). An end that names nobody says
+    /// nothing, and so does every end at a replica of an earlier build.
+    pub(crate) fn stream_ended(&self, ended: &Status) {
+        if let (Some(named), Some(door)) = (successor(ended), self.election.get()) {
+            door.named(named == self.controller_id);
         }
     }
 
@@ -822,25 +858,58 @@ struct Any {
     value: Vec<u8>,
 }
 
+/// The type a `NotLeader` stands under in a status's details.
+const NOT_LEADER: &str = "type.googleapis.com/smg.policy.v1.NotLeader";
+
 /// The refusal of a replica that does not lead, under `code` and `message`.
 /// Its details are a `google.rpc.Status`, the form every gRPC client decodes
 /// them as: it says both again and holds a `NotLeader` that names the
 /// holder's address; an empty one says no leader is known.
 pub(crate) fn not_leader(code: Code, message: impl Into<String>, leader_address: String) -> Status {
-    let message = message.into();
     let named = proto::NotLeader {
         leader_address,
         successor_id: String::new(),
     };
+    detailed(code, message.into(), &named)
+}
+
+/// `ended`, the end of a standby's stream at its leader's leave, with the
+/// successor that leave was asked for. It keeps the code and the message,
+/// and holds a `NotLeader` whose `successor_id` is the name. It names no
+/// leader: until a replica takes the lease, none leads. No other status
+/// names a successor.
+pub(crate) fn names_successor(ended: &Status, successor_id: String) -> Status {
+    let named = proto::NotLeader {
+        leader_address: String::new(),
+        successor_id,
+    };
+    detailed(ended.code(), ended.message().to_owned(), &named)
+}
+
+/// The status under `code` and `message` whose details hold `named`.
+fn detailed(code: Code, message: String, named: &proto::NotLeader) -> Status {
     let details = RpcStatus {
         code: code as i32,
         message: message.clone(),
         details: vec![Any {
-            type_url: "type.googleapis.com/smg.policy.v1.NotLeader".to_owned(),
+            type_url: NOT_LEADER.to_owned(),
             value: named.encode_to_vec(),
         }],
     };
     Status::with_details(code, message, details.encode_to_vec().into())
+}
+
+/// The successor the `NotLeader` in `ended`'s details names
+/// ([`names_successor`]): `None` where the details hold no `NotLeader`, or
+/// it names nobody.
+pub(crate) fn successor(ended: &Status) -> Option<String> {
+    let details = RpcStatus::decode(ended.details()).ok()?;
+    let named = details
+        .details
+        .iter()
+        .find(|any| any.type_url == NOT_LEADER)?;
+    let named = proto::NotLeader::decode(named.value.as_slice()).ok()?;
+    Some(named.successor_id).filter(|id| !id.is_empty())
 }
 
 /// The status of a call that needs a led store and found none
@@ -1454,10 +1523,10 @@ impl GrandCentral for Service {
 
     /// `StepDown`: the planned hand-over of the lease this replica holds,
     /// its checks in one order: the scope, the lead, the fields. A replica
-    /// that does not lead refuses by the leader's name. A named successor
-    /// is not served by this build: the election hands the lease to no
-    /// named replica. A `wait_ms` above [`STEP_DOWN_WAIT`] is refused by
-    /// its field.
+    /// that does not lead refuses by the leader's name. A `successor` that
+    /// is this replica's own name, one that no standby can state
+    /// ([`names_a_standby`]), and a `wait_ms` above [`STEP_DOWN_WAIT`], are
+    /// refused by their fields.
     ///
     /// The call waits `wait_ms` at the longest for one standby to hold the
     /// log's head as the wait's start read it
@@ -1467,13 +1536,22 @@ impl GrandCentral for Service {
     /// the wait found ([`Shared::hand_over`]). A caller that leaves inside
     /// the wait has said nothing.
     ///
+    /// A call that names a successor waits for that standby alone, and
+    /// refuses where the wait ends unmet: `FAILED_PRECONDITION`, by the
+    /// name and by what the wait found. This replica then leads on, and
+    /// nothing of it has changed. A wait that is met names the successor
+    /// to the standbys at the leave ([`Shared::hand_over_to`]). The name
+    /// is a preference: the election hands the lease to nobody, and the
+    /// named standby takes it by its own step, made first.
+    ///
     /// It answers once this replica leads that term no more, by the fence,
     /// read at each telling of the role's word. The caller's deadline
     /// bounds that: a call that runs out leaves the word said, and its
     /// caller reads `Leader`. A replica whose serve ends first answers
     /// `ABORTED`: it cannot say that the lease was let go. A second call
     /// under the same term says the word again, which changes nothing, and
-    /// is answered as the first.
+    /// is answered as the first. One that names a successor says no word
+    /// where a name stands for the term: the first name stands.
     async fn step_down(
         &self,
         request: Request<proto::StepDownRequest>,
@@ -1481,10 +1559,16 @@ impl GrandCentral for Service {
         let by = self.admit(Call::StepDown, &request)?.subject.clone();
         let term = self.leading(Instant::now())?;
         let asked = request.into_inner();
-        if !asked.successor.is_empty() {
-            return Err(Status::unimplemented(
-                "StepDown to a named successor is not served by this build",
+        let successor = asked.successor;
+        if successor == self.shared.controller_id {
+            return Err(Status::invalid_argument(
+                "successor: this replica leads; a StepDown names a standby or nobody",
             ));
+        }
+        // A name that no standby can state waits for nobody, and is not
+        // said back.
+        if !(successor.is_empty() || names_a_standby(&successor)) {
+            return Err(Status::invalid_argument(SUCCESSOR_FORM));
         }
         let wait = Duration::from_millis(u64::from(asked.wait_ms));
         if wait > STEP_DOWN_WAIT {
@@ -1494,16 +1578,39 @@ impl GrandCentral for Service {
             )));
         }
         let mut role = self.shared.role.clone();
-        let synced = self.shared.replication.synced_standby(term, wait).await;
+        let replication = &self.shared.replication;
+        let synced = replication.synced_standby(term, &successor, wait).await;
+        if let (Err(found), false) = (synced, successor.is_empty()) {
+            // A lead that ended inside the wait refuses as a replica that
+            // does not lead.
+            self.leading(Instant::now())?;
+            info!(
+                call = Call::StepDown.name(),
+                %by,
+                term,
+                %successor,
+                wait_ms = asked.wait_ms,
+                %found,
+                "a planned hand-over to a named successor is refused; this replica leads on"
+            );
+            return Err(Status::failed_precondition(format!(
+                "successor: the standby {successor} {found} inside the wait; this replica leads on"
+            )));
+        }
         info!(
             call = Call::StepDown.name(),
             %by,
             term,
+            %successor,
             wait_ms = asked.wait_ms,
-            synced,
+            synced = synced.is_ok(),
             "a planned hand-over is said to the election"
         );
-        self.shared.hand_over(term);
+        if successor.is_empty() {
+            self.shared.hand_over(term);
+        } else {
+            self.shared.hand_over_to(term, successor);
+        }
         loop {
             if self.shared.leading(Instant::now()) != Some(term) {
                 return Ok(Response::new(proto::Ack::default()));

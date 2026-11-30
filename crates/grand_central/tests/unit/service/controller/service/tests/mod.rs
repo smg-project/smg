@@ -63,6 +63,15 @@ const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 
+impl Shared {
+    /// This state's words to the election go through `door`, with no
+    /// election thread behind it: a case's own, for what a standby says
+    /// there. A second door changes nothing.
+    pub(in crate::service::controller) fn told_through(&self, door: election::ElectionNotifier) {
+        let _ = self.election.set(door);
+    }
+}
+
 /// A candidate over a lease of its own, the election's writer and one
 /// listener's service over that candidate's fence.
 fn service(scopes: &[Scope]) -> (Elector, watch::Sender<ElectionObservation>, Service) {
