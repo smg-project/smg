@@ -1092,13 +1092,25 @@ message RegisterWorkerRequest {
 // written: a URL, a runtime or a model id that holds a blank or a control
 // character is INVALID_ARGUMENT. Over a standing row (MODE_REPLACE,
 // MODE_UPSERT) the labels and the health policy are the registration's,
-// whole; any other field left unset or empty keeps the row's value, and an
-// overload, a signals, a demand facts or an encode offer block that is
-// present replaces the row's. A URL's first registration names its wire and
-// its role:
+// whole, but for one label (`kv_engine_id`, below); any other field left
+// unset or empty keeps the row's value, and an overload, a signals, a demand
+// facts or an encode offer block that is present replaces the row's. A URL's
+// first registration names its wire and its role:
 // INVALID_ARGUMENT by the field it leaves unset. A wire or a role that
 // states a number this contract does not name is INVALID_ARGUMENT at every
 // registration.
+//
+// The label `kv_engine_id` holds the id of the worker's KV transfer engine.
+// A registration may state it, and the controller's health loop writes the
+// one it reads of the engine. A registration that stays in the row's
+// incarnation and states no such label keeps the row's, and that silence is
+// no change of its facts: a MODE_UPSERT of equal facts or made in place, and
+// the same MODE_ADD of ranks called again. One that states the label writes
+// it, an empty value too: an empty one names no id, so a registrant takes
+// the id off by stating the label empty. A registration that starts another
+// incarnation takes its labels whole: a MODE_REPLACE, and a MODE_UPSERT that
+// starts one. A row that the kept label could carry past a bound below takes
+// the registration's labels as stated.
 //
 // Bounds, each INVALID_ARGUMENT by its field: a URL at most 2,048 bytes; a
 // runtime, a zone and a model id at most 256 bytes each; at most 128 labels,

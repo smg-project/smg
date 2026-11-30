@@ -15,6 +15,7 @@ use smg_worker::{
     settings::UnhealthyRemovalScope,
 };
 
+use super::found::KV_ENGINE_ID_LABEL;
 use crate::{
     engine::{
         view::{Phase, Role, WireModes, WorkerId},
@@ -436,7 +437,8 @@ fn standing_under(
 /// Check one stated row by its own rule, over the row its write expects to
 /// stand under its URL ([`standing_under`]). Nothing is written. The row's
 /// event signal is stated here, over the facts its callback states
-/// ([`Turn::asks_events`]).
+/// ([`Turn::asks_events`]). So are its life, and the engine id a standing
+/// row keeps ([`keep_engine_id`]).
 fn ready_row(
     turn: &impl Turn,
     maker: &Registrant,
@@ -471,11 +473,51 @@ fn ready_row(
     facts.signals.events = turn.asks_events(&facts);
     if let Some(row) = &standing {
         facts.incarnation = row.facts.incarnation;
+        keep_engine_id(&mut facts, row, maker);
     }
     facts.bounded(maker).map_err(MembershipWriteRefused::Past)?;
     turn.room(&facts, maker)?;
     let laid = standing.map(|row| (row.id, row.compare_new_facts(&facts)));
     Ok((facts, laid))
+}
+
+/// The third fact a registration's door states itself, beside a row's
+/// stream and its life: the KV transfer engine id `standing` holds, where
+/// the registration is silent of it and stays in the row's life. A row
+/// holds the id its worker's engine reported last: a registration that read
+/// one states it, and a controller's health adapter writes the one a
+/// probe's read gave. A registrant's silence is no word against it, so the
+/// row keeps its label, and a registration of facts that are equal but for
+/// that silence writes nothing.
+///
+/// Every comparison of a registration with the row that stands is made
+/// behind this call: the host door's ([`ready_row`]), and a served
+/// controller's registration call, for one row and for each rank. One that
+/// compared without it would read a silent registration as a change.
+///
+/// A registration that states the label writes it, another value and an
+/// empty one alike: an empty one names none, so a registrant clears the id
+/// by stating it empty. A registration that starts another life takes its
+/// own labels whole: a health loop reads that object's engine where the
+/// object starts not ready. Where the row would pass a bound with the kept
+/// label, the registration's own labels stand: no registration is refused
+/// for a label it did not state.
+pub(crate) fn keep_engine_id(facts: &mut WorkerFacts, standing: &WorkerRow, maker: &Registrant) {
+    if facts.labels.contains_key(KV_ENGINE_ID_LABEL) {
+        return;
+    }
+    let Some(id) = standing.facts.labels.get(KV_ENGINE_ID_LABEL) else {
+        return;
+    };
+    if standing.compare_new_facts(facts) == WorkerFactsChange::Another {
+        return;
+    }
+    facts
+        .labels
+        .insert(KV_ENGINE_ID_LABEL.to_owned(), id.clone());
+    if facts.bounded(maker).is_err() {
+        facts.labels.remove(KV_ENGINE_ID_LABEL);
+    }
 }
 
 /// What an add meets, over the rows it states. An add writes no row that

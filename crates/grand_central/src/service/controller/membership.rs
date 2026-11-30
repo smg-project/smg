@@ -150,9 +150,9 @@ use crate::{
         WorkerRow, WorkerStatus,
     },
     worker_host::{
-        asks_events_under, awaits_connect, dial_address, drain, lay, lay_one, lay_ready, stated,
-        stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
-        Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
+        asks_events_under, awaits_connect, dial_address, drain, keep_engine_id, lay, lay_one,
+        lay_ready, stated, stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused,
+        MembershipWriter, Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
     },
 };
 
@@ -572,6 +572,10 @@ impl MembershipCalls {
                 let laid = if mode == Mode::Replace {
                     WorkerFactsChange::Another
                 } else {
+                    // The row keeps its engine's KV transfer id where the
+                    // registration is silent of it: equal facts then
+                    // answer the row unmoved.
+                    keep_engine_id(&mut facts, &row, maker);
                     row.compare_new_facts(&facts)
                 };
                 match laid {
@@ -885,7 +889,7 @@ impl MembershipCalls {
             let read = worker_wire::rank_registration(spec, (&url, rank, width), |url| {
                 self.row_under(url)
             });
-            let (facts, standing) = match read {
+            let (mut facts, standing) = match read {
                 Err(unnamed) if mode == Mode::Replace && worker_wire::of_a_new_row(&unnamed) => {
                     return Err(absent());
                 }
@@ -899,12 +903,19 @@ impl MembershipCalls {
                 (_, None) => None,
                 // An add asks its maker of no row: the group's rule says
                 // which standing ranks are the same add's.
-                (Mode::Add, Some(row)) => Some((row.id, row.compare_new_facts(&facts))),
+                (Mode::Add, Some(row)) => {
+                    // A probe may have written the engine's id onto a rank
+                    // an add laid before it lost its lead. The same add
+                    // called again is silent of it, and the rank keeps it.
+                    keep_engine_id(&mut facts, row, maker);
+                    Some((row.id, row.compare_new_facts(&facts)))
+                }
                 (mode, Some(row)) => {
                     made_by(row, maker)?;
                     let laid = if mode == Mode::Replace {
                         WorkerFactsChange::Another
                     } else {
+                        keep_engine_id(&mut facts, row, maker);
                         row.compare_new_facts(&facts)
                     };
                     Some((row.id, laid))
