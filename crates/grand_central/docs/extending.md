@@ -42,6 +42,17 @@ The engine sheds and declines requests under names of its own, which no stock st
 | `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
+| `profile-override` | | | |
+
+### What a host says on its catalog
+
+A catalog also says what its host does for a request. The validator takes a field of this kind over a catalog that says so. Over any other it refuses the field as not in this build.
+
+| Call | What the host owes | The field it opens |
+|---|---|---|
+| `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+
+The call takes the catalog by value: `StageRegistry::builtin().naming_profiles()`. It is in a build with the `in-process` feature, as `InProcess::place_overriding` is. [A request that names its profile](policy-spec.md#a-request-that-names-its-profile) has the rules.
 
 ### The example program
 

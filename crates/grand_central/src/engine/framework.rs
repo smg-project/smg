@@ -5827,6 +5827,10 @@ struct Entry {
     /// then asks of its request and its two lists alone.
     #[cfg(feature = "in-process")]
     pair_drawn: bool,
+    /// Whether a request of the binding may name the profile that decides
+    /// it ([`Engine::allow_override`]). What the engine says a decision
+    /// of the binding reads then holds every profile's needs.
+    override_allowed: bool,
 }
 
 /// The sides of a pair that run under the pair's binding whatever binding
@@ -6469,6 +6473,7 @@ impl Engine {
                     sides_placed,
                     #[cfg(feature = "in-process")]
                     pair_drawn,
+                    override_allowed: false,
                     binding,
                 }
             })
@@ -6876,6 +6881,10 @@ impl Engine {
     /// ([`Self::decide_encode_pair`]): both sides run under the pair's
     /// binding, whatever binding covers their phase first. The host reads
     /// it at registration to choose the worker's stream.
+    ///
+    /// Under a binding that says `override: allowed` the answer holds every
+    /// profile's needs: a request of the binding reads what the profile it
+    /// names reads.
     pub fn needs_for(&self, model: &str, phase: Phase) -> Needs {
         self.reads_for(model, phase).0
     }
@@ -6898,16 +6907,24 @@ impl Engine {
     /// pair's side as the second word does. A profile kept its
     /// word when the engine was built, so a decision under no such stage
     /// reads nothing more for it.
+    ///
+    /// Under a binding that says `override: allowed` each word is true
+    /// where it is true of any profile of the document.
     pub fn reads_for(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
         let (own, marks) = self
             .resolve(model, phase)
             .map(|(entry, index, _)| {
-                (
+                let reads = (
                     self.profile_needs[usize::from(index)]
                         .or(self.shadow_needs(&entry.binding, phase))
                         .or(session_needs(&entry.binding, phase)),
                     self.marks[usize::from(index)],
-                )
+                );
+                if entry.override_allowed {
+                    self.with_every_profile(reads)
+                } else {
+                    reads
+                }
             })
             .unwrap_or_else(|| self.asked_reads(model, phase));
         match phase {
@@ -7204,7 +7221,8 @@ impl Engine {
     /// read the request text" and its kin, read at apply. A single decision
     /// over a host's worker lists skips its list's affinity table on this
     /// answer alone, so it never says less than [`Self::needs_for`] says of
-    /// a request of the phase.
+    /// a request of the phase. A binding that says `override: allowed`
+    /// counts here with every profile's needs, for each phase it covers.
     pub fn needs_for_phase(&self, phase: Phase) -> Needs {
         self.phase_needs[slot(phase)]
     }
@@ -7222,8 +7240,10 @@ impl Engine {
     /// the fact of a request its `match` reads, for each phase it covers. A pair's decode profile is a decode row of the
     /// pair binding's glob, whichever binding a decode lookup resolves to,
     /// and an `epd` pair's encode profile an encode row of it the same way.
-    /// Two bindings of one glob write one row a phase.
+    /// Two bindings of one glob write one row a phase. A binding that says
+    /// `override: allowed` writes every profile's needs in its rows.
     pub fn needs_rows(&self) -> Vec<(&str, Phase, Needs)> {
+        let (every, _) = self.every_profile();
         let mut rows: Vec<(&str, Phase, Needs)> = Vec::new();
         let mut held: HashMap<(&str, Phase), usize> = HashMap::new();
         for (at, entry) in (0..).zip(&self.bindings) {
@@ -7244,6 +7264,9 @@ impl Engine {
                         .or(self.shadow_needs(binding, phase))
                         .or(session_needs(binding, phase))
                         .or(self.asked_needs_at(at));
+                    if entry.override_allowed {
+                        needs = needs.or(every);
+                    }
                 }
                 // The decode side of every pair this binding's prefill
                 // lookup starts, and the encode side of an `epd` pair, each
@@ -8139,6 +8162,7 @@ impl Engine {
             sides_placed: _,
             #[cfg(feature = "in-process")]
                 pair_drawn: _,
+            override_allowed: _,
         } = entry;
         // The single plan's rows, under the binding's word for a pool the
         // overload veto empties: every path below filters this set.

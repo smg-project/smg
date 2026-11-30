@@ -110,8 +110,8 @@ thread_local! {
     pub(super) static TRIED: Cell<Vec<WorkerId>> = const { Cell::new(Vec::new()) };
 
     /// The calling thread's own run of lease ids ([`lease_id`]): the number
-    /// of the document its engine decides under, the run's next id and how
-    /// many ids the run has left.
+    /// the document its engine decides under keeps a thread's own under,
+    /// the run's next id and how many ids the run has left.
     static IDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
 
@@ -125,9 +125,13 @@ pub(super) const ID_RUN: u64 = 64;
 /// lease made each caller wait for the others' line. The ids a thread leaves
 /// of its run name no lease. A pair's lease takes its own step of the
 /// counter, so its id may read above a single's the thread issues after it.
+///
+/// The run stands under the number the document keeps a thread's own under.
+/// A request that names its profile is decided under a document held beside
+/// the one in force, and takes the next id of the same run.
 #[inline]
 fn lease_id(own: Loaded<'_, '_>) -> LeaseId {
-    let engine = own.document.applied;
+    let engine = own.document.thread_keeps_under;
     let (of, next, left) = IDS.get();
     if left != 0 && of == engine {
         IDS.set((of, next + 1, left - 1));

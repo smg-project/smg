@@ -154,6 +154,7 @@ impl Engine {
             sides_placed: _,
             #[cfg(feature = "in-process")]
                 pair_drawn: _,
+            override_allowed: _,
         } = entry;
         if binding.plan != Plan::Single {
             return None;

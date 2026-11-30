@@ -37,7 +37,7 @@ pub(crate) mod warm_up;
 pub use decision::{
     refuses_under, Decision, DecodePlacing, LiftedVeto, Overlap, OverlapSource, Pair, PairSide,
     Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets, Trace,
-    BINDING, MAX_TARGETS, TARGET_WORKER, TRACE_TOP,
+    BINDING, MAX_TARGETS, PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
 };
 pub use decision_engine::{
     AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, DecodeRefused,

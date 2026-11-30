@@ -150,12 +150,56 @@ pub(in crate::engine) struct InForce {
     /// them ([`Self::count_shadow`]): a document that names no shadow keeps
     /// none.
     shadow_tables: OnceLock<Box<ShadowCounts>>,
+    /// The profiles a request may name, for each binding that says
+    /// `override: allowed`, by the binding's place and then by name
+    /// ([`Self::named`]). Empty under a document none of whose bindings
+    /// says so: no decision of [`InProcess::place`] reads it.
+    named: Box<[Named]>,
+    /// The number a calling thread keeps what is its own under: its count
+    /// toward a sample ([`super::sample`]) and its run of lease ids
+    /// ([`super::single`]). It is the document's own number. A document
+    /// held for a profile a request names ([`Self::named`]) states the
+    /// number of the document it is held beside. So a thread that takes
+    /// plain and named requests in turn starts neither over.
+    pub(super) thread_keeps_under: u64,
 }
+
+/// One profile a request may name under a binding that says
+/// `override: allowed` ([`InForce::named`]).
+#[derive(Debug)]
+struct Named {
+    /// The binding's place in the document.
+    binding: u32,
+    /// The profile's name, as the document writes it.
+    name: Box<str>,
+    /// What the engine holds of the document that decides a request which
+    /// names the profile. It is the document in force with that binding's
+    /// `profile` written as this one, over the same stage objects and the
+    /// same session table. `None` for the binding's own profile.
+    document: Option<InForce>,
+}
+
+/// A request named a profile its binding cannot take ([`InForce::named`]).
+#[derive(Debug)]
+pub(super) struct NoSuchProfile;
 
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
-    pub(super) fn of(spec: AppliedSpec) -> Self {
+    pub(super) fn of(mut spec: AppliedSpec) -> Self {
+        let applied = next_applied();
+        // A named profile's document is held as any document is, under a
+        // number of its own: a list's value is made under each. What a
+        // thread keeps of its own, it keeps under this document's number.
+        let named = spec.take_named().into_iter().map(|named| Named {
+            binding: named.binding,
+            name: named.name,
+            document: named.spec.map(|spec| Self {
+                thread_keeps_under: applied,
+                ..Self::of(spec)
+            }),
+        });
+        let named = named.collect();
         let samples = spec.engine().explain_sample() != 0;
         let hears = spec.engine().hears();
         let hears_beside_table = spec.engine().hears_beside_table();
@@ -174,9 +218,43 @@ impl InForce {
             samples,
             kept: Mutex::default(),
             spec,
-            applied: next_applied(),
+            applied,
             shadow_tables: OnceLock::new(),
+            named,
+            thread_keeps_under: applied,
         }
+    }
+
+    /// What decides a request of the binding at `binding` that names the
+    /// profile `name` ([`InProcess::place_overriding`]): the document held
+    /// for that profile, or `None` where this document decides it. It
+    /// does under a binding that does not say `override: allowed`, where
+    /// the name is ignored, and for the name of the binding's own profile.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSuchProfile`] under a binding that says `override: allowed`,
+    /// where `name` is no profile the binding could name. The document
+    /// writes none of that name, or the validator would refuse it with the
+    /// binding's `profile` written so.
+    pub(super) fn named(&self, binding: u32, name: &[u8]) -> Result<Option<&Self>, NoSuchProfile> {
+        let from = self.named.partition_point(|named| named.binding < binding);
+        let upto = self.named.partition_point(|named| named.binding <= binding);
+        let allowed = &self.named[from..upto];
+        if allowed.is_empty() {
+            return Ok(None);
+        }
+        let found = allowed.binary_search_by(|named| named.name.as_bytes().cmp(name));
+        let at = found.map_err(|_| NoSuchProfile)?;
+        Ok(allowed[at].document.as_ref())
+    }
+
+    /// The documents held for the profiles a request may name
+    /// ([`Self::named`]).
+    fn named_documents(&self) -> impl Iterator<Item = &Self> {
+        self.named
+            .iter()
+            .filter_map(|named| named.document.as_ref())
     }
 
     /// Whether `kind` is among the kinds of event the document takes: its
@@ -298,9 +376,19 @@ impl InForce {
     /// The newest decision the document kept of the request `request_id`
     /// names, where it kept one ([`InProcess::explained`]): one scan of
     /// the ring under its lock, by the document's own number.
+    ///
+    /// A request that named its profile was kept by the document held for
+    /// that profile ([`Self::named`]), in a ring of its own. The answer is
+    /// the newest record of them all. A record names its profile by its
+    /// place, which is one place under each.
     pub(super) fn kept_sample(&self, request_id: &[u8]) -> Option<DecisionRecord> {
-        let kept = self.kept.lock();
-        kept.find(self.applied, GatewayId::LOCAL, fingerprint(request_id))
+        let own = {
+            let kept = self.kept.lock();
+            kept.find(self.applied, GatewayId::LOCAL, fingerprint(request_id))
+        };
+        let named = self.named_documents();
+        let named = named.filter_map(|document| document.kept_sample(request_id));
+        own.into_iter().chain(named).max_by_key(|record| record.at)
     }
 
     /// Counts what a shadow said, for its binding, in the table of the
@@ -340,7 +428,13 @@ impl InForce {
             for side in ShadowSide::ALL.into_iter().filter(|side| due[side.index()]) {
                 for kind in ShadowKind::ALL {
                     let cell = counts.map(|counts| counts.of(binding, side, kind));
-                    let count = cell.map_or(0, |cell| cell.load(Ordering::Relaxed));
+                    let own = cell.map_or(0, |cell| cell.load(Ordering::Relaxed));
+                    // A shadow asked beside a request that named its
+                    // profile counts for the same binding.
+                    let named = self.named_documents();
+                    let named = named.filter_map(|document| document.shadow_tables.get());
+                    let named = named.map(|counts| counts.of(binding, side, kind));
+                    let count = own + named.map(|cell| cell.load(Ordering::Relaxed)).sum::<u64>();
                     each(ShadowCount {
                         binding,
                         side,

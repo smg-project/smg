@@ -12,7 +12,7 @@ use std::sync::Arc;
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
-use crate::document::spec::{index_matching, IndexSpec, ProfileSpec, SignalSpec};
+use crate::document::spec::{index_matching, IndexSpec, Override, ProfileSpec, SignalSpec};
 #[cfg(feature = "in-process")]
 use crate::engine::sticky_sessions::SessionTable;
 use crate::{
@@ -40,6 +40,22 @@ struct BuiltFrom {
     profiles: BTreeMap<String, ProfileSpec>,
     view: ViewSpec,
     signals: BTreeMap<String, SignalSpec>,
+}
+
+/// One profile a request may name under a binding that says
+/// `override: allowed` ([`AppliedSpec::take_named`]).
+#[cfg(feature = "in-process")]
+#[derive(Debug)]
+pub(crate) struct NamedProfile {
+    /// The binding's place in the document.
+    pub(crate) binding: u32,
+    /// The profile's name, as the document writes it.
+    pub(crate) name: Box<str>,
+    /// The document with that binding's `profile` written as this one,
+    /// validated: what a request that names the profile is decided under.
+    /// `None` for the binding's own profile, which the document itself
+    /// decides.
+    pub(crate) spec: Option<AppliedSpec>,
 }
 
 /// One generation as a store applies it: the engine validated from a
@@ -108,6 +124,12 @@ pub struct AppliedSpec {
     /// Whether a binding names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
+    /// The profiles a request may name, for each binding that says
+    /// `override: allowed`, by the binding's place and then by name
+    /// ([`AppliedSpec::take_named`]). Empty under a document none of whose
+    /// bindings says so.
+    #[cfg(feature = "in-process")]
+    named: Box<[NamedProfile]>,
     /// What the bindings say of the overload switch, taken together
     /// ([`AppliedSpec::overload_switch`]).
     overload_switch: OverloadSwitch,
@@ -143,7 +165,8 @@ impl AppliedSpec {
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
         let built = document.built(catalog, denied_headers)?;
-        Ok(Self::of(document, document.digest()?, built))
+        let spec = Self::of(document, document.digest()?, built);
+        Ok(spec.naming(document, catalog, denied_headers))
     }
 
     /// [`AppliedSpec::validate`] over the stages `catalog` holds, under a
@@ -158,7 +181,8 @@ impl AppliedSpec {
         denied_headers: &[&str],
     ) -> Result<Self, SpecError> {
         let built = document.built(catalog, denied_headers)?;
-        Ok(Self::of(document, digest, built))
+        let spec = Self::of(document, digest, built);
+        Ok(spec.naming(document, catalog, denied_headers))
     }
 
     /// The generation of `document` under its `digest`: the engine it
@@ -208,9 +232,78 @@ impl AppliedSpec {
                 .map(|name| name.as_str().into())
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
+            #[cfg(feature = "in-process")]
+            named: Box::default(),
             overload_switch: OverloadSwitch::of(&document.bindings),
             key_sources,
         }
+    }
+
+    /// This generation with the profiles a request may name
+    /// ([`NamedProfile`]): for each binding of `document` that says
+    /// `override: allowed`, every profile of the document, in name order.
+    ///
+    /// A named profile decides its request as `document` would with that
+    /// binding's `profile` written as the named one. So that document is
+    /// validated here, over the same `catalog` and denied headers, once
+    /// for each such binding and each profile but the binding's own.
+    ///
+    /// A profile the binding could not name is left out: the validator
+    /// refuses the rewritten document. A profile that a binding names as
+    /// its shadow is one, since no live decision may use it. A request
+    /// that names such a profile is declined.
+    ///
+    /// Each validation builds every profile's stages once more. The engine
+    /// that takes this generation lets them go for this generation's own
+    /// ([`Self::take_named`]).
+    #[cfg(feature = "in-process")]
+    fn naming(
+        mut self,
+        document: &PolicySpec,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Self {
+        let Some(digest) = self.digest else {
+            return self;
+        };
+        let mut named = Vec::new();
+        for (at, binding) in document.bindings.iter().enumerate() {
+            let Ok(place) = u32::try_from(at) else { break };
+            if binding.profile_override != Override::Allowed {
+                continue;
+            }
+            // The single plan's two spellings of its profile.
+            let own = binding.profile.as_ref();
+            let own = own.or_else(|| binding.profiles.get("single"));
+            for name in document.profiles.keys() {
+                let spec = if Some(name) == own {
+                    None
+                } else {
+                    let mut rewritten = document.clone();
+                    let turned = &mut rewritten.bindings[at];
+                    turned.profile = Some(name.clone());
+                    turned.profiles.clear();
+                    let Ok(built) = rewritten.built(catalog, denied_headers) else {
+                        continue;
+                    };
+                    Some(Self::of(&rewritten, digest, built))
+                };
+                named.push(NamedProfile {
+                    binding: place,
+                    name: name.as_str().into(),
+                    spec,
+                });
+            }
+        }
+        self.named = named.into_boxed_slice();
+        self
+    }
+
+    /// A build with no engine over worker lists names no profile: the one
+    /// call that takes a name is that engine's.
+    #[cfg(not(feature = "in-process"))]
+    fn naming(self, _: &PolicySpec, _: &StageRegistry, _: &[&str]) -> Self {
+        self
     }
 
     /// The generation a store holds before any document is applied: number
@@ -238,6 +331,8 @@ impl AppliedSpec {
             view_headers: Box::default(),
             key_sources: Box::default(),
             names_target: false,
+            #[cfg(feature = "in-process")]
+            named: Box::default(),
             overload_switch: OverloadSwitch::On,
         }
     }
@@ -284,7 +379,47 @@ impl AppliedSpec {
     /// that outlives the document.
     #[cfg(feature = "in-process")]
     pub(crate) fn share_sessions(&mut self, table: Arc<SessionTable>) {
+        // A named profile's document pins and reads the same keys.
+        let named = self.named.iter_mut();
+        for spec in named.filter_map(|named| named.spec.as_mut()) {
+            spec.engine.share_sessions(Arc::clone(&table));
+        }
         self.engine.share_sessions(table);
+    }
+
+    /// The profiles a request may name under this generation, taken out of
+    /// it. They stand by the binding's place and then by name: one search
+    /// finds a binding's, and a second the name among them.
+    ///
+    /// Each one's document keeps this generation's stage objects
+    /// ([`Self::keep_from`]), and with them what the stages hold. So a
+    /// profile decides with one set of stages, whichever binding's request
+    /// names it.
+    ///
+    /// A document that kept another object for a profile is let go, and a
+    /// request that names its profile is declined. A word of a lease
+    /// reaches this generation's stages alone: a second set would hear a
+    /// request's issue and never its end. A host's factory that builds
+    /// another stage at each call makes such a document.
+    ///
+    /// The engine calls it once, where it takes the generation, behind
+    /// this generation's own keep.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn take_named(&mut self) -> Vec<NamedProfile> {
+        let mut named = std::mem::take(&mut self.named).into_vec();
+        named.retain_mut(|named| {
+            let Some(spec) = named.spec.as_mut() else {
+                return true;
+            };
+            spec.keep_from(self);
+            let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
+            kept.len() == own.len()
+                && kept
+                    .iter()
+                    .zip(own)
+                    .all(|(kept, own)| Arc::ptr_eq(kept, own))
+        });
+        named
     }
 
     /// Keeps `standing`'s stage objects, and with them what the stages

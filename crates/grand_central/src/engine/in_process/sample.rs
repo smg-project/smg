@@ -12,8 +12,10 @@
 //! writes a word another thread's decision reads. It starts over under
 //! another document, by the document's number and its generation, so a
 //! thread that decides under two engines in turn starts over at each
-//! change. Each thread keeps every Nth of its own decisions, as each
-//! decider of a controller does.
+//! change. A request that names its profile is decided under a document
+//! held beside the one in force, and counts under that one's number: the
+//! count runs across both. Each thread keeps every Nth of its own
+//! decisions, as each decider of a controller does.
 //!
 //! **A record is found by its request's id** ([`InProcess::explained`]),
 //! or where the request states none by the id its host states for it
@@ -49,16 +51,16 @@ thread_local! {
 
 /// Whether the decision of the request `id` names is the calling thread's
 /// next sample: the one step of the thread's count a decision takes, under
-/// the document's number and its generation. `decision` is the decision
-/// where it stands, which counts where it is a pick or a shed
-/// ([`SampleCount::keeps`]). A place hands none: it is a pick. A request
-/// that is found by no id ([`found_by`]) takes no step.
+/// the number its document keeps a thread's own under and its generation.
+/// `decision` is the decision where it stands, which counts where it is a
+/// pick or a shed ([`SampleCount::keeps`]). A place hands none: it is a
+/// pick. A request that is found by no id ([`found_by`]) takes no step.
 fn nth(own: Loaded<'_, '_>, id: &[u8], decision: Option<&Decision>) -> bool {
     if id.is_empty() {
         return false;
     }
     let document = own.document;
-    let (number, engine) = (document.applied, document.spec.engine());
+    let (number, engine) = (document.thread_keeps_under, document.spec.engine());
     COUNT.with(|kept| {
         let mut count = kept.get();
         let nth = match decision {
