@@ -124,4 +124,45 @@ mod tests {
             assert_eq!(reasons, expected, "{output}");
         }
     }
+
+    #[test]
+    fn an_escaped_slash_olmo_writes_is_the_slash_and_one_lfm_writes_keeps_its_backslash() {
+        // Olmo 3's template writes each value with `tojson`: a double-quoted string is a JSON
+        // string, where an escaped slash is the slash, whether the value is whole or the turn
+        // ends behind it or inside it. LFM2.5 writes Python, where a backslash before a slash
+        // stays; a single-quoted string is Python's under both, and so is an escape JSON does
+        // not have. Each row is the arguments as they left, to the byte.
+        let whole =
+            |value: &str| format!("<function_calls>\nopen(path={value})\n</function_calls>");
+        let cut = |value: &str| format!("<function_calls>\nopen(path={value}");
+        let list =
+            |value: &str| format!("<|tool_call_start|>[open(path={value})]<|tool_call_end|>");
+        let rows = [
+            (olmo3(), whole(r#""a\/b""#), r#"{"path": "a/b"}"#),
+            (olmo3(), cut(r#""a\/b""#), r#"{"path": "a/b""#),
+            (olmo3(), cut(r#""a\/b"#), r#"{"path": "a/b"#),
+            (lfm2_5(), list(r#""a\/b""#), r#"{"path": "a\\/b"}"#),
+            (olmo3(), whole(r"'a\/b'"), r#"{"path": "a\\/b"}"#),
+            (olmo3(), whole(r#""a\x41""#), r#"{"path": "aA"}"#),
+        ];
+        let (left, expected): (Vec<String>, Vec<&str>) = rows
+            .into_iter()
+            .map(|(format, output, arguments)| {
+                let events = drive(
+                    &mut Engine::new(format, Declared::default()),
+                    "<|im_start|>assistant\n",
+                    &[output.as_str()],
+                );
+                let json = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::ToolCallArguments { json, .. } => Some(&**json),
+                        _ => None,
+                    })
+                    .collect();
+                (json, arguments)
+            })
+            .unzip();
+        assert_eq!(left, expected);
+    }
 }

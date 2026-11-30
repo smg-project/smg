@@ -37,7 +37,10 @@ use crate::{
     tagged::{
         assembler::push_escaped,
         end_cut_call,
-        value::{cut as cut_json, json, python_literal, reads_back_as_an_argument, Kind},
+        value::{
+            cut as cut_json, json, literal_with_json_slashes, python_literal,
+            reads_back_as_an_argument, Kind,
+        },
     },
     Declared,
 };
@@ -63,7 +66,8 @@ pub enum Framing {
 pub enum Values {
     /// `True`, `False`, `None`, `'Paris'` or `"Paris"`.
     Python,
-    /// `true`, `false`, `null`, `"Paris"`.
+    /// `true`, `false`, `null`, `"Paris"`: a double-quoted string is JSON's, so an escaped slash
+    /// in it is the slash (`"a\/b"` is `a/b`, where Python keeps the backslash).
     Json,
     /// `"Paris"`, `"3"`, `"True"`, `"['a', 'b']"`: every value as `"%s"` of it, the quotes
     /// carrying no type and the text between them the value's characters as they are, no escape
@@ -789,7 +793,7 @@ impl Assembler {
         }
         let value = match self.values {
             Values::Quoted => quoted_value(&text, kind, scan.own_quote),
-            Values::Python | Values::Json => python_literal(&text)
+            Values::Python | Values::Json => literal(self.values, &text)
                 .filter(|json| reads_back_as_an_argument(json))
                 .unwrap_or_else(|| json(&text, None)),
         };
@@ -886,7 +890,7 @@ impl Assembler {
                 return Some(typed(inner, kind, own_quote));
             }
         }
-        python_literal(text).filter(|json| reads_back_as_an_argument(json))
+        literal(self.values, text).filter(|json| reads_back_as_an_argument(json))
     }
 
     /// The call's own `)`: `}` (or `{}`) with `source`, then `ToolCallEnd` with the parenthesis.
@@ -1074,7 +1078,7 @@ fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String
         let decoded = [Some(inner.len()), last_escape_start(inner)]
             .into_iter()
             .flatten()
-            .find_map(|end| python_literal(&format!("{quote}{}{quote}", &inner[..end])));
+            .find_map(|end| literal(values, &format!("{quote}{}{quote}", &inner[..end])));
         if let Some(mut json) = decoded.filter(|json| json.starts_with('"') && json.len() > 1) {
             json.pop();
             return json;
@@ -1099,6 +1103,17 @@ fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String
     }
     push_escaped(&mut json, known);
     json
+}
+
+/// The JSON of a literal as the dialect's `values` write it: under [`Values::Json`] the template
+/// wrote each value with `tojson`, so in a double-quoted string `\/` is the slash, as JSON has
+/// it; under the other dialects every string is Python's.
+fn literal(values: Values, text: &str) -> Option<String> {
+    if values == Values::Json {
+        literal_with_json_slashes(text)
+    } else {
+        python_literal(text)
+    }
 }
 
 /// Where the last escape of `text` begins: the byte of its last backslash that is not itself the
