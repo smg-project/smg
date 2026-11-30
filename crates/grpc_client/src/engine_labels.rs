@@ -158,6 +158,7 @@ impl ServerInfo {
 
 /// Keys worth extracting from SGLang gRPC `server_args` (which contains the full config).
 const SGLANG_GRPC_KEYS: &[&str] = &[
+    smg_worker::labels::SUPPORTS_THINKING_TOKEN_BUDGET_LABEL,
     prepared_input::CAPABILITY_LABEL,
     prepared_input::PAIRING_KEY_LABEL,
     "multimodal_encoder_dtype",
