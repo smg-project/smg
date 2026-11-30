@@ -234,6 +234,24 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// [`Self::clone_without_mm_pixels`] that also leaves the media
+    /// references out: for a side that never sends them, whose references
+    /// another side's answer replaces before it goes out. They are detached
+    /// for the clone and reattached to `self`, so they are not copied (an
+    /// inline `data:` URL's bytes included). A request of another engine
+    /// carries no references; its clone is [`Self::clone_without_mm_pixels`].
+    pub fn clone_without_mm_pixels_or_media_refs(&mut self) -> Self {
+        let refs = match self {
+            Self::Vllm(req) => req.media_refs.take(),
+            _ => None,
+        };
+        let clone = self.clone_without_mm_pixels();
+        if let Self::Vllm(req) = self {
+            req.media_refs = refs;
+        }
+        clone
+    }
+
     /// Clone for a PD side that carries no multimodal pixels (see
     /// `clear_mm_pixel_values`), without ever duplicating them: detach,
     /// clone, reattach to `self`. vLLM keeps `mm_hashes`/placeholders and the
