@@ -379,8 +379,9 @@ impl File {
         self.next_due.reached(now) || self.shown.hands.waits()
     }
 
-    /// Takes the turn and applies nothing: for the term's read, which no
-    /// handed frame changes.
+    /// Takes the turn and applies nothing. Two readers do: the term's
+    /// read, which no handed frame changes, and an operator's snapshot of
+    /// the leases, which tells the file as its last holder left it.
     pub(super) fn take(&self) -> Turn<'_> {
         // A case's count of takes, made ahead of the wait for the turn.
         #[cfg(test)]

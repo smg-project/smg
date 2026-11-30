@@ -8,7 +8,7 @@ A host can add policy code of its own in three ways. This page covers each way, 
 | [A WebAssembly component](#load-a-webassembly-component) | A component for the `smg:policy` package. | Inside the host, under a memory cap and a metered budget. |
 | [A gRPC plugin](#call-a-grpc-plugin) | A `PolicyPlugin` service. | Behind a Unix socket, or TCP with mutual TLS. |
 
-Host code sets up both plugin kinds, and [Plugin inputs and fallback](#plugin-inputs-and-fallback) covers what they share. [The built-in stages](stages.md) lists the stock stages. [Embed the engine](embedding.md) covers a host that decides in its own process.
+Host code loads both plugin kinds, and [Plugin inputs and fallback](#plugin-inputs-and-fallback) covers what they share. A spec can name a loaded plugin of either kind: see [Name a plugin in a spec](#name-a-plugin-in-a-spec). [The built-in stages](stages.md) lists the stock stages. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
 ## Register a Rust stage
 
@@ -22,6 +22,7 @@ Implement `Filter`, `Scorer` or `Picker`. Add a factory to `StageRegistry::built
 | `filter_with` | A filter that reads parameters. | The bare name, or `{ name: { .. } }`. |
 | `picker` | A picker that takes no parameter. | The bare name. A map under it is refused. |
 | `picker_with` | A picker that reads parameters. | The bare name, or `pick: { name: { .. } }`. |
+| `plugin` | A loaded plugin, under the name it was loaded under. | The name under `plugins`, and at one place of a profile. |
 
 - A factory handed to `scorer`, `filter` or `picker` runs once at a registration that finds its name free: its stage's name is checked there. It runs again where a validation reads an entry that names the stage, a dry run too.
 - Under one of [the engine's own refusal names](#the-engines-own-refusal-names), such as `binding`, such a factory runs at registration alone: validation refuses a spec that names the stage.
@@ -51,7 +52,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway and the standalone service say none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
@@ -418,6 +419,54 @@ fn component_scorer(
 
 [Component build and host example](../../../examples/wasm/wasm-guest-policy) · [WIT](../contracts/smg-policy.wit) · [Host configuration](../src/plugins/wasm/config.rs)
 
+## Name a plugin in a spec
+
+A host can hand a loaded plugin to its stage catalog: a WebAssembly component or a gRPC plugin. A spec then names the plugin, and no host code builds its stages.
+
+```rust
+use std::sync::Arc;
+use smg_grand_central::{
+    plugins::shared::OpenDecisions,
+    plugins::wasm::{Plugin, PluginSpec, Runtime},
+    stages::StageRegistry,
+};
+
+fn catalog_with(
+    decisions: &Arc<OpenDecisions>,
+    component: Vec<u8>,
+) -> Result<StageRegistry, Box<dyn std::error::Error>> {
+    let runtime = Arc::new(Runtime::new(decisions)?);
+    let plugin = Plugin::load(&runtime, PluginSpec::new("team-scorer", component))?;
+    let mut stages = StageRegistry::builtin();
+    stages.plugin(&plugin)?;
+    Ok(stages)
+}
+```
+
+```text
+plugins:
+  team-scorer: { failure: open }
+profiles:
+  default:
+    score:
+      - least-load
+      - team-scorer: { weight: 2 }
+    pick: best
+```
+
+- Hand the catalog to the validator as for a Rust stage. [The `plugins` field](policy-spec.md#plugins) lists the spec's rules.
+- A plugin's name is the name of its `PluginSpec` or its `GrpcPluginSpec`. Plugins and stages share one namespace: `plugin` refuses a name that is held.
+- A spec states no source of a plugin. The code a process runs and the address it dials are those its host loaded.
+- So an apply, a dry run and a spec read again load nothing. They bind the plugins that are loaded.
+- The validator refuses a spec that names a plugin the catalog does not hold. Its error stands at `plugins.<name>`.
+- The stages are the adapters of this page, with no fallback stage. The spec's `failure` word decides where the plugin fails, whatever the plugin's own row says.
+- Each validation takes one binder of the plugin. So the profiles of one spec forward a lifecycle event once.
+- A filter's stage forwards no event. So the validator refuses a plugin that subscribes to events where the spec names it under `filter` alone.
+- The validator refuses a gRPC plugin at a place whose stage its acknowledgement left out when the host loaded it. A WebAssembly component exports all three stages. So a spec cannot name a gRPC plugin that lists no stage: host code binds it.
+- A gRPC plugin's decision on a thread whose stream is not open takes the `failure` word at once. Call `Plugin::warm` on each deciding thread.
+- The validator refuses a plugin loaded under one of [the engine's own refusal names](#the-engines-own-refusal-names).
+- Neither stock program loads a plugin yet: `plugin` is a call of host code.
+
 ## Call a gRPC plugin
 
 - Implement the `PolicyPlugin` service with the supplied proto.
@@ -462,7 +511,7 @@ fn socket_picker(
 
 ## Plugin inputs and fallback
 
-Host code sets up both plugin kinds. A policy spec can name a registered stage adapter through the host's catalog. Under one of the engine's own refusal names it cannot: validation refuses that spec. A spec has no `plugins` field.
+Host code loads both plugin kinds. A policy spec can name a loaded plugin under `plugins`: see [Name a plugin in a spec](#name-a-plugin-in-a-spec). It can also name a stage adapter that the host registered in its catalog, with no `plugins` entry. Under one of the engine's own refusal names it can name neither: validation refuses that spec.
 
 A host building a profile in Rust can bind several adapters to one plugin binding. Catalog registration requires a distinct stage name for each entry, and each adapter takes its name from its plugin.
 

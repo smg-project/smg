@@ -737,13 +737,18 @@ impl SequentialPlan {
         let mut decode_request = match self.decode_form {
             SequentialPdDecodeForm::Full => proto_request.clone(),
             SequentialPdDecodeForm::TextPlusHashes => proto_request.clone_without_mm(),
-            // The references stay on the stripped side until the prefill
-            // side's media identity replaces them (`relay_to_decode`): the
-            // identity's expanded ids and hashes are what the side is
-            // stripped down to, so they must land before the strip.
-            SequentialPdDecodeForm::RefsThenIdentity | SequentialPdDecodeForm::IdentityOnly => {
-                proto_request.clone_without_mm_pixels()
+            // The stripped side never sends its references: the prefill
+            // side's media identity replaces them before the side goes out
+            // (`relay_to_decode`), or the request fails, so the clone leaves
+            // them out instead of copying them (an inline `data:` URL's bytes
+            // included).
+            SequentialPdDecodeForm::RefsThenIdentity => {
+                proto_request.clone_without_mm_pixels_or_media_refs()
             }
+            // The references stay on this side: they are its fallback when
+            // the prefill side returns no identity, and the decode worker
+            // reprocesses them.
+            SequentialPdDecodeForm::IdentityOnly => proto_request.clone_without_mm_pixels(),
         };
         if let ProtoGenerateRequest::Vllm(request) = &mut decode_request {
             request.ec_transfer_params_json = None;
@@ -1589,6 +1594,19 @@ mod tests {
         assert_eq!(value.as_object().unwrap().len(), 2);
     }
 
+    /// The prompt ids a tokenized vLLM side carries.
+    fn prompt_ids(request: &ProtoGenerateRequest) -> Vec<u32> {
+        match request {
+            ProtoGenerateRequest::Vllm(request) => match &request.input {
+                Some(vllm::generate_request::Input::Tokenized(tokenized)) => {
+                    tokenized.input_ids.clone()
+                }
+                _ => panic!("the side stays tokenized"),
+            },
+            _ => panic!("expected vLLM request"),
+        }
+    }
+
     fn identity() -> vllm::MediaIdentity {
         vllm::MediaIdentity {
             prompt_token_ids: vec![7, 8, 100, 100, 100, 9],
@@ -1967,15 +1985,15 @@ mod tests {
         let plan = refs_then_identity_plan();
         let workers = language_model_only_decode_pair(NIXL_CONNECTOR, None);
         let (prefill, mut decode) = plan.requests(media_refs_request("refs-relay", 1), &workers);
-        // The references go to the prefill side; the decode side holds them
-        // only until the identity lands.
+        // The references go to the prefill side only; the decode side, which
+        // the identity serves, is built without a copy of them.
         assert!(
             prefill.has_vllm_media_refs(),
             "the prefill side expands them"
         );
         assert!(
-            decode.has_vllm_media_refs(),
-            "the decode side holds them until the identity lands"
+            !decode.has_vllm_media_refs(),
+            "the decode side never carries them: the identity replaces them"
         );
         let ProtoGenerateRequest::Vllm(prefill_req) = &prefill else {
             panic!("expected vLLM request");
@@ -2017,8 +2035,9 @@ mod tests {
 
     /// A prefill that answers without a usable identity (none, or one
     /// without expanded ids) fails the request with a 502 the retry layer
-    /// does not replay; the decode side is never stripped, so its references
-    /// can never reach a language-model-only decode worker.
+    /// does not replay; the decode side is left as it was built, with its own
+    /// prompt ids and without the references, which never reach a
+    /// language-model-only decode worker.
     #[test]
     fn a_refs_side_without_an_identity_fails_before_the_refs_could_be_sent() {
         let plan = refs_then_identity_plan();
@@ -2041,9 +2060,14 @@ mod tests {
             !is_retryable_response(&response),
             "an older prefill servicer would fail every replay the same way"
         );
+        assert_eq!(
+            prompt_ids(&decode),
+            vec![7, 8, 9],
+            "without an identity the side is left as it was built"
+        );
         assert!(
-            decode.has_vllm_media_refs(),
-            "the references are never stripped without an identity"
+            !decode.has_vllm_media_refs(),
+            "it never carried the references"
         );
 
         let mut empty = identity();
@@ -2053,7 +2077,7 @@ mod tests {
             relay_to_decode(&plan, &workers, &mut decode, kv, Some(&empty)).is_err(),
             "an identity without ids is unusable"
         );
-        assert!(decode.has_vllm_media_refs());
+        assert_eq!(prompt_ids(&decode), vec![7, 8, 9]);
     }
 
     /// The stripped references side has no local recompute to fall back on:
@@ -2091,8 +2115,8 @@ mod tests {
     /// An identity whose batches do not all carry content hashes cannot key
     /// the decode prefix cache by what the media was: the request fails with
     /// the missing-identity 502 the retry layer does not replay, whether no
-    /// batch carries hashes or one of two does not, and the references are
-    /// never stripped.
+    /// batch carries hashes or one of two does not, and the identity is not
+    /// applied to the side.
     #[test]
     fn an_identity_without_hashes_for_every_batch_fails_before_the_side_could_be_sent() {
         let without_hashes = || {
@@ -2130,7 +2154,11 @@ mod tests {
                 "{name}"
             );
             assert!(!is_retryable_response(&response), "{name}");
-            assert!(decode.has_vllm_media_refs(), "{name}: never stripped");
+            assert_eq!(
+                prompt_ids(&decode),
+                vec![7, 8, 9],
+                "{name}: the identity is not applied"
+            );
         }
     }
 

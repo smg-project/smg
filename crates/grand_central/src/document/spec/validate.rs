@@ -1,5 +1,5 @@
 //! Validation of a [`PolicySpec`]: the checks of the view, the index map,
-//! the signals and each binding with its rules, and the document's four
+//! the signals, the plugins and each binding with its rules, and the document's four
 //! functions that run them and build the engine: [`PolicySpec::validate`],
 //! [`PolicySpec::validate_with`], [`PolicySpec::validate_in`] and
 //! [`PolicySpec::built`]. The checks of one profile's stages are in
@@ -14,15 +14,16 @@ use std::{
 use self::profile::check_profile;
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
-    IndexSpec, Match, Needs, OverloadSpec, Override, PlanName, PolicySpec, RoutingKeySpec,
-    RulePlaced, SessionsSpec, ShadowSpec, SignalSpec, SpecError, ViewSpec, API_VERSION,
-    DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES,
-    MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME,
-    MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
+    IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
+    PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec, SignalSpec, SpecError,
+    ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
+    MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS,
+    MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
     engine::{
-        framework::{Binding, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
+        decision::KEPT,
+        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -32,7 +33,7 @@ use crate::{
     },
     stages::{
         cost_terms::{signal_named, CostTerm},
-        registry::StageRegistry,
+        registry::{PluginHold, StageKind, StageRegistry},
     },
 };
 
@@ -415,14 +416,117 @@ impl Deferred {
     }
 }
 
+/// A plugin the document names, as its profiles' stages are built: the
+/// failure word its entry writes, and this build's one hold on the plugin.
+struct NamedHold {
+    failure: PluginFailure,
+    hold: Box<dyn PluginHold>,
+}
+
+/// The `plugins` block's checks, each refused by its path, and this build's
+/// hold on each plugin the block names. A name is one the catalog holds a
+/// loaded plugin under, and none the engine refuses requests under. A
+/// profile names a plugin at one place, and some profile names each entry.
+/// `closed` is refused for a plugin that a profile names as a scorer: a
+/// scorer scores flat under either word, so the word would close nothing.
+/// A plugin whose row lists lifecycle events is refused where the document
+/// names it under `filter` alone: a filter's stage is told no event, so the
+/// plugin would hear none of what its row lists. A plugin is refused at a
+/// place of a kind it said it does not serve when it was loaded: every
+/// decision there would take the failure word.
+fn check_plugins<'a>(
+    plugins: &'a BTreeMap<String, NamedPlugin>,
+    profiles: &BTreeMap<String, ProfileSpec>,
+    catalog: &StageRegistry,
+) -> Result<BTreeMap<&'a str, NamedHold>, SpecError> {
+    let mut holds = BTreeMap::new();
+    for (name, entry) in plugins {
+        let refused = |field, reason| SpecError::Plugin {
+            name: name.clone(),
+            field,
+            reason,
+        };
+        let Some(hold) = catalog.plugin_hold(name) else {
+            let reason = "no plugin of that name is loaded in this process";
+            return Err(refused("", reason));
+        };
+        if KEPT.contains(&name.as_str()) {
+            let reason =
+                "a name the engine refuses requests under: load the plugin under another name";
+            return Err(refused("", reason));
+        }
+        let (mut named, mut keeps, mut scores, mut picks) = (false, false, false, false);
+        for (profile, p) in profiles {
+            let at = |list: &str, i: usize| format!("profiles.{profile}.{list}[{i}]");
+            let filters = p.filter.iter().enumerate();
+            let filters = filters.filter(|(_, stage)| stage.name() == name);
+            let scorers = p.score.iter().enumerate();
+            let scorers = scorers.filter(|(_, stage)| stage.name() == name);
+            let pick = (p.pick.name() == name).then(|| format!("profiles.{profile}.pick"));
+            let mut places = filters
+                .map(|(i, _)| at("filter", i))
+                .chain(scorers.map(|(i, _)| at("score", i)))
+                .chain(pick);
+            named |= places.next().is_some();
+            if let Some(path) = places.next() {
+                let what = "a plugin at two places of one profile";
+                return Err(SpecError::NotInBuild { path, what });
+            }
+            keeps |= p.filter.iter().any(|stage| stage.name() == name);
+            scores |= p.score.iter().any(|stage| stage.name() == name);
+            picks |= p.pick.name() == name;
+        }
+        if !named {
+            return Err(refused("", "no profile names this plugin"));
+        }
+        if scores && entry.failure == PluginFailure::Closed {
+            let reason = "a scorer's plugin scores flat when it fails; `closed` holds for a filter or a picker";
+            return Err(refused(".failure", reason));
+        }
+        if hold.listens() && !(scores || picks) {
+            let reason = "the plugin hears lifecycle events, and this spec names it under `filter` alone, where it is told none";
+            return Err(refused("", reason));
+        }
+        // The plugin's own word at its load. A place of a kind it does not
+        // serve would take the failure word at every decision.
+        let places = [
+            (
+                keeps,
+                StageKind::Filter,
+                "the plugin said when it was loaded that it serves no filter, and this spec names it under `filter`",
+            ),
+            (
+                scores,
+                StageKind::Scorer,
+                "the plugin said when it was loaded that it serves no scorer, and this spec names it under `score`",
+            ),
+            (
+                picks,
+                StageKind::Picker,
+                "the plugin said when it was loaded that it serves no picker, and this spec names it under `pick`",
+            ),
+        ];
+        for (named_there, kind, reason) in places {
+            if named_there && !hold.serves(kind) {
+                return Err(refused("", reason));
+            }
+        }
+        let failure = entry.failure;
+        holds.insert(name.as_str(), NamedHold { failure, hold });
+    }
+    Ok(holds)
+}
+
 /// What a document's stages are built from: the catalog that makes them,
 /// the view's reading of a report, which a factory's build context hands
-/// out, and the document's signals, resolved, which it answers from.
+/// out, the document's signals, resolved, which it answers from, and the
+/// plugins the document names.
 #[derive(Clone, Copy)]
 struct StageInputs<'a> {
     catalog: &'a StageRegistry,
     reports: LoadReportReader,
     signals: &'a [SignalColumn],
+    plugins: &'a BTreeMap<&'a str, NamedHold>,
 }
 
 /// What a binding's checks read beside the binding.
@@ -476,12 +580,17 @@ fn check_header_match(
 ) -> Result<u8, SpecError> {
     check_header_name(&header.name, at.field("name"), cx.denied)?;
     check_unique(&header.values, &at.field("values"))?;
-    let mut listed = cx.view.headers.iter().zip(0..=u8::MAX);
-    let place = listed.find_map(|(name, place)| (*name == header.name).then_some(place));
-    place.ok_or_else(|| SpecError::HeaderNotAllowed {
+    header_place(cx.view, &header.name).ok_or_else(|| SpecError::HeaderNotAllowed {
         path: at.field("name"),
         name: header.name.clone(),
     })
+}
+
+/// The place of the header `name` in the view's list, where the view
+/// lists it.
+fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
+    let mut listed = view.headers.iter().zip(0..=u8::MAX);
+    listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
 
 /// Checks a binding's `match`. The answer is what the binding asks of a
@@ -588,17 +697,21 @@ const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
 const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
     "a profile a request names in a document that matches by a fact of the request";
-const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a fact of the request";
+const CANARY_BESIDE_A_REQUEST_MATCH: &str =
+    "a canary in a document that matches by a fact of the request";
+const RING_BESIDE_A_REQUEST_MATCH: &str =
+    "a hash ring in a document that matches by a fact of the request";
+const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
+    "a second profile that reads who holds a prompt in a document that matches by a fact of the request";
 
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
 /// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin, a shadow's word and the binding a named profile stands in.
-/// So each of the five is refused there, by its own path, on every binding
-/// of the document.
+/// rule's pin, a shadow's word, the binding a named profile stands in and
+/// a canary. So each of the six is refused there, by its own path, on
+/// every binding of the document.
 fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
     let beside = [
         (
@@ -622,6 +735,7 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
             b.profile_override == Override::Allowed,
             OVERRIDE_BESIDE_A_REQUEST_MATCH,
         ),
+        ("canary", b.canary.is_some(), CANARY_BESIDE_A_REQUEST_MATCH),
     ];
     for (field, stated, what) in beside {
         if stated {
@@ -835,10 +949,58 @@ fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result
         return Err(at.bad("percent", percent, "between 1 and 100"));
     }
     check_unique(&canary.tenants, &at.field("tenants"))?;
+    if canary.tenants.iter().any(String::is_empty) {
+        return Err(at.bad("tenants", "\"\"", "a tenant id"));
+    }
     if let Some(header) = &canary.header {
         check_header_match(header, cx, &at.sub("header"))?;
     }
     Ok(())
+}
+
+/// The requests the checked canary `canary` decides, as the engine asks
+/// them ([`check_canary`]): it writes one form, and a header of the view's
+/// list.
+fn canary_by(canary: &CanarySpec, view: &ViewSpec) -> Option<CanaryBy> {
+    if let Some(percent) = canary.percent {
+        return Some(CanaryBy::Share(percent));
+    }
+    let Some(header) = &canary.header else {
+        let tenants = canary.tenants.iter().map(|id| Tenant::of(id));
+        return Some(CanaryBy::Tenants(tenants.collect()));
+    };
+    let place = header_place(view, &header.name)?;
+    Some(CanaryBy::Header(HeaderAsked::of(place, &header.values)))
+}
+
+/// Why a canary of a hundred in a hundred is refused beside a shadow.
+const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
+    "under 100 beside a shadow: the canary would decide every request and the shadow none";
+
+/// What this build lacks for the canary of the binding `b`, by the path
+/// that asks it: `None` for the canary of a binding of one profile, in a
+/// host that makes the lifecycle's calls. A canary by tenants is taken
+/// under a host that states each request's tenant
+/// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
+/// The engine takes that canary where its profile decides over what the
+/// binding's own is handed ([`Engine::decides_a_share`]).
+fn canary_lacks(
+    b: &BindingSpec,
+    canary: &CanarySpec,
+    cx: &BindingContext<'_>,
+    at: &At,
+) -> Option<(String, &'static str)> {
+    if !canary.tenants.is_empty() && !cx.stated.tenants {
+        return Some((at.field("tenants"), "a canary by tenants"));
+    }
+    let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
+        "a canary under a pair plan"
+    } else if !cx.lifecycle {
+        "a canary through a served controller"
+    } else {
+        return None;
+    };
+    Some((at.0.clone(), lacks))
 }
 
 /// The first stage that needs to open a decision scope, in stage order.
@@ -960,8 +1122,16 @@ fn check_binding_rules(
         None => [None; 2],
     };
     if let Some(canary) = &b.canary {
-        check_canary(canary, cx, &at.sub("canary"))?;
-        deferred.note(at.field("canary"), "the canary binding");
+        let at = at.sub("canary");
+        check_canary(canary, cx, &at)?;
+        // A shadow is asked beside the requests the binding's own profile
+        // decides: a canary of every request would leave it none.
+        if b.shadow.is_some() && canary.percent == Some(100) {
+            return Err(at.bad("percent", 100, EVERY_REQUEST_BESIDE_A_SHADOW));
+        }
+        if let Some((path, what)) = canary_lacks(b, canary, cx, &at) {
+            deferred.note(path, what);
+        }
     }
     if b.profile_override == Override::Allowed {
         if let Some(lacks) = override_lacks(b.plan.unwrap_or_default(), cx.names_profiles) {
@@ -1123,7 +1293,7 @@ fn check_binding(
         }
     }
     if let (Some(binding), Some(sessions)) = (built.as_mut(), &b.sessions) {
-        let rule = session_rule(sessions, cx.index, binding.plan, cx.lifecycle)?;
+        let rule = session_rule(sessions, cx.index, binding.plan)?;
         // A picker that leaves the placement to the rule places nothing
         // itself: on a side the rule's `sides` leaves out no rule would
         // place its requests. The built picker answers, as under the plan
@@ -1141,17 +1311,6 @@ fn check_binding(
     }
     Ok(built)
 }
-
-/// [`UNTOLD_ON_FILE`] under the `epd` plan, whose pair's two sides the same
-/// file keeps no word of: the refusal names the plan its rule stands under.
-const UNTOLD_ON_FILE_EPD: &str =
-    "`told` under the epd plan in this build: a file of leases keeps no side's word";
-
-/// Why a sessions rule that keeps what it places from the profile is refused
-/// under the `pd-pair` plan in the build of a host whose leases are on file
-/// ([`session_rule`]), as the refusal prints it behind "is not".
-const UNTOLD_ON_FILE: &str =
-    "`told` under the pd-pair plan in this build: a file of leases keeps no side's word";
 
 /// What the build lacks where a rule's `sides` leaves out a side whose
 /// picker leaves the placement to the rule. The binding holds one rule, and
@@ -1213,43 +1372,25 @@ fn session_sides(
 /// time for ever sweeps nothing). The rule runs under the `single` plan, and
 /// on the sides of a `pd-pair` plan it covers: each side of a pair's pick states
 /// its own word for whether its stages hear of it. A rule that keeps what
-/// it places from the profile is in the build of a host that holds its
-/// decisions (`lifecycle`), which tells each side by the pick in its
-/// hand. It is refused by the field's name in the build of a host that
-/// tells a lease's words off a file: its file keeps no word of a pair's
-/// side.
+/// it places from the profile runs in the build of either host. A host
+/// that makes the lifecycle's calls by the decision in its own hand tells
+/// each side by the pick it holds. One that tells a lease's words off a
+/// file of leases, as the standalone controller does, tells each side by
+/// the word its file keeps for that side.
 /// Under a cap each side's records carry the count of its key's requests
 /// in flight, as a single's do.
 ///
 /// Under the `epd` plan the rule runs on the pair's two sides, or on the
 /// one its `sides` names, each by its own session. It places no item: an
 /// item goes by its side's policy.
-/// The rule is in both builds where it tells its stages, and under a cap
-/// each side's records carry the count as a pair's do. A rule that keeps
-/// what it places from the profile is refused as under `pd-pair`: by the
-/// field's name, in the build of a host whose leases are on file. Its
-/// reason names the plan it stands under.
+/// The rule is in both builds, whichever word it states of what it places:
+/// an encode request's pair is filed as a pair's is. Under a cap each
+/// side's records carry the count as a pair's do.
 fn session_rule(
     sessions: &SessionsSpec,
     index: usize,
     plan: Plan,
-    lifecycle: bool,
 ) -> Result<SessionRule, SpecError> {
-    // The word a file of leases keeps for no side of a pair, in the build
-    // of the host that tells a lease's words off that file.
-    let untold = sessions.rule_placed != RulePlaced::Told && !lifecycle;
-    let refused = match plan {
-        Plan::PdPair if untold => Some(UNTOLD_ON_FILE),
-        Plan::Epd { .. } if untold => Some(UNTOLD_ON_FILE_EPD),
-        Plan::Single | Plan::PdPair | Plan::Epd { .. } => None,
-    };
-    if let Some(reason) = refused {
-        return Err(SpecError::BadSessions {
-            index,
-            name: "rule_placed",
-            reason,
-        });
-    }
     let forever = |secs: u32| secs == u32::MAX;
     if forever(sessions.sweep_s) && !forever(sessions.ttl_s) {
         return Err(SpecError::BadSessions {
@@ -1343,6 +1484,7 @@ impl PolicySpec {
         check_view(&self.view, denied_headers)?;
         check_index(&self.index, &self.view)?;
         check_signals(&self.signals)?;
+        let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
         let mut depth = HashDepths::default();
@@ -1371,7 +1513,11 @@ impl PolicySpec {
             catalog,
             reports: LoadReportReader::new(build.max_report_age_ms()),
             signals: &signal_columns,
+            plugins: &plugins,
         };
+        // The profiles that read who holds a prompt, counted where a
+        // binding matches by a fact of the request.
+        let mut holders = 0_u32;
         for (name, profile) in &self.profiles {
             let built = check_profile(
                 name,
@@ -1388,14 +1534,23 @@ impl PolicySpec {
                         scoped_stages.insert(name.as_str(), stage);
                     }
                 }
-                // A host names a request's holders, and states its place
-                // on a lent ring, by what it asks of the request's model
-                // alone: beside a binding that matches by a fact of the
-                // request, no such profile is in this build.
+                // A host states a request's place on a lent ring by what it
+                // asks of the request's model alone: beside a binding that
+                // matches by a fact of the request, no profile that reads a
+                // ring is in this build. A host keeps one table of a list's
+                // holders, read by one profile's cap, record and ruling: such
+                // a document holds one profile that reads who holds a
+                // prompt, bound or not, and the second in the names' order
+                // is refused.
                 let reads = built.needs();
-                if matches_requests && (reads.affinity || reads.ring) {
-                    let path = format!("profiles.{name}");
-                    deferred.note(path, HOLDERS_BESIDE_A_REQUEST_MATCH);
+                if matches_requests && reads.ring {
+                    deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
+                } else if matches_requests && reads.affinity {
+                    holders += 1;
+                    if holders > 1 {
+                        let path = format!("profiles.{name}");
+                        deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
+                    }
                 }
                 if built.picker.by_assignment() {
                     by_assignment.push(name.as_str());
@@ -1508,6 +1663,25 @@ impl PolicySpec {
         // deferred check above passed.
         if matches_requests {
             engine.match_requests(asked);
+        }
+        // A canary this build takes is one of a binding of one profile:
+        // the deferred check above passed every other. The engine takes
+        // it where its profile decides over what the binding's own is
+        // handed, and says what it lacks where it does not.
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let canary = binding.canary.as_ref();
+            let taken = canary.and_then(|canary| {
+                let profile = *positions.get(canary.profile.as_str())?;
+                Some((profile, canary_by(canary, &self.view)?))
+            });
+            if let Some((profile, by)) = taken {
+                engine
+                    .decides_a_share(at, profile, by)
+                    .map_err(|what| SpecError::NotInBuild {
+                        path: format!("bindings[{at}].canary.profile"),
+                        what,
+                    })?;
+            }
         }
         Ok((engine, depth, signal_columns))
     }

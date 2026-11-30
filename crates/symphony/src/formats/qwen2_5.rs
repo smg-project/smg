@@ -20,6 +20,7 @@ pub fn qwen2_5() -> Format {
         .transition("calls", "call_open", "calls")
         .calls(CallSyntax::Json)
         .opens_turn("<|im_start|>assistant")
+        .with_layout(super::calls_layout("\n"))
 }
 
 #[cfg(test)]

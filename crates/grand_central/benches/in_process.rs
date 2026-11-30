@@ -41,7 +41,10 @@
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
-//! under a document that names one. `--other-models N` states `N` other
+//! under a document that names one. `--canary N` names a copy of the
+//! cell's profile as its binding's canary, for `N` in a hundred of the
+//! cell's requests: no request of the cell is then answered by one pick.
+//! `--other-models N` states `N` other
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
 //! profiles, as one that gives each model a profile does. No request
@@ -51,7 +54,9 @@
 //! A cell the engine picks alone for finds its binding once a list: a
 //! timed decision that keeps that pick looks no binding up. A call that
 //! decides again looks one up, as under `--entry place_held` where the
-//! rule refuses the first pick.
+//! rule refuses the first pick. So does a call that states a rule under
+//! a document one of whose pickers takes turns: it reads its own
+//! picker's word by its binding.
 //! A single request's cell alone takes the switch, and a run under an
 //! `N` over 0 says `N` on its row.
 //! `--runtimes N` has the host state a
@@ -66,6 +71,10 @@
 //! thread then asks two engines by turns, and reads each one's document
 //! anew at each turn. A pair's cell and an encode request's take one engine,
 //! and a cell whose callers make turns of their own refuses the switch.
+//! `--holders N` has the index of a cell named `held` hold the head alone,
+//! for the list's first `N` workers, and no conversation: each turn is then
+//! named those `N` workers. `0`, the default, holds every conversation and
+//! the head for every worker.
 //! `--callers` threads each
 //! make `--decisions` timed decisions behind untimed first ones. The result
 //! is one line.
@@ -144,7 +153,7 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
     engine::{
         Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
         PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
@@ -273,9 +282,66 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell behind a binding that asks a prompt's size:
+    // each turn's binding is found by its request, at each lookup its
+    // decision makes, and the turn is named its holders by its own word.
+    Cell {
+        name: "cache_aware_by_size",
+        document: by_size,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware` cell with a decay on the preset's prefix stage,
+    // and the same cell with a temperature. That stage then weighs every
+    // holder of a turn, and a turn is named the workers that hold its
+    // conversation: fewer than the preset's sample.
+    Cell {
+        name: "cache_aware_decayed",
+        document: || affinity_with("decay", 0.5),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_tempered",
+        document: || affinity_with("temperature", 0.3),
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_held",
         document: || preset("cache_aware"),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_held` cell under the same two parameters. Every
+    // worker of the cell's list holds the head the prompts share: a turn
+    // is named every worker, more than the sample from seventeen workers.
+    Cell {
+        name: "cache_aware_held_decayed",
+        document: || affinity_with("decay", 0.5),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "cache_aware_held_tempered",
+        document: || affinity_with("temperature", 0.3),
         behind: indexed::holds,
         caller: Some(conversations::caller),
         fits: conversations::fits,
@@ -371,6 +437,16 @@ const CELLS: &[Cell] = &[
     // The same request with no ring lent: the encode stage's own ring.
     Cell {
         name: "encode_ring_own",
+        document: encode::ringed,
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    // The request of `encode_ring` over encoders that take a prepared
+    // input: its items are spread over them, a chunk an encoder, each
+    // chunk placed under the form's load bound.
+    Cell {
+        name: "encode_ring_prepared",
         document: encode::ringed,
         request: encode::request,
         words: encode::words,
@@ -618,6 +694,22 @@ fn keyed_by_block(name: &str) -> PolicySpec {
     document
 }
 
+/// The `cache_aware_by_size` cell's document: the `cache_aware` preset
+/// behind a binding that takes the model's prompts of a million tokens and
+/// more for a profile that reads no holder. No turn of the cell is that
+/// long: the preset's own binding takes each, past the one that asks.
+fn by_size() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    let plain = serde_json::from_str(plain).expect("a profile");
+    document.profiles.insert("plain".to_owned(), plain);
+    let mut long = document.bindings[0].clone();
+    long.profile = Some("plain".to_owned());
+    long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
+    document.bindings.insert(0, long);
+    document
+}
+
 /// The pair document of a round-robin prefill beside the hash ring's
 /// decode: the decode's side alone reads a request's target source.
 fn ring_decode() -> PolicySpec {
@@ -652,6 +744,25 @@ fn pair_two_by_requests() -> PolicySpec {
     for profile in document.profiles.values_mut() {
         profile.score = vec!["least-requests".into()];
     }
+    document
+}
+
+/// The `cache_aware` preset with one parameter more on its
+/// `prefix-affinity` stage, the preset's second scorer: the `decay` of a
+/// holder's match, or the `temperature` of the draw among the holders.
+fn affinity_with(parameter: &str, value: f32) -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the one
+    // parameter joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(&format!(
+        r#"{{"prefix-affinity":{{"weight":4,"{parameter}":{value}}}}}"#
+    ));
     document
 }
 
@@ -864,6 +975,9 @@ enum Shadowed {
 /// One run, as the switches state it.
 struct Run {
     callers: usize,
+    /// How many in a hundred of the cell's requests a copy of the cell's
+    /// profile decides, as its binding's canary; `0` names none.
+    canary: u64,
     cell: Cell,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
@@ -872,6 +986,10 @@ struct Run {
     engines: u64,
     /// The entry asked for a request: the bench's `place` file reads it.
     entry: String,
+    /// How many workers of the list hold the head in a cell named `held`,
+    /// with no conversation stored; `0` stores every conversation, and the
+    /// head for every worker: the bench's `conversations` file reads it.
+    holders: usize,
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
@@ -900,11 +1018,13 @@ const COLD_KB_MOST: u64 = 1 << 20;
 fn run() -> Run {
     let mut run = Run {
         callers: 1,
+        canary: 0,
         cell: Cell::named("round_robin"),
         cold_kb: 0,
         decisions: 1_000_000,
         engines: 1,
         entry: "decide_at".to_owned(),
+        holders: 0,
         live_gates: false,
         no_room: 0,
         other_models: 0,
@@ -925,6 +1045,7 @@ fn run() -> Run {
         let number = || value.parse::<u64>().expect("a number");
         match switch.as_str() {
             "--callers" => run.callers = number() as usize,
+            "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
@@ -936,6 +1057,7 @@ fn run() -> Run {
             "--decisions" => run.decisions = number(),
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
+            "--holders" => run.holders = number() as usize,
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
@@ -1229,6 +1351,14 @@ fn main() {
         } else {
             document.bindings[0].shadow = named;
         }
+    }
+    if run.canary != 0 {
+        // A copy of the profile the cell's binding names, as its canary.
+        let live = document.bindings[0].profile.clone();
+        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        document.profiles.insert("twin".to_owned(), twin);
+        let canary = format!(r#"{{"profile":"twin","percent":{}}}"#, run.canary);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.other_models != 0 {
         // The cell's own binding stands behind the one a shadow of another

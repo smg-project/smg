@@ -48,7 +48,7 @@ use crate::{
             shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
-        framework::{ShadowRows, Stood, SHADOWS},
+        framework::{ShadowRows, Stood, CANARIES, SHADOWS},
         sticky_sessions::SessionVerdict,
         view::{fingerprint, FixedFacts, WorkerId},
     },
@@ -99,6 +99,10 @@ pub(in crate::engine) struct InForce {
     /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
+    /// What the one call for a request asks first for a single request over
+    /// a list ([`SingleFirst`]), read once, here: that call tests this word
+    /// and no other of the document ahead of its first ask.
+    pub(super) single_first: SingleFirst,
     /// The profiles' labels, by their positions in the document
     /// ([`Self::label_at`]): a labelled model's policy, and any other
     /// profile's name ([`labels::of`]), as strings that live as long as
@@ -128,9 +132,33 @@ pub(in crate::engine) struct InForce {
     /// decision under any other document reads no snapshot of the engine's.
     pub(super) reads_loads: bool,
     /// Whether a binding of the document names a shadow profile
-    /// ([`SHADOWS`]), read once, here. A whole decision of a single request
-    /// pays one test of it, and a place picked alone pays none.
+    /// ([`SHADOWS`]), read once, here. A pair's decision pays one test of
+    /// it.
     pub(super) any_shadow: bool,
+    /// Whether a binding of the document names a second profile: a shadow
+    /// or a canary ([`SHADOWS`], [`CANARIES`]), read once, here. A whole
+    /// decision of a single request pays one test of it, and a place
+    /// picked alone pays none. It is set too under a document one of whose
+    /// bindings matches by a fact of the request beside a profile that
+    /// reads who holds a prompt: a list then keeps, in a shadow word's
+    /// place, the word of a model whose requests are named their holders
+    /// by the request
+    /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at)).
+    pub(super) any_second: bool,
+    /// Whether the first ask of the engine's own call may be answered the
+    /// rows a rank left in front, however few ([`super::single::decide`]):
+    /// a profile of the document decides by rank and may put rows in
+    /// front
+    /// ([`Engine::fronts_by_rank`](crate::engine::Engine::fronts_by_rank)),
+    /// no binding names a shadow, whose profile decides on the same borrow
+    /// of the thread's buffers, the document keeps no sample of its
+    /// decisions, and none of its stages takes a lease's issue: nobody
+    /// reads the best rows of such a decision's trace. Read once, here. A
+    /// whole decision of a single request pays one test of it. A request
+    /// its binding's canary decides is answered up to four all the same:
+    /// the word is not carried to that decision
+    /// ([`records::decide_by_canary`](crate::engine::records::decide_by_canary)).
+    pub(super) fronts_first_asks: bool,
     /// Whether the document keeps a sample of its decisions: its
     /// `explain.sample` is not zero
     /// ([`Engine::explain_sample`](crate::engine::Engine::explain_sample)).
@@ -183,6 +211,32 @@ struct Named {
 #[derive(Debug)]
 pub(super) struct NoSuchProfile;
 
+/// What the one call for a request ([`InProcess::place`]) asks first for a
+/// single request over a list, under one document. It is decided once,
+/// where the document is put in force ([`InForce::of`]). A document held
+/// for a profile a request names ([`InForce::named`]) says its own, which
+/// the call for such a request reads ([`InProcess::place_overriding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SingleFirst {
+    /// A decision: the request is handed to it as its maker, and a plain
+    /// one of a place one pick decides is answered that place inside it,
+    /// ahead of its making.
+    Decision,
+    /// The request's place, ahead of the request's maker. One pick decides
+    /// every single place the document names
+    /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)),
+    /// and the pick is the whole of what the document asks of a plain
+    /// request ([`InForce::leases_or_samples`]). So nothing of such a
+    /// request is built for its pick. A request that is not plain, or that
+    /// states a route's rule, is asked a decision, and so is one whose
+    /// pick keeps nobody, behind that pick.
+    Place,
+    /// The worker the request names: a binding of the document names a
+    /// target source ([`AppliedSpec::names_target`]), and the request's
+    /// number is read ahead of a decision.
+    Target,
+}
+
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -204,17 +258,35 @@ impl InForce {
         let hears = spec.engine().hears();
         let hears_beside_table = spec.engine().hears_beside_table();
         let needs = spec.needs();
-        let any_shadow = spec.engine().seat_flags() & SHADOWS != 0;
+        let seat_flags = spec.engine().seat_flags();
+        let any_shadow = seat_flags & SHADOWS != 0;
+        let any_second = seat_flags & (SHADOWS | CANARIES) != 0
+            || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
+        let fronts_first_asks = engine.fronts_by_rank()
+            && !any_shadow
+            && !samples
+            && !hears.contains(EventKind::Issued);
+        let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
+        let single_first = if spec.names_target() {
+            SingleFirst::Target
+        } else if !leases_or_samples && engine.singles_alone() {
+            SingleFirst::Place
+        } else {
+            SingleFirst::Decision
+        };
         Self {
             hears,
             hears_beside_table,
-            leases_or_samples: hears.intersects(EventSet::LEASE) || samples,
+            leases_or_samples,
+            single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
+            any_second,
+            fronts_first_asks,
             samples,
             kept: Mutex::default(),
             spec,
@@ -331,8 +403,9 @@ impl InForce {
     ///
     /// It is written for an earlier generation alone. Asked the document's
     /// own generation or one above it, it answers every stage the document
-    /// kept and no stage it built: a caller that may hold such a lease
-    /// tests the number first (`InForce::hearing`).
+    /// kept, and of a stage it built no more than the part that hears on:
+    /// a caller that may hold such a lease tests the number first
+    /// (`InForce::hearing`).
     ///
     /// [`Engine::stood_by`]: crate::engine::Engine::stood_by
     #[inline]
@@ -748,6 +821,10 @@ impl InProcess {
     /// No stage is built from that list. A stage that reads a header by a
     /// place its host wrote is kept as it stands, and reads that place of
     /// the new list.
+    ///
+    /// A profile that names a plugin is built from the plugin's entry
+    /// under `plugins` too: a changed entry builds anew the profiles that
+    /// name its plugin, and no other.
     ///
     /// A profile is built anew too where one of its stages, built again,
     /// says otherwise of itself than the standing one. That is other words

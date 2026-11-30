@@ -4,15 +4,20 @@
 //!
 //! What a pass finds is registered through the host's job queue, and what
 //! its source lists no more is removed through it ([`jobs`]).
+//!
+//! While the replica leads, the rows a discovery made state their event
+//! signal again behind each generation that enters ([`event_signal`]).
 
+mod event_signal;
 mod flags;
 mod host;
 mod jobs;
 
 use std::{
+    convert::Infallible,
     error::Error,
     fmt,
-    future::Future,
+    future::{self, Future},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,6 +32,7 @@ use tracing::error;
 
 pub(super) use self::flags::DiscoveryFlags;
 use self::{
+    event_signal::EventSignals,
     flags::{refuse, refuse_settings, ClientTls, Credential},
     host::Host,
     jobs::Jobs,
@@ -36,6 +42,7 @@ use super::{
 };
 use crate::{
     service::elector::Fence,
+    store::MemoryStore,
     worker_host::{Members, MembershipWriter, Objects},
 };
 
@@ -133,6 +140,10 @@ pub(crate) struct Discovery {
     /// registers what they find ([`Self::registering`]). The queue holds it
     /// weakly, so the discovery keeps it.
     _jobs: Option<Arc<Jobs>>,
+    /// What states the event signal of this discovery's rows again while
+    /// the replica leads, beside the document door's word of each
+    /// generation that enters ([`Self::restating`]).
+    signals: Option<(EventSignals, watch::Receiver<u64>)>,
 }
 
 impl Discovery {
@@ -155,12 +166,19 @@ impl Discovery {
     /// private CAs of the start, where it gave any, and so does the object
     /// of each row a discovery made. A certificate and a key that make no
     /// identity are refused here, under the certificate's flag.
+    ///
+    /// The last pair is the replica's store, whose generation in force says
+    /// what each row asks, and the document door's word of each generation
+    /// that enters. Behind each, while the replica leads, the rows a
+    /// discovery made state their event signal again at `door`
+    /// ([`EventSignals`]).
     pub(crate) fn registering(
         settings: &DiscoverySettings,
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         fence: Arc<Fence>,
         overload: OverloadThresholds,
+        (store, entered): (&Arc<MemoryStore>, watch::Receiver<u64>),
     ) -> Result<Self, ConfigError> {
         let host = Arc::new(Host::new(
             Arc::clone(objects.registry()),
@@ -175,6 +193,7 @@ impl Discovery {
                 .get(&HttpPoolConfig::default(), false)
                 .map_err(|reason| refuse(dial.flag(), reason))?;
         }
+        let signals = EventSignals::new(objects, store, Arc::clone(&door));
         let jobs = Jobs::new(objects, door, overload, dial).map_err(|error| {
             refuse(
                 "--discovery-provider",
@@ -188,7 +207,23 @@ impl Discovery {
             host,
             fence,
             _jobs: Some(jobs),
+            signals: Some((signals, entered)),
         })
+    }
+
+    /// States the event signal of this discovery's rows again, for as long
+    /// as it is polled: now, and behind each generation that enters, and
+    /// once more behind each of those, the provider's check interval later
+    /// ([`EventSignals::run`]). The task polls it while the replica leads
+    /// under one term. A discovery that registers nothing states none.
+    async fn restating(&self) -> Infallible {
+        match &self.signals {
+            Some((signals, entered)) => {
+                let (_, interval) = self.provider();
+                signals.run(entered.clone(), interval).await
+            }
+            None => future::pending().await,
+        }
     }
 
     /// Runs the provider while this replica leads, until the stop. The
@@ -238,6 +273,10 @@ impl Discovery {
             // ends the old provider even when both reads find a leader.
             let left = self.left(term, &mut standing);
             tokio::pin!(left);
+            // The rows' event signal, stated again while the term lasts:
+            // it is dropped where the term's provider is.
+            let restating = self.restating();
+            tokio::pin!(restating);
             let mut task = tokio::select! {
                 biased;
                 () = &mut stopped => return,
@@ -255,11 +294,13 @@ impl Discovery {
                     ended = None;
                     task
                 }
+                never = &mut restating => match never {},
             };
             let open = tokio::select! {
                 biased;
                 () = &mut stopped => None,
                 open = &mut left => Some(open),
+                never = &mut restating => match never {},
                 end = &mut task.0 => {
                     // A provider that stops by itself would leave the
                     // workers as they stood: it is said and started again.

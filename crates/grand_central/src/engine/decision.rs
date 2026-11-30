@@ -197,8 +197,10 @@ impl Targets {
 
     /// No target, of a pick the binding's sessions rule placed alone and
     /// keeps from the profile (`Pick::untold`): the pick a file of leases
-    /// lends with the words of such a request's lease, which lists no
-    /// target (`Sides::with_held_single`).
+    /// lends with the words of such a single's lease, which lists no
+    /// target (`Sides::with_held_single`). A pair's lent pick starts from
+    /// this list where the rule keeps the prefill side, and its targets
+    /// are pushed on it (`Sides::with_held_pair`).
     pub(crate) const fn untold() -> Self {
         Self {
             placing: Placing::RuleUntold,
@@ -1278,9 +1280,6 @@ pub(crate) const DECODE_LATER: &str = "decode-later";
 
 /// What a request that carries encode items over other lists than an
 /// encode request's three is declined under: no list of it holds an encoder.
-/// A request of several items that no encoder takes but ones of a prepared
-/// input is declined under it too: the encode pass places one item of that
-/// form.
 pub(crate) const ENCODE_ITEMS: &str = "encode-items";
 
 /// What a request is shed under where its route's rule takes no worker of
@@ -1294,9 +1293,9 @@ pub(crate) const ADMITS: &str = "admits";
 pub(crate) const BUDGET: &str = "budget";
 
 /// What a shed reads under at a gateway that asks a controller, where the
-/// name the controller answered under is no stage of a demand and is not
-/// [`BINDING`]: the client's door keeps those by name and reads every
-/// other name as this one.
+/// name the controller answered under is no stage of a demand and neither
+/// [`BINDING`] nor [`TARGET_WORKER`]: the client's door keeps those by
+/// name and reads every other name as this one.
 pub(crate) const CONTROLLER: &str = "controller";
 
 /// Every name the engine refuses under by itself: its own words in a

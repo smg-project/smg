@@ -628,7 +628,7 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0);
+    let held = (held.0, held.1, Default::default(), 0, false);
     let decided = store.deciding(|world| {
         decide_decode(
             store,

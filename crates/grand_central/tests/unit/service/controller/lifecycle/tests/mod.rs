@@ -16,9 +16,7 @@ use std::{
 use parking_lot::Mutex;
 use tonic::{Code, Status};
 
-use super::{
-    class, completed, dispatch, dispatched, outcome, reason, release, released, side, tells, told,
-};
+use super::{class, dispatch, dispatched, outcome, reason, release, released, side, tells, told};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
@@ -52,6 +50,7 @@ use crate::{
         },
         DispatchCredit,
     },
+    worker_host::Objects,
 };
 
 const A: GatewayId = GatewayId(11);
@@ -77,6 +76,19 @@ pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
         told(store, world, found, said, by, |_, _| true);
     });
     Hand::new(gateway)
+}
+
+/// The arm of a `Completed` frame ([`super::completed`]) for a case that
+/// sends a frame under a lease. Such an end is recorded through the
+/// store's word, and the arm reads no worker object by its own hand: it
+/// is handed a holder of none. A case of an end under a gateway's own id
+/// calls the arm itself, with its worker objects.
+pub(crate) fn completed(
+    store: &MemoryStore,
+    hand: &Hand,
+    frame: &proto::Completed,
+) -> Result<(), Status> {
+    super::completed(store, hand, &Objects::new(Arc::default()), frame)
 }
 
 /// What a worker of the cases states under `key`.
@@ -324,6 +336,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     let pair = |id: u64| LeaseRecord {
         lease: Lease {
@@ -421,6 +434,7 @@ fn issued_pair(
         state: stands,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     MemoryStore::issue_pair(store, record, side).expect("the key is free");
 }

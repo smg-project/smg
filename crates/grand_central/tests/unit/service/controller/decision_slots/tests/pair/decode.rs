@@ -1116,3 +1116,84 @@ async fn a_decode_issued_and_taken_back_behind_a_reload_is_told_to_the_stage_it_
     };
     assert_eq!((issued, released), (other, other));
 }
+
+/// A decode call's side that its sessions rule keeps from the profile is
+/// filed under the word, and no stage hears its issue or its dispatch. A
+/// key's first pair claims a worker a side and sends both. The key's next
+/// pair asks its decode later, so that side stands chosen. Its decode
+/// call follows the key's pin: the rule places the side alone. Under
+/// `untold` the stage hears nothing of the side ahead of its release.
+/// Under `told`, the default, it hears the call's issue and the dispatch.
+#[tokio::test]
+async fn a_decode_calls_side_its_rule_keeps_is_issued_to_no_stage() {
+    use crate::{
+        document::RulePlaced,
+        service::controller::lifecycle::tests::{a_dispatched, a_released},
+    };
+    for kept in [RulePlaced::Untold, RulePlaced::Told] {
+        let told = Arc::new(Mutex::new(SideWords::new()));
+        let hears = Arc::clone(&told);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .picker("worded", move || Box::new(Worded(Arc::clone(&hears))))
+            .expect("a free name");
+        let spec = ruled_pair_plan_under(&catalog, "worded", |rule| rule.rule_placed = kept);
+        let mut bed = bed(Some(spec), true, (1, 8), []);
+        let at = bed.script.taken;
+        let hand = Hand::new(GATEWAY);
+        let pair = |seed: u64, later: bool| {
+            let mut frame = phased(keyed(7, seed), proto::Phase::Prefill);
+            frame.decode_later = later;
+            frame
+        };
+        let sent = |bed: &Bed, id: u64, side: proto::Side| {
+            let frame = proto::Dispatched {
+                side: side.into(),
+                ..a_dispatched(id)
+            };
+            lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
+        };
+        // The key's first pair: each side claims its worker and is sent.
+        // Its two leases stand under one id.
+        let first = sides_of(&bed.ask(pair(1_001, false)).await);
+        let first = first.first().expect("a lease a side").0;
+        sent(&bed, first, proto::Side::Prefill);
+        sent(&bed, first, proto::Side::Decode);
+        // Its next pair, the decode later: the prefill goes, the decode
+        // stands chosen.
+        let id = lease_of(&bed.ask(pair(1_002, true)).await).id;
+        sent(&bed, id, proto::Side::Prefill);
+        let (state, decode) = decode_on_file(&bed, id);
+        assert_eq!(state, LeaseState::Chosen, "{kept:?}");
+        // What the stage heard so far: the first pair whole, and of the
+        // next the prefill side where the rule tells it.
+        let ahead = if kept == RulePlaced::Told { 6 } else { 4 };
+        settled(|| told.lock().len() >= ahead).await;
+        let heard = mem::take(&mut *told.lock());
+        assert_eq!(heard.len(), ahead, "{kept:?}: {heard:?}");
+
+        // The decode call states the pair's key and follows its pin.
+        let mut call = call(3, id);
+        let facts = call.facts.as_mut().expect("the case's frame has facts");
+        facts.session_key = Some(proto::Identity {
+            form: Some(proto::identity::Form::Hash(7)),
+        });
+        let answer = bed.ask(call).await;
+        let (_, sides) = pair_of(&answer);
+        assert_eq!(sides, [(id, proto::Side::Decode, 0)], "{kept:?}");
+        assert_eq!(decode_on_file(&bed, id), (LeaseState::ISSUED, decode));
+        sent(&bed, id, proto::Side::Decode);
+        let frame = proto::Released {
+            side: proto::Side::Decode.into(),
+            ..a_released(id)
+        };
+        lifecycle::released(&bed.store, &hand, &frame).expect("the frame reads");
+        let mut words = SideWords::new();
+        if kept == RulePlaced::Told {
+            words.extend([("issued", Side::Decode), ("dispatched", Side::Decode)]);
+        }
+        words.push(("released", Side::Decode));
+        settled(|| told.lock().len() >= words.len()).await;
+        assert_eq!(*told.lock(), words, "{kept:?}");
+    }
+}

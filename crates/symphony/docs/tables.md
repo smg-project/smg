@@ -41,8 +41,19 @@ The definition is the table below; the `Engine` runs it, and decides everything 
   write two (`</tool_call>\n\n<tool_call>`), and Step 3.5 Flash's and Step 5 Preview's write
   nothing (`</tool_call><tool_call>`): the tag takes both, since the newline may stand twice or
   be left out. The fixture test
-  `every_recorded_qwen3_models_text_between_two_calls_is_one_its_tag_takes` reads every recorded
-  group's rendering against this and names the groups that write nothing or two newlines.
+  `every_recorded_models_text_between_two_calls_is_one_its_tag_takes` reads every recorded
+  group's rendering against this and names the groups that write nothing or two newlines; it
+  reads the same of every table whose layout says such a text and whose calls each stand in a
+  tag of their own built from the table's markers (a tag written from the layout begins a call
+  with its lead, which holds the call's name).
+- The other tables whose calls each stand in a tag of their own say that text too, as their
+  recorded turns write it. One newline: `qwen2.5`, `glm4`, `ling`, `longcat`, `seed_oss`, `dots3`
+  and `minicpm5`. Nothing: the direct placement (`qwen3_tagged_direct`), `glm`, `gemma4`,
+  `function_gemma`, `iquest` and `mistral_v13` (which has no close of its own, so the fixture
+  test cannot read it). `inkling` and `inkling2` say none and keep the tag that opens in free
+  text: between two calls of their recorded turns stands a message's opener and the next call's
+  name, which is no fixed text. A table whose calls stand in one block writes that text inside
+  the block (`docs/grammar.md`).
 
 The tests here are the engine's as much as this format's: they were written against the hand-written
 parser this table replaced, and hold the table to the same events.
@@ -840,6 +851,18 @@ base checkpoints' template (`llama-4-scout-17b-16e`), which writes JSON objects 
 the python markers, another format no table reads yet; and the structural tag of a forced call,
 which writes the bare list as the `xlam` table's does and is not yet proven on an engine.
 
+## Sarashina (`sarashina`)
+
+- **One state, no markers, a list of Python dicts.** As `xlam`, `json` and `llama4`, the output
+  starts in the arguments state and the assembler decides at the first byte that is not
+  whitespace: `[` with a `{` behind it opens the list, `{` is one call alone, anything else is
+  content. The syntax is `CallSyntax::PythonDicts`, read by `pythonic::dicts`.
+- **The call marker is read wherever the prose writes it.** The model writes `<|tool_calls|>`
+  before the list and the decoder usually leaves the token out. Unlike the `json` table's
+  marker, which is read at the output's start alone, this one may follow the turn's text: the
+  text before it is content, as the gateway's older parser of the family read it.
+- **Not in the registry yet.** No model name finds the table; `formats::sarashina()` builds it.
+
 ## The forced call (`forced`)
 
 Not a table an operator names: the format of a request whose `tool_choice` names a function and
@@ -1015,7 +1038,8 @@ newlines around the thought and before the calls reach the reasoning and content
 #17's question). A turn opens with `<|im_start|>assistant`, so the prompt's replay starts there.
 
 A forced call's structural tag is each call as a tag its opener triggers, the parameter tags with
-nothing between them (`grammar`). The table carries its template's two newlines after the thought's
+nothing between them (`grammar`); where several calls are required, the calls repeat with the
+newline between them, which the table's layout says, and no other text. The table carries its template's two newlines after the thought's
 close (`</think>\n\n` before the content or the first call) as its thought layout, so a forced call
 written where the close left the engine begins with them and not with `<function name="`; a prompt
 with thinking switched off has written them itself, and the tag owes none. The table's row out of

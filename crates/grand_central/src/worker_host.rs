@@ -56,7 +56,10 @@
 //! that leads, [`HealthAdapter`] has the row written again where the id
 //! left the one the object was built with, ahead of the status the same
 //! probe gives, and the object laid in its place is built with it. The
-//! engine's own word stands over a label an operator wrote.
+//! engine's own word stands over a label an operator wrote. A registration
+//! that stays in the row's life and states no such label keeps the row's.
+//! Each door states it, as it states a row's stream and its life: the
+//! host's own, and a served controller's registration call.
 //!
 //! A new object starts at its row's status. A replacement takes the
 //! standing object's running state, including its status. From there an
@@ -159,8 +162,8 @@ pub use members::Members;
 pub use members::{EncodeColumns, OpenAdmission};
 #[cfg(feature = "controller")]
 pub(crate) use membership_writer::{
-    asks_events_under, awaits_connect, drain, lay, lay_one, lay_ready, stating, take, Ready,
-    Stated, Turn,
+    asks_events_under, awaits_connect, drain, keep_engine_id, lay, lay_one, lay_ready, stating,
+    take, Ready, Stated, Turn,
 };
 pub use membership_writer::{
     MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,

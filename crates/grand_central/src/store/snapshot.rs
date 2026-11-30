@@ -118,7 +118,23 @@ impl VetoEnds {
     fn held_at(self, now: Instant) -> bool {
         self.hold.is_some_and(|hold| hold > now)
     }
+
+    /// The veto as a decision reads it at `now`, on the worker at `place`
+    /// of its list: `None` past the veto's end.
+    #[inline]
+    fn standing(self, place: u32, now: Instant) -> Option<StandingVeto> {
+        (self.until > now).then(|| StandingVeto {
+            place,
+            held: self.held_at(now),
+        })
+    }
 }
+
+/// A veto weighs forty bytes at the most, in a run and in a join a deciding
+/// thread keeps of one: the figure the bound of a thread's joins is stated
+/// by.
+const _: () =
+    assert!(size_of::<(WorkerId, VetoEnds)>() <= 40 && size_of::<(u32, VetoEnds)>() <= 40);
 
 /// One gateway's standing vetoes, sorted by worker id: never empty. The
 /// list is the writer's own ([`Vetoes`]), shared by every world until that
@@ -147,7 +163,9 @@ struct GatewayRun {
 )]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GatewayVetoes<'a> {
-    vetoes: &'a [(WorkerId, VetoEnds)],
+    /// The publication's run of the gateway: `None` where it holds no
+    /// veto.
+    run: Option<&'a Arc<[(WorkerId, VetoEnds)]>>,
 }
 
 /// One standing veto as a decision over worker lists reads it: the place
@@ -190,6 +208,11 @@ const SEARCHED: usize = 16;
     )
 )]
 impl<'a> GatewayVetoes<'a> {
+    /// The run's vetoes, by worker id: none where the gateway holds none.
+    fn vetoes(self) -> &'a [(WorkerId, VetoEnds)] {
+        self.run.map_or(&[], |run| &run[..])
+    }
+
     /// The vetoes that stand at `now` on the workers of one list, each by
     /// its worker's place in it, in rising order of worker id. `listed` is
     /// that list's ids in rising order, each beside its place. A veto on a
@@ -201,10 +224,98 @@ impl<'a> GatewayVetoes<'a> {
         now: Instant,
     ) -> StandingAmong<'a> {
         StandingAmong {
-            vetoes: self.vetoes,
+            vetoes: self.vetoes(),
             listed,
             now,
         }
+    }
+}
+
+/// One gateway's run as a deciding thread holds it beside its joins of it
+/// ([`GatewayVetoes::pinned`]). A published run is never written in
+/// place: each write of a gateway's vetoes publishes a new list
+/// ([`Vetoes::with`]), one that moves a veto's end alone too. So one
+/// allocation is one run for as long as it is held, and the hold keeps
+/// its address from a later run: "the same vetoes" is read off the
+/// address ([`GatewayVetoes::address`]).
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct PinnedRun(Arc<[(WorkerId, VetoEnds)]>);
+
+#[cfg(feature = "controller")]
+impl PinnedRun {
+    /// How many vetoes the run holds: what the hold keeps in memory once
+    /// the store let the run go.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// One run's vetoes on the workers of one list
+/// ([`GatewayVetoes::kept_among`]), in rising order of place: each veto's
+/// place and its two ends, never whether it stands.
+/// [`Self::standing`] reads them at an instant.
+#[cfg(feature = "controller")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Kept(Box<[(u32, VetoEnds)]>);
+
+#[cfg(feature = "controller")]
+impl Kept {
+    /// How many vetoes the join keeps.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The vetoes that stand at `now`, each as
+    /// [`GatewayVetoes::standing_among`] hands it, in rising order of
+    /// place.
+    pub(crate) fn standing(&self, now: Instant) -> impl Iterator<Item = StandingVeto> + '_ {
+        let kept = self.0.iter();
+        kept.filter_map(move |&(place, ends)| ends.standing(place, now))
+    }
+}
+
+/// What a deciding thread asks of a run to remember its join to a list.
+#[cfg(feature = "controller")]
+impl GatewayVetoes<'_> {
+    /// Whether the gateway holds no veto in this publication: one test.
+    pub(crate) fn is_none(self) -> bool {
+        self.run.is_none()
+    }
+
+    /// How many vetoes the gateway's run holds.
+    pub(crate) fn len(self) -> usize {
+        self.vetoes().len()
+    }
+
+    /// The address of this publication's run of the gateway, and 0 where
+    /// it holds no veto. It names the run for as long as something holds
+    /// it ([`PinnedRun`]). It reads one word and moves no count.
+    pub(crate) fn address(self) -> usize {
+        self.run.map_or(0, |run| Arc::as_ptr(run).addr())
+    }
+
+    /// This publication's run held once more, for a thread's joins of it:
+    /// `None` where the gateway holds no veto.
+    pub(crate) fn pinned(self) -> Option<PinnedRun> {
+        self.run.map(|run| PinnedRun(Arc::clone(run)))
+    }
+
+    /// The run joined to one list with no clock: every veto of the run on
+    /// a worker of the list, its worker's place beside its two ends, in
+    /// rising order of place. `listed` is as [`Self::standing_among`]
+    /// takes it. What it keeps, read at an instant ([`Kept::standing`]),
+    /// is what `standing_among` hands at that instant, for as long as the
+    /// run and the list's ids are the ones joined. It is made by the join
+    /// a decision made at each ask ([`StandingAmong::joined`]), and costs
+    /// what that one costs.
+    pub(crate) fn kept_among(self, listed: &[(WorkerId, u32)]) -> Kept {
+        let mut kept = Vec::new();
+        let handed = |ends: &VetoEnds, place| Some((place, *ends));
+        let each = |(), veto| kept.push(veto);
+        StandingAmong::joined(self.vetoes(), listed, handed, (), each);
+        kept.sort_unstable_by_key(|&(place, _)| place);
+        Kept(kept.into())
     }
 }
 
@@ -238,42 +349,50 @@ pub(crate) struct StandingAmong<'a> {
     )
 )]
 impl StandingAmong<'_> {
+    /// The place in `listed` of the worker `veto` is on: by a search of
+    /// the list.
+    fn place_of(listed: &[(WorkerId, u32)], veto: &(WorkerId, VetoEnds)) -> Option<u32> {
+        let at = listed.binary_search_by_key(&veto.0, |&(id, _)| id).ok()?;
+        Some(listed.get(at)?.1)
+    }
+
     /// `veto` where it stands on a worker of the list: the worker by a
     /// search of the list.
     fn sought(&self, veto: &(WorkerId, VetoEnds)) -> Option<StandingVeto> {
-        let listed = self.listed;
-        let at = listed.binary_search_by_key(&veto.0, |&(id, _)| id).ok()?;
-        self.stands(&veto.1, listed.get(at)?.1)
+        let place = Self::place_of(self.listed, veto)?;
+        veto.1.standing(place, self.now)
     }
 
-    /// A veto on the worker at `place`, where its end is ahead.
-    fn stands(&self, ends: &VetoEnds, place: u32) -> Option<StandingVeto> {
-        (ends.until > self.now).then(|| StandingVeto {
-            place,
-            held: ends.held_at(self.now),
-        })
-    }
-
-    /// The run whole. Where the list holds [`SEARCHED`] ids a veto or
-    /// more, each veto's worker is sought ([`Self::sought`]): a few vetoes
-    /// over a long list. Else one walk of the ids beside the vetoes joins
-    /// the two: a veto under the next listed id costs one compare, and
-    /// past the list's last id no veto behind is on a worker of the list.
+    /// The run `vetoes` whole, joined to the ids `listed`. `handed` is
+    /// asked of each veto on a worker of the list, with the veto's two
+    /// ends and the worker's place, and `each` takes what it answers.
+    /// Where the list holds [`SEARCHED`] ids a veto or more, each veto's
+    /// worker is sought ([`Self::place_of`]): a few vetoes over a long
+    /// list. Else one walk of the ids beside the vetoes joins the two: a
+    /// veto under the next listed id costs one compare, and past the
+    /// list's last id no veto behind is on a worker of the list.
     ///
     /// Kept out of line, so that a read of no veto pays one test and no
     /// call ([`Iterator::fold`]).
     #[inline(never)]
-    fn joined<A>(&self, init: A, mut each: impl FnMut(A, StandingVeto) -> A) -> A {
-        if self.listed.len() >= SEARCHED.saturating_mul(self.vetoes.len()) {
-            let sought = self.vetoes.iter().filter_map(|veto| self.sought(veto));
+    fn joined<T, A>(
+        vetoes: &[(WorkerId, VetoEnds)],
+        listed: &[(WorkerId, u32)],
+        handed: impl Fn(&VetoEnds, u32) -> Option<T>,
+        init: A,
+        mut each: impl FnMut(A, T) -> A,
+    ) -> A {
+        if listed.len() >= SEARCHED.saturating_mul(vetoes.len()) {
+            let sought = vetoes.iter();
+            let sought = sought.filter_map(|veto| handed(&veto.1, Self::place_of(listed, veto)?));
             return sought.fold(init, each);
         }
-        let mut left = self.listed.iter();
+        let mut left = listed.iter();
         let Some(&(mut next, mut place)) = left.next() else {
             return init;
         };
         let mut read = init;
-        for veto in self.vetoes {
+        for veto in vetoes {
             let id = veto.0;
             if id < next {
                 continue;
@@ -287,8 +406,8 @@ impl StandingAmong<'_> {
                     continue;
                 }
             }
-            if let Some(standing) = self.stands(&veto.1, place) {
-                read = each(read, standing);
+            if let Some(handed) = handed(&veto.1, place) {
+                read = each(read, handed);
             }
         }
         read
@@ -312,7 +431,9 @@ impl Iterator for StandingAmong<'_> {
         if self.vetoes.is_empty() {
             return init;
         }
-        self.joined(init, each)
+        let now = self.now;
+        let standing = |ends: &VetoEnds, place| ends.standing(place, now);
+        Self::joined(self.vetoes, self.listed, standing, init, each)
     }
 }
 
@@ -590,7 +711,9 @@ impl StoreSnapshot {
     /// The run holds every veto of the gateway, whatever its worker
     /// serves. The read passes over a worker the decision's list does not
     /// hold: one of another model or role, one another gateway alone
-    /// reaches, and a list can be of another membership.
+    /// reaches, and a list can be of another membership. A deciding
+    /// thread makes that read once for a run and a list and keeps what it
+    /// found: its later decisions pass over nothing.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(
@@ -600,7 +723,7 @@ impl StoreSnapshot {
     )]
     pub(crate) fn gateway_vetoes(&self, gateway: GatewayId) -> GatewayVetoes<'_> {
         GatewayVetoes {
-            vetoes: run_of(&self.vetoes, gateway).map_or(&[], |run| &run.vetoes),
+            run: run_of(&self.vetoes, gateway).map(|run| &run.vetoes),
         }
     }
 }

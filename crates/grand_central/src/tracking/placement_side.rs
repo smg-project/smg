@@ -72,9 +72,13 @@
 //! may let the prefill side go before that call or behind it.
 
 use std::{fmt, sync::Arc, time::Instant};
+#[cfg(feature = "client")]
+use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
+#[cfg(feature = "client")]
+use smg_worker::registry::Generation;
 
 use super::{
     lease::{Outcome, ReleaseReason, Side, TransportClass},
@@ -84,6 +88,8 @@ use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     PlaceRequest, Unplaced,
 };
+#[cfg(feature = "client")]
+use crate::{engine::DecodeAsked, worker_host::Objects};
 
 /// One side of a placed request, kept by its host from that side's send to
 /// its end ([`Placement::sides`]).
@@ -436,7 +442,10 @@ impl PlacementSide {
     /// refused by name with no decision made, so the host states no request
     /// again and sends the decode it holds. A leased pair's is read under
     /// the pair's lock, as that call is. A pair with no lease holds no
-    /// lock, and answers `false`.
+    /// lock, and answers `false`. On a side of a placement a controller's
+    /// answer made, the call is the side's two halves (`decode_asked`, then
+    /// `decode_placed`): [`Self::decode_again`] refuses it by name where
+    /// this answers `true`.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         match &self.kept {
@@ -478,6 +487,70 @@ impl PlacementSide {
         match &mut self.kept {
             Kept::Own(of) => of.decode_again(self.side, request),
             Kept::Told(told) => told.lock().of.decode_again(self.side, request),
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+impl PlacementSide {
+    /// [`Placement::decode_asked`], the call of the pair's decode side:
+    /// the first half of [`Self::decode_again`] for a host that runs under
+    /// a controller. The call's turn is read and its frame made under the
+    /// pair's lock, as [`Self::decode_again`] makes its request, and the
+    /// future holds no lock. A side that is not a pair's decode side asks
+    /// nothing, and its second half refuses it by name.
+    pub fn decode_asked<'k, G: Generation>(
+        &self,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+    ) -> impl Future<Output = DecodeAsked<'k, G>> + Send + use<'k, G> {
+        let call = |of: &Of| match (self.side, of) {
+            (Side::Decode, Of::Shared(pair)) => {
+                let mut pair = pair.lock();
+                DecodeAsked::of(pair.placement.held.guard_mut(), objects, request, wait)
+            }
+            _ => DecodeAsked::refused(objects, Some(DecodeRefused::NotChosen)),
+        };
+        let call = match &self.kept {
+            Kept::Own(of) => call(of),
+            Kept::Told(told) => call(&told.lock().of),
+        };
+        call.answered()
+    }
+
+    /// [`Placement::decode_placed`], the call of the pair's decode side:
+    /// the second half. It answers the decode the request now goes to, as
+    /// [`Self::decode_again`] does, and the order's words of that call
+    /// hold across the two halves: a prefill's end that waited for this
+    /// side's word is said behind the decode the call took. Behind a call
+    /// that took no decode that end still waits for this side's word, for
+    /// a side given up too: its send, which then says nothing of it. A
+    /// prefill's end that comes behind that send is said when it comes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Placement::decode_placed`], and as [`Self::decode_again`] for
+    /// a side that is not a pair's decode side.
+    pub fn decode_placed<G: Generation>(
+        &mut self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+    ) -> Result<Arc<dyn Worker>, Unplaced> {
+        let side = self.side;
+        let placed = |of: &Of| {
+            let (Side::Decode, Of::Shared(pair)) = (side, of) else {
+                let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
+                return Err(Unplaced::Refused(refused));
+            };
+            let mut pair = pair.lock();
+            let decode = asked.placed(&mut pair.placement, request)?;
+            pair.end_held_prefill();
+            Ok(decode)
+        };
+        match &self.kept {
+            Kept::Own(of) => placed(of),
+            Kept::Told(told) => placed(&told.lock().of),
         }
     }
 }

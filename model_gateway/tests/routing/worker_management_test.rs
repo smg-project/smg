@@ -1103,3 +1103,112 @@ mod pending_registration_tests {
         mock.stop().await;
     }
 }
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod under_a_controller_tests {
+    use std::sync::Arc;
+
+    use openai_protocol::worker::{HealthCheckConfig, WorkerType};
+    use smg::{
+        app_context::AppContext,
+        config::RouterConfig,
+        routers::{grpc::backend_client::BasicWorkerBuilder, http::router::Router as HttpRouter},
+        workflow::{JobQueue, JobQueueConfig, WorkflowEngines},
+    };
+    use smg_worker::test_support::RefusedAddress;
+
+    use super::*;
+    use crate::common::test_app::create_test_app_with_context;
+
+    const FOLLOWED: &str = "http://followed:30000";
+
+    /// A gateway under the controller at `address`, with the admin key
+    /// `api_key` or with none: its routes and its context. The context is
+    /// the start's own, with the start's job queue and workflow engines
+    /// laid behind it, so a worker write that reaches its handler is taken.
+    async fn under_a_controller(
+        address: &RefusedAddress,
+        api_key: Option<&str>,
+    ) -> (axum::Router, Arc<AppContext>) {
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.addr().to_string()),
+            api_key: api_key.map(str::to_owned),
+            ..Default::default()
+        };
+        let context = AppContext::from_config(config.clone(), 10, None, None)
+            .await
+            .unwrap();
+        let context = Arc::new(context);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+        context.worker_job_queue.set(queue).unwrap();
+        let engines = WorkflowEngines::new(&config);
+        context.workflow_engines.set(engines).unwrap();
+        let router = Arc::new(HttpRouter::new(&context).await.unwrap());
+        let app = create_test_app_with_context(router, Arc::clone(&context));
+        (app, context)
+    }
+
+    /// A gateway under a controller (`--grand-central-address`) refuses
+    /// every worker write on its admin routes: the controller owns the
+    /// worker list. POST, PUT, PATCH and DELETE answer 409
+    /// `WORKER_CONTROLLER_OWNED` in the routes' error body, ahead of the
+    /// request's body, and the list stays as it was. The reads answer as on
+    /// any gateway. The refusal stands behind the routes' authentication.
+    #[tokio::test]
+    async fn a_gateway_under_a_controller_refuses_worker_writes() {
+        // Nothing listens at the address: the follower dials and waits.
+        let unserved = RefusedAddress::reserve();
+        let (app, context) = under_a_controller(&unserved, None).await;
+        // A worker of the list, as the follower lays one.
+        let followed = BasicWorkerBuilder::new(FOLLOWED)
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        context
+            .worker_registry
+            .register(Arc::new(followed))
+            .unwrap();
+        let id = context.worker_registry.get_id_by_url(FOLLOWED).unwrap();
+        let one = format!("/workers/{}", id.as_str());
+
+        let worker = json!({"url": "http://new:30000"});
+        for (method, uri, body) in [
+            ("POST", "/workers", Some(worker.clone())),
+            (
+                "PUT",
+                one.as_str(),
+                Some(json!({"url": FOLLOWED, "priority": 7})),
+            ),
+            ("PATCH", one.as_str(), Some(json!({"priority": 7}))),
+            ("DELETE", one.as_str(), None),
+            // A body no handler takes: the refusal comes ahead of it.
+            ("POST", "/workers", Some(json!("no worker"))),
+        ] {
+            let (status, answer) = send(&app, method, uri, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}: {answer}");
+            assert_eq!(
+                answer,
+                json!({
+                    "error": "This gateway is under a Grand Central controller \
+                              (--grand-central-address): the controller owns the worker list. \
+                              Add, change and remove workers at the controller.",
+                    "code": "WORKER_CONTROLLER_OWNED"
+                }),
+                "{method} {uri}"
+            );
+        }
+        let list = json_of(&app, "/workers").await;
+        assert_eq!(list["total"], json!(1), "{list}");
+        assert_eq!(list["workers"][0]["url"], json!(FOLLOWED), "{list}");
+        assert_eq!(json_of(&app, &one).await["url"], json!(FOLLOWED));
+
+        let (keyed, _context) = under_a_controller(&unserved, Some("admin-key")).await;
+        let (status, answer) = send(&keyed, "POST", "/workers", Some(worker)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {answer}");
+    }
+}

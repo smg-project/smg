@@ -82,6 +82,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - The record of sent prefixes stands as a rule: [The record of sent prefixes](#the-record-of-sent-prefixes) names the new specs that can start one anew.
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 - That holds where the new spec changes no `signals`, and its `view` is the same or differs in its header list alone.
+- A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 - A profile is built anew too where one of its stages, built again, describes itself otherwise than the standing one. A host's own factory may build such a stage. A stage built again under another name is refused at validation.
 - A host with a stage table of its own validates both specs over the one table. A table built anew for each spec keeps no stage.
 - [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules, a tally of sends among them.
@@ -105,6 +106,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - What a stage hears of a lease, it hears of such a lease where it stood under the lease's spec and stands still. No stage built since hears it.
 - A plugin outlives its stage. Where an apply builds that stage anew, the new stage of the same name hears on for the plugin where it forwards, and its fallback stage hears nothing.
 - A spec that names the plugin under no `score` or `pick` ends that. The plugin then hears no more of a lease in flight, even where a later spec names it again.
+- A plugin that a spec names hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order. Where an apply builds that stage anew, the new one hears on.
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new. A dispatch told while an apply is under way can miss a tally that apply builds new.
 
 ## Worker objects
@@ -186,7 +188,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - A pick carries the decode side's lease under the pair's id, and a shed carries none.
 - That lease keeps the generation and the time of the pair's first issue.
 - The guard counts the decode's dispatch from the first decision.
-- Behind a new spec the engine in force decides the side. It tells the issue only to stages it kept since the pair's spec.
+- Behind a new spec the engine in force decides the side. It tells the issue to the stages it kept since the pair's spec, and to a plugin whose stage it built anew.
 - A refusal comes back as `DecisionRefused::Decode` with its reason, and a decision that panics as `DecisionRefused::Faulted`.
 
 ### What a stage hears
@@ -198,7 +200,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - As a rule a stage that keeps state by issue hears the issue of each decode it is told of, before that decode's dispatch.
 - Under a pair asked with `decode_later`, a decode call issues the decode side. That issue is the one the stage hears.
 - A decode sent with no call goes out as the first pick's. The stage hears its issue at that dispatch, just ahead of the dispatch's own word.
-- A stage that a later spec built new hears none of these words: it never heard the pair's issue.
+- A stage that a later spec built new hears none of these words: it never heard the pair's issue. A plugin still hears them through such a stage, as under a lease of an earlier spec.
 - The lease told at that dispatch names the target taken.
 - At that dispatch a guard lends the stage the decision it holds. A controller's file lends each target's workers and ranks, with no trace beside the generation and the default row position, 0: there a stage reads a worker by its id.
 - One issue can go unheard in a host's own process. Where a stage panics at an issue, the stages behind it do not hear that issue. `InProcess::unheard` counts it.
@@ -231,7 +233,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 | `PrefillNotHeld` | Its prefill does not stand dispatched. |
 | `DecodeStands` | Its chosen side has already been issued or dispatched, or its gateway ended it, or it took as many calls as one lease takes. |
 
-A guard answers the same four from its own note of the pair. A guard over a link asks its controller nothing and is refused: such a guard sends no decode call.
+A guard answers the same four from its own note of the pair. Over a link the guard's own call asks its controller nothing and is refused. A placement made by a controller's answer asks that decode again over the link in two halves: `Placement::decode_asked`, then `decode_placed`.
 
 ## Signals a decision can read
 

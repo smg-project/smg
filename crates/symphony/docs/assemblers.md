@@ -701,6 +701,30 @@ Ported in spirit from the old crate's pythonic parser, which compiled a regular 
 and read the arguments with a Python-literal evaluator at the end; here the arguments are read as
 the stream arrives, at the value's extent.
 
+## The dicts reader (`pythonic::dicts`)
+
+- **A dict is held whole and read once.** The reader counts a dict's brackets, skips its
+  strings and holds its bytes until its own `}`; then
+  `tagged::value::literal_with_json_strings` reads the dict as the Python literal it is, a
+  double-quoted string that is a JSON string by the strict JSON read first (the grammar writes
+  some values as JSON, and JSON's escapes are JSON's there: two escaped halves are the one
+  character, an escaped slash is the slash), and a dict whose `name` is a string leaves as one call: the
+  start, the JSON of its `arguments` as one fragment and the end. The outline of the JSON calls
+  (`json::outline`) finds both in the literal as JSON, so the members are named as a JSON call
+  names them (`name` or `tool_name`; `arguments`, `parameters` or `args`; the first of each),
+  and the arguments are the literal's own bytes, every digit of a number as written. The
+  gateway's older parser of
+  the family held the whole list; here each call leaves at its own `}`.
+- **The hold has no cap of its own.** It is one call's bytes, which the output's length bounds.
+- **A dict that names no call is text.** It leaves as `Malformed { CallWithoutName }`, spends
+  no index, and the list goes on.
+- **The arguments nest as deep as on every table.** The crate's JSON judge (`json::Prefix`)
+  reads the arguments' bytes alone, so their own object is the first of the containers it
+  allows and the dict around them takes none; a dict whose arguments nest deeper is text too.
+- **Text ends the calls.** Text where the next dict or the `]` should stand, and text after the
+  calls, is the model's prose from there on (`Malformed { TextAfterTheList }`); the list reader
+  of JSON calls goes on to the next object instead.
+
 ## The Gemma assembler (`gemma`)
 
 What the syntax says, and what the assembler does with it:

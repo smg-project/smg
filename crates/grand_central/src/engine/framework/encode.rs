@@ -38,9 +38,10 @@
 //! deciding a constraint: it runs neither the prompt nor the completion.
 //!
 //! A class that takes a prepared input places an item by the load its
-//! encoders hold ([`EncodeHandoff::PreparedInput`], [`under_the_bound`]):
-//! the law is the pass's own for that form, and no field of a policy spec
-//! turns it.
+//! encoders hold ([`EncodeHandoff::PreparedInput`], [`under_the_bound`]),
+//! and spreads several items over its light encoders, a chunk of items
+//! each ([`light`]): the law is the pass's own for that form, and no field
+//! of a policy spec turns it.
 //!
 //! A request held to places of a list takes a worker at one of them, on
 //! each of the three lists ([`Constraints::places`]). An encoder outside the
@@ -48,6 +49,8 @@
 //! and a prefill it alone hands to is no candidate of the pair. It is a
 //! member all the same. A gap is named by what the model takes, and a
 //! place says what this request may reach.
+
+use std::ops::Range;
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed, reason_of,
@@ -58,8 +61,8 @@ use crate::{
     engine::{
         decision::{
             Decision, Pick, ShedReason, Target, Trace, AFFINITY_COLUMN, BINDING, DECODE_VISION,
-            EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_ITEMS, ENCODE_MEDIA, ENCODE_SCOPE,
-            ENCODE_VISION, PLACES, TARGET_WORKER,
+            EC_COMPATIBLE, ENCODERS, ENCODE_COLUMN, ENCODE_MEDIA, ENCODE_SCOPE, ENCODE_VISION,
+            PLACES, TARGET_WORKER,
         },
         demands::{DemandFacts, Demands, References, UnmetDemand},
         sticky_sessions::SessionVerdict,
@@ -234,10 +237,11 @@ impl EncodePlaced {
     }
 
     /// The encoder of each placed key, in the keys' order: one for the one
-    /// key, else one an item. A target's position is its row in the encode
-    /// pool, and 0 in an answer read from a link: a linked target names
-    /// its worker and its rank, and its row stays with the controller.
-    /// Empty unless the decision is a pick.
+    /// key, else one an item or one a chunk of items ([`Self::runs`]). A
+    /// target's position is its row in the encode pool, and 0 in an answer
+    /// read from a link: a linked target names its worker and its rank,
+    /// and its row stays with the controller. Empty unless the decision is
+    /// a pick.
     pub fn encoders(&self) -> &[Target] {
         &self.encoders
     }
@@ -247,6 +251,24 @@ impl EncodePlaced {
     /// way.
     pub fn one(&self) -> bool {
         self.one
+    }
+
+    /// Each named encoder with the run of the request's items it takes, in
+    /// the encoders' order. `items` is how many items the request carries.
+    ///
+    /// The runs are contiguous, stand in the items' order and take every
+    /// item once. The one key's encoder takes every item. With one encoder
+    /// an item, each takes its own. With fewer encoders than items and no
+    /// one key, the answer is by chunks. It has as many runs as encoders,
+    /// the longer first, and no two differ by more than one item.
+    ///
+    /// Empty unless the decision is a pick. For a count that is not the
+    /// request's the runs are that count's: an encoder past the last item
+    /// takes an empty run.
+    pub fn runs(&self, items: usize) -> impl Iterator<Item = (&Target, Range<usize>)> + '_ {
+        // The one key names one encoder, and one run is every item.
+        let (named, chunks) = (self.encoders.iter().enumerate(), self.encoders.len());
+        named.map(move |(at, encoder)| (encoder, cut_at(items, chunks, at)))
     }
 
     /// Empties the list and keeps its room.
@@ -264,6 +286,18 @@ impl EncodePlaced {
         self.one = one;
         &mut self.encoders
     }
+}
+
+/// The run of items the chunk `at` takes where `items` are cut into `runs`
+/// contiguous chunks: the longer chunks first, and no two differ by more
+/// than one item. A chunk past the last item is empty. The one spelling of
+/// the cut: the pass keys a chunk by its run's first item, and
+/// [`EncodePlaced::runs`] answers a host by the same lines.
+#[inline]
+fn cut_at(items: usize, runs: usize, at: usize) -> Range<usize> {
+    let (base, rest) = (items / runs.max(1), items % runs.max(1));
+    let start = |at: usize| at * base + at.min(rest);
+    start(at)..start(at + 1)
 }
 
 /// Rows admitted from a pool, each standing at its index here, with where
@@ -533,6 +567,8 @@ pub(super) struct EncodeScratch {
     /// The offered encoders a key may take under the load bound of a class
     /// that takes a prepared input ([`under_the_bound`]).
     bounded: Vec<u32>,
+    /// The offered encoders a spread's next chunk may take ([`light`]).
+    among: Vec<u32>,
 }
 
 /// The encode classes of the encoders one decision reads: the classes with
@@ -794,9 +830,6 @@ struct Wanted<'a> {
     /// What each encoder states for a demand, by its place
     /// ([`EncodePool::demands`]).
     stated: &'a [DemandFacts],
-    /// The request carries several items: an encoder that takes a prepared
-    /// input takes no such request ([`Self::spreads_none`]).
-    several: bool,
 }
 
 impl<'a> Wanted<'a> {
@@ -816,7 +849,6 @@ impl<'a> Wanted<'a> {
             demands,
             held: reads_entries(demands),
             stated: encode.demands,
-            several: items.keys.len() > 1,
         }
     }
 
@@ -854,37 +886,20 @@ impl<'a> Wanted<'a> {
     }
 
     /// Whether the encoder takes the request: its references, its vision
-    /// and its wire ([`Self::takes_an_item`]), and its form where the
-    /// request carries several items ([`Self::spreads_none`]). The one test
-    /// of an encoder for a request, so an encoder it refuses is left out of
-    /// every pass. Inlined by force: each pass asks it once an encoder, and
-    /// its tests cost less than a call.
+    /// and its wire. The one test of an encoder for a request, so an
+    /// encoder it refuses is left out of every pass. It answers what the
+    /// three parts answer together ([`Self::references`], [`Self::vision`],
+    /// [`Self::on_wire`]), written out so that a request with no demand
+    /// reads no entry: a change to one part is made here too. Inlined by
+    /// force: each pass asks it once an encoder, and its tests cost less
+    /// than a call. A request that states no demand pays one test for it,
+    /// behind the others.
     #[inline(always)]
     fn takes(&self, at: usize, row: &Candidate, of: EncoderFacts) -> bool {
-        self.takes_an_item(at, row, of) && !self.spreads_none(of)
-    }
-
-    /// Whether the encoder takes one item of the request: its references,
-    /// its vision and its wire. It answers what the three parts answer
-    /// together ([`Self::references`], [`Self::vision`],
-    /// [`Self::on_wire`]), written out so that a request with no demand
-    /// reads no entry: a change to one part is made here too. A request
-    /// that states no demand pays one test for it, behind the others.
-    #[inline(always)]
-    fn takes_an_item(&self, at: usize, row: &Candidate, of: EncoderFacts) -> bool {
         (!self.references || of.references)
             && self.vision(row)
             && dialed(self.wires, row)
             && (!self.held || self.meets(at))
-    }
-
-    /// Whether the encoder is left out for the count of the request's
-    /// items: it takes a prepared input, and the request carries several.
-    /// The pass spreads no items of that form, so such an encoder opens no
-    /// class for the request, and its pair goes to a class of another form.
-    #[inline(always)]
-    fn spreads_none(&self, of: EncoderFacts) -> bool {
-        self.several && of.handoff == EncodeHandoff::PreparedInput
     }
 
     /// Whether the encoder meets the demand's runtime and its references.
@@ -1005,24 +1020,26 @@ fn saturation(
 /// fraction: five fourths ([`under_the_bound`]).
 const BOUND_FACTOR: (u64, u64) = (5, 4);
 
-/// The load bound of a class that takes a prepared input: which of `rows`,
-/// the encoders offered to a key, the key may take, into `places` by their
-/// index, ascending. The law is the pass's own for that form, and no field
-/// of a policy spec turns it.
+/// The load bound of a class that takes a prepared input: which of `rows`
+/// a key may take, into `places`, ascending. `rows` are the encoders the
+/// key is held to, each with its index among the encoders offered: every
+/// one of them for one item, and for a spread's chunk the light ones no
+/// earlier chunk took. The law is the pass's own for that form, and no
+/// field of a policy spec turns it.
 ///
 /// The ceiling is 1 while the rows' requests in flight sum under their
 /// number. Else it is five fourths of that sum plus one, over their number,
 /// rounded up. An encoder's cap is the lesser of the ceiling and its limit
-/// of running requests, which `limit` answers by a row's index. The key may
-/// take every encoder that holds fewer requests than its cap. Where none
-/// does it may take one: the least loaded, one under its limit ahead of one
-/// at it, and among equals the first in the rows' order from the key's
-/// place, `place` modulo their number.
+/// of running requests, which `limit` answers by an encoder's index. The
+/// key may take every encoder that holds fewer requests than its cap. Where
+/// none does it may take one: the least loaded, one under its limit ahead
+/// of one at it, and among equals the first in the rows' order from the
+/// key's place, `place` modulo their number.
 ///
 /// Out of line: a class of another form never comes here.
 #[inline(never)]
-fn under_the_bound(
-    rows: &[Candidate],
+fn under_the_bound<'a>(
+    rows: impl ExactSizeIterator<Item = (u32, &'a Candidate)> + Clone,
     limit: impl Fn(usize) -> u32,
     place: u64,
     places: &mut Vec<u32>,
@@ -1032,27 +1049,44 @@ fn under_the_bound(
     let Some(start) = place.checked_rem(count) else {
         return;
     };
-    let total: u64 = rows.iter().map(|row| u64::from(row.in_flight)).sum();
+    let total: u64 = rows.clone().map(|(_, row)| u64::from(row.in_flight)).sum();
     let (over, under) = BOUND_FACTOR;
     let ceiling = if total < count {
         1
     } else {
         (total.saturating_add(1).saturating_mul(over)).div_ceil(count.saturating_mul(under))
     };
-    let below = |at: usize, row: &Candidate| {
-        u64::from(row.in_flight) < ceiling && row.in_flight < limit(at)
+    let below = |(at, row): &(u32, &Candidate)| {
+        u64::from(row.in_flight) < ceiling && row.in_flight < limit(*at as usize)
     };
-    places.extend(
-        (0u32..)
-            .zip(rows)
-            .filter_map(|(at, row)| below(at as usize, row).then_some(at)),
-    );
+    places.extend(rows.clone().filter(below).map(|(at, _)| at));
     if !places.is_empty() {
         return;
     }
-    let from = (0..rows.len()).map(|step| (start as usize + step) % rows.len());
-    let least = from.min_by_key(|&at| (rows[at].in_flight >= limit(at), rows[at].in_flight));
-    places.extend(least.map(|at| at as u32));
+    let from = rows.cycle().skip(start as usize).take(count as usize);
+    let least = from.min_by_key(|(at, row)| (row.in_flight >= limit(*at as usize), row.in_flight));
+    places.extend(least.map(|(at, _)| at));
+}
+
+/// The load under which an encoder takes a chunk of a spread: the items of
+/// a prepared input are spread over the encoders that hold fewer requests
+/// than this, and fewer than their limit ([`light`]).
+const SPREAD_UNDER: u32 = 2;
+
+/// The encoders a spread may take, of `rows`, the encoders offered: those
+/// that hold fewer requests than [`SPREAD_UNDER`] and than their limit of
+/// running requests, which `limit` answers by a row's index. Their indices
+/// go into `among`, ascending.
+///
+/// Out of line: a request of one item and a class of another form never
+/// come here.
+#[inline(never)]
+fn light(rows: &[Candidate], limit: impl Fn(usize) -> u32, among: &mut Vec<u32>) {
+    among.clear();
+    let takes = |(at, row): &(u32, &Candidate)| {
+        row.in_flight < SPREAD_UNDER && row.in_flight < limit(*at as usize)
+    };
+    among.extend((0u32..).zip(rows).filter(takes).map(|(at, _)| at));
 }
 
 /// Whether a set holds `class`: by its bit, or by `far`, the ascending list
@@ -1163,11 +1197,19 @@ impl Engine {
     /// at it. Among equals it goes to the first in the encoders' order
     /// from the key's place: the place it states on the lent ring, or its
     /// own fingerprint, modulo their number. Under any other profile the
-    /// item is placed over the encoders offered, with no bound. No encoder
-    /// of such a class takes a request that carries several items: the
-    /// pass spreads no items of that form, and the pair goes to a class of
-    /// another form. Where no other encoder takes the request it is
-    /// declined under `encode-items`.
+    /// item is placed over the encoders offered, with no bound.
+    ///
+    /// Several items of such a class are spread over its light encoders,
+    /// a chunk of items each: the offered encoders that hold fewer than
+    /// two requests and fewer than their limit. Two or more of them take
+    /// as many contiguous chunks as the lesser of the items and their
+    /// number, the longer chunks first. A chunk is placed by its first
+    /// item, as one item is, over the light encoders no earlier chunk
+    /// took. One light encoder takes the whole request, and with none it
+    /// goes to one encoder of all the offered: either way by the first
+    /// item. A chunk that is turned away drops every chunk's encoder: one
+    /// encoder of all the offered then takes the request.
+    /// [`EncodePlaced::runs`] names the items each encoder takes.
     ///
     /// What this side cannot read truly is declined. A request with items
     /// names `encode-column` when a column of the encode pool is not one
@@ -1460,17 +1502,6 @@ impl Engine {
             // A request the places hold off has no open encoder at them, and
             // its answer waits: the gap of no open encoder is not its own.
             if !side.encoders.any_open() && !held_off {
-                // No encoder takes the request, and one would take an item
-                // of it: an encoder left out for the count of the items
-                // alone. The pass spreads no items of a prepared input, and
-                // declines the request by that name.
-                let rows = || encode.encoders.iter().zip(encode.facts).enumerate();
-                let but_its_items = |(at, (row, of)): (usize, (&Candidate, &EncoderFacts))| {
-                    of.class != 0 && wanted.takes_an_item(at, row, *of)
-                };
-                if wanted.several && !any_member && rows().any(but_its_items) {
-                    return declined(ENCODE_ITEMS);
-                }
                 // Encoders the overload veto left none of are a saturated
                 // fleet where the binding sheds a pool the veto empties, and
                 // the shed says so. Where it steers no encoder is steered
@@ -1723,11 +1754,7 @@ impl Engine {
         let one = items.one.filter(|_| form == EncodeHandoff::Push);
         placed.one = one.is_some();
         let keys = one.as_ref().map_or(items.keys, std::slice::from_ref);
-        // A class that takes a prepared input places one item here: none
-        // of its encoders takes a request that carries several
-        // ([`Wanted::spreads_none`]), so no such class is chosen for one.
         let prepared = form == EncodeHandoff::PreparedInput;
-        debug_assert!(!prepared || keys.len() <= 1, "one item a prepared input");
         // What the ring lent for the items is asked for a key's text, by
         // the encode profile's word: the engine's two questions of the
         // profiles a request is placed by on a lent ring, asked of this
@@ -1755,81 +1782,151 @@ impl Engine {
         };
         // Each key draws its own sequence, derived from the request's seed.
         let mut seeds = Draw::new(Draw::new(facts.seed).next_u64());
-        for key in keys {
-            // Where the key's own text stands on that ring: one ask of
-            // the lender a key, kept here for the key's run. A key with
-            // no text states no place, and neither does one whose lender
-            // places no head: the stage's own ring places it.
-            let place = lent.and_then(|(ring, asked)| {
-                let at = asked.place(ring, key.plain?)?;
-                Some((ring, [at]))
-            });
-            let (ring, ring_positions): (_, &[u64]) = match &place {
-                Some((ring, at)) => (Some(*ring), at),
-                None => (None, &[]),
-            };
-            // The encoders the key may take under the bound, stated as the
-            // places of its run: the engine's own rule for a request held
-            // to a part of its list, whatever the profile lists. The key's
-            // place among them is the one it states on the lent ring, and
-            // its own fingerprint where it states none. With every encoder
-            // under its cap the run is the one of any other form.
-            let held;
-            let mut encode_cx = encode_cx;
-            if bounded {
-                let at = ring_positions.first().copied().unwrap_or(key.hash);
-                let limit = |row| limit(row).unwrap_or(u32::MAX);
-                under_the_bound(offered_rows, limit, at, &mut side.bounded);
-                if side.bounded.len() != offered_rows.len() {
-                    held = Constraints {
-                        places: Some(&side.bounded),
-                        ..*encode_cx
-                    };
-                    encode_cx = &held;
-                }
-            }
-            let key_facts = RequestFacts {
-                session_key: *key,
-                seed: seeds.next_u64(),
-                affinity: offered_affinity,
-                signal_cells: offered_cells,
-                ring,
-                ring_positions,
-                ..encode_facts
-            };
-            let of_key = run_profile(
-                profile,
-                index,
-                &key_facts,
-                pool,
-                Set::side(offered_rows, None, None),
-                encode_cx,
-                &mut side.run,
-            );
-            // A key's pick is read where its decision stands.
-            let target = match &of_key {
-                Decision::Pick(of_key) => of_key.targets.first(),
-                Decision::Shed(_) | Decision::Queue(_) => None,
-            };
-            let Some(target) = target else {
-                // The item's answer is the request's, and the pair goes
-                // with it: the claims its two sides made go too, at the
-                // one place this pass turns a request away behind its
-                // pair. The pair routine's own queue is its decode side's
-                // and keeps the prefill's claim for the pair it waits on
-                // ([`Self::decide_pair`]). An item's queue names no pair
-                // to wait on, so its claims are taken back as at a shed.
-                self.withdraw(facts, pick);
-                return match of_key {
-                    Decision::Pick(_) => gap(ENCODERS),
-                    answered => answered,
+        // The keys are placed in runs. Every request has one run of all its
+        // keys, over the encoders offered, but one: several items of a
+        // prepared input are spread over the class's light encoders, a
+        // chunk of items each, and a chunk is a run of its first item's
+        // key. Which encoders are light is read off the rows' counts under
+        // every profile, with a scorer and with none: a host that fills its
+        // rows with no read of a worker object reads them for a request
+        // that may be spread.
+        let cap = |row: usize| limit(row).unwrap_or(u32::MAX);
+        let spread = prepared && keys.len() > 1;
+        let (mut run, mut runs) = (0, 1);
+        if spread {
+            light(offered_rows, cap, &mut side.among);
+            // The light encoders take a chunk each, and no more of them
+            // than the items. One takes the whole request, and with none it
+            // goes to one encoder of all the offered: either way in one
+            // run, by the first item.
+            runs = side.among.len().clamp(1, keys.len());
+        }
+        'runs: loop {
+            // The run's keys, and the encoders they may take where the
+            // request is spread: the light ones no earlier chunk took.
+            let (of_run, among) = if spread {
+                let first = cut_at(keys.len(), runs, run).start;
+                let Some(of_run) = keys.get(first..=first) else {
+                    break;
                 };
+                let left = &side.among[..];
+                (of_run, (!left.is_empty()).then_some(left))
+            } else {
+                (keys, None)
             };
-            placed.encoders.push(Target {
-                position: offered.origin(target.position),
-                pair: None,
-                ..*target
-            });
+            // Under a profile that reads no bound a chunk's run is held to
+            // those encoders as the places of its run.
+            let lit;
+            let mut encode_cx = encode_cx;
+            if let Some(left) = among.filter(|left| !bounded && left.len() != offered_rows.len()) {
+                lit = Constraints {
+                    places: Some(left),
+                    ..*encode_cx
+                };
+                encode_cx = &lit;
+            }
+            for key in of_run {
+                // Where the key's own text stands on that ring: one ask of
+                // the lender a key, kept here for the key's run. A key with
+                // no text states no place, and neither does one whose lender
+                // places no head: the stage's own ring places it.
+                let place = lent.and_then(|(ring, asked)| {
+                    let at = asked.place(ring, key.plain?)?;
+                    Some((ring, [at]))
+                });
+                let (ring, ring_positions): (_, &[u64]) = match &place {
+                    Some((ring, at)) => (Some(*ring), at),
+                    None => (None, &[]),
+                };
+                // The encoders the key may take under the bound, stated as the
+                // places of its run: the engine's own rule for a request held
+                // to a part of its list, whatever the profile lists. The key's
+                // place among them is the one it states on the lent ring, and
+                // its own fingerprint where it states none. With every encoder
+                // under its cap the run is the one of any other form. A chunk
+                // is held to the bound over the light encoders left to it.
+                let held;
+                let mut encode_cx = encode_cx;
+                if bounded {
+                    let at = ring_positions.first().copied().unwrap_or(key.hash);
+                    let room = &mut side.bounded;
+                    match among {
+                        None => {
+                            let every = (0..offered_rows.len() as u32).zip(offered_rows);
+                            under_the_bound(every, cap, at, room);
+                        }
+                        Some(among) => {
+                            let left = among.iter().map(|&at| (at, &offered_rows[at as usize]));
+                            under_the_bound(left, cap, at, room);
+                        }
+                    }
+                    if side.bounded.len() != offered_rows.len() {
+                        held = Constraints {
+                            places: Some(&side.bounded),
+                            ..*encode_cx
+                        };
+                        encode_cx = &held;
+                    }
+                }
+                let key_facts = RequestFacts {
+                    session_key: *key,
+                    seed: seeds.next_u64(),
+                    affinity: offered_affinity,
+                    signal_cells: offered_cells,
+                    ring,
+                    ring_positions,
+                    ..encode_facts
+                };
+                let of_key = run_profile(
+                    profile,
+                    index,
+                    &key_facts,
+                    pool,
+                    Set::side(offered_rows, None, None),
+                    encode_cx,
+                    &mut side.run,
+                );
+                // A key's pick is read where its decision stands.
+                let target = match &of_key {
+                    Decision::Pick(of_key) => of_key.targets.first(),
+                    Decision::Shed(_) | Decision::Queue(_) => None,
+                };
+                let Some(target) = target else {
+                    // A chunk's key that is turned away drops every chunk's
+                    // encoder: one encoder of all the offered then takes the
+                    // whole request, by its first item.
+                    if runs > 1 {
+                        placed.encoders.clear();
+                        side.among.clear();
+                        (run, runs) = (0, 1);
+                        continue 'runs;
+                    }
+                    // The item's answer is the request's, and the pair goes
+                    // with it: the claims its two sides made go too, at the
+                    // one place this pass turns a request away behind its
+                    // pair. The pair routine's own queue is its decode side's
+                    // and keeps the prefill's claim for the pair it waits on
+                    // ([`Self::decide_pair`]). An item's queue names no pair
+                    // to wait on, so its claims are taken back as at a shed.
+                    self.withdraw(facts, pick);
+                    return match of_key {
+                        Decision::Pick(_) => gap(ENCODERS),
+                        answered => answered,
+                    };
+                };
+                placed.encoders.push(Target {
+                    position: offered.origin(target.position),
+                    pair: None,
+                    ..*target
+                });
+            }
+            run += 1;
+            if run == runs {
+                break;
+            }
+            // The encoder a chunk took takes no later chunk.
+            let taken = placed.encoders.last().map(|encoder| encoder.position);
+            side.among.retain(|&at| Some(offered.origin(at)) != taken);
         }
         pair
     }

@@ -874,10 +874,10 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     assert!(!serialized.contains("kind"), "{serialized}");
 
     let err = parse_error(
-        r#"{ "apiVersion": "smg.policy/v1", "plugins": [],
+        r#"{ "apiVersion": "smg.policy/v1", "stages": [],
           "profiles": { "p": { "pick": "random" } } }"#,
     );
-    assert!(err.contains("unknown field `plugins`"), "{err}");
+    assert!(err.contains("unknown field `stages`"), "{err}");
     let err = parse_error(
         r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "p": { "pick": "random" } },
@@ -1304,7 +1304,7 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
 /// is refused: no weight left out can bring it back.
 #[test]
 fn a_deferred_profile_is_refused_for_an_infinite_part_of_its_weights_alone() {
-    let deferred = r#"{"prefix-affinity":{"decay":0.9}}"#;
+    let deferred = r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#;
     let small = format!(r#"{{"least-load":{{"weight":1e-40}}}},{deferred}"#);
     let (path, what) = not_in_build(&spec_with_score(&small));
     assert_eq!(path, "profiles.p.score[1].prefix-affinity");
@@ -1827,12 +1827,13 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"kv-pressure":{"spread":0.3,"ceiling":0.9}}"#,
         r#"{"warmup-slice":{"secs":0,"miss_share":0.5}}"#,
         r#"{"prefix-affinity":{"threshold":0.5,"source":"merged","spill":{"abs":8,"rel":2.0}}}"#,
+        r#"{"prefix-affinity":{"decay":0.9}}"#,
+        r#"{"prefix-affinity":{"decay":0.9,"temperature":0.05}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
     }
     let with_params = [
-        (r#"{"prefix-affinity":{"decay":0.9}}"#, "prefix-affinity"),
         (
             r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
             "prefix-affinity",
@@ -2009,6 +2010,13 @@ fn a_prefix_affinity_temperature_is_bounded_as_its_decay_is() {
         let written = entry("temperature", value);
         assert!(written.validate().is_ok(), "{value}");
         assert!(written.validate_in(&some, &[]).is_ok(), "{value}");
+        // The decay builds within the same bound, in both builds.
+        let decayed = entry("decay", value);
+        assert!(decayed.validate().is_ok(), "a decay of {value}");
+        assert!(
+            decayed.validate_in(&some, &[]).is_ok(),
+            "a decay of {value}"
+        );
     }
 }
 
@@ -2522,11 +2530,81 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         })
     );
 
+    // The canary of a binding of one profile is decided: by a share, by a
+    // header of the view, and by tenants under a host that states each
+    // request's tenant. Every other canary is refused by its own path.
+    let canary = r#""canary":{"profile":"q","percent":5}"#;
+    let taken = spec_with_binding(&format!(r#"{{"profile":"p",{canary}}}"#));
+    assert_eq!(taken.validate().err(), None);
+    let tenants =
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#);
     assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","percent":5}}"#
-        )),
-        ("bindings[0].canary".to_string(), "the canary binding")
+        not_in_build(&tenants),
+        (
+            "bindings[0].canary.tenants".to_string(),
+            "a canary by tenants"
+        )
+    );
+    let stating = StageRegistry::builtin().stating_tenants();
+    assert_eq!(tenants.validate_in(&stating, &[]).err(), None);
+    // A tenant is named by an id, as a binding's `match.tenant` names it.
+    assert_eq!(
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme",""]}}"#)
+            .validate_in(&stating, &[])
+            .err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.tenants".into(),
+            value: "\"\"".into(),
+            reason: "a tenant id",
+        })
+    );
+    let pair =
+        format!(r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},{canary}}}"#);
+    assert_eq!(
+        not_in_build(&spec_with_binding(&pair)),
+        (
+            "bindings[0].canary".to_string(),
+            "a canary under a pair plan"
+        )
+    );
+    // A binding names a shadow beside its canary: a third profile. The
+    // canary's own profile decides live, so no shadow names it. A canary
+    // of every request would leave the shadow none, and is refused at its
+    // share.
+    let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
+    let third = both.profiles["q"].clone();
+    both.profiles.insert("r".into(), third);
+    assert_eq!(both.validate().err(), None);
+    let same = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"q",{canary}}}"#));
+    assert_eq!(
+        same.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].shadow".into(),
+            value: "q".into(),
+            reason: "a profile unused by live decisions",
+        })
+    );
+    let mut every = both.clone();
+    let share = every.bindings[0].canary.as_mut().expect("the canary");
+    share.percent = Some(100);
+    assert_eq!(
+        every.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.percent".into(),
+            value: "100".into(),
+            reason: "under 100 beside a shadow: the canary would decide every request and the shadow none",
+        })
+    );
+    let alone = r#"{"profile":"p","canary":{"profile":"q","percent":100}}"#;
+    assert_eq!(spec_with_binding(alone).validate().err(), None);
+    // A host that makes some lifecycle calls only serves no canary yet.
+    let served = StageRegistry::builtin().without_lifecycle();
+    assert_eq!(
+        taken.validate_in(&served, &[]).err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary".into(),
+            what: "a canary through a served controller",
+        })
     );
     assert_eq!(
         spec_with_binding(
@@ -2560,12 +2638,19 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         )),
         "bindings[0].canary.percent"
     );
-    assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
+    // A canary by a header names a header of the view's list.
+    let header = |name: &str| {
+        spec_with_binding(&format!(
+            r#"{{"profile":"p","canary":{{"profile":"q","header":{{"name":"{name}","values":["beta"]}}}}}}"#
         ))
-        .1,
-        "the canary binding"
+    };
+    assert_eq!(header("x-session-id").validate().err(), None);
+    assert_eq!(
+        header("x-unlisted").validate().err(),
+        Some(SpecError::HeaderNotAllowed {
+            path: "bindings[0].canary.header.name".into(),
+            name: "x-unlisted".into(),
+        })
     );
 
     // A binding's `override` has a case of its own
@@ -3135,7 +3220,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
         not_in_build(&spec),
         (
             "profiles.cache_aware.score[0].prefix-affinity".to_string(),
-            "the prefix-affinity decay"
+            "the prefix-affinity accounting"
         )
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
@@ -3768,6 +3853,7 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         across_ranks: AcrossRanks::default(),
     };
     let signals = BTreeMap::from([("held".to_owned(), held)]);
+    let plugins = BTreeMap::from([("named".to_owned(), NamedPlugin::default())]);
     let mut profiles = base.profiles.clone();
     let profile = profiles.values().next().expect("a profile").clone();
     profiles.insert("another".to_owned(), profile);
@@ -3821,6 +3907,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             "plans",
             PolicySpec {
                 plans,
+                ..base.clone()
+            },
+        ),
+        (
+            "plugins",
+            PolicySpec {
+                plugins,
                 ..base.clone()
             },
         ),

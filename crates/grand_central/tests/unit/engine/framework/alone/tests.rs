@@ -215,6 +215,51 @@ fn a_pairs_place_is_not_one_picks_on_the_side_that_names_a_shadow() {
     assert_eq!(prefill, plain.place_for(MODEL, Phase::Prefill));
 }
 
+/// One pick decides every single place of a document where it decides each
+/// binding's. The three presets one pick decides answer yes. One binding
+/// whose single place asks more answers no for the whole document: a
+/// scorer, a sessions rule and a shadow each ask more, and so does a
+/// second binding beside one that asks nothing more, whichever of the two
+/// is asked first. A pair's places are no single place: a document that
+/// plans pairs alone answers yes, though its sides score.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_says_whether_one_pick_decides_each_single_place() {
+    for profile in ["round_robin", "random", "passthrough"] {
+        assert!(engine_of(&preset(profile)).singles_alone(), "{profile}");
+        let under_rule = engine_of(&ruled(profile));
+        assert!(!under_rule.singles_alone(), "{profile} under a rule");
+    }
+    assert!(!engine_of(&preset("power_of_two")).singles_alone());
+    let shadowed = engine_of(&shadowed_by("round_robin", "random"));
+    assert!(!shadowed.singles_alone());
+
+    // Two bindings: the first names one model's place, the second every
+    // other model's. One of the two places scores.
+    for (named, others) in [
+        ("round_robin", "power_of_two"),
+        ("power_of_two", "round_robin"),
+    ] {
+        let mut document = preset(others);
+        document.profiles.insert("named".into(), profile_of(named));
+        let mut first = document.bindings[0].clone();
+        first.matcher.model = "alpha-*".to_owned();
+        first.profile = Some("named".into());
+        document.bindings.insert(0, first);
+        let engine = engine_of(&document);
+        let alone = |model| matches!(engine.place_for(model, Phase::Single), Place::Alone(_));
+        let said = (alone("alpha-1"), alone(MODEL));
+        assert_eq!(said, (named == "round_robin", others == "round_robin"));
+        assert!(!engine.singles_alone(), "{named} ahead of {others}");
+    }
+
+    let pair = PolicySpec::pair_presets("power_of_two", "power_of_two");
+    let engine = engine_of(&pair.expect("the pair presets"));
+    let prefill = engine.place_for(MODEL, Phase::Prefill);
+    assert!(matches!(prefill, Place::NotAlone { .. }), "{prefill:?}");
+    assert!(engine.singles_alone(), "no single place");
+}
+
 /// A place decided whole runs the shadow its binding names in the same
 /// pass, over the same records. So a host has such a document decided
 /// whole only where it feeds what the shadow profile's stages declare
@@ -378,8 +423,9 @@ fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
 
 /// One pick decides a request with no key under that one shape of profile
 /// alone, at a place that asks nothing beside it. A sessions rule places
-/// such a request by its assignment, and a shadow runs beside a whole
-/// decision. A profile that leaves a health test out is no one pick's. The
+/// such a request by its assignment, a shadow runs beside a whole
+/// decision, and a canary decides a share of the requests. A profile that
+/// leaves a health test out is no one pick's. The
 /// prefix form keys a request by its prompt, a bounded load passes an
 /// owner over by every row's count, a second scorer orders the rows, and
 /// another picker than the one that takes the best score does not follow
@@ -414,6 +460,14 @@ fn no_other_place_of_a_ring_is_one_picks() {
     ruled.bindings[0].sessions = rule;
     let mut drawn = preset("consistent_hashing");
     ring_of(&mut drawn).pick = "random".into();
+    // A canary's profile decides a share of the binding's requests, each
+    // drawn by a fact one pick does not read.
+    let mut canaried = preset("consistent_hashing");
+    let next = profile_of("least_load");
+    canaried.profiles.insert("next".into(), next);
+    let canary = serde_json::json!({ "profile": "next", "percent": 5 });
+    canaried.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
     let places = [
         ("a sessions rule", ruled, scorer),
         (
@@ -421,6 +475,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
             shadowed_by("consistent_hashing", "random"),
             scorer,
         ),
+        ("a canary", canaried, scorer),
         (
             "a health test left out",
             unfiltered,

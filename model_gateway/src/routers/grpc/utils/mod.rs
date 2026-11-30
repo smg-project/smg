@@ -18,7 +18,7 @@ pub(crate) use chat_utils::{
     completion_finish_reason, decode_ids_blocking, encode_blocking, encode_blocking_in_batch,
     encode_prompt_blocking, encode_texts_blocking, generate_tool_call_id, keep_first_tool_call,
     keep_first_tool_call_items, missing_tokenizer_response, parse_finish_reason,
-    parse_json_schema_response, process_chat_messages_with_placeholders, resolve_tokenizer,
+    parse_json_schema_response, process_chat_messages_with_kept_calls, resolve_tokenizer,
     send_error_sse, validate_chat_template_content_parts, CallIdFamily, InPlaceBudget,
     MediaListing, PromptError,
 };
@@ -55,6 +55,9 @@ pub(crate) use parsers::{
     TagVocabulary, WorkerDecoding,
 };
 pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous};
+#[cfg(test)]
+pub(crate) use prepared_tools::{forced_calls, prepare_tools, SERIAL as PREPARED_TOOLS_SERIAL};
+pub(crate) use prepared_tools::{ForcedCallKey, ForcedCalls, KeptCall};
 pub(crate) use stream_failure::{choice_mut, send_stream_failure, StreamFailure, StreamSource};
 
 /// One WARN per choice whose stream recovered from a rewritten decode prefix

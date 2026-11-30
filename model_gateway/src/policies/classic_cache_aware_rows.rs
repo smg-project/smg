@@ -81,8 +81,9 @@ enum Matcher {
 }
 
 /// The policy's configuration, each field in the spelling of the gateway's
-/// configuration file. A row writes a selection temperature only where it
-/// sets one, and the policy's default stands elsewhere: zero.
+/// configuration file. A row writes a selection temperature and an overlap
+/// decay only where it sets one, and the policy's default stands elsewhere:
+/// zero.
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     cache_threshold: f32,
@@ -93,6 +94,8 @@ struct Config {
     overload_token_usage_threshold: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection_temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlap_decay: Option<f32>,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -545,6 +548,7 @@ const PLAIN: Config = Config {
     balance_token_usage_threshold: 1.0,
     overload_token_usage_threshold: 1.0,
     selection_temperature: None,
+    overlap_decay: None,
 };
 
 /// The gateway's command line defaults where the policy's own differ: a
@@ -1053,6 +1057,138 @@ fn rows() -> Vec<Row> {
             stored(0, &WHOLE),
             stored(1, &HALF),
             stored(2, &HALF),
+            pick(&WHOLE),
+        ],
+    ));
+
+    // Under an overlap decay a holder's depth is divided by one plus the
+    // decay times its backlog: its waiting uncached tokens above the least
+    // among the holders that report, in blocks, over the request's blocks.
+    // A holder at the least stands whole, and so does one with no report.
+    // The prompt is four blocks of sixteen tokens: 64 tokens of backlog
+    // are one request's size. The rows stand at the command line's
+    // defaults.
+    let decayed = |overlap_decay| Config {
+        overlap_decay: Some(overlap_decay),
+        ..COMMAND_LINE
+    };
+    // Free workers by their requests in flight and the tokens waiting in
+    // their queues (`None`: no report).
+    let waiting = |workers: &[(u32, Option<u32>)]| -> Vec<WorkerState> {
+        workers
+            .iter()
+            .map(|&(in_flight, waiting_tokens)| WorkerState {
+                in_flight,
+                state: Free,
+                report: waiting_tokens.map(|waiting_tokens| Report {
+                    waiting_tokens,
+                    ..usage(100)
+                }),
+            })
+            .collect()
+    };
+    let two_depths = vec![stored(0, &WHOLE), stored(1, &MOST), pick(&WHOLE)];
+    // Four blocks one request's size over the least stand at 4 / 1.5 under
+    // a decay of 0.5, below the three blocks of the holder at the least,
+    // and at 4 / 1.1 under a decay of 0.1, above them.
+    let behind = waiting(&[(0, Some(64)), (0, Some(0)), (0, Some(0)), (0, Some(0))]);
+    rows.push(sequence_row(
+        "events-under-a-decay-of-0.5-a-backlog-gives-the-request-to-a-shallower-holder",
+        Events,
+        decayed(0.5),
+        behind.clone(),
+        two_depths.clone(),
+    ));
+    rows.push(sequence_row(
+        "events-under-a-decay-of-0.1-the-deeper-holder-keeps-the-request",
+        Events,
+        decayed(0.1),
+        behind,
+        two_depths.clone(),
+    ));
+    // The least is taken among the holders: one backlog on both decays
+    // neither, whatever the workers that hold nothing wait on.
+    rows.push(sequence_row(
+        "events-under-a-decay-one-backlog-on-every-holder-decays-nobody",
+        Events,
+        decayed(0.5),
+        waiting(&[(0, Some(4096)), (0, Some(4096)), (0, Some(0)), (0, Some(0))]),
+        two_depths.clone(),
+    ));
+    // A holder with no report is not decayed: its three blocks stand
+    // whole, over four blocks ten request's sizes behind a holder of one.
+    rows.push(sequence_row(
+        "events-under-a-decay-a-holder-with-no-report-is-not-decayed",
+        Events,
+        decayed(0.5),
+        waiting(&[(0, Some(640)), (0, None), (0, Some(0)), (0, Some(0))]),
+        vec![
+            stored(0, &WHOLE),
+            stored(1, &MOST),
+            stored(2, &FIRST),
+            pick(&WHOLE),
+        ],
+    ));
+    // Two depths that stand alike are one group: under a decay of 1, four
+    // blocks one request's size behind stand at two, beside two blocks at
+    // the least. The loads settle the group, either way.
+    let alike = vec![stored(0, &WHOLE), stored(1, &HALF), pick(&WHOLE)];
+    for (name, in_flight) in [
+        (
+            "events-under-a-decay-two-depths-that-stand-alike-go-by-load",
+            [3, 1],
+        ),
+        (
+            "events-under-a-decay-two-depths-that-stand-alike-go-by-load-the-other-way",
+            [1, 3],
+        ),
+    ] {
+        rows.push(sequence_row(
+            name,
+            Events,
+            decayed(1.0),
+            waiting(&[
+                (in_flight[0], Some(64)),
+                (in_flight[1], Some(0)),
+                (2, Some(0)),
+                (2, Some(0)),
+            ]),
+            alike.clone(),
+        ));
+    }
+    // Under a temperature a holder weighs by its decayed depth: four
+    // blocks four request's sizes behind stand at 4 / 3, and weigh
+    // exp(-1) against the three blocks at the least.
+    rows.push(drawn_row(
+        "events-under-a-decay-and-a-temperature-holders-are-drawn-by-their-decayed-depths",
+        Events,
+        Config {
+            selection_temperature: Some(1.0),
+            ..decayed(0.5)
+        },
+        waiting(&[(0, Some(256)), (0, Some(0)), (0, Some(0)), (0, Some(0))]),
+        two_depths,
+    ));
+    // The tree of token ids names the holders of its match alike, and the
+    // decay tells them apart: the one four request's sizes behind gives
+    // the request to the one at the least, which carries more in flight.
+    rows.push(sequence_row(
+        "tokens-under-a-decay-the-holder-at-the-least-takes-the-request",
+        Tokens,
+        decayed(0.5),
+        free(&[1, 0, 2]),
+        vec![
+            pick(&WHOLE),
+            retry(&WHOLE, &[1]),
+            Step::Loads(vec![0, 3, 2]),
+            Step::Reports(vec![
+                Some(Report {
+                    waiting_tokens: 256,
+                    ..usage(100)
+                }),
+                Some(usage(100)),
+                None,
+            ]),
             pick(&WHOLE),
         ],
     ));

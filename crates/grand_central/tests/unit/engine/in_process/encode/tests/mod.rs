@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod prepared_input;
+mod rested;
 mod signals;
 
 /// A host's reads of its own admission, as two tests of a place: whether

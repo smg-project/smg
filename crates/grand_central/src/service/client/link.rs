@@ -352,6 +352,11 @@ impl Link {
     /// Over any other it is refused here by `demands`, and nothing is
     /// sent. A controller of protocol 1 reads no demand, and would decide
     /// the request among the workers its demand rules out.
+    ///
+    /// A request that names a decode call's lease
+    /// (`DecideRequest.decode_of`) is sent over such a session alone too,
+    /// and refused over any other by `decode_of`. A controller of protocol
+    /// 1 may predate the word, and would decide the frame as a new pair's.
     pub async fn ask(
         &self,
         request: DecideRequest,
@@ -1045,6 +1050,11 @@ impl Shared {
         // is the one of the session that takes the frame.
         if !reads_demands(protocol) && states_demand(&request) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("demands")));
+        }
+        // Such a controller may predate a decode call's word, and would
+        // decide the frame that names a lease as a new pair's.
+        if !reads_demands(protocol) && request.decode_of.is_some() {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
         }
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);

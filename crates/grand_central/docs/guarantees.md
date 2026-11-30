@@ -16,6 +16,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
 - A world holds each gateway's vetoes whole, by worker. A veto holds its worker back under every model the worker serves, and under one it takes later.
 - So a veto holds on a worker that list names ahead of the world, and for a decision in flight across a write that gives the worker one more model.
+- A deciding thread of a controller remembers which of a gateway's vetoes are on a list's workers, until those vetoes change or the list does. So a request pays nothing for a veto on a worker of another list.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.
@@ -61,6 +62,9 @@ This page says what a decision books and what the service refuses. It also cover
 | A watch page | 128 rows and 2 MiB of row data |
 | The model IDs of a watch or a snapshot | 128 |
 | The snapshots that wait | 32 |
+| The lease rows of a snapshot | 3,000, and 1 MiB |
+| The sides a snapshot reads of one file of leases | 4,096 |
+| The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
 
@@ -118,12 +122,22 @@ This page says what a decision books and what the service refuses. It also cover
 ### Watches and snapshots
 
 - `WatchWorkers` can require a fresh snapshot when history no longer matches. It ends a stalled watch when polling resumes after 30 seconds.
-- `GetSnapshot` can cap the worker rows returned. A cap of 0 lifts the count alone: the rows' bytes stay bound, but for a first row, which passes at any size. It takes one snapshot at a time.
+- `GetSnapshot` can cap the worker rows returned, and the health and the loads slices tell of the same workers under the same cap. It takes one snapshot at a time.
+- Its cap of 0 lifts the count alone. The bytes of a worker's row, its health row and its sample stay bound together, but for a first worker, which passes at any size.
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
-- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads and the spec. An empty list asks for every slice, and is refused the same way.
+- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
+- It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 - It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
+- A call that asks the leases reads each deciding thread's file of leases in one pass. A decision that meets the pass waits for it: under a millisecond as measured. Nothing asks the slice on a timer.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
+- Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
+- The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
+- A gateway row's `leases` reads 0, and its zone reads empty where the `Hello` stated one over 256 bytes. No decision of a placed decide stream waits for the slice: a stream can at its open, and at its first request under a new term.
+- The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`. With models named it sums their indexes alone, each row under its first model. The counts are read a row at a time: they are not one instant's.
+- A call that asks the summary holds the KV tables' lock for one copy of the rows' ids, then for one lookup a row. A request under a policy spec that reads a block can wait for that copy: under a millisecond as measured. Nothing asks it on a timer.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.
 
 ### Replication
@@ -313,6 +327,9 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 - A profile keeps its stages where its name and its block are the same in both specs, and so are the spec's `signals` and its `view`.
 - One difference of the `view` keeps them too: another header list. No stage is built from that list.
 - A stage that reads a header by a place its host wrote is kept as it stands: it reads that place of the new list.
+- A profile that names a plugin keeps its stages where the plugin's entry under `plugins` is the same in both specs too. A changed entry builds anew the profiles that name its plugin, and no other.
+- A plugin hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order.
+- Where an apply builds that stage anew, the new stage of the plugin's name hears on: the plugin hears a lease issued before the apply to its end. A kept profile that names the plugin elsewhere forwards none.
 
 **A profile built anew.**
 

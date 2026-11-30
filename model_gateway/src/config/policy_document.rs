@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 
 use smg_grand_central::{
     document::{
-        AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LoadMetricSetting, ModeSettings,
-        OverloadSpec, Pairing, PolicySettings, PolicySpec, RoutingKeyOverrideSettings,
-        RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
+        AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
+        ModeSettings, OverloadSpec, Pairing, PolicySettings, PolicySpec,
+        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
     },
     engine::Phase,
     stages::StageRegistry,
@@ -81,6 +81,17 @@ impl RouterConfig {
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
         let defaults = Self::default().routing_settings();
         self.routing_settings().policy_document_in_force(&defaults)
+    }
+
+    /// The families of requests this gateway serves that `document`, its
+    /// document in force, binds no plan for, each with the settings' own
+    /// refusal where they have one ([`RoutingSettings::left_out`]). The
+    /// start says them in one line.
+    pub(crate) fn left_out(
+        &self,
+        document: &PolicySpec,
+    ) -> Result<Vec<LeftOut>, RoutingSettingsError> {
+        self.routing_settings().left_out(document)
     }
 
     /// Whether Grand Central places this process's requests. It does
@@ -1528,7 +1539,9 @@ mod tests {
     /// no block for, or a cache-aware setting the build does not run. The
     /// validator takes the configuration, and the document the gateway hosts
     /// is the mode's three sides alone, as it was before the mode bound a
-    /// single request. A main policy the check takes binds one.
+    /// single request. A main policy the check takes binds one, and so does
+    /// a main ring of fewer tokens than one block of the default size: the
+    /// settings name the size it counts in.
     #[test]
     fn an_encode_gateway_of_many_routers_starts_under_a_main_policy_the_check_refuses() {
         use crate::config::validation::ConfigValidator;
@@ -1559,7 +1572,13 @@ mod tests {
             policy
         };
         for (row, policy, bindings) in [
-            ("a main ring of 15 tokens", ring(15, vec![]), 1),
+            ("a main ring of 15 tokens", ring(15, vec![]), 2),
+            ("a main ring of 8 tokens", ring(8, vec![]), 2),
+            (
+                "a main ring of 8 tokens over a boundary of 4096",
+                ring(8, vec![4096]),
+                1,
+            ),
             ("a main ring of 4112 tokens", ring(4112, vec![]), 1),
             ("a main ring over a boundary of 8", ring(256, vec![8]), 1),
             (
@@ -1568,7 +1587,7 @@ mod tests {
                 1,
             ),
             ("a main ring of 256 tokens", ring(256, vec![]), 2),
-            ("an overlap decay", cached("overlap_decay"), 1),
+            ("an overlap decay", cached("overlap_decay"), 2),
             (
                 "a selection temperature",
                 cached("selection_temperature"),

@@ -1,7 +1,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, LazyLock,
     },
     thread,
     time::{Duration, Instant},
@@ -10,6 +10,7 @@ use std::{
 use prost::{encoding::message, Message as _};
 use smg_worker::{
     identity::basic::Worker,
+    kv_events::port::BatchOutcome,
     load::state::LoadSnapshot,
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
@@ -17,16 +18,22 @@ use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, in_turn, served, taken, Held, Readers, Rows, SnapshotQuery, WorkerRowsQuery, SLICES,
-    SNAPSHOTS_WAITING,
+    asked, gateway_name, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery,
+    WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
     document::operator::snapshot::without_userinfo,
-    engine::view::WorkerId,
+    engine::{
+        decision::{Target, Targets},
+        sticky_sessions::SessionVerdict,
+        view::{Session, WorkerId},
+    },
     service::{
         controller::{
+            decide::{Streams, MAX_STREAMS},
             election::LeasePlace,
+            gateways::{tests::leading, Gateways, SpecAnswer},
             generations::{tests::LEAST_LOAD, Format, Generations},
             replication::tests::journaled_from,
             watch_workers::{fill_within, PAGE_BYTES},
@@ -35,8 +42,12 @@ use crate::{
         proto::{self, snapshot_request::Slice},
     },
     stages::registry::StageRegistry,
-    store::{GatewayId, MemoryStore, Registrant, StoreCheckpoint, WorkerFacts, WorkerRow},
-    worker_host::{Members, Objects},
+    store::{
+        memory::SideOnFile, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore,
+        PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
+    },
+    tracking::lease::{Dispatch, Lease, LeaseId, ReleaseReason, Side},
+    worker_host::{tests::stored_chain, KvTables, Members, Objects},
 };
 
 /// The rows slice alone: every model, no limit.
@@ -44,7 +55,10 @@ const ROWS: SnapshotQuery = SnapshotQuery {
     workers: true,
     health: false,
     loads: false,
+    leases: false,
     spec: false,
+    gateways: false,
+    kv_index: false,
     rows: WorkerRowsQuery {
         models: Vec::new(),
         limit: usize::MAX,
@@ -126,6 +140,16 @@ fn no_report() -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(Vec::new())
 }
 
+/// A presence table no gateway is welcomed at, over a store of its own:
+/// what a take that tells no lease holds of the gateways.
+static NO_GATEWAY: LazyLock<Arc<Gateways>> = LazyLock::new(|| leading(GRACE).2);
+
+/// The open decide streams' counts of a controller no stream is open at.
+static NO_STREAM: LazyLock<Arc<Streams>> = LazyLock::new(|| Arc::new(Streams::new(MAX_STREAMS)));
+
+/// How long a gateway of these cases stays present behind its session.
+const GRACE: Duration = Duration::from_secs(30);
+
 /// What a take reads beside the rows.
 fn held<'a>(
     objects: &'a Objects<Members>,
@@ -136,6 +160,8 @@ fn held<'a>(
         objects,
         store,
         loads,
+        gateways: &NO_GATEWAY,
+        streams: &NO_STREAM,
     }
 }
 
@@ -166,11 +192,11 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
 
 /// A slice this build does not serve is refused by its name, alone or
 /// beside a served one. A request that names no slice asks for every
-/// one, and is refused by the names of the five not served.
+/// one, and is refused by the names of the two not served.
 #[test]
 fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved.len(), 5);
+    assert_eq!(unserved.len(), 2);
     for slice in unserved {
         for request in [naming(&[slice]), naming(&[Slice::Workers, slice])] {
             let refused = asked(request).expect_err("refused");
@@ -178,23 +204,23 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
             assert_eq!(
                 refused.message(),
                 format!(
-                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC",
+                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS",
                     slice.as_str_name()
                 )
             );
         }
     }
     // Two of them, in the contract's order whatever the request's.
-    let two = asked(naming(&[Slice::Leases, Slice::Spec, Slice::Sessions])).expect_err("refused");
+    let two = asked(naming(&[Slice::Plugins, Slice::Spec, Slice::Sessions])).expect_err("refused");
     assert_eq!(
         two.message(),
-        "slices: this build does not serve SLICE_SESSIONS, SLICE_LEASES: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC"
+        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
     );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
         every.message(),
-        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_LEASES, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SPEC"
+        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
     );
 }
 
@@ -219,12 +245,15 @@ fn a_number_that_names_no_slice_is_refused_by_the_field() {
     }
 }
 
-/// The four served slices are asked alone or together, in any order, a
+/// The five served slices are asked alone or together, in any order, a
 /// slice named twice as once. A limit of 0 is no limit.
 #[test]
 fn the_served_slices_are_asked_alone_or_together() {
     let both = asked(naming(&[Slice::Spec, Slice::Workers, Slice::Spec])).expect("served");
-    assert!(both.workers && both.spec && !both.health && !both.loads);
+    assert!(both.workers && both.spec && !both.health && !both.loads && !both.leases);
+    let leases = asked(naming(&[Slice::Leases])).expect("served");
+    assert!(leases.leases && !leases.workers && !leases.health && !leases.loads && !leases.spec);
+    assert!(asked(naming(&[Slice::Leases, Slice::Workers])).is_ok_and(|both| both.leases));
     assert_eq!(both.rows.limit, usize::MAX);
     assert!(both.rows.models.is_empty());
 
@@ -312,7 +341,7 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
     };
     let refused = asked(request.clone()).expect_err("refused");
     assert_eq!(refused.message(), "slices: 11 names no slice");
-    request.slices = vec![Slice::Leases.into()];
+    request.slices = vec![Slice::Sessions.into()];
     let refused = asked(request.clone()).expect_err("refused");
     assert!(refused.message().starts_with("slices: "), "{refused:?}");
     request.slices = vec![Slice::Workers.into()];
@@ -643,6 +672,8 @@ fn the_header_names_the_generation_the_spec_slice_tells() {
     let status = SnapshotQuery {
         workers: false,
         spec: true,
+        gateways: false,
+        kv_index: false,
         ..ROWS
     };
     let (objects, loads) = (holder(), no_report());
@@ -1007,7 +1038,10 @@ fn three(limit: usize) -> SnapshotQuery {
         workers: true,
         health: true,
         loads: true,
+        leases: false,
         spec: false,
+        gateways: false,
+        kv_index: false,
         rows: WorkerRowsQuery {
             models: vec!["model-a".to_owned()],
             limit,
@@ -1258,4 +1292,859 @@ fn a_pages_bytes_cut_every_slice_at_one_worker() {
     assert_eq!(named(&every), [one.clone(), one.clone(), one]);
     assert!(every.truncated, "the second worker's parts pass the page");
     assert!(every.encoded_len() < FRAME, "{}", every.encoded_len());
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// A single's lease of `gateway` under `id` on `worker`, issued at `at`
+/// with five seconds to its dispatch.
+fn lease_on(gateway: GatewayId, id: u64, worker: WorkerId, at: Instant) -> LeaseRecord {
+    LeaseRecord {
+        lease: Lease {
+            id: LeaseId(id),
+            ..Lease::default()
+        },
+        gateway,
+        request: id,
+        target: worker,
+        picked: PickRecord::default(),
+        decode: None,
+        untold: false,
+        term: 0,
+        issued_at: at,
+        dispatch_deadline: at + 5 * SECOND,
+        state: LeaseState::ISSUED,
+    }
+}
+
+/// A pick of one target on `worker` at `rank`, as a record keeps it.
+fn ranked(worker: WorkerId, rank: u16) -> PickRecord {
+    let mut targets = Targets::new();
+    targets.push(Target {
+        id: worker,
+        dp_rank: rank,
+        ..Target::default()
+    });
+    PickRecord::of(&targets)
+}
+
+/// The leases slice alone: `limit` sides at most, on the workers that
+/// serve `models`.
+fn leases(models: &[&str], limit: usize) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        leases: true,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit,
+        },
+        ..ROWS
+    }
+}
+
+/// The lease ids an answer's rows name, in the rows' order.
+fn lease_ids(answer: &proto::Snapshot) -> Vec<u64> {
+    let ids = answer.leases.iter().filter_map(|row| row.lease.as_ref());
+    ids.map(|lease| lease.id).collect()
+}
+
+/// The leases slice tells each side in flight, the longest on file first:
+/// a single's lease as one row, a pair's as two rows of one id. A row
+/// names its gateway by the subject the presence table holds, and a
+/// gateway with no row there by its fingerprint, in a form no name takes.
+/// It names its request by the fingerprint's eight bytes. A side that
+/// waits tells what is left of its dispatch deadline, and a dispatched
+/// side says so. The leases of every model read no worker row.
+#[test]
+fn the_leases_slice_tells_each_side_in_flight() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let present = GatewayId(11);
+    let _seat = gateways
+        .welcome(present, "gateway-a", 1, t0)
+        .expect("the table takes the Hello");
+    let (objects, loads) = (holder(), no_report());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let single = LeaseRecord {
+        lease: Lease {
+            id: LeaseId(1 << 32 | 5),
+            generation: 9,
+            tokens: 40,
+            session: Session::from_raw(0x51),
+            ..Lease::default()
+        },
+        request: 0x0102_0304_0506_0708,
+        picked: ranked(WorkerId(7), 3),
+        ..lease_on(present, 0, WorkerId(7), t0)
+    };
+    store.issue(single).expect("filed");
+    // A pair of a gateway with no session, a second later: its decode side
+    // is dispatched.
+    let (nameless, pair) = (GatewayId(0xc), LeaseId(2 << 32 | 6));
+    let mut prefill = lease_on(nameless, pair.0, WorkerId(8), t0 + SECOND);
+    prefill.lease.side = Side::Prefill;
+    let decode = DecodeSide {
+        target: WorkerId(9),
+        picked: PickRecord::default(),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    };
+    store.issue_pair(prefill, decode).expect("filed");
+    let on_decode = Dispatch {
+        side: Side::Decode,
+        ..Dispatch::default()
+    };
+    assert!(store.dispatched(nameless, pair, on_decode, t0 + SECOND));
+    let held = Held {
+        objects: &objects,
+        store: &store,
+        loads: &loads,
+        gateways: &gateways,
+        streams: &NO_STREAM,
+    };
+    let answer = taken(
+        &leases(&[], usize::MAX),
+        3,
+        "controller-0",
+        || -> Rows { panic!("the leases of every model read no row") },
+        &held,
+        &generations,
+        t0 + Duration::from_millis(1_250),
+    )
+    .expect("the leases");
+    assert!(!answer.truncated && answer.workers.is_empty());
+    let lease = |id: u64, side: proto::Side, left: u32| proto::Lease {
+        id,
+        kind: proto::LeaseKind::Credit.into(),
+        side: side.into(),
+        term: id >> 32,
+        dispatch_ttl_ms: left,
+        origin: proto::LeaseOrigin::Controller.into(),
+        ..proto::Lease::default()
+    };
+    let of_pair = |side: proto::Side, left: u32, worker: u64| proto::LeaseRow {
+        lease: Some(lease(pair.0, side, left)),
+        gateway_id: "fingerprint 000000000000000c".to_owned(),
+        request_id: pair.0.to_be_bytes().to_vec(),
+        worker_id: worker,
+        dp_rank: 0,
+        age_ms: 250,
+        dispatched: left == 0,
+    };
+    let alone = proto::LeaseRow {
+        lease: Some(proto::Lease {
+            generation: 9,
+            session_key: 0x51,
+            tokens: 40,
+            ..lease(1 << 32 | 5, proto::Side::Single, 3_750)
+        }),
+        gateway_id: "gateway-a".to_owned(),
+        request_id: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        worker_id: 7,
+        dp_rank: 3,
+        age_ms: 1_250,
+        dispatched: false,
+    };
+    let rows = [
+        alone,
+        of_pair(proto::Side::Prefill, 4_750, 8),
+        of_pair(proto::Side::Decode, 0, 9),
+    ];
+    assert_eq!(answer.leases, rows);
+}
+
+/// A limit bounds the leases to the longest on file and says what it left
+/// out. No limit keeps the answer's own bound of rows, and says so too. An
+/// answer that holds every side in flight says nothing.
+#[test]
+fn a_limit_bounds_the_leases_and_no_limit_keeps_the_answers_own_bound() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let gateway = GatewayId(11);
+    for n in (1_u64..).take(LEASE_ROWS + 1) {
+        let at = t0 + Duration::from_micros(n);
+        let filed = store.issue(lease_on(gateway, n, WorkerId(7), at));
+        filed.expect("filed");
+    }
+    let (objects, loads) = (holder(), no_report());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let take = |limit: usize| {
+        let held = Held {
+            objects: &objects,
+            store: &store,
+            loads: &loads,
+            gateways: &gateways,
+            streams: &NO_STREAM,
+        };
+        let read = || -> Rows { panic!("the leases of every model read no row") };
+        taken(
+            &leases(&[], limit),
+            3,
+            "controller-0",
+            read,
+            &held,
+            &generations,
+            t0 + SECOND,
+        )
+        .expect("the leases")
+    };
+    let two = take(2);
+    assert_eq!(lease_ids(&two), [1, 2], "the two longest on file");
+    assert!(two.truncated);
+
+    let bounded = take(usize::MAX);
+    assert_eq!(bounded.leases.len(), LEASE_ROWS);
+    assert_eq!(lease_ids(&bounded)[..3], [1, 2, 3]);
+    assert!(bounded.truncated, "the youngest side is left out");
+
+    assert!(store.released(gateway, LeaseId(1), None, ReleaseReason::ClientGone));
+    let whole = take(usize::MAX);
+    assert_eq!(whole.leases.len(), LEASE_ROWS);
+    assert!(!whole.truncated, "every side in flight is told");
+}
+
+/// With models named, the leases told are the sides on the workers that
+/// serve one, by either road of the read. A worker of two models tells its
+/// leases under either. The set of those workers is not cut by the limit.
+/// One row a slice still tells the longest on file of the model, on a
+/// worker the worker rows left out.
+#[test]
+fn the_leases_of_named_models_are_the_sides_on_their_workers() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let objects = holder();
+    let (a, _) = ready(&objects, &store, &url(1), "model-a");
+    let (b, _) = ready(&objects, &store, &url(2), "model-b");
+    let two_models = WorkerFacts {
+        models: vec!["model-a".to_owned(), "model-b".to_owned()],
+        ..stated(&url(3), "model-a")
+    };
+    let written = objects.upsert(&store, two_models, Registrant::Control);
+    let both = written.expect("the store takes the write").id();
+    let gateway = GatewayId(11);
+    // The longest on file is on the worker of two models.
+    for (after, id, worker) in [(0, 3, both), (1, 1, a), (2, 2, b)] {
+        let at = t0 + Duration::from_millis(after);
+        store
+            .issue(lease_on(gateway, id, worker, at))
+            .expect("filed");
+    }
+    let loads = no_report();
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let readers = readers();
+    let take = |asked: &SnapshotQuery, shared: bool| {
+        let read = || {
+            if shared {
+                return Rows::Shared(Arc::new(objects.checkpoint(&store)));
+            }
+            super::read(asked, &readers, (&objects, &store))
+        };
+        let held = Held {
+            objects: &objects,
+            store: &store,
+            loads: &loads,
+            gateways: &gateways,
+            streams: &NO_STREAM,
+        };
+        taken(
+            asked,
+            3,
+            "controller-0",
+            read,
+            &held,
+            &generations,
+            t0 + SECOND,
+        )
+        .expect("the slices")
+    };
+    for shared in [true, false] {
+        let of = |models: &[&str]| lease_ids(&take(&leases(models, usize::MAX), shared));
+        assert_eq!(of(&["model-a"]), [3, 1], "{shared}");
+        assert_eq!(of(&["model-b"]), [3, 2], "{shared}");
+        assert_eq!(of(&["model-b", "model-a"]), [3, 1, 2], "{shared}");
+        assert_eq!(of(&["model-c"]), [0_u64; 0], "{shared}");
+        assert_eq!(of(&[]), [3, 1, 2], "{shared}");
+
+        let one = SnapshotQuery {
+            workers: true,
+            ..leases(&["model-a"], 1)
+        };
+        let answer = take(&one, shared);
+        let rows: Vec<u64> = answer.workers.iter().map(|row| row.id).collect();
+        assert_eq!(rows, [a.0], "the model's first row, {shared}");
+        assert_eq!(lease_ids(&answer), [3], "on the worker of two models");
+        assert!(answer.truncated);
+    }
+}
+
+/// A file of leases past the bound of one pass is read that far, and the
+/// answer says `truncated`: the call did not see the rest. The leases are
+/// on a worker of another model than the one asked, so no other bound
+/// bites and no row is told. 4,096 sides on file are read whole. One more
+/// is a record the pass does not read, on whatever worker it stands.
+#[test]
+fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let objects = holder();
+    let _asked = ready(&objects, &store, &url(1), "model-a");
+    let (other, _) = ready(&objects, &store, &url(2), "model-b");
+    let gateway = GatewayId(11);
+    let loads = no_report();
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let readers = readers();
+    let asked = leases(&["model-a"], usize::MAX);
+    let take = || {
+        let held = Held {
+            objects: &objects,
+            store: &store,
+            loads: &loads,
+            gateways: &gateways,
+            streams: &NO_STREAM,
+        };
+        let read = || super::read(&asked, &readers, (&objects, &store));
+        taken(
+            &asked,
+            3,
+            "controller-0",
+            read,
+            &held,
+            &generations,
+            t0 + SECOND,
+        )
+        .expect("the leases")
+    };
+    for id in 1..=4_096 {
+        let filed = store.issue(lease_on(gateway, id, other, t0));
+        filed.expect("filed");
+    }
+    let whole = take();
+    assert!(whole.leases.is_empty() && !whole.truncated, "read whole");
+    let filed = store.issue(lease_on(gateway, 4_097, other, t0));
+    filed.expect("filed");
+    let cut = take();
+    assert!(cut.leases.is_empty() && cut.truncated, "a record not read");
+}
+
+/// A lease row at its largest measures 346 bytes in the answer: a name of
+/// 253 bytes and every number at its widest. The answer's bound of rows
+/// holds that many under the leases' bytes. Every served slice asked
+/// together stays under a frame, and so does a page of worker rows alone
+/// beside the leases. The leases are as wide as a file holds them, and
+/// the table of gateways is at its ceiling, each row at its largest.
+#[test]
+fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
+    const FRAME: usize = 4 * 1024 * 1024;
+    const WIDEST: usize = 346;
+
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let gateway = GatewayId(11);
+    let _seat = gateways
+        .welcome(gateway, &"g".repeat(253), 1, t0)
+        .expect("the table takes the Hello");
+    // The table at its ceiling: each gateway with the widest name and zone.
+    let zone = "z".repeat(256);
+    let seats: Vec<_> = (1_u64..1_024)
+        .map(|n| {
+            let seat = gateways.welcome(GatewayId(1_000 + n), &format!("{n:0>253}"), 1, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(u32::MAX, &zone);
+            seat
+        })
+        .collect();
+    let far = 360_000 * SECOND;
+    let widest = SideOnFile {
+        issued_at: t0,
+        gateway,
+        lease: Lease {
+            id: LeaseId(u64::MAX),
+            side: Side::Decode,
+            target_index: u8::MAX,
+            generation: u64::MAX,
+            session: Session::from_raw(u64::MAX),
+            tokens: u32::MAX,
+            ..Lease::default()
+        },
+        request: u64::MAX,
+        worker: WorkerId(u64::MAX),
+        dp_rank: u16::MAX,
+        waits_until: Some(t0 + 2 * far),
+    };
+    let row = lease_row(&widest, gateway_name(gateway, &gateways), t0 + far);
+    assert_eq!(message::encoded_len(8, &row), WIDEST);
+    const { assert!(LEASE_ROWS * WIDEST <= LEASES_BYTES) };
+
+    // More sides than the answer holds, each as wide as a filed one gets.
+    for n in (1_u64..).take(LEASE_ROWS + 8) {
+        let worker = WorkerId(u64::MAX - n);
+        let record = LeaseRecord {
+            lease: Lease {
+                id: LeaseId(1 << 62 | n),
+                generation: u64::MAX,
+                session: Session::from_raw(u64::MAX),
+                tokens: u32::MAX,
+                ..Lease::default()
+            },
+            request: u64::MAX,
+            picked: ranked(worker, u16::MAX),
+            dispatch_deadline: t0 + 2 * far,
+            ..lease_on(gateway, 0, worker, t0)
+        };
+        store.issue(record).expect("filed");
+    }
+    // Worker rows past a page's bytes, each with its health and its load.
+    let objects = holder();
+    let wide = |n: usize| format!("grpc://{n}.{}:8000", "u".repeat(8_000));
+    for n in 0..100 {
+        ready(&objects, &store, &wide(n), "model-a");
+    }
+    let reports = (0..100).map(|n| report(&wide(n), &[(0, 1, 8)], t0));
+    let loads = LoadSnapshot::from_loads_for_test(reports.collect());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    generations
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    let take = |with_health: bool| {
+        let asked = SnapshotQuery {
+            workers: true,
+            health: with_health,
+            loads: with_health,
+            leases: true,
+            spec: true,
+            gateways: true,
+            kv_index: false,
+            rows: WorkerRowsQuery {
+                models: Vec::new(),
+                limit: usize::MAX,
+            },
+        };
+        let held = Held {
+            objects: &objects,
+            store: &store,
+            loads: &loads,
+            gateways: &gateways,
+            streams: &NO_STREAM,
+        };
+        let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
+        taken(
+            &asked,
+            1,
+            "controller-0",
+            read,
+            &held,
+            &generations,
+            t0 + far,
+        )
+        .expect("the slices")
+    };
+    for with_health in [true, false] {
+        let answer = take(with_health);
+        assert_eq!(answer.leases.len(), LEASE_ROWS, "{with_health}");
+        assert!(answer.truncated && answer.spec.is_some());
+        let leases: usize = answer
+            .leases
+            .iter()
+            .map(|row| message::encoded_len(8, row))
+            .sum();
+        assert!(
+            leases > LEASE_ROWS * 300 && leases <= LEASES_BYTES,
+            "{leases}"
+        );
+        let workers: usize = answer
+            .workers
+            .iter()
+            .map(|row| message::encoded_len(4, row))
+            .sum();
+        assert!(workers > PAGE_BYTES * 9 / 10, "a page of rows: {workers}");
+        let told: usize = answer
+            .gateways
+            .iter()
+            .map(|row| message::encoded_len(13, row))
+            .sum();
+        assert!(
+            told > GATEWAYS_BYTES * 9 / 10 && told <= GATEWAYS_BYTES,
+            "the gateways' share: {told}"
+        );
+        let measure = answer.encoded_len();
+        assert!(measure < FRAME, "{with_health}: {measure}");
+    }
+    assert_eq!(seats.len(), 1_023);
+}
+
+/// A name longer than any a caller states stops the leases short of their
+/// bytes, and the answer says a side was left out. The bound holds
+/// whatever a name measures.
+#[test]
+fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let gateway = GatewayId(11);
+    let _seat = gateways
+        .welcome(gateway, &"g".repeat(8_192), 1, t0)
+        .expect("the table takes the Hello");
+    for n in 1..=200 {
+        store
+            .issue(lease_on(gateway, n, WorkerId(7), t0))
+            .expect("filed");
+    }
+    let (objects, loads) = (holder(), no_report());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let held = Held {
+        objects: &objects,
+        store: &store,
+        loads: &loads,
+        gateways: &gateways,
+        streams: &NO_STREAM,
+    };
+    let answer = taken(
+        &leases(&[], usize::MAX),
+        3,
+        "controller-0",
+        || -> Rows { panic!("the leases of every model read no row") },
+        &held,
+        &generations,
+        t0,
+    )
+    .expect("the leases");
+    let told: usize = answer
+        .leases
+        .iter()
+        .map(|row| message::encoded_len(8, row))
+        .sum();
+    assert!(
+        told <= LEASES_BYTES && told > LEASES_BYTES - 8_300,
+        "{told}"
+    );
+    assert!(answer.leases.len() < 200 && answer.truncated);
+    assert_eq!(
+        lease_ids(&answer)[..2],
+        [1, 2],
+        "the rows it holds come first"
+    );
+}
+
+/// The leases slice alone takes the turn of a file of leases. A take of
+/// every other served slice takes none, and a take of the leases takes
+/// each file's once.
+#[test]
+fn the_leases_slice_alone_takes_a_files_turn() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let objects = holder();
+    let (worker, _) = ready(&objects, &store, &url(1), "model-a");
+    store
+        .issue(lease_on(GatewayId(11), 1, worker, t0))
+        .expect("filed");
+    let loads = LoadSnapshot::from_loads_for_test(vec![report(&url(1), &[(0, 1, 8)], t0)]);
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    generations
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    let take = |asked: &SnapshotQuery| {
+        let held = Held {
+            objects: &objects,
+            store: &store,
+            loads: &loads,
+            gateways: &gateways,
+            streams: &NO_STREAM,
+        };
+        let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
+        taken(asked, 1, "controller-0", read, &held, &generations, t0).expect("the slices")
+    };
+    let others = SnapshotQuery {
+        spec: true,
+        gateways: false,
+        kv_index: false,
+        ..three(usize::MAX)
+    };
+    let before = store.turn_takes();
+    let answer = take(&others);
+    assert_eq!(
+        (
+            answer.workers.len(),
+            answer.health.len(),
+            answer.loads.len()
+        ),
+        (1, 1, 1)
+    );
+    assert!(answer.spec.is_some() && answer.leases.is_empty());
+    assert_eq!(store.turn_takes(), before, "no lease asked, no turn taken");
+
+    let answer = take(&leases(&["model-a"], usize::MAX));
+    assert_eq!(lease_ids(&answer), [1]);
+    assert_eq!(store.turn_takes(), before + 1, "the one file's turn, once");
+}
+
+/// The gateways slice alone: `limit` rows at most, with `models` named.
+fn gateways_alone(models: &[&str], limit: usize) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        gateways: true,
+        kv_index: false,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit,
+        },
+        ..ROWS
+    }
+}
+
+/// The gateways slice as `gateways` and `streams` hold it at `now`: no
+/// worker row is read for it.
+fn gateways_at(
+    asked: &SnapshotQuery,
+    (store, gateways): (&Arc<MemoryStore>, &Gateways),
+    streams: &Streams,
+    now: Instant,
+) -> proto::Snapshot {
+    let (objects, loads) = (holder(), no_report());
+    let generations = Generations::new(Arc::clone(store), Arc::new(StageRegistry::builtin()));
+    let held = Held {
+        objects: &objects,
+        store,
+        loads: &loads,
+        gateways,
+        streams,
+    };
+    let read = || -> Rows { panic!("the gateways read no worker row") };
+    taken(asked, 3, "controller-0", read, &held, &generations, now).expect("the gateways")
+}
+
+/// A session's answer to a pushed policy spec of `generation`.
+fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
+    SpecAnswer {
+        generation,
+        accepted,
+        error: String::new(),
+    }
+}
+
+/// The gateways slice tells each gateway the presence table holds, by
+/// name. A gateway whose session stands reads no idle time, the decide
+/// streams it holds open, and what its `Hello` said. Its generation is the
+/// last its session accepted: 0 before the first, and a refusal moves
+/// nothing.
+///
+/// A gateway whose session ended tells its idle time since that end and no
+/// stream, until its grace period is over. A zone over 256 bytes reads
+/// empty, and `leases` reads 0 on every row.
+#[test]
+fn the_gateways_slice_tells_each_gateway_the_table_holds() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    // The table's keys stand in the other order than the names.
+    let (stands, leaves) = (GatewayId(0xb), GatewayId(0xa));
+    let seat = gateways.welcome(stands, "gateway-a", 1, t0);
+    let seat = seat.expect("the table takes the Hello");
+    seat.said(3, "zone-1");
+    let left = gateways.welcome(leaves, "gateway-b", 1, t0);
+    let left = left.expect("the table takes the Hello");
+    left.said(2, &"z".repeat(257));
+    let streams = Arc::new(Streams::new(MAX_STREAMS));
+    let _open = (streams.opened(stands), streams.opened(stands));
+    let every = gateways_alone(&[], usize::MAX);
+    let take = |now: Instant| gateways_at(&every, (&store, &gateways), &streams, now);
+    let standing = |accepted: u64| proto::GatewayRow {
+        gateway_id: "gateway-a".to_owned(),
+        acknowledged_generation: accepted,
+        decide_streams: 2,
+        leases: 0,
+        zone: "zone-1".to_owned(),
+        idle_ms: 0,
+        protocol: 3,
+    };
+    let other = |idle_ms: u32| proto::GatewayRow {
+        gateway_id: "gateway-b".to_owned(),
+        acknowledged_generation: 0,
+        decide_streams: 0,
+        leases: 0,
+        zone: String::new(),
+        idle_ms,
+        protocol: 2,
+    };
+    let first = take(t0 + SECOND);
+    assert_eq!(first.gateways, [standing(0), other(0)], "no answer yet");
+    assert!(!first.truncated && first.workers.is_empty());
+
+    assert!(seat.answered(spec_answer(6, true)));
+    assert_eq!(take(t0 + SECOND).gateways[0], standing(6));
+    assert!(seat.answered(spec_answer(7, false)));
+    let refused = take(t0 + SECOND);
+    assert_eq!(refused.gateways[0], standing(6), "a refusal moves nothing");
+
+    // The session's end is dated by the clock, between these two reads.
+    let before = Instant::now();
+    drop(left);
+    let after = Instant::now();
+    let told = take(after + 7 * SECOND);
+    let idle = told.gateways[1].idle_ms;
+    let slack = u32::try_from((after - before).as_millis()).expect("a short while");
+    assert!((7_000..=7_000 + slack).contains(&idle), "{idle}");
+    assert_eq!(told.gateways, [standing(6), other(idle)]);
+
+    let over = take(after + GRACE);
+    assert_eq!(over.gateways, [standing(6)], "a period that is over");
+}
+
+/// The gateways come by name, bytewise, whatever order their keys have. A
+/// limit keeps the first of that order and says what it left out. Models
+/// name no gateway: every gateway is told whatever models are asked.
+#[test]
+fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let named = [(1, "gateway-c"), (2, "gateway-a"), (3, "gateway-B")];
+    let seats: Vec<_> = named
+        .iter()
+        .map(|&(key, name)| gateways.welcome(GatewayId(key), name, 1, t0))
+        .collect();
+    assert!(
+        seats.iter().all(Result::is_ok),
+        "the table takes each Hello"
+    );
+    let streams = Streams::new(MAX_STREAMS);
+    let names = |asked: &SnapshotQuery| {
+        let answer = gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+        let rows = answer.gateways.into_iter().map(|row| row.gateway_id);
+        (rows.collect::<Vec<_>>(), answer.truncated)
+    };
+    let by_name = ["gateway-B", "gateway-a", "gateway-c"].map(str::to_owned);
+    assert_eq!(
+        names(&gateways_alone(&[], usize::MAX)),
+        (by_name.to_vec(), false)
+    );
+    assert_eq!(
+        names(&gateways_alone(&[], 2)),
+        (by_name[..2].to_vec(), true),
+        "the first two of the order, and one left out"
+    );
+    assert_eq!(
+        names(&gateways_alone(&["model-a"], usize::MAX)),
+        (by_name.to_vec(), false),
+        "a model names no gateway"
+    );
+}
+
+/// Gateway rows at their largest stop short of the slice's bytes, and the
+/// answer says a gateway was left out. A row with a name of 253 bytes, a
+/// zone of 256 and the widest protocol number measures 524 bytes.
+#[test]
+fn a_cut_under_the_gateways_bytes_is_said() {
+    const WIDEST: usize = 524;
+
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let zone = "z".repeat(256);
+    let seats: Vec<_> = (0_u64..1_024)
+        .map(|n| {
+            let seat = gateways.welcome(GatewayId(n + 1), &format!("{n:0>253}"), 1, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(u32::MAX, &zone);
+            seat
+        })
+        .collect();
+    let streams = Streams::new(MAX_STREAMS);
+    let every = gateways_alone(&[], usize::MAX);
+    let answer = gateways_at(&every, (&store, &gateways), &streams, t0 + SECOND);
+    let measured = |row: &proto::GatewayRow| message::encoded_len(13, row);
+    assert_eq!(measured(&answer.gateways[0]), WIDEST);
+    assert_eq!(answer.gateways[0].gateway_id, format!("{:0>253}", 0));
+    let bytes: usize = answer.gateways.iter().map(measured).sum();
+    assert!(answer.truncated && answer.gateways.len() < seats.len());
+    assert!(
+        bytes <= GATEWAYS_BYTES && bytes + WIDEST > GATEWAYS_BYTES,
+        "{bytes}"
+    );
+}
+
+/// The cache index's summary alone, with `models` named.
+fn kv_index_alone(models: &[&str]) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        kv_index: true,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit: usize::MAX,
+        },
+        ..ROWS
+    }
+}
+
+/// The answer to `asked` over `objects`' KV tables. No worker row is read
+/// for it, and the store it is handed holds none.
+fn summed_over(asked: &SnapshotQuery, objects: &Objects<Members>) -> proto::Snapshot {
+    let (store, loads) = (Arc::new(MemoryStore::new()), no_report());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let read = || -> Rows { panic!("the summary reads no worker row") };
+    let held = held(objects, &store, &loads);
+    let answer = taken(
+        asked,
+        3,
+        "controller-0",
+        read,
+        &held,
+        &generations,
+        Instant::now(),
+    );
+    answer.expect("the summary")
+}
+
+/// The cache index's summary tells the indexes of the models asked, and
+/// every index where no model is named. It tells their blocks, the rows
+/// that write them, and which of those rows were heard from. A row that
+/// asks for no cache event is no row of it.
+///
+/// A model that no row writes an index for tells five zeros, as a holder
+/// that was handed no tables does. A call that does not ask the slice is
+/// told no summary, and the summary never says `truncated`.
+#[test]
+fn the_cache_index_is_summed_for_the_models_asked() {
+    let tables = Arc::new(KvTables::default());
+    let objects = holder().with_kv_tables(Arc::clone(&tables));
+    let store = MemoryStore::new();
+    let asking = |n: usize, model: &str| {
+        let signals = Signals {
+            events: true,
+            ..Signals::default()
+        };
+        let facts = WorkerFacts {
+            signals,
+            ..stated(&url(n), model)
+        };
+        let written = objects.upsert(&store, facts, Registrant::Control);
+        written.expect("the store takes the write").id()
+    };
+    // Two rows write the index of "m" and one that of "n". A fourth row
+    // serves "m" and asks for no cache event.
+    let (first, _unheard, other) = (asking(1, "m"), asking(2, "m"), asking(3, "n"));
+    laid(&objects, &store, &url(4), "m");
+    let heard = stored_chain(&tables, first, 1, &[1, 2, 3]);
+    assert_eq!(heard, BatchOutcome::Applied);
+    assert_eq!(stored_chain(&tables, other, 1, &[1]), BatchOutcome::Applied);
+
+    let summed = |models: &[&str], objects: &Objects<Members>| {
+        let answer = summed_over(&kv_index_alone(models), objects);
+        assert!(!answer.truncated, "{models:?}");
+        answer.kv_index.expect("the slice was asked")
+    };
+    let every = proto::KvIndexSummary {
+        blocks: 4,
+        workers: 3,
+        ranks_live: 2,
+        ranks_resyncing: 0,
+        models: 2,
+    };
+    assert_eq!(summed(&[], &objects), every);
+    let one = proto::KvIndexSummary {
+        blocks: 3,
+        workers: 2,
+        ranks_live: 1,
+        ranks_resyncing: 0,
+        models: 1,
+    };
+    assert_eq!(summed(&["m"], &objects), one);
+    let none = proto::KvIndexSummary::default();
+    assert_eq!(summed(&["no-such-model"], &objects), none);
+    assert_eq!(summed(&[], &holder()), none, "a holder handed no tables");
+    // A call that does not ask the slice is told no summary.
+    let unasked = SnapshotQuery {
+        workers: false,
+        ..ROWS
+    };
+    assert_eq!(summed_over(&unasked, &objects).kv_index, None);
 }

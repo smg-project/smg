@@ -465,11 +465,22 @@ impl EncodeLists<'_> {
             // veto beside any. A request the encode side lays no pass for
             // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
             // no stage of the encode profile, and is asked the pair's word.
-            // The engine asks which only where a binding answers.
+            // The engine asks which only where a binding answers. The word
+            // the lists were asked under is kept for the encoders, which
+            // are written behind the host's admission. A request the pass
+            // may spread is read from the objects all the same: it states
+            // several items, and an encoder hands a prepared input on. The
+            // spread takes the encoders by their count of requests under
+            // every profile, and a row filled so states no count.
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let mut asked_under = 0;
+            let prepared =
+                |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
             let live = live.rested_where(stands, |word| {
-                pair.prefill_stalled.is_empty()
+                asked_under = word;
+                (items.keys.len() < 2 || !self.facts.iter().any(prepared))
+                    && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
                     && prefill_records.stands(workers, word)
@@ -490,6 +501,16 @@ impl EncodeLists<'_> {
             };
             let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
+            // The host's admission was asked between the word's read and
+            // this write: where a published state moved meanwhile, the
+            // encoders are read whole.
+            let moved;
+            let encode_live = if encode_live.stands_still(asked_under) {
+                encode_live
+            } else {
+                moved = encode_live.read_whole();
+                &moved
+            };
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             // An encoder's limit of running requests, as its registration
             // states it: the worker object's own, read in place where the

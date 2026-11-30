@@ -31,6 +31,7 @@ impl Discovery {
             host,
             fence,
             _jobs: None,
+            signals: None,
         }
     }
 }

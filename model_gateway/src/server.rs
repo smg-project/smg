@@ -39,8 +39,8 @@ use openai_protocol::{
     tokenize::{AddTokenizerRequest, DetokenizeRequest, TokenizeRequest},
     validated::{ValidatedJson, ValidatedPath, ValidatedQuery, ValueBody},
     worker::{
-        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerListFormat, WorkerSpec,
-        WorkerUpdateRequest,
+        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerErrorResponse,
+        WorkerListFormat, WorkerSpec, WorkerUpdateRequest,
     },
 };
 use serde::Deserialize;
@@ -87,7 +87,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, ParserChoice, RouterConfig,
+        validate_mesh_listener_port, ConfigError, ParserChoice, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -197,7 +197,9 @@ async fn liveness() -> Response {
 /// [`crate::server::health::spawn_readiness_maintainer`]) and the drain flag — no registry
 /// scan per probe. The decision logic lives in
 /// [`crate::server::health::ProbeState::recompute`] and is unchanged from the previous
-/// inline implementation, plus the drain gate (not-ready while draining).
+/// inline implementation, plus the drain gate (not-ready while draining). A
+/// gateway under a controller is not ready either before its follower has
+/// taken the controller's first worker list.
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     state.probe_state.readiness_response()
 }
@@ -1012,6 +1014,37 @@ async fn replace_worker(
     }
 }
 
+/// What a worker write is told on a gateway under a controller
+/// (`--grand-central-address`).
+pub(crate) const WORKER_WRITE_UNDER_A_CONTROLLER: &str =
+    "This gateway is under a Grand Central controller (--grand-central-address): \
+     the controller owns the worker list. Add, change and remove workers at the controller.";
+
+/// The code of that refusal. It stands beside the worker service's
+/// `WORKER_DISCOVERY_OWNED`, the refusal of a write to a worker its
+/// discovery source owns.
+pub(crate) const WORKER_CONTROLLER_OWNED: &str = "WORKER_CONTROLLER_OWNED";
+
+/// The layer of the worker routes on a gateway under a controller. The
+/// controller owns the worker list, and the follower alone writes it into
+/// the registry. So a write (`POST`, `PUT`, `PATCH`, `DELETE`) is refused
+/// 409 in the routes' own error body, behind the routes' authentication and
+/// ahead of the request's body. Any other method passes to its standing
+/// answer.
+async fn refuse_worker_writes(request: Request, next: axum::middleware::Next) -> Response {
+    if !matches!(
+        *request.method(),
+        http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
+    ) {
+        return next.run(request).await;
+    }
+    let refusal = WorkerErrorResponse {
+        error: WORKER_WRITE_UNDER_A_CONTROLLER.to_owned(),
+        code: WORKER_CONTROLLER_OWNED.to_owned(),
+    };
+    (StatusCode::CONFLICT, Json(refusal)).into_response()
+}
+
 // ============================================================================
 // Tokenize / Detokenize Handlers
 // ============================================================================
@@ -1589,6 +1622,14 @@ pub fn build_apps(
                 .patch(update_worker)
                 .delete(delete_worker),
         );
+    // A gateway under a controller refuses a worker write: the controller
+    // owns the list. The layer exists under a controller's address alone, so
+    // any other gateway serves the routes above as they are.
+    let worker_routes = if app_state.context.follows_controller() {
+        worker_routes.route_layer(axum::middleware::from_fn(refuse_worker_writes))
+    } else {
+        worker_routes
+    };
 
     // Fallback (no control-plane auth) normally uses `admin_auth_config`.
     // If only tenant keys are configured (no shared `--api-key`), there's no
@@ -1849,7 +1890,12 @@ async fn start_observability(
     app_context: &Arc<AppContext>,
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
-    let probe_state = ProbeState::new(app_context.inflight_tracker.clone());
+    // Under a controller the state holds the follower of its worker list:
+    // readiness waits for the first snapshot.
+    let probe_state = ProbeState::following(
+        app_context.inflight_tracker.clone(),
+        app_context.worker_follower.as_ref(),
+    );
     let _readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
         app_context.worker_registry.clone(),
@@ -2388,6 +2434,27 @@ fn start_line_policy(config: &RouterConfig) -> String {
     }
 }
 
+/// The refusal of what stands beside a controller's address and writes the
+/// worker registry too: the discovery's runtime settings, or the mesh. It
+/// reads as the validator's refusals of the address do: the field, its
+/// value and the reason, which names the flags to remove. `None` for a
+/// gateway under no controller, and for one that brings neither.
+fn beside_a_controller(config: &ServerConfig) -> Option<ConfigError> {
+    let address = config.router_config.grand_central_address.as_ref()?;
+    let flags = if config.service_discovery_config.is_some() {
+        "--service-discovery and --discovery-provider"
+    } else if config.mesh_server_config.is_some() {
+        "--enable-mesh"
+    } else {
+        return None;
+    };
+    Some(ConfigError::invalid_value(
+        "grand_central_address",
+        address,
+        format!("the controller supplies the workers: remove {flags}"),
+    ))
+}
+
 /// Start the gateway listeners and drain them within the configured shutdown budget.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     Box::pin(startup_with(config, Extensions::default())).await
@@ -2409,6 +2476,15 @@ pub async fn startup_with(
     // of construction path — a bypassed empty/duplicate tenant key would
     // otherwise silently reach `AuthConfig`.
     config.router_config.validate()?;
+    // A gateway under a controller follows the controller's worker list, and
+    // nothing else writes its registry. The discovery's runtime settings and
+    // the mesh, which shares each gateway's workers with its peers, stand
+    // beside the router configuration, out of the validator's sight: refused
+    // here, the one place the CLI, the Python binding and a library caller
+    // all pass.
+    if let Some(refused) = beside_a_controller(&config) {
+        return Err(refused.into());
+    }
     // The mesh listener's port against the others: the mesh configuration is
     // not part of `RouterConfig`, so the validator cannot see it, and this is
     // the one place the CLI, the Python binding and a library caller all pass.
@@ -2658,27 +2734,40 @@ pub async fn startup_with(
     // workers that wait on the connect signal) and skips it otherwise. ZMQ
     // workers are promoted only by the connect signal, so pass the configured
     // transport up front: config workers register in the background after this
-    // point, so the registry cannot yet reveal them.
-    let _worker_manager = WorkerManager::maybe_start(
-        app_context.worker_registry.clone(),
-        WorkerManagerConfig {
-            default_check_interval_secs: config.router_config.health_check.check_interval_secs,
-            remove_unhealthy: config.router_config.unhealthy_removal_scope(),
-        },
-        app_context
-            .worker_job_queue
-            .get()
-            .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
-        !config.router_config.health_check.disable_health_check,
-        config.router_config.connection_mode == ConnectionMode::Zmq,
-    );
+    // point, so the registry cannot yet reveal them. A gateway under a
+    // controller starts no loop: the controller probes the workers, and its
+    // worker list tells each worker's status.
+    let under_controller = app_context.follows_controller();
+    let _worker_manager = (!under_controller)
+        .then(|| {
+            WorkerManager::maybe_start(
+                app_context.worker_registry.clone(),
+                WorkerManagerConfig {
+                    default_check_interval_secs: config
+                        .router_config
+                        .health_check
+                        .check_interval_secs,
+                    remove_unhealthy: config.router_config.unhealthy_removal_scope(),
+                },
+                app_context
+                    .worker_job_queue
+                    .get()
+                    .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
+                !config.router_config.health_check.disable_health_check,
+                config.router_config.connection_mode == ConnectionMode::Zmq,
+            )
+        })
+        .flatten();
 
     // WorkerMonitor subscribes to registry events. Starting its event
     // loop here (after the synchronous worker population in
     // Gateway::from_config above) means the bootstrap reconcile
     // captures every worker that exists at this point and the event
-    // task picks up everything registered afterwards.
-    if let Some(ref worker_monitor) = app_context.worker_monitor {
+    // task picks up everything registered afterwards. A gateway under a
+    // controller polls no load: the workers' reports go to the controller
+    // alone, and its own engine decides without them.
+    let worker_monitor = app_context.worker_monitor.as_ref();
+    if let Some(worker_monitor) = worker_monitor.filter(|_| !under_controller) {
         worker_monitor.start_event_loop();
         debug!("Started WorkerMonitor event loop");
     }
@@ -3998,8 +4087,9 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
             ])
             // The request id under both of its names, the echoed trace
-            // context, the document routes' ETag and revision, and the code
-            // of a gateway error, readable by browser clients.
+            // context, the document routes' ETag and revision, the code of
+            // a gateway error and the back-off of a shed answer, readable by
+            // browser clients.
             .expose_headers([
                 http::header::HeaderName::from_static("x-request-id"),
                 http::header::HeaderName::from_static("request-id"),
@@ -4008,11 +4098,16 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::ETAG,
                 rate_limit_document::REVISION_HEADER,
                 http::header::HeaderName::from_static("x-smg-error-code"),
+                http::header::RETRY_AFTER,
             ])
     };
 
     Some(cors.max_age(Duration::from_secs(3600)))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/server/beside_a_controller_tests.rs"]
+mod beside_a_controller_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5855,6 +5950,46 @@ mod tests {
                 .split(',')
                 .any(|value| value.trim().eq_ignore_ascii_case(code_header)),
             "{code_header} is not exposed: {exposed}"
+        );
+    }
+
+    /// A browser client under a named origin can read how long to back off
+    /// from a shed answer: the answer carries `Retry-After`, and the listed
+    /// policy exposes that header.
+    #[tokio::test]
+    async fn configured_cors_exposes_retry_after() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        use crate::middleware::scheduler::SchedulerError;
+
+        let app = Router::new()
+            .route("/v1/messages", post(|| async { SchedulerError::QueueFull }))
+            .layer(
+                create_cors_layer(vec!["https://client.example".into()])
+                    .expect("a configured origin list attaches the layer"),
+            );
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("origin", "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case("retry-after")),
+            "Retry-After is not exposed: {exposed}"
         );
     }
 

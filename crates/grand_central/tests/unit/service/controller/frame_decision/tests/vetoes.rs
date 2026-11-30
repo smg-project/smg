@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use super::{super::taken_of, leaving::inside_removal, *};
+use super::{super::taken_of_members, leaving::inside_removal, *};
 use crate::{
     service::controller::gateway_places::{Asking, GatewayPlaces, Taken},
     store::{MembershipChange, Registrant, StoreSnapshot},
@@ -281,8 +281,8 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
         next
     });
     let mut places = GatewayPlaces::default();
-    let leaving = Some((&*store, &*older));
-    let taken = taken_of(&mut places, leaving, (reach, records), asking, vetoes);
+    let leaving = (&*store, &*older);
+    let taken = taken_of_members(&mut places, leaving, (reach, records), asking, vetoes);
     let Taken::Held(held) = taken else {
         panic!("the gateway dials the list: {taken:?}");
     };

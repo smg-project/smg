@@ -499,6 +499,7 @@ impl Shared {
         LeaseHand {
             store: Arc::clone(&self.store),
             hand: Hand::new(gateway),
+            objects: Arc::clone(&self.objects),
         }
     }
 
@@ -585,6 +586,8 @@ impl Shared {
                 objects: &shared.objects,
                 store: &shared.store,
                 loads: &loads,
+                gateways: &shared.gateways,
+                streams: &shared.streams,
             };
             snapshot::taken(
                 &asked,
@@ -635,6 +638,28 @@ impl Shared {
         self.gateways.welcome(gateway, subject, term, now)
     }
 
+    /// The seat of the session of a `Hello` that speaks `protocol` and
+    /// states `locality` ([`Self::welcome`]), with both kept in the
+    /// gateway's row for the operators' snapshot ([`SessionPlace::said`]).
+    /// The zone is the locality's, and none where the `Hello` states no
+    /// locality.
+    ///
+    /// # Errors
+    ///
+    /// The presence table's refusal of the seat.
+    pub(crate) fn welcome_hello(
+        &self,
+        gateway: GatewayId,
+        subject: &str,
+        (protocol, locality): (u32, Option<&proto::Locality>),
+        term: u64,
+        now: Instant,
+    ) -> Result<SessionPlace, Refused> {
+        let seat = self.welcome(gateway, subject, term, now)?;
+        seat.said(protocol, locality.map_or("", |said| said.zone.as_str()));
+        Ok(seat)
+    }
+
     /// The presence table's task until `stop`: the sweep, and what rides
     /// its clock ([`Gateways::run`]). Of the shared state, the task holds
     /// the table alone.
@@ -651,12 +676,17 @@ impl Shared {
 /// own hand ([`Hand`]) with the store whose files take its frames. The
 /// store's hand names no store, and a frame goes to the files of the store
 /// the hand is handed through. This type keeps the two together, and
-/// [`Shared::hand`] alone makes one.
+/// [`Shared::hand`] alone makes one. It holds the replica's worker objects
+/// too: a completion under a gateway's own id goes to no file, and is
+/// recorded on its worker's object where the frame is read.
 pub(crate) struct LeaseHand {
     /// The store whose files take the hand's frames.
     store: Arc<MemoryStore>,
     /// The store's own hand, opened for one gateway's frames.
     hand: Hand,
+    /// The replica's worker objects, the ones the store's word to the
+    /// engine asks ([`lifecycle::tells`]).
+    objects: Arc<Objects<Members>>,
 }
 
 impl LeaseHand {
@@ -678,7 +708,7 @@ impl LeaseHand {
     ///
     /// The frame reads wrong: it is refused by its field's name.
     pub(crate) fn completed(&self, frame: &proto::Completed) -> Result<(), Status> {
-        lifecycle::completed(&self.store, &self.hand, frame)
+        lifecycle::completed(&self.store, &self.hand, &self.objects, frame)
     }
 
     /// A `Released` frame of the hand's gateway ([`lifecycle::released`]).
@@ -1062,7 +1092,7 @@ fn verdict(
             issues: vec![proto::SpecIssue {
                 field_path: rejected.field_path(),
                 message: rejected.to_string(),
-                plugin: String::new(),
+                plugin: rejected.plugin().to_owned(),
             }],
             read_only,
             ..proto::ApplyResult::default()

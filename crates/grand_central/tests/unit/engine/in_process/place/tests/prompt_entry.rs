@@ -37,13 +37,13 @@ const WHOLE: Overlap = Overlap {
 
 /// A caller's entry for its prompt: the prompt's token ids under no cache
 /// partition, and how many times a decision asked for it.
-struct Entry<'a> {
+pub(super) struct Entry<'a> {
     tokens: &'a [u32],
-    asked: Cell<u32>,
+    pub(super) asked: Cell<u32>,
 }
 
 impl<'a> Entry<'a> {
-    const fn of(tokens: &'a [u32]) -> Self {
+    pub(super) const fn of(tokens: &'a [u32]) -> Self {
         Self {
             tokens,
             asked: Cell::new(0),
@@ -85,7 +85,7 @@ impl PromptEntry for Words<'_> {
 
 /// A single request over `members` that states `entry` for its prompt and
 /// `admits` as its route's rule.
-fn stating<'a>(
+pub(super) fn stating<'a>(
     members: &'a PublishedList,
     entry: &'a Entry<'a>,
     admits: Option<WorkerRule<'a>>,

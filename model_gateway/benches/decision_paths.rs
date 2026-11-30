@@ -9,10 +9,12 @@
 //! completion sink, and the engine of the document the cell's routing
 //! settings mean, started by the gateway's own start over the cell's
 //! registry and, where the cell publishes reports, its load feed. The
-//! same routing calls then place by it. The engine's task is spawned and
-//! not waited for, as at a gateway's start: a cell's first decisions,
-//! which are untimed, may run ahead of its first step. The bench keeps no
-//! cache-event monitor, so the engine is handed no index of cache events.
+//! same routing calls then place by it. The engine's task is spawned as
+//! at a gateway's start, and the cell waits for its first step, where it
+//! takes the registry and the feed: every decision of a run then has the
+//! reports at hand, and a run with `--reports false` has none. The bench
+//! keeps no cache-event monitor, so the engine is handed no index of cache
+//! events.
 //! Where the document reads the prefixes sent to each worker, as
 //! `cache_aware`'s does, the start lends the engine the gateway's token
 //! trees and string trees.
@@ -165,6 +167,12 @@
 //! `layered-read` reads that stream once through the layer. They count what
 //! the layer costs a request and a read, the report itself apart.
 //!
+//! `--selection-temperature T` and `--overlap-decay D` set the two numbers
+//! of the cache-aware policy, as the gateway's flags of those names do.
+//! Both paths read them: the classic policy takes its configuration, and
+//! the engine's document is the one that configuration means. `0`, the
+//! default of each, leaves the policy as the command line does.
+//!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
 //!
@@ -285,6 +293,10 @@ struct Cell {
     /// What a route that tells the request's end does with it; `None` for
     /// the route that drops its guard at once.
     end: Option<Ended>,
+    /// The cache-aware policy's selection temperature; `0` draws nothing.
+    selection_temperature: f32,
+    /// The cache-aware policy's overlap decay; `0` decays nothing.
+    overlap_decay: f32,
 }
 
 fn cell() -> Cell {
@@ -310,6 +322,8 @@ fn cell() -> Cell {
         publish_ms: 0,
         grow: 0,
         end: None,
+        selection_temperature: 0.0,
+        overlap_decay: 0.0,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -347,6 +361,8 @@ fn cell() -> Cell {
             "--text" => cell.text = value.parse().unwrap(),
             "--publish-ms" => cell.publish_ms = value.parse().unwrap(),
             "--grow" => cell.grow = value.parse().unwrap(),
+            "--selection-temperature" => cell.selection_temperature = value.parse().unwrap(),
+            "--overlap-decay" => cell.overlap_decay = value.parse().unwrap(),
             "--end" => {
                 cell.end = Some(match value.as_str() {
                     "passed" => Ended::Passed,
@@ -377,11 +393,22 @@ fn cell() -> Cell {
     cell
 }
 
-fn policy_config(name: &str) -> PolicyConfig {
+fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
-    // the ones the command line gives it with every switch left out.
+    // the ones the command line gives it with every switch left out, and
+    // its temperature and its decay are the cell's.
     if name == "cache_aware" {
-        return PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
+        let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
+        if let PolicyConfig::CacheAware {
+            selection_temperature,
+            overlap_decay,
+            ..
+        } = &mut config
+        {
+            *selection_temperature = cell.selection_temperature;
+            *overlap_decay = cell.overlap_decay;
+        }
+        return config;
     }
     // Nor has the bucket policy: the command line's two spill thresholds
     // and its seconds between two adjustments of the boundaries.
@@ -749,7 +776,7 @@ struct Built {
 fn build(cell: &Cell) -> Built {
     let registry = Arc::new(WorkerRegistry::new());
     let mut config = RouterConfig {
-        policy: policy_config(&cell.policy),
+        policy: policy_config(&cell.policy, cell),
         ..RouterConfig::default()
     };
     assert!(
@@ -785,7 +812,10 @@ fn build(cell: &Cell) -> Built {
             encode_urls: vec![],
             prefill_urls: vec![],
             decode_urls: vec![],
-            encode_policy: cell.encode_policy.as_deref().map(policy_config),
+            encode_policy: cell
+                .encode_policy
+                .as_deref()
+                .map(|name| policy_config(name, cell)),
             prefill_policy: None,
             decode_policy: None,
         };
@@ -793,7 +823,7 @@ fn build(cell: &Cell) -> Built {
     }
     let policies = match cell.path.as_str() {
         "classic" => {
-            let policies = PolicyRegistry::new(policy_config(&cell.policy));
+            let policies = PolicyRegistry::new(policy_config(&cell.policy, cell));
             if cell.pair || cell.encode {
                 set_pair_sides(&policies, &config);
             }
@@ -890,7 +920,7 @@ fn build(cell: &Cell) -> Built {
     // on in the cell's settings, behind the fleet's registration and, where
     // the cell publishes reports, the feed's first publication. The engine's
     // task runs on a runtime of its own thread, kept for the cell's life,
-    // and its first step is not waited for.
+    // and its first step is waited for.
     let runtime = (cell.path == "engine").then(|| {
         config.grand_central = true;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -903,6 +933,12 @@ fn build(cell: &Cell) -> Built {
             AppContextBuilder::start_engine_for_bench(&config, &policies, &registry, engine_loads)
                 .unwrap();
         }
+        // The engine's task takes the registry and the feed at its first
+        // step. The cell waits for that step, behind a task of its own on
+        // the runtime's one thread: every decision of a run then has the
+        // reports at hand. A run under Callgrind may otherwise end ahead of
+        // the step and decide with none.
+        runtime.block_on(runtime.spawn(async {})).unwrap();
         runtime
     });
     let (route, pair, end) = (cell.route, cell.pair, cell.end);

@@ -38,7 +38,7 @@ use tool_parser::types::ToolCallItem;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
-use super::prepared_tools::prepare_tools;
+use super::prepared_tools::{prepare_tools_with_calls, ForcedCalls};
 use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
@@ -1483,7 +1483,28 @@ pub(crate) fn process_chat_messages_with_placeholders(
     media_order: MediaPartOrder,
     provider: ProviderProfile,
 ) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
-    let rendered = {
+    process_chat_messages_with_kept_calls(
+        request,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+    )
+    .map(|(processed, encoding, _)| (processed, encoding))
+}
+
+/// [`process_chat_messages_with_placeholders`] with what the prepared set of
+/// the request's tools keeps for its forced calls (`prepared_tools`), where
+/// the table keeps the set: the chat preparation hands it to the constraint
+/// of a forced call over that very list, which then walks no tools.
+pub(crate) fn process_chat_messages_with_kept_calls(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
+    let (rendered, forced_calls) = {
         // Get content format and transform messages accordingly: the format
         // of the template this request renders through, which a checkpoint
         // may pick by whether the request declares tools.
@@ -1507,7 +1528,12 @@ pub(crate) fn process_chat_messages_with_placeholders(
 
         // The tools as the template reads them, prepared once per distinct
         // tool set and shared by every request that carries the same tools.
-        let prepared_tools = request.tools.as_deref().map(prepare_tools).transpose()?;
+        let (prepared_tools, forced_calls) = request
+            .tools
+            .as_deref()
+            .map(prepare_tools_with_calls)
+            .transpose()?
+            .unzip();
 
         let combined_template_kwargs =
             build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
@@ -1585,6 +1611,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
                         generation_prompt: false,
                     },
                     PromptEncoding::FromText,
+                    None,
                 ));
             };
             last_msg
@@ -1598,13 +1625,14 @@ pub(crate) fn process_chat_messages_with_placeholders(
         // Apply chat template with the (now possibly shorter) list of messages.
         // The prefill goes into the same call so the text and its encoding are
         // produced together and cannot drift apart.
-        tokenizer
+        let rendered = tokenizer
             .apply_chat_template_with_encoding_owned(
                 transformed_messages,
                 params,
                 assistant_prefix.as_deref(),
             )
-            .map_err(|e| PromptError::of_render(&e))?
+            .map_err(|e| PromptError::of_render(&e))?;
+        (rendered, forced_calls.flatten())
     };
 
     let text = anchor_rendered_markers(placeholder_tokens, &rendered.encoding, rendered.text);
@@ -1616,6 +1644,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
             generation_prompt: rendered.generation_prompt,
         },
         rendered.encoding,
+        forced_calls,
     ))
 }
 

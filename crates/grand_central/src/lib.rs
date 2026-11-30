@@ -103,7 +103,10 @@
 //!   `engine::Asked::place`): a single request, a pair or an encode
 //!   request asked over the host's link and placed on the host's own
 //!   worker objects, and decided by the host's own engine where the
-//!   controller gives no answer.
+//!   controller gives no answer, for a cause the host reads
+//!   (`engine::Asked::unavailable`). A pair's decode asked again behind its
+//!   prefill stands in the same two halves
+//!   (`tracking::Placement::decode_asked`, then `decode_placed`).
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of
 //!   the controller's workers. It takes the watch's events in their order
 //!   into a [`store::MemoryStore`] of its own, through the holder of the
@@ -231,7 +234,9 @@ pub mod worker_host;
 ///   decode side, whose stages derive their streams from it as above;
 /// - the seed under the two naming masks: where a decision's rows are named
 ///   and a list is cut at the profile's sample, the holders' draw and the
-///   warming rows' draw.
+///   warming rows' draw;
+/// - the seed under the canary's mask: whether a binding's canary decides
+///   a request that carries no session key.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw(u64);
 

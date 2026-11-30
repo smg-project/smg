@@ -132,7 +132,7 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     assert!(jobs.registry.get_by_url(&url).is_none());
 }
 
-/// A listener that takes each caller's connection and says nothing on it.
+/// A listener that takes each caller's connection and closes it unanswered.
 /// Beside its address: a read of how many connections it has taken, and
 /// its task.
 async fn silent_worker() -> (String, impl Fn() -> usize, JoinSet<()>) {

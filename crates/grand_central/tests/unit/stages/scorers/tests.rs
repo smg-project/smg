@@ -102,6 +102,9 @@ fn a_report_age_limit_preserves_the_stages_methods() {
         fn row_wise(&self) -> bool {
             true
         }
+        fn weighs_every_holder(&self) -> bool {
+            true
+        }
         fn front_wise(&self) -> bool {
             true
         }
@@ -223,6 +226,8 @@ fn a_report_age_limit_preserves_the_stages_methods() {
     assert_eq!(score(wrapped.as_ref()), score(&bare));
     assert_eq!(score_front(wrapped.as_ref()), score_front(&bare));
     assert_eq!(wrapped.row_wise(), bare.row_wise());
+    assert!(bare.weighs_every_holder());
+    assert!(wrapped.weighs_every_holder());
     assert_eq!(wrapped.front_wise(), bare.front_wise());
     assert_eq!(wrapped.owns(), bare.owns());
     assert_eq!(own(wrapped.as_ref()), own(&bare));

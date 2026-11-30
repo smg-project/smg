@@ -139,7 +139,10 @@ pub struct WorkerFacts {
     pub dp_size: u16,
     /// The labels of record: the registration's, over those discovered from
     /// the engine (`policy`, zone, the discovery provenance, the pairing
-    /// descriptor's fields).
+    /// descriptor's fields). One label stands beside them: the engine's KV
+    /// transfer id, `kv_engine_id`, which a registration's door keeps where a
+    /// registration in place is silent of it: a worker host's door, and a
+    /// served controller's registration call.
     pub labels: BTreeMap<String, String>,
     pub zone: Option<String>,
     /// What the worker offers a prefill-decode partner, when the handshake

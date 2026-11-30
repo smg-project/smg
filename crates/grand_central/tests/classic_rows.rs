@@ -78,6 +78,13 @@
 //! that one call, under the document the routing settings give a gateway
 //! of many routers for the row, answer for answer, and a drawn row share
 //! for share.
+//! A ruled-turn row holds the gateway's answers to one round of requests
+//! placed again and again under round robin, some of them under a rule of
+//! their route: the workers the first rounds went to, and each request's
+//! share of every worker. Its replay is its own: through that one call,
+//! under the preset and under the preset with a scorer behind its picker,
+//! share for share and rotation for rotation, each rotation from a start
+//! of its own.
 //! No row is decided differently but where its module names it. The prefix
 //! hash module holds a recorded row that a key of whole blocks cannot
 //! decide as recorded to the outcome its entry gives. The sticky rank
@@ -125,6 +132,7 @@ mod classic {
     pub mod power_of_two;
     pub mod prefix_hash;
     pub mod retry_wire;
+    pub mod ruled_turns;
     pub mod sticky_families;
     pub mod sticky_override;
     pub mod sticky_rank;
@@ -329,7 +337,10 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// row whole.
 /// A sticky-families row is such a list over three pools: its module
 /// brings its own replay the same way, and holds a copied row whole.
-const MODULES: [Module; 21] = [
+/// A ruled-turn row is a round of requests placed over and over: its
+/// module brings its own replay, through that call on two roads, and
+/// holds a copied row whole.
+const MODULES: [Module; 22] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
     module::<classic::bucket::Row>(classic::bucket::INLINE),
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
@@ -412,6 +423,12 @@ const MODULES: [Module; 21] = [
         inline: classic::retry_wire::INLINE,
         replay: classic::retry_wire::replay_rows,
         copied: classic::pair_index::copied_row_defects,
+    },
+    Module {
+        policy: classic::ruled_turns::POLICY,
+        inline: classic::ruled_turns::INLINE,
+        replay: classic::ruled_turns::replay_rows,
+        copied: whole_row_defects,
     },
     Module {
         policy: classic::sticky_families::POLICY,
@@ -888,6 +905,13 @@ fn the_classic_context_window_rows_replay_over_workers_a_controller_finds() {
 #[test]
 fn the_classic_retry_wire_rows_replay_answer_for_answer() {
     let (rows, defects) = replay_sheet(classic::retry_wire::INLINE, "the inline rows");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
+fn the_classic_ruled_turn_rows_replay_share_for_share_and_rotation_for_rotation() {
+    let (rows, defects) = replay_sheet(classic::ruled_turns::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
 }
@@ -1608,6 +1632,7 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "power_of_two.json",
             "prefix_hash.json",
             "retry-wire.json",
+            "ruled-turns.json",
             "sticky-families.json",
             "sticky_override.json",
             "sticky_rank.json",

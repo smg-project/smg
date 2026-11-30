@@ -36,6 +36,7 @@ mod leaves;
 mod placement_map;
 mod places;
 mod record;
+mod request_match;
 mod standing;
 mod stated;
 mod string_tree;
@@ -4269,16 +4270,17 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
 }
 
 /// Under a temperature the prefix stage weighs every holder of the request,
-/// as the classic policy reads each holder under a selection temperature.
-/// The stage then answers no row by row, so its profile takes no sample:
-/// over a pool with more holders than the preset's sixteen the index names
-/// every one of them, the shallower ones too. With no temperature the
-/// preset's sample stands, and the sixteen deepest are named.
+/// and under a decay it decays every one, as the classic policy reads each
+/// holder under a selection temperature and under a decay. The stage says
+/// so, and its profile keeps the preset's sample with no cap on the rows
+/// named: over a pool with more holders than sixteen the index names every
+/// one of them, the shallower ones too. With neither the sample caps the
+/// rows named, and the sixteen deepest are named.
 #[test]
-fn under_a_temperature_every_holder_is_named_past_the_presets_sample() {
+fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample() {
     use crate::document::spec::ScoreSpec;
 
-    let cache_aware = |temperature: Option<f32>| {
+    let cache_aware = |temperature: Option<f32>, decay: Option<f32>| {
         let mut document = PolicySpec::preset("cache_aware").expect("the preset");
         document.generation = 1;
         let profile = document
@@ -4287,7 +4289,7 @@ fn under_a_temperature_every_holder_is_named_past_the_presets_sample() {
             .expect("the profile");
         for stage in &mut profile.score {
             if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
-                prefix.temperature = temperature;
+                (prefix.temperature, prefix.decay) = (temperature, decay);
             }
         }
         AppliedSpec::validate(&document).expect("the document validates")
@@ -4309,16 +4311,22 @@ fn under_a_temperature_every_holder_is_named_past_the_presets_sample() {
         (of(8), of(4))
     };
 
-    let plain = cache_aware(None);
+    let plain = cache_aware(None, None);
     assert_eq!(plain.engine().sample_for(MODEL, Phase::Single), 16);
     assert_eq!(plain.engine().affinity_rows_cap(MODEL, Phase::Single), 16);
     assert_eq!(depths(&named(plain)), (16, 0));
 
-    let tempered = cache_aware(Some(1.0));
-    assert_eq!(tempered.engine().sample_for(MODEL, Phase::Single), 0);
-    let cap = tempered.engine().affinity_rows_cap(MODEL, Phase::Single);
-    assert_eq!(cap, u32::MAX, "no sample: every holder is named");
-    assert_eq!(depths(&named(tempered)), (20, 20));
+    for (temperature, decay) in [(Some(1.0), None), (None, Some(0.5)), (Some(1.0), Some(0.5))] {
+        let weighed = cache_aware(temperature, decay);
+        assert_eq!(weighed.engine().sample_for(MODEL, Phase::Single), 16);
+        let cap = weighed.engine().affinity_rows_cap(MODEL, Phase::Single);
+        assert_eq!(
+            cap,
+            u32::MAX,
+            "the sample stands, and every holder is named"
+        );
+        assert_eq!(depths(&named(weighed)), (20, 20));
+    }
 }
 
 /// A naming is made once a decision, ahead of its filters. The holders the

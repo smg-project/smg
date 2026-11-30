@@ -10,7 +10,8 @@
 //!
 //! One module a subject holds the cases, each a file under `grpc_plugin_cases/`:
 //! `connection.rs`, `stages.rs`, `budgets.rs`, `stream.rs`, `lifecycle.rs`,
-//! `exposure.rs` and `measurement.rs`. This file holds what they share: the
+//! `exposure.rs`, `measurement.rs` and `named.rs` (a plugin a document
+//! names). This file holds what they share: the
 //! loads, the profiles and the decisions over the served plugin.
 #![expect(
     clippy::expect_used,
@@ -61,6 +62,8 @@ mod exposure;
 mod lifecycle;
 #[path = "grpc_plugin_cases/measurement.rs"]
 mod measurement;
+#[path = "grpc_plugin_cases/named.rs"]
+mod named;
 #[path = "grpc_plugin_cases/stages.rs"]
 mod stages;
 #[path = "grpc_plugin_cases/stream.rs"]
