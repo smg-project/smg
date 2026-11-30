@@ -1067,11 +1067,25 @@ fn cut_word(text: &str) -> String {
 /// other dialects the string is closed as the model would have closed it and read whole, the
 /// closing quote then taken off again, and when the cut left an escape unfinished (`\u00`) the
 /// text from the last backslash that begins an escape is left out, since what it would have
-/// stood for is not known, the escapes before it decoded as before; text the literal reader
-/// cannot read even so stands as written.
+/// stood for is not known, the escapes before it decoded as before; when that escape can
+/// still become the second of a surrogate pair the first half is left out with it, since a half
+/// alone is no character; text the literal reader cannot read even so stands as written.
 fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
     if values != Values::Quoted {
-        let decoded = [Some(inner.len()), last_escape_start(inner)]
+        let escape = last_escape_start(inner);
+        let before_the_pair = escape.and_then(|at| {
+            let start = at.checked_sub(6)?;
+            let half = |text: &str| u32::from_str_radix(text.strip_prefix("\\u")?, 16).ok();
+            let high = half(inner.get(start..at)?)?;
+            // What the cut left of the second escape, filled up as a low half would go on.
+            let rest = &inner[at..];
+            let low = half(&format!("{rest}{}", "\\udc00".get(rest.len()..)?))?;
+            ((0xd800..=0xdbff).contains(&high)
+                && (0xdc00..=0xdfff).contains(&low)
+                && last_escape_start(&inner[..at]) == Some(start))
+            .then_some(start)
+        });
+        let decoded = [Some(inner.len()), escape, before_the_pair]
             .into_iter()
             .flatten()
             .find_map(|end| python_literal(&format!("{quote}{}{quote}", &inner[..end])));

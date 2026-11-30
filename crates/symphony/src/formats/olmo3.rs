@@ -66,6 +66,58 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_inside_a_surrogate_pair_leaves_the_pair_out_of_the_open_string() {
+        // The turn ends inside the second escape of a pair, or right behind the first: half a
+        // pair is no character, so the open string ends ahead of it, as it does ahead of any
+        // escape the cut left unfinished. A whole pair is its character, and a first half that
+        // an escape of another character follows was never half a pair: that text stands as
+        // written, as it did. Each row is the arguments as they left, to the byte.
+        let pair = format!("{0}ud83d{0}ude00", '\\');
+        let olmo = |escapes: &str| {
+            let output = format!("<function_calls>\nsay(text=\"hi {escapes}");
+            (olmo3(), output)
+        };
+        let lfm = |escapes: &str| {
+            let output = format!("<|tool_call_start|>[say(text=\"hi {escapes}");
+            (lfm2_5(), output)
+        };
+        let open = "{\"text\": \"hi ";
+        let whole = format!("{open}\u{1f600}");
+        let rows = [
+            (olmo(&pair[..9]), open.to_string()),
+            (lfm(&pair[..9]), open.to_string()),
+            (olmo(&pair[..7]), open.to_string()),
+            (lfm(&pair[..7]), open.to_string()),
+            (olmo(&pair[..6]), open.to_string()),
+            (olmo(&pair), whole.clone()),
+            (lfm(&pair), whole),
+            (
+                olmo(&format!("{}{}n", &pair[..6], '\\')),
+                format!("{open}{0}{0}ud83d{0}{0}n", '\\'),
+            ),
+        ];
+        let (left, expected): (Vec<String>, Vec<String>) = rows
+            .into_iter()
+            .map(|((format, output), arguments)| {
+                let events = drive(
+                    &mut Engine::new(format, Declared::default()),
+                    "<|im_start|>assistant\n",
+                    &[output.as_str()],
+                );
+                let json = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::ToolCallArguments { json, .. } => Some(&**json),
+                        _ => None,
+                    })
+                    .collect();
+                (json, arguments)
+            })
+            .unzip();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
     fn a_stray_sentence_where_a_call_belongs_is_text_between_calls() {
         // Words no call follows are prose, the reason a sentence between calls has in every
         // table; a name alone on its line still names a tool and writes no call. One reader
