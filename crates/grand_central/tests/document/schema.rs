@@ -474,6 +474,7 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
         ("Match", "labels"),
+        ("HeaderMatch", "values"),
         ("CanarySpec", "tenants"),
     ] {
         assert_eq!(

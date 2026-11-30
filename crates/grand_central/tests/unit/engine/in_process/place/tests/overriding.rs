@@ -493,7 +493,8 @@ fn a_spec_that_matches_by_a_prompts_size_refuses_the_word() {
             validated(&bindings).err(),
             Some(SpecError::NotInBuild {
                 path: path.to_owned(),
-                what: "a profile a request names in a document that matches by a prompt's size",
+                what:
+                    "a profile a request names in a document that matches by a fact of the request",
             }),
             "{bindings}"
         );

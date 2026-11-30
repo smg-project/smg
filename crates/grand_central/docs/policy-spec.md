@@ -219,19 +219,22 @@ bindings:
 
 Here a model whose id starts with `batch-` uses the `batch` profile. Every other model uses `chat`.
 
-A binding matches a request on three fields:
+A binding matches a request on six fields:
 
 | Field | What it takes | Default |
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | A list of `single`, `prefill`, `decode` and `encode`. | Empty: every phase |
 | `match.prompt_tokens` | The prompt's size, from `min` to `max`. Write one bound or both. | Unset: every size |
+| `match.header` | The `name` of a header in `view.headers`, and the `values` that match. | Unset: every request |
+| `match.tenant` | One tenant id. Only a host that states tenants takes it. | Unset: every request |
+| `match.priority` | The priority band, from `min` to `max`. Only a host that states bands takes it. | Unset: every band |
 
 A binding takes a request when every field it states holds. The first binding that takes a request decides it, and a later one is not read. A request that no binding takes is declined, as a request for a model that no binding names is.
 
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
-A binding holds more than its match. The sections below cover the prompt's size, `overload`, `sessions`, `routing_key`, `shadow`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+A binding holds more than its match. The sections below cover the four fields that read the request, `overload`, `sessions`, `routing_key`, `shadow`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
 
 ### The prompt's size
 
@@ -258,10 +261,54 @@ Here a `chat-` request with a prompt of 4096 tokens or more uses `long`. Every o
 
 - Both bounds are inclusive. A bound left out is open: `{ min: 4096 }` has no upper bound.
 - The size is the count of the request's token ids, or the count its host states. A request of text alone is sized by its text's bytes over four. A request with no prompt has size 0.
-- A spec that states the field makes its host read the size of every request. A spec without it costs a request nothing more.
-- The engine makes a whole decision for a model whose first binding states the field. A host that asks for one pick of a picker gets none for that model.
+- A spec that states the field makes its host read the size of every request.
 
-In this build a spec that states `match.prompt_tokens` is refused where it also holds one of these:
+### A header
+
+A binding can take requests by a header.
+
+```yaml
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  reserved:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+  shared:
+    filter: [healthy, not-tried]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [gold, silver] } }
+    profile: reserved
+  - match: { model: "*" }
+    profile: shared
+```
+
+Here a request whose `x-tier` header is `gold` or `silver` uses `reserved`. Every other request uses `shared`.
+
+- `match.header` names a header that `view.headers` lists.
+- With `values`, the header must equal one of them byte for byte. With none, the header only has to be present. A value listed twice is refused.
+- A header with an empty value is present. A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
+
+### The tenant and the priority band
+
+A binding can take requests by their tenant or by their priority band. Both fields need a host that states that fact of each request.
+
+- `match.tenant` is one tenant id, compared byte for byte. A request with no tenant matches no such binding.
+- `match.priority` is a range of priority bands. Both bounds are inclusive, and a bound left out is open. A request that states no band is in band 0.
+- The SMG gateway and the standalone service state neither fact yet. Each refuses a spec that sets one of the two fields, and the refusal names the field's path.
+- A host that embeds the engine says what it states on its stage catalog. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
+
+### What a match on the request changes
+
+Four fields read a fact of the request: `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
+
+- A spec that states none of them costs a request nothing more.
+- The engine makes a whole decision for a model whose first binding states one. A host that asks for one pick of a picker gets none for that model.
+
+In this build a spec that states one of the four is refused where it also holds one of these:
 
 | Beside the field | The refusal names |
 |---|---|
@@ -624,7 +671,7 @@ A request that names no profile is decided by `chat`.
 - An empty name names no profile, and so does the binding's own profile's name.
 - A placement and a kept decision name the profile that decided.
 - The word belongs to the `single` plan. A spec that says `override: allowed` under `pd-pair` or `epd` is refused.
-- A spec that states `match.prompt_tokens` refuses the word too.
+- A spec that matches on a fact of the request (`match.prompt_tokens`, `match.header`, `match.tenant`, `match.priority`) refuses the word too.
 - For a binding that says the word, the engine tells its host every profile's needs. A named request reads what its profile reads.
 - Such a spec is validated once more for each other profile when it is applied. A spec without the word pays nothing.
 
@@ -645,9 +692,8 @@ The validator checks each reserved field for shape and refuses its active use.
 
 | Field | What is refused | Its shape |
 |---|---|---|
-| `match.tenant` | Any value. | A tenant id. |
-| `match.priority` | Any bounds. | `min` and `max`. |
-| `match.header` | Any matcher. | `name` and `values`. |
+| `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
+| `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
 | `match.labels` | A list that is not empty. | Each label once. |
 | `canary` | Any block. | A `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |
 | `override` | `allowed` in a host that hands the engine no name, and under `pd-pair` and `epd` in any host. | See [A request that names its profile](#a-request-that-names-its-profile). |

@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::{Binding, Engine, Plan, Profile, RequestMatch},
+        framework::{Binding, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -441,6 +441,8 @@ struct BindingContext<'a> {
     /// own hand ([`StageRegistry::makes_lifecycle_calls`]). One that does
     /// not tells a lease's words off a file of leases.
     lifecycle: bool,
+    /// What the host states of each request ([`Stated::by`]).
+    stated: Stated,
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
@@ -464,28 +466,34 @@ where
     }
 }
 
-/// A header match names an allow-listed header.
+/// A header match names an allow-listed header, and each of its values
+/// once. The answer is the header's place in the view's list, as a
+/// request's facts name it: a view lists [`MAX_HEADERS`] at the most.
 fn check_header_match(
     header: &HeaderMatch,
     cx: &BindingContext<'_>,
     at: &At,
-) -> Result<(), SpecError> {
+) -> Result<u8, SpecError> {
     check_header_name(&header.name, at.field("name"), cx.denied)?;
-    if !cx.view.headers.contains(&header.name) {
-        return Err(SpecError::HeaderNotAllowed {
-            path: at.field("name"),
-            name: header.name.clone(),
-        });
-    }
-    Ok(())
+    check_unique(&header.values, &at.field("values"))?;
+    let mut listed = cx.view.headers.iter().zip(0..=u8::MAX);
+    let place = listed.find_map(|(name, place)| (*name == header.name).then_some(place));
+    place.ok_or_else(|| SpecError::HeaderNotAllowed {
+        path: at.field("name"),
+        name: header.name.clone(),
+    })
 }
 
+/// Checks a binding's `match`. The answer is what the binding asks of a
+/// request beside its model and its phase, as the engine asks it
+/// ([`Engine::match_requests`]). A range's bound left out stands at the end
+/// of its numbers.
 fn check_matcher(
     m: &Match,
     cx: &BindingContext<'_>,
     at: &At,
     deferred: &mut Deferred,
-) -> Result<(), SpecError> {
+) -> Result<RequestMatch, SpecError> {
     if !glob_ok(&m.model) {
         return Err(SpecError::BadModelGlob {
             index: cx.index,
@@ -493,47 +501,77 @@ fn check_matcher(
         });
     }
     let at = at.sub("match");
+    let mut asked = RequestMatch::default();
     if let Some(tenant) = &m.tenant {
         if tenant.is_empty() {
             return Err(at.bad("tenant", "\"\"", "a tenant id"));
         }
-        deferred.note(at.field("tenant"), "the tenant matcher");
+        if cx.stated.tenants {
+            asked.tenant = Some(Tenant::of(tenant));
+        } else {
+            deferred.note(at.field("tenant"), "the tenant matcher");
+        }
     }
     if let Some(priority) = &m.priority {
         check_bounds(priority, &at.sub("priority"))?;
-        deferred.note(at.field("priority"), "the priority matcher");
+        if cx.stated.priorities {
+            let least = priority.min.unwrap_or(i32::MIN);
+            asked.priority = Some((least, priority.max.unwrap_or(i32::MAX)));
+        } else {
+            deferred.note(at.field("priority"), "the priority matcher");
+        }
     }
     if let Some(header) = &m.header {
-        check_header_match(header, cx, &at.sub("header"))?;
-        deferred.note(at.field("header"), "the header matcher");
+        let place = check_header_match(header, cx, &at.sub("header"))?;
+        asked.header = Some(HeaderAsked::of(place, &header.values));
     }
     if let Some(prompt_tokens) = &m.prompt_tokens {
         check_bounds(prompt_tokens, &at.sub("prompt_tokens"))?;
+        let least = prompt_tokens.min.unwrap_or(0);
+        asked.prompt_size = Some((least, prompt_tokens.max.unwrap_or(u32::MAX)));
     }
     if !m.labels.is_empty() {
         check_unique(&m.labels, &at.field("labels"))?;
         deferred.note(at.field("labels"), "the label matcher");
     }
-    Ok(())
+    Ok(asked)
+}
+
+/// What a host states of each request, by the word of its catalog: a
+/// binding matches by such a fact under a host that states it, and the
+/// field is not in any other build.
+#[derive(Clone, Copy)]
+struct Stated {
+    /// Each request's tenant ([`StageRegistry::stating_tenants`]).
+    tenants: bool,
+    /// Each request's priority band
+    /// ([`StageRegistry::stating_priorities`]).
+    priorities: bool,
+}
+
+impl Stated {
+    /// What the host of `catalog` states.
+    fn by(catalog: &StageRegistry) -> Self {
+        Self {
+            tenants: catalog.states_tenants(),
+            priorities: catalog.states_priorities(),
+        }
+    }
 }
 
 /// Whether a binding of `bindings` matches by a fact of the request beside
-/// its model and its phase: it states a request field this build honours
-/// (`match.prompt_tokens`).
-fn matches_requests(bindings: &[BindingSpec]) -> bool {
+/// its model and its phase: it states one of the four request fields
+/// (`match.prompt_tokens`, `match.header`, and under a host that states
+/// the fact `match.tenant` and `match.priority`). A field its host does
+/// not state is refused by its own name ([`check_matcher`]), ahead of what
+/// stands beside a match.
+fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
     let mut matchers = bindings.iter().map(|binding| &binding.matcher);
-    matchers.any(|m| m.prompt_tokens.is_some())
-}
-
-/// What a binding's `match` asks of a request beside its model and its
-/// phase, as the engine asks it ([`Engine::match_requests`]): the prompt's
-/// size within the stated bounds, a bound left out standing at the end of
-/// the range.
-fn request_match(m: &Match) -> RequestMatch {
-    let bounds = |bounds: &Bounds<u32>| (bounds.min.unwrap_or(0), bounds.max.unwrap_or(u32::MAX));
-    RequestMatch {
-        prompt_size: m.prompt_tokens.as_ref().map(bounds),
-    }
+    matchers.any(|m| {
+        let tenant = stated.tenants && m.tenant.is_some();
+        let priority = stated.priorities && m.priority.is_some();
+        m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority
+    })
 }
 
 /// What this build lacks beside a binding that matches by a fact of the
@@ -541,17 +579,17 @@ fn request_match(m: &Match) -> RequestMatch {
 /// states: [`note_beside_request_match`] for a binding, and the profiles'
 /// walk for a profile.
 const PLAN_BESIDE_A_REQUEST_MATCH: &str =
-    "a plan of several sides in a document that matches by a prompt's size";
+    "a plan of several sides in a document that matches by a fact of the request";
 const ROUTING_KEY_BESIDE_A_REQUEST_MATCH: &str =
-    "a routing key in a document that matches by a prompt's size";
+    "a routing key in a document that matches by a fact of the request";
 const SESSIONS_BESIDE_A_REQUEST_MATCH: &str =
-    "a sessions rule in a document that matches by a prompt's size";
+    "a sessions rule in a document that matches by a fact of the request";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
-    "a shadow in a document that matches by a prompt's size";
+    "a shadow in a document that matches by a fact of the request";
 const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
-    "a profile a request names in a document that matches by a prompt's size";
+    "a profile a request names in a document that matches by a fact of the request";
 const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a prompt's size";
+    "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a fact of the request";
 
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
@@ -797,10 +835,10 @@ fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result
         return Err(at.bad("percent", percent, "between 1 and 100"));
     }
     check_unique(&canary.tenants, &at.field("tenants"))?;
-    match &canary.header {
-        Some(header) => check_header_match(header, cx, &at.sub("header")),
-        None => Ok(()),
+    if let Some(header) = &canary.header {
+        check_header_match(header, cx, &at.sub("header"))?;
     }
+    Ok(())
 }
 
 /// The first stage that needs to open a decision scope, in stage order.
@@ -1053,14 +1091,18 @@ fn resolve_plan(
     })
 }
 
+/// Checks the binding `b` and builds it. What it asks of a request beside
+/// its model and its phase is added to `asked`, which holds one for each
+/// binding in the document's order.
 fn check_binding(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
     needs: &mut Needs,
+    asked: &mut Vec<RequestMatch>,
     deferred: &mut Deferred,
 ) -> Result<Option<Binding>, SpecError> {
     let at = At::new(format!("bindings[{}]", cx.index));
-    check_matcher(&b.matcher, cx, &at, deferred)?;
+    asked.push(check_matcher(&b.matcher, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
         note_beside_request_match(b, &at, deferred);
@@ -1311,7 +1353,8 @@ impl PolicySpec {
         // number, stated once: the engine takes both where it is made.
         let mut build = Engine::builder(self.view.max_report_age_ms, catalog.own);
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
-        let matches_requests = matches_requests(&self.bindings);
+        let stated = Stated::by(catalog);
+        let matches_requests = matches_requests(&self.bindings, stated);
         let mut scoped_stages = BTreeMap::new();
         // Noted by name: the built vector lines up with the document's
         // positions only once nothing is deferred.
@@ -1390,6 +1433,7 @@ impl PolicySpec {
         // empties, and those whose request may name its profile, by their
         // place in `bindings`.
         let (mut sheds, mut overridden) = (Vec::new(), Vec::new());
+        let mut asked = Vec::with_capacity(self.bindings.len());
         for (index, binding) in self.bindings.iter().enumerate() {
             let cx = BindingContext {
                 index,
@@ -1400,10 +1444,12 @@ impl PolicySpec {
                 scoped_stages: &scoped_stages,
                 by_assignment: &by_assignment,
                 lifecycle: catalog.makes_lifecycle_calls(),
+                stated,
                 matches_requests,
                 names_profiles: catalog.names_profiles(),
             };
-            if let Some(built) = check_binding(binding, &cx, &mut needs, &mut deferred)? {
+            let built = check_binding(binding, &cx, &mut needs, &mut asked, &mut deferred)?;
+            if let Some(built) = built {
                 if binding
                     .overload
                     .as_ref()
@@ -1461,8 +1507,7 @@ impl PolicySpec {
         // Each built binding stands at its place in the document: the
         // deferred check above passed.
         if matches_requests {
-            let matchers = self.bindings.iter().map(|binding| &binding.matcher);
-            engine.match_requests(matchers.map(request_match).collect());
+            engine.match_requests(asked);
         }
         Ok((engine, depth, signal_columns))
     }

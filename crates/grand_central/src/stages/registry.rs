@@ -389,6 +389,12 @@ pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
     pickers: Vec<(&'static str, PickerBuild)>,
+    /// Whether the host states each request's tenant
+    /// ([`Self::stating_tenants`]).
+    states_tenants: bool,
+    /// Whether the host states each request's priority band
+    /// ([`Self::stating_priorities`]).
+    states_priorities: bool,
     /// Whether the host makes the lifecycle's calls by the decision in its
     /// own hand. The standalone controller does not: it tells a lease's
     /// words off a file of leases, at its gateways' word. Such a file
@@ -444,10 +450,58 @@ impl StageRegistry {
                 ("manual", of(|| Box::new(Manual))),
                 ("best-with-temperature", Build::Typed),
             ],
+            states_tenants: false,
+            states_priorities: false,
             lifecycle: true,
             names_profiles: false,
             own: 0,
         }
+    }
+
+    /// The catalog of a host that states each request's tenant. The host
+    /// owes one thing for the word: the tenant its own check of the caller
+    /// resolved for a request stands in the request it hands the engine
+    /// (`PlaceRequest::tenant`, or [`RequestFacts::tenant`] where the host
+    /// makes the facts itself).
+    ///
+    /// The validator takes a binding that states `match.tenant` over this
+    /// catalog. Over any other it refuses the field as not in this build:
+    /// under a host that states no tenant such a binding would take no
+    /// request.
+    ///
+    /// [`RequestFacts::tenant`]: crate::engine::RequestFacts::tenant
+    #[must_use]
+    pub fn stating_tenants(mut self) -> Self {
+        self.states_tenants = true;
+        self
+    }
+
+    /// Whether the host states each request's tenant.
+    pub(crate) fn states_tenants(&self) -> bool {
+        self.states_tenants
+    }
+
+    /// The catalog of a host that states each request's priority band. The
+    /// host owes one thing for the word: a request's band stands in the
+    /// request it hands the engine (`PlaceRequest::priority`, or
+    /// [`RequestFacts::priority`] where the host makes the facts itself).
+    /// A request of no class is in band zero.
+    ///
+    /// The validator takes a binding that states `match.priority` over
+    /// this catalog. Over any other it refuses the field as not in this
+    /// build: under a host that states no band every request is in band
+    /// zero.
+    ///
+    /// [`RequestFacts::priority`]: crate::engine::RequestFacts::priority
+    #[must_use]
+    pub fn stating_priorities(mut self) -> Self {
+        self.states_priorities = true;
+        self
+    }
+
+    /// Whether the host states each request's priority band.
+    pub(crate) fn states_priorities(&self) -> bool {
+        self.states_priorities
     }
 
     /// The table with one more stage of a host's own: under a number of
@@ -730,15 +784,18 @@ fn find<'a, T: ?Sized, B, F>(
     })
 }
 
-/// The names by kind, the host's two facts and the table's number. The
-/// facts are whether the host makes the lifecycle's calls and whether it
-/// hands the engine a profile's name. A factory has nothing to print.
+/// The names by kind, what the host says of itself, and the table's number.
+/// The host says whether it states a request's tenant and its priority
+/// band, whether it makes the lifecycle's calls and whether it hands the
+/// engine a profile's name. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
             .field("filters", &self.filters().collect::<Vec<_>>())
             .field("scorers", &self.scorers().collect::<Vec<_>>())
             .field("pickers", &self.pickers().collect::<Vec<_>>())
+            .field("states_tenants", &self.states_tenants)
+            .field("states_priorities", &self.states_priorities)
             .field("lifecycle", &self.lifecycle)
             .field("names_profiles", &self.names_profiles)
             .field("own", &self.own)

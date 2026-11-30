@@ -1,9 +1,10 @@
 //! A binding that asks more of a request than its model and its phase.
 //!
-//! A document's binding may state a fact of the request in its `match`
-//! beside the model and the phase: the prompt's size (`prompt_tokens`).
-//! Such a binding takes the requests every field of it holds for, and the
-//! first binding in the document's order that takes a request decides it.
+//! A document's binding may state facts of the request in its `match`
+//! beside the model and the phase: the prompt's size (`prompt_tokens`), the
+//! tenant, the priority band and a header. Such a binding takes the
+//! requests every field of it holds for, and the first binding in the
+//! document's order that takes a request decides it.
 //!
 //! The engine of a document that states such a field holds a table with
 //! no place in it ([`ByModel::asking`]). Every lookup of that engine misses
@@ -29,16 +30,84 @@ use super::{
 };
 use crate::{
     document::spec::Needs,
-    engine::view::{Phase, RequestFacts},
+    engine::view::{fingerprint, Identity, Phase, RequestFacts},
 };
 
 /// What a binding asks of a request beside its model and its phase: the
 /// request fields of a document's `match`. A field left out asks nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RequestMatch {
     /// The closed range the prompt's size lies in (`match.prompt_tokens`):
     /// its least size and its greatest.
     pub(crate) prompt_size: Option<(u32, u32)>,
+    /// The tenant the request is of (`match.tenant`).
+    pub(crate) tenant: Option<Tenant>,
+    /// The closed range the request's priority band lies in
+    /// (`match.priority`): its least band and its greatest.
+    pub(crate) priority: Option<(i32, i32)>,
+    /// The header the request carries (`match.header`).
+    pub(crate) header: Option<HeaderAsked>,
+}
+
+/// A tenant a binding names: its id as the document writes it, with the
+/// id's fingerprint. A request states its tenant by the fingerprint, and
+/// by the text too where its host holds the text ([`Identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tenant {
+    hash: u64,
+    id: Box<str>,
+}
+
+impl Tenant {
+    /// The tenant of the id `id`, as a document's `match.tenant` writes it.
+    pub(crate) fn of(id: &str) -> Self {
+        Self {
+            hash: fingerprint(id.as_bytes()),
+            id: id.into(),
+        }
+    }
+
+    /// Whether `stated` is this tenant: by its fingerprint, and by its
+    /// text where the request holds the text. A request that states no
+    /// tenant is of none: a fingerprint is never the absent key's zero.
+    pub(super) fn is(&self, stated: Identity<'_>) -> bool {
+        stated.hash == self.hash && stated.plain.is_none_or(|plain| *plain == *self.id)
+    }
+}
+
+/// A header a binding asks of a request: the header's place in the
+/// document's `view.headers`, as a request's facts name it, and the values
+/// that match. No value asks the header's presence alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderAsked {
+    /// The header's place in the view's list.
+    at: u8,
+    /// The values that match, each compared byte for byte.
+    values: Box<[Box<str>]>,
+}
+
+impl HeaderAsked {
+    /// The header at the place `at` of the view's list, with the `values`
+    /// a document's `match.header` names.
+    pub(crate) fn of(at: u8, values: &[String]) -> Self {
+        let values = values.iter().map(|value| Box::<str>::from(value.as_str()));
+        Self {
+            at,
+            values: values.collect(),
+        }
+    }
+
+    /// Whether the request of `facts` carries the header, with one of the
+    /// values where the binding names any. A request's facts hold a header
+    /// whose value is text, and no other.
+    pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
+        let mut carried = facts.headers.iter();
+        carried
+            .find(|header| header.name == self.at)
+            .is_some_and(|header| {
+                self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
+            })
+    }
 }
 
 impl RequestMatch {
@@ -46,23 +115,32 @@ impl RequestMatch {
     /// model and phase is its own.
     pub(crate) const fn asks_nothing(&self) -> bool {
         self.prompt_size.is_none()
+            && self.tenant.is_none()
+            && self.priority.is_none()
+            && self.header.is_none()
     }
 
     /// Whether every field holds for the request of `facts`. The prompt's
     /// size is the one every stage reads ([`RequestFacts::prompt_size`]):
     /// the count of token ids, else the text's bytes over four.
     fn holds(&self, facts: &RequestFacts<'_>) -> bool {
-        self.prompt_size
-            .is_none_or(|(least, most)| (least..=most).contains(&facts.prompt_size()))
+        let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
+        let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
+        let (tenant, header) = (self.tenant.as_ref(), self.header.as_ref());
+        self.prompt_size.is_none_or(sized)
+            && self.priority.is_none_or(banded)
+            && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
+            && header.is_none_or(|header| header.carried_by(facts))
     }
 
-    /// What a host feeds a request so that the fields can be asked of it.
+    /// What a host feeds a request so that the fields can be asked of it:
+    /// the prompt's size and the headers of the view. A request states its
+    /// tenant and its priority band whatever the document reads.
     const fn needs(&self) -> Needs {
-        if self.prompt_size.is_some() {
-            Needs::NONE.with_prompt_size()
-        } else {
-            Needs::NONE
-        }
+        let mut needs = Needs::NONE;
+        needs.prompt_size = self.prompt_size.is_some();
+        needs.headers = self.header.is_some();
+        needs
     }
 }
 
