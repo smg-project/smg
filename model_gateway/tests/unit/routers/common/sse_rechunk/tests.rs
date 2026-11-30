@@ -18,6 +18,47 @@ fn policy() -> RechunkPolicy {
         .expect("MiniMax's streams are re-sliced")
 }
 
+/// The silence after which MiniMax's held text leaves.
+fn idle() -> Duration {
+    match policy().flush {
+        FlushTiming::Idle(silence) => silence,
+        deadline @ FlushTiming::Deadline { .. } => {
+            panic!("MiniMax's held text leaves on silence: {deadline:?}")
+        }
+    }
+}
+
+/// The deadlines of [`deadline_policy`].
+const AFTER: Duration = Duration::from_millis(250);
+const TINY_AFTER: Duration = Duration::from_millis(600);
+
+/// The contract's slice sizes under deadlines: held text leaves `AFTER`
+/// from when it began to wait, a remainder under the tail `TINY_AFTER`.
+fn deadline_policy() -> RechunkPolicy {
+    RechunkPolicy {
+        flush: FlushTiming::Deadline {
+            after: AFTER,
+            tiny_after: TINY_AFTER,
+        },
+        ..policy()
+    }
+}
+
+/// A frontend's pacing by time: slices of 20 characters cut once 25 are
+/// held, never a tail under 5, held text leaving 200 ms after it began to
+/// wait and a remainder under the tail 600 ms after.
+fn paced_by_time() -> RechunkPolicy {
+    RechunkPolicy {
+        slice_chars: 20,
+        emit_threshold: 25,
+        min_tail_chars: 5,
+        flush: FlushTiming::Deadline {
+            after: Duration::from_millis(200),
+            tiny_after: Duration::from_millis(600),
+        },
+    }
+}
+
 fn bytes(data: impl AsRef<[u8]>) -> Bytes {
     Bytes::copy_from_slice(data.as_ref())
 }
@@ -890,6 +931,67 @@ fn done_passthrough_after_flush() {
     assert_eq!(r.feed(bytes(b"trailing")).as_ref(), b"trailing");
 }
 
+/// Under idle timing a timed flush waits for silence while something worth
+/// an event is held and never releases a remainder under the tail, which
+/// waits for more text or the end.
+#[test]
+fn an_idle_flush_waits_on_silence_and_never_releases_a_tiny_remainder() {
+    let mut r = SseRechunker::new(policy());
+    assert_eq!(r.flush_wait(), None, "nothing is held");
+    assert!(r.feed(bytes(content_event("ab"))).is_empty());
+    assert_eq!(
+        r.flush_wait(),
+        None,
+        "a remainder under the tail waits for text"
+    );
+    assert!(r.flush_due().is_empty());
+    assert!(r.feed(bytes(content_event("cdef"))).is_empty());
+    assert_eq!(r.flush_wait(), Some(idle()));
+    assert_eq!(contents(&[r.flush_due()]), vec!["abcdef"]);
+    assert_eq!(r.flush_wait(), None);
+}
+
+/// A deadline flush of a call's arguments keeps a tail for the closer,
+/// and the tail alone waits for no deadline, nor does less than a tail
+/// beyond it; the end of the stream releases it with whatever followed.
+#[test]
+fn a_deadline_flush_keeps_a_tail_of_a_calls_arguments_for_its_closer() {
+    let mut r = SseRechunker::new(deadline_policy());
+    assert!(!r.feed(bytes(tool_identity_event())).is_empty());
+    let text = format!("{{\"path\":\"{}", "p".repeat(59));
+    assert!(r.feed(bytes(arguments_event(&text))).is_empty());
+    assert!(r.has_pending());
+    assert_eq!(r.flush_wait(), Some(AFTER));
+    let evs = events(&r.flush_due());
+    assert_eq!(argument_pieces(&evs), vec![text[..63].to_owned()]);
+    assert!(!r.has_pending(), "the held tail waits for the closer");
+    assert_eq!(r.flush_wait(), None, "and for no deadline");
+    assert!(r.flush_due().is_empty());
+    assert!(r.feed(bytes(arguments_event("\"}"))).is_empty());
+    assert!(!r.has_pending());
+    assert_eq!(
+        r.flush_wait(),
+        None,
+        "seven characters are less than a tail beyond the kept one"
+    );
+    let mut all = r.feed(bytes(FINISH_EVENT)).to_vec();
+    all.extend_from_slice(r.finish().as_ref());
+    let tail = format!("{}\"}}", &text[63..]);
+    assert_eq!(argument_pieces(&events(&all)), vec![tail]);
+}
+
+/// Under deadline timing a remainder of a text field under the tail waits
+/// for its own later deadline and then leaves alone.
+#[test]
+fn a_deadline_releases_a_tiny_remainder_alone_at_its_later_deadline() {
+    let mut r = SseRechunker::new(deadline_policy());
+    assert!(r.feed(bytes(content_event("ab"))).is_empty());
+    assert!(!r.has_pending());
+    assert_eq!(r.flush_wait(), Some(TINY_AFTER));
+    assert_eq!(contents(&[r.flush_due()]), vec!["ab"]);
+    assert_eq!(r.flush_wait(), None);
+}
+
 fn chunk(text: &str) -> Bytes {
     Bytes::from(content_event(text))
 }
@@ -952,9 +1054,7 @@ async fn stream_adapter_holds_a_tiny_remainder_across_an_upstream_pause() {
     ));
     tx.send(Ok(chunk("ab"))).await.unwrap();
     // Quiet for far longer than the idle flush: nothing worth an event yet.
-    assert!(tokio::time::timeout(policy().idle_flush * 4, out.next())
-        .await
-        .is_err());
+    assert!(tokio::time::timeout(idle() * 4, out.next()).await.is_err());
     tx.send(Ok(chunk("cde"))).await.unwrap();
     let frame = out.next().await.unwrap().unwrap();
     assert_eq!(contents(&[frame]), vec!["abcde"]);
@@ -968,7 +1068,7 @@ async fn stream_adapter_holds_a_tiny_remainder_across_an_upstream_pause() {
 
 #[tokio::test(start_paused = true)]
 async fn stream_adapter_measures_the_idle_flush_from_the_last_chunk() {
-    let window = policy().idle_flush;
+    let window = idle();
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     let mut out = Box::pin(rechunk_stream(
         policy(),
@@ -998,6 +1098,232 @@ async fn stream_adapter_measures_the_idle_flush_from_the_last_chunk() {
         .unwrap();
     assert_eq!(contents(&[frame]), vec!["abcdefghij"]);
     drop(tx);
+    assert!(out.next().await.is_none());
+}
+
+/// Sends each frame, then pauses for the duration beside it, from a
+/// task of its own, so the adapter is polled while they arrive; the
+/// sender drops after the last pause.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test's feeder; the task ends with its chunks"
+)]
+fn feed_paced(
+    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    frames: Vec<(Bytes, Duration)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        for (frame, pause) in frames {
+            tx.send(Ok(frame)).await.unwrap();
+            tokio::time::sleep(pause).await;
+        }
+    })
+}
+
+/// Sends `texts` as content chunks, one every `every`.
+fn feed_every(
+    tx: mpsc::Sender<Result<Bytes, io::Error>>,
+    texts: Vec<&'static str>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    feed_paced(
+        tx,
+        texts.into_iter().map(|text| (chunk(text), every)).collect(),
+    )
+}
+
+fn reasoning_event(text: &str) -> String {
+    format!(
+        "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}}}}]}}\n\n",
+        serde_json::to_string(text).unwrap()
+    )
+}
+
+/// Text under the emit threshold leaves when its deadline passes, `after`
+/// from the moment the first of it was held, not from the last chunk: a
+/// steady trickle of tokens does not keep it waiting.
+#[tokio::test(start_paused = true)]
+async fn stream_adapter_flushes_held_text_at_its_deadline_whatever_arrives_meanwhile() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+    let mut out = Box::pin(rechunk_stream(
+        deadline_policy(),
+        ReceiverStream::new(rx),
+        NoopObserver,
+    ));
+    let start = tokio::time::Instant::now();
+    for _ in 0..3 {
+        tx.send(Ok(chunk("ab"))).await.unwrap();
+    }
+    // Below the emit threshold: only the deadline releases it.
+    let frame = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[frame]), vec!["ababab"]);
+    assert_eq!(start.elapsed(), AFTER);
+
+    // A chunk every 100 ms resets nothing: the text held since the first
+    // leaves at the same deadline, with what arrived in the meantime.
+    let start = tokio::time::Instant::now();
+    let feeder = feed_every(
+        tx,
+        vec!["ghijk", "lmnop", "qrstu"],
+        Duration::from_millis(100),
+    );
+    let frame = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[frame]), vec!["ghijklmnopqrstu"]);
+    assert_eq!(start.elapsed(), AFTER);
+    feeder.await.unwrap();
+    assert!(out.next().await.is_none());
+}
+
+/// A remainder shorter than the tail waits past the first deadline for
+/// text to join it, and leaves alone at the second; text that joins it
+/// once the first has passed leaves with it at once.
+#[tokio::test(start_paused = true)]
+async fn stream_adapter_releases_a_tiny_remainder_at_its_own_later_deadline() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+    let mut out = Box::pin(rechunk_stream(
+        deadline_policy(),
+        ReceiverStream::new(rx),
+        NoopObserver,
+    ));
+    let start = tokio::time::Instant::now();
+    tx.send(Ok(chunk("ab"))).await.unwrap();
+    // Quiet past the first deadline: nothing worth an event yet.
+    assert!(tokio::time::timeout(AFTER * 2, out.next()).await.is_err());
+    let frame = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[frame]), vec!["ab"]);
+    assert_eq!(start.elapsed(), TINY_AFTER);
+
+    // "cd" waits as a remainder; "efg" joins it 50 ms after the first
+    // deadline and the five leave at once; "h" is left to the end.
+    let start = tokio::time::Instant::now();
+    let pause = AFTER + Duration::from_millis(50);
+    let feeder = feed_every(tx, vec!["cd", "efg", "h"], pause);
+    let frame = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[frame]), vec!["cdefg"]);
+    assert_eq!(start.elapsed(), pause);
+    // The end of the stream releases what a deadline has not.
+    let frame = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[frame]), vec!["h"]);
+    assert_eq!(start.elapsed(), pause * 3);
+    feeder.await.unwrap();
+    assert!(out.next().await.is_none());
+}
+
+/// Pacing by time: a token stream is cut into slices of the target once a
+/// tail beyond it is held, and what is held when the deadline passes
+/// leaves then. Four characters every 30 ms: the seventh chunk (180 ms)
+/// crosses the threshold and the slice of twenty leaves at once, the eight
+/// left wait and leave at 200 ms from the first chunk, and the chunk after
+/// starts a buffer of its own. Every slice of the stream is between the
+/// tail and the target; the end releases the last buffer in two, never a
+/// tail under five.
+#[tokio::test(start_paused = true)]
+async fn stream_adapter_cuts_at_the_target_and_flushes_the_rest_at_the_deadline() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
+    let mut out = Box::pin(rechunk_stream(
+        paced_by_time(),
+        ReceiverStream::new(rx),
+        NoopObserver,
+    ));
+    let start = tokio::time::Instant::now();
+    let feeder = feed_every(tx, vec!["abcd"; 20], Duration::from_millis(30));
+    let first = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[first]).concat().chars().count(), 20);
+    assert_eq!(start.elapsed(), Duration::from_millis(6 * 30));
+    let second = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[second]).concat().chars().count(), 8);
+    assert_eq!(start.elapsed(), Duration::from_millis(200));
+    let mut rest = Vec::new();
+    while let Some(frame) = out.next().await {
+        rest.push(frame.unwrap());
+    }
+    feeder.await.unwrap();
+    let sizes: Vec<usize> = contents(&rest).iter().map(|c| c.chars().count()).collect();
+    assert_eq!(sizes, vec![20, 8, 19, 5], "the rest of the stream");
+}
+
+/// A tool call's arguments paced by time, four characters every 30 ms
+/// behind the call's identity: a slice of the target leaves at the cut;
+/// what is held beyond the kept tail leaves 200 ms after the arguments
+/// first held a tail beyond it; the tail then waits for no deadline, and
+/// the arguments after it wait from their own start, so the stream keeps
+/// its cadence instead of a packet per chunk from a deadline long past;
+/// the end releases the tail with what joined it. Every slice is between
+/// the tail and the target.
+#[tokio::test(start_paused = true)]
+async fn stream_adapter_times_a_calls_arguments_from_the_tail_beyond_the_kept_one() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(64);
+    let mut out = Box::pin(rechunk_stream(
+        paced_by_time(),
+        ReceiverStream::new(rx),
+        NoopObserver,
+    ));
+    tx.send(Ok(Bytes::from(tool_identity_event())))
+        .await
+        .unwrap();
+    let identity = out.next().await.unwrap().unwrap();
+    assert!(argument_pieces(&events(&identity)).is_empty());
+    let start = tokio::time::Instant::now();
+    let every = Duration::from_millis(30);
+    let feeder = feed_paced(
+        tx,
+        (0..20)
+            .map(|_| (Bytes::from(arguments_event("abcd")), every))
+            .collect(),
+    );
+    let mut timed = Vec::new();
+    while let Some(frame) = out.next().await {
+        let pieces = argument_pieces(&events(&frame.unwrap()));
+        let chars: usize = pieces.iter().map(|piece| piece.chars().count()).sum();
+        timed.push((chars, start.elapsed().as_millis()));
+    }
+    feeder.await.unwrap();
+    // The cut once 32 are held (210 ms); 200 ms after the third chunk
+    // made 12 (60 ms), 11 of the 16 held leave; the cut once 33 are held
+    // (450 ms); 200 ms after the chunk that made 13 (300 ms), 12 of the
+    // 17 held leave; the end releases the 17 held.
+    assert_eq!(
+        timed,
+        vec![(20, 210), (11, 260), (20, 450), (12, 500), (17, 600)]
+    );
+}
+
+/// Text held in the chunk that flushed another field's waits from its
+/// own start: a reasoning remainder held 400 ms leaves when content
+/// arrives, and the content leaves `after` once its own hold began (once a
+/// tail of it is held), not `after` from the reasoning's, long past.
+#[tokio::test(start_paused = true)]
+async fn stream_adapter_times_text_held_after_a_flush_from_its_own_start() {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+    let mut out = Box::pin(rechunk_stream(
+        deadline_policy(),
+        ReceiverStream::new(rx),
+        NoopObserver,
+    ));
+    let start = tokio::time::Instant::now();
+    let feeder = feed_paced(
+        tx,
+        vec![
+            (
+                Bytes::from(reasoning_event("ab")),
+                Duration::from_millis(400),
+            ),
+            (chunk("cd"), Duration::from_millis(100)),
+            (chunk("efg"), Duration::from_millis(400)),
+        ],
+    );
+    let frame = out.next().await.unwrap().unwrap();
+    let evs = events(&frame);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(
+        evs[0]["choices"][0]["delta"]["reasoning_content"].as_str(),
+        Some("ab")
+    );
+    assert_eq!(start.elapsed(), Duration::from_millis(400));
+    let frame = out.next().await.unwrap().unwrap();
+    assert_eq!(contents(&[frame]), vec!["cdefg"]);
+    assert_eq!(start.elapsed(), Duration::from_millis(400) + AFTER);
+    feeder.await.unwrap();
     assert!(out.next().await.is_none());
 }
 

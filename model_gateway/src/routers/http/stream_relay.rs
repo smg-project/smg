@@ -32,7 +32,7 @@ use super::{
 use crate::routers::common::{
     placement::RequestEnd,
     sse::SSE_CHANNEL_BUFFER,
-    sse_rechunk::{NoopObserver, SseRechunker},
+    sse_rechunk::{FlushTimer, NoopObserver, SseRechunker},
     stream::GuardedStream,
 };
 
@@ -82,16 +82,11 @@ impl ChunkMode {
         matches!(self, Self::Rechunk(rechunker) if rechunker.stopped().is_some())
     }
 
-    /// Whether the re-chunker holds text an idle flush should release.
-    fn has_pending(&self) -> bool {
-        matches!(self, Self::Rechunk(rechunker) if rechunker.has_pending())
-    }
-
-    /// The re-chunker's idle flush; the timer is never armed without one.
-    fn idle_flush(&self) -> Duration {
-        match self {
-            Self::Rechunk(rechunker) => rechunker.policy().idle_flush,
-            Self::Plain | Self::Hook(_) => Duration::ZERO,
+    /// Arms `timer` for the text the re-chunker holds, or disarms it
+    /// (`sse_rechunk::FlushTimer`). Never armed without a re-chunker.
+    fn arm(&self, flush: &mut FlushTimer, timer: std::pin::Pin<&mut tokio::time::Sleep>) {
+        if let Self::Rechunk(rechunker) = self {
+            flush.arm(rechunker, timer);
         }
     }
 
@@ -222,10 +217,12 @@ where
             // written on a frame boundary.
             let mut relayed: u64 = 0;
             let mut sent_tail = SentTail::default();
-            // One timer, reset per chunk, instead of a fresh sleep per token.
-            let idle_flush = mode.idle_flush();
-            let idle = tokio::time::sleep(idle_flush);
-            tokio::pin!(idle);
+            // One timer, re-armed as the held text changes, instead of a
+            // fresh sleep per token (the policy's `FlushTiming` says from
+            // when it counts).
+            let mut flush = FlushTimer::default();
+            let timer = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(timer);
             // One wait for the client's leaving, kept across the chunks: a
             // `closed()` built per `select!` round registers a waiter on the
             // channel and drops it on every chunk; kept, it registers once.
@@ -238,9 +235,9 @@ where
             loop {
                 tokio::select! {
                     chunk = stream.next() => {
-                        if let ChunkMode::Rechunk(_) = mode {
-                            idle.as_mut().reset(tokio::time::Instant::now() + idle_flush);
-                        }
+                        // A chunk, an empty one included, restarts an idle
+                        // wait; a deadline is not moved by it.
+                        mode.arm(&mut flush, timer.as_mut());
                         match chunk {
                             // An empty upstream chunk must not become an empty
                             // h2 DATA frame toward the client.
@@ -259,6 +256,7 @@ where
                                         (step.bytes, step.last)
                                     }
                                 };
+                                mode.arm(&mut flush, timer.as_mut());
                                 if !bytes.is_empty() {
                                     relayed += bytes.len() as u64;
                                     note_sent(&mut sent_tail, &bytes);
@@ -329,14 +327,14 @@ where
                             }
                         }
                     },
-                    () = &mut idle, if mode.has_pending() => {
-                        idle.as_mut().reset(tokio::time::Instant::now() + idle_flush);
+                    () = &mut timer, if flush.armed() => {
                         if let ChunkMode::Rechunk(rechunker) = &mut mode {
-                            let tail = rechunker.flush_pending();
+                            let tail = rechunker.flush_due();
                             if !tail.is_empty() && tx.send(Ok(tail)).await.is_err() {
                                 break;
                             }
                         }
+                        mode.arm(&mut flush, timer.as_mut());
                         if mode.stopped() {
                             break;
                         }
