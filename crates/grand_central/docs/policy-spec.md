@@ -234,7 +234,7 @@ A binding takes a request when every field it states holds. The first binding th
 
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
-A binding holds more than its match. The sections below cover the four fields that read the request, `overload`, `sessions`, `routing_key`, `shadow`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
+A binding holds more than its match. The sections below cover the four fields that read the request, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
 
 ### The prompt's size
 
@@ -316,6 +316,7 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
+| A binding with a `canary`. | `bindings[N].canary` |
 | A binding with `override: allowed`. | `bindings[N].override` |
 | A profile with `prefix-affinity`, `warmup-slice` or `consistent-hash`. | `profiles.NAME` |
 
@@ -626,6 +627,41 @@ A pair's side has rules of its own:
 - The engine over worker lists catches a shadow that panics. The live decision stands as made, and the engine's fault count rises by one.
 - A shadowed request waits for one more decision for each shadow asked. A spec that names no shadow decides as before.
 
+### A canary profile
+
+A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests.
+
+- A canary's decision serves its request. A shadow's decision is only counted.
+- `percent` is a share in a hundred, from 1 to 100. It is a share of the binding's routing keys, and of its requests that carry none.
+- A request that carries a routing key is drawn by its key. So a session stays on one side while the share stands, on every gateway.
+- A request that carries no key is drawn by its decision's seed. The decision's trace keeps the seed, so a decision replays.
+- A raised share only moves keys to the canary, and a lowered one only moves keys back.
+- The binding's `sessions` rule, its pins, its `overload` block and its `routing_key` stand for both profiles.
+- A request that names another profile under [`override: allowed`](#a-request-that-names-its-profile) is decided by that profile. The canary draws none of those. The binding's own profile's name names none, so the canary draws its share of those.
+- A canary's decision is a live decision: its lease is the one issued. Its words are told as every lease's are, to every stage of the spec that takes them, whichever profile decided. A shadow's decision issues no lease and tells no stage.
+- The decision's trace names the profile that decided. Under a kept sample, [an explain record](metrics.md#what-a-record-names) names the canary profile and its stages.
+- Every request of a binding that names a canary takes the engine's whole decision.
+
+**What a canary profile reads.** It decides over what the binding's own profile is handed:
+
+- It reads the cached-block rows named for the binding's profile, or none. So `least_load` can be a canary behind `cache_aware`, and `cache_aware` cannot be one behind `least_load`.
+- It reads a hash ring only by the place the binding's profile states on it.
+- It uses native stages.
+
+**Not built yet.** The validator refuses each of these by its own path:
+
+| Path | What is refused |
+|---|---|
+| `canary.tenants`, `canary.header` | A canary by tenants or by a header. |
+| `canary` | A canary under `pd-pair` or `epd`, beside a `shadow` on its binding, in a spec that matches on a fact of the request, or through the stock controller. |
+| `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own, or that holds a plugin stage. |
+
+**Limits.**
+
+- A request that carries no key is drawn again at each decision. One call can decide a request three times, each by a seed of its own.
+- The engine over worker lists draws and decides a canary. `Engine::decide`, the call of a host that writes its own rows, runs the binding's own profile for every request.
+- No metric counts a canary's decisions yet.
+
 ### A request that names its profile
 
 A binding's `override` says whether a request may name the profile that decides it.
@@ -664,7 +700,7 @@ A host that links the library says that it hands names when it validates the spe
 There a request that names `spread` takes the next worker in rotation.
 A request that names no profile is decided by `chat`.
 
-- A named request is decided as the same spec would decide it with the binding's `profile` written as that name.
+- A named request is decided as the same spec would decide it with the binding's `profile` written as that name and its `canary` left out.
 - The binding's `sessions`, `routing_key`, `overload` and `shadow` stay. A key keeps its pins under either profile.
 - A request may name any profile of the spec that the binding could name. It cannot name one the validator would refuse there, such as a profile that a binding names as its `shadow`. The validator says why for the same spec with the binding's `profile` written as that name.
 - A name the binding cannot take declines the request under `profile-override`. The request takes the profile it names or none.
@@ -695,7 +731,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `match.tenant` | Any value, under a host that states no tenant. | A tenant id. |
 | `match.priority` | Any bounds, under a host that states no band. | `min` and `max`. |
 | `match.labels` | A list that is not empty. | Each label once. |
-| `canary` | Any block. | A `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |
+| `canary.tenants`, `canary.header` | Any value. | A canary names a `profile`, and exactly one of `percent` (1 to 100), `tenants` or `header`. |
 | `override` | `allowed` in a host that hands the engine no name, and under `pd-pair` and `epd` in any host. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | `admission.enabled` | `true`. | |
 | `sessions.issue_session_id` | `true`. | |

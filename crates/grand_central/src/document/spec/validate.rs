@@ -588,6 +588,8 @@ const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
 const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
     "a profile a request names in a document that matches by a fact of the request";
+const CANARY_BESIDE_A_REQUEST_MATCH: &str =
+    "a canary in a document that matches by a fact of the request";
 const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a fact of the request";
 
@@ -596,9 +598,9 @@ const HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
 /// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin, a shadow's word and the binding a named profile stands in.
-/// So each of the five is refused there, by its own path, on every binding
-/// of the document.
+/// rule's pin, a shadow's word, the binding a named profile stands in and
+/// a canary. So each of the six is refused there, by its own path, on
+/// every binding of the document.
 fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
     let beside = [
         (
@@ -622,6 +624,7 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
             b.profile_override == Override::Allowed,
             OVERRIDE_BESIDE_A_REQUEST_MATCH,
         ),
+        ("canary", b.canary.is_some(), CANARY_BESIDE_A_REQUEST_MATCH),
     ];
     for (field, stated, what) in beside {
         if stated {
@@ -841,6 +844,35 @@ fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result
     Ok(())
 }
 
+/// What this build lacks for the canary of the binding `b`, by the path
+/// that asks it: `None` for a share of the requests of a binding of one
+/// profile that names no shadow, in a host that makes the lifecycle's
+/// calls. The engine takes that canary where its profile decides over what
+/// the binding's own is handed ([`Engine::decides_a_share`]).
+fn canary_lacks(
+    b: &BindingSpec,
+    canary: &CanarySpec,
+    cx: &BindingContext<'_>,
+    at: &At,
+) -> Option<(String, &'static str)> {
+    if !canary.tenants.is_empty() {
+        return Some((at.field("tenants"), "a canary by tenants"));
+    }
+    if canary.header.is_some() {
+        return Some((at.field("header"), "a canary by a header"));
+    }
+    let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
+        "a canary under a pair plan"
+    } else if b.shadow.is_some() {
+        "a canary beside a shadow"
+    } else if !cx.lifecycle {
+        "a canary through a served controller"
+    } else {
+        return None;
+    };
+    Some((at.0.clone(), lacks))
+}
+
 /// The first stage that needs to open a decision scope, in stage order.
 fn scoped_stage(profile: &Profile) -> Option<&'static str> {
     profile
@@ -960,8 +992,11 @@ fn check_binding_rules(
         None => [None; 2],
     };
     if let Some(canary) = &b.canary {
-        check_canary(canary, cx, &at.sub("canary"))?;
-        deferred.note(at.field("canary"), "the canary binding");
+        let at = at.sub("canary");
+        check_canary(canary, cx, &at)?;
+        if let Some((path, what)) = canary_lacks(b, canary, cx, &at) {
+            deferred.note(path, what);
+        }
     }
     if b.profile_override == Override::Allowed {
         if let Some(lacks) = override_lacks(b.plan.unwrap_or_default(), cx.names_profiles) {
@@ -1508,6 +1543,24 @@ impl PolicySpec {
         // deferred check above passed.
         if matches_requests {
             engine.match_requests(asked);
+        }
+        // A canary this build takes is a share of a binding of one
+        // profile: the deferred check above passed every other. The engine
+        // takes it where its profile decides over what the binding's own
+        // is handed, and says what it lacks where it does not.
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let canary = binding.canary.as_ref();
+            let share = canary.and_then(|canary| {
+                Some((*positions.get(canary.profile.as_str())?, canary.percent?))
+            });
+            if let Some((profile, percent)) = share {
+                engine
+                    .decides_a_share(at, profile, percent)
+                    .map_err(|what| SpecError::NotInBuild {
+                        path: format!("bindings[{at}].canary.profile"),
+                        what,
+                    })?;
+            }
         }
         Ok((engine, depth, signal_columns))
     }

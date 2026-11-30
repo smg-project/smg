@@ -171,7 +171,7 @@ A host can add stages of its own in three ways:
 
 - [The policy spec](docs/policy-spec.md): its fields, [bindings](docs/policy-spec.md#bindings) and [plans](docs/policy-spec.md#plans)
 - [Prefill and decode pairs](docs/policy-spec.md#prefill-and-decode) and [encode with a pair](docs/policy-spec.md#encode-with-a-pair)
-- [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
+- [Overload](docs/policy-spec.md#overload), [sessions](docs/policy-spec.md#sessions), [a request's key](docs/policy-spec.md#the-requests-key), [shadows](docs/policy-spec.md#a-shadow-profile), [canaries](docs/policy-spec.md#a-canary-profile) and [reserved fields](docs/policy-spec.md#reserved-fields)
 - [Signals a decision can read](docs/embedding.md#signals-a-decision-can-read)
 - [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
 - [Explain and metrics](docs/metrics.md)
@@ -183,10 +183,13 @@ A host can add stages of its own in three ways:
 
 - An SMG gateway that asks a standalone service for its decisions.
 - A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed`, or a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
+- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a canary.
+- Such a match beside a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
 - A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
-- `canary` and `admission` on a binding.
+- `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
+- A `canary` beyond a share of a `single` binding's requests: by tenants or a header, on a pair, or in the standalone service.
+- A `canary` beside a shadow on its binding, or in a spec that matches on a prompt size, a header, a tenant or a priority.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

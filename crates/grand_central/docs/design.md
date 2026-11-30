@@ -189,8 +189,10 @@ pub struct BindingSpec {
     pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
     pub sessions: Option<SessionsSpec>,      // sticky sessions
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
+    pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // a canary and an admission switched on are in the schema and are refused: section 14
+    // an admission switched on is in the schema and is refused, and so is a canary beyond a
+    // share of a binding of one profile: section 14
 }
 
 pub struct Match {
@@ -1709,14 +1711,16 @@ list.
 
 A profile is decided by *one pick* when its picker needs nothing of the request, none of its
 scorers orders a single request's workers, it has no filter beyond the health tests, and its
-binding has no sessions rule and names no shadow. A scorer says which phases' requests it orders
+binding has no sessions rule and names no shadow and no canary.
+A scorer says which phases' requests it orders
 (`Scorer::orders_at`). Of the built-in scorers, `bucket` alone leaves a phase out: it orders a
 prefill's workers and no other request's. On main four pickers pick so: round robin, `random`,
 `passthrough` and `best`. So the `bucket` preset decides a single request by one pick.
 
 A profile whose picker leaves the placement to its binding's sessions rule is decided by one pick
 too, for a request that states no key of the rule: where the rule's assignment is `random`, the
-profile holds no scorer and no filter beyond the health tests, and the binding names no shadow.
+profile holds no scorer and no filter beyond the health tests, and the binding names no shadow
+and no canary.
 The pick is the `random` picker's draws (the table below): they come from the calling thread's
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
@@ -1725,8 +1729,8 @@ A profile whose one scorer is the hash ring keyed by a key's own text, under the
 is decided by one pick as well, for a request that states no key the ring places by: no routing
 key and no client's value. The ring ranks no row for such a request, and on the full path `best`
 draws it a worker by the decision's seed. The profile holds no filter beyond the health tests, and
-its binding states no sessions rule and names no shadow. The pick is the same draws (the table's
-last row). A request that states either value takes the full path, where the ring places it. So
+its binding states no sessions rule and names no shadow and no canary. The pick is the same draws
+(the table's last row). A request that states either value takes the full path, where the ring places it. So
 does every request under the prefix form of the ring, under a bounded-load rule, beside a second
 scorer and under another picker.
 
@@ -4613,9 +4617,10 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow or `override: allowed`, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact, and the gateway and the stock controller, which say neither, refuse each by its path |
+| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow, canary or `override: allowed`, and no profile holds a stage that reads who holds a prompt, or a hash ring; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact, and the gateway and the stock controller, which say neither, refuse each by its path |
 | Bindings by labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
-| `canary`, an `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
+| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process and drawn by the session key, or by the seed of a request that carries none (decision 7); a request that names another profile (`override: allowed`) is not drawn; refused by the field's own path: `tenants`, `header`, a pair's plan, a binding that names a shadow too, a document that matches by a fact of the request, a served controller, and a canary profile that would be named affinity rows or a ring place of its own or that shows its rows to a plugin |
+| An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under the `single` plan for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); an SMG gateway and the stock controller hand none yet, and each refuses the document as before; refused under `pd-pair` and `epd` |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |
@@ -4804,8 +4809,25 @@ scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total
 takes a document that names a pair's shadows, and a served controller asks no side's
 shadow. The explain sample is kept by the served controller, and by the engine in a gateway's
 process for a single request and a pair's first decision. There an encode request decided with
-its items, a decode decided again and a pair's shadows are in no record. The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in. A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2). Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced. Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came. A configuration that names that header for a use of its own is served as for any header it names so. Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present. No worker is sent the header in either case. A document
-that writes `canary` or an `admission` switched on is refused. No engine runs them.
+its items, a decode decided again and a pair's shadows are in no record. The gateway answers a kept record at `GET /policy/explain/{request_id}`, in the JSON the crate writes one in. A request whose route states no id of its own is found by the gateway's own id of it, the one its response's `x-request-id` header shows (section 9.2). Under a policy spec that keeps a sample the gateway states its own request id under `x-smg-request-id`, and a client's value there is replaced. Under a spec that keeps none the gateway neither writes nor reads that header, and a client's value stays as it came. A configuration that names that header for a use of its own is served as for any header it names so. Named as a request id header, it is read and rewritten by the request-id layer where it is the first configured header that is present. No worker is sent the header in either case.
+
+A binding of one profile can name a canary: a second profile that decides a share of the binding's
+requests, where a shadow's answer is only counted. The engine over worker lists draws a request at
+its whole decision: one value of a stream of the canary's own, in a hundred, under the share. The
+stream is opened under the session key's fingerprint where the request carries a key, and under the
+request's seed where it carries none. So a key stays on one side while the share stands, on every
+host, and a raised share only moves keys to the canary. A request the draw takes is decided whole
+under the canary's profile, in the place of the binding's own: the binding's sessions rule, its
+pins and its word for a pool the overload veto empties stand for both. That decision is a live
+one. Its lease is the one issued, its trace names the canary profile, and its words are told as
+every lease's are (section 6). No request of such a binding is answered by one pick, and none the
+canary takes by the rows its key names. The canary profile decides over what the binding's own
+profile is handed, so the validator takes it only where that is what it would be handed live: the
+same affinity rows or no column, a ring read by the same place, and no row shown to a plugin. The
+needs of its stages join the needs of the binding's place. A request that names another profile
+(`override: allowed`) is decided under the document held for that name, which writes no canary
+on its binding: the canary draws none of those. A document that writes any other `canary` or an
+`admission` switched on is refused. No engine runs those.
 
 | Option | Cost |
 |---|---|

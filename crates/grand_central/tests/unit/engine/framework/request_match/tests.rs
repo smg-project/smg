@@ -516,11 +516,11 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it: a
-/// plan of several sides, a routing key, a sessions rule and a shadow,
-/// and a profile that reads who holds a prompt or a hash ring. Each of
-/// the four request fields is such a match, a tenant and a band under a
-/// host that states them. A document that states no request field takes
-/// each of them as before.
+/// plan of several sides, a routing key, a sessions rule, a shadow and a
+/// canary, and a profile that reads who holds a prompt or a hash ring.
+/// Each of the four request fields is such a match, a tenant and a band
+/// under a host that states them. A document that states no request field
+/// takes each of them as before.
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -545,10 +545,28 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "bindings[1].shadow",
             "a shadow in a document that matches by a fact of the request",
         ),
+        (
+            r#"{"profile":"second","canary":{"profile":"third","percent":5}}"#,
+            "bindings[1].canary",
+            "a canary in a document that matches by a fact of the request",
+        ),
     ] {
         assert_eq!(beside(binding), (path.to_owned(), what), "{binding}");
         assert!(document(binding).validate().is_ok(), "{binding}");
     }
+    // A canary under a pair's plan beside the size is refused by the
+    // canary's own word, the first one noted of its binding.
+    let paired = concat!(
+        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profile":"third","percent":5}}"#
+    );
+    assert_eq!(
+        beside(paired),
+        (
+            "bindings[1].canary".to_owned(),
+            "a canary under a pair plan"
+        )
+    );
     // By whichever of the four fields the document matches.
     let shadowed = r#"{"profile":"second","shadow":"third"}"#;
     for matcher in [

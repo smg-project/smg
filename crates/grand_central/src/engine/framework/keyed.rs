@@ -165,6 +165,7 @@ impl Engine {
             override_allowed: _,
             #[cfg(feature = "in-process")]
                 stands: _,
+            canary: _,
         } = entry;
         if binding.plan != Plan::Single {
             return None;

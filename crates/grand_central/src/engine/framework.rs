@@ -67,6 +67,7 @@ use crate::{
 
 mod alone;
 mod builder;
+mod canary;
 mod encode;
 pub(crate) mod encode_classes;
 mod engines;
@@ -83,6 +84,7 @@ mod vetoed;
 #[cfg(feature = "in-process")]
 pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
+pub(crate) use canary::Canary;
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
@@ -5208,6 +5210,8 @@ impl Takers {
 pub(crate) const SAMPLES_DECISIONS: u8 = 2;
 /// A binding of the generation names a shadow.
 pub(crate) const SHADOWS: u8 = 4;
+/// A binding of the generation names a canary ([`Engine::decides_a_share`]).
+pub(crate) const CANARIES: u8 = 8;
 
 /// Which of a profile's leading stages are ranks, read once when the engine
 /// is built: a stage that writes levels ([`ScoreSpread::Levels`]) and whose
@@ -5933,10 +5937,12 @@ struct Entry {
     /// document's need, and holds every binding
     /// ([`Engine::rows_stand_under`]).
     ///
-    /// A canary's profile is refused by a document's check today, and no
-    /// engine runs one. It decides a share of the binding's requests: the
-    /// day one is built it joins this word. A request that names its own
-    /// profile ([`Engine::allow_override`]) asks this word of no binding.
+    /// A canary's profile decides a share of the requests of a binding of
+    /// the single plan ([`Engine::decides_a_share`]), whose word no
+    /// decision asks. A document's check refuses a canary under a pair's
+    /// plan: the day a pair's is built it joins this word. A request that
+    /// names its own profile ([`Engine::allow_override`]) asks this word
+    /// of no binding.
     /// The name is a single request's: a document's check refuses the
     /// word under a pair's plan, and a request over a pair's lists or an
     /// encode request's is decided with its name ignored.
@@ -5947,6 +5953,10 @@ struct Entry {
     /// road.
     #[cfg(feature = "in-process")]
     stands: [bool; 2],
+    /// The binding's canary, where its document names one this build
+    /// decides ([`Engine::decides_a_share`]). No decision of the binding's
+    /// own profile reads it.
+    canary: Option<Canary>,
 }
 
 /// The sides of a pair that run under the pair's binding whatever binding
@@ -6633,6 +6643,7 @@ impl Engine {
                     override_allowed: false,
                     #[cfg(feature = "in-process")]
                     stands,
+                    canary: None,
                     binding,
                 }
             })
@@ -7160,7 +7171,8 @@ impl Engine {
     }
 
     /// What a decision of `phase` for `model` reads: the needs of the stages
-    /// of its live and shadow profiles and of the binding's sessions rule,
+    /// of its live and shadow profiles, of its binding's canary profile and
+    /// of the binding's sessions rule,
     /// nothing when no binding matches. The decode answer also carries the
     /// needs of the pair's decode profile where the prefill lookup names a
     /// pair ([`Self::decide_pair`]), and the encode answer those of the
@@ -7206,10 +7218,11 @@ impl Engine {
         let (own, marks) = self
             .resolve(model, phase)
             .map(|(entry, index, _)| {
+                let needs = self.profile_needs[usize::from(index)]
+                    .or(self.shadow_needs(&entry.binding, phase))
+                    .or(session_needs(&entry.binding, phase));
                 let reads = (
-                    self.profile_needs[usize::from(index)]
-                        .or(self.shadow_needs(&entry.binding, phase))
-                        .or(session_needs(&entry.binding, phase)),
+                    self.with_canary_needs(entry.canary, needs),
                     self.marks[usize::from(index)],
                 );
                 if entry.override_allowed {
@@ -7528,8 +7541,9 @@ impl Engine {
     /// order nor the pair's rule. The union feeds over where an earlier
     /// binding with fewer needs shadows a later one.
     ///
-    /// A binding's row is its live and shadow stages, its sessions rule and
-    /// the fact of a request its `match` reads, for each phase it covers. A pair's decode profile is a decode row of the
+    /// A binding's row is its live, shadow and canary stages, its sessions
+    /// rule and the fact of a request its `match` reads, for each phase it
+    /// covers. A pair's decode profile is a decode row of the
     /// pair binding's glob, whichever binding a decode lookup resolves to,
     /// and an `epd` pair's encode profile an encode row of it the same way.
     /// Two bindings of one glob write one row a phase. A binding that says
@@ -7559,6 +7573,7 @@ impl Engine {
                     if entry.override_allowed {
                         needs = needs.or(every);
                     }
+                    needs = self.with_canary_needs(entry.canary, needs);
                 }
                 // The decode side of every pair this binding's prefill
                 // lookup starts, and the encode side of an `epd` pair, each
@@ -8093,7 +8108,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, false>(facts, pool, candidates, cx, scratch)
     }
 
     /// [`Self::decide`] for a request whose shadow will be asked
@@ -8117,7 +8132,7 @@ impl Engine {
         // No reading yet: one an earlier decision left is no word of this
         // request, which may answer before it reads its key.
         scratch.sessions_found.forget();
-        self.decide_as::<true>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, false>(facts, pool, candidates, cx, scratch)
     }
 
     /// Whether a draw over a pool of `rows` rows is asked only where its
@@ -8424,11 +8439,14 @@ impl Engine {
         Some(decision)
     }
 
-    /// The body of the two entries. `KEEPS` is the keeping entry's form.
-    /// It is a parameter of the type, so neither entry tests it. Always
-    /// inlined: each entry is this body.
+    /// The body of the entries. `KEEPS` is the keeping entry's form.
+    /// `CANARY` is the form of the entry a binding's canary decides by
+    /// ([`Self::decide_by_canary`]): the decision runs under the canary's
+    /// profile and its placing, in the place of the binding's own. Each is
+    /// a parameter of the type, so no entry tests it. Always inlined: each
+    /// entry is this body.
     #[inline(always)]
-    fn decide_as<const KEEPS: bool>(
+    fn decide_as<const KEEPS: bool, const CANARY: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -8467,7 +8485,25 @@ impl Engine {
             override_allowed: _,
             #[cfg(feature = "in-process")]
                 stands: _,
+            canary,
         } = entry;
+        // The canary's entry decides by the canary's profile, placed by
+        // the canary's own assignment: every other word is the binding's.
+        // A canary profile that reads no affinity column decides less the
+        // rows named for the binding's own, which would turn its pick to a
+        // draw.
+        let second = if CANARY { canary.as_ref() } else { None };
+        let second = second.and_then(|canary| Some((canary, self.profiles.get(canary.at())?)));
+        let unnamed;
+        let (index, profile, placing, facts) = match second {
+            Some((canary, profile)) if canary.unnamed => {
+                let named = None;
+                unnamed = RequestFacts { named, ..*facts };
+                (canary.profile, &**profile, &canary.placing, &unnamed)
+            }
+            Some((canary, profile)) => (canary.profile, &**profile, &canary.placing, facts),
+            None => (index, profile, placing, facts),
+        };
         // The single plan's rows, under the binding's word for a pool the
         // overload veto empties: every path below filters this set.
         let set = Set {

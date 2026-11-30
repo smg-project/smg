@@ -233,7 +233,9 @@ pub mod worker_host;
 ///   decode side, whose stages derive their streams from it as above;
 /// - the seed under the two naming masks: where a decision's rows are named
 ///   and a list is cut at the profile's sample, the holders' draw and the
-///   warming rows' draw.
+///   warming rows' draw;
+/// - the seed under the canary's mask: whether a binding's canary decides
+///   a request that carries no session key.
 #[derive(Clone, Copy, Debug)]
 pub struct Draw(u64);
 
