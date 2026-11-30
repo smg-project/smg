@@ -244,7 +244,11 @@ that selects a table and that no legacy parser of its own kind has binds the oth
 worker's other label, to the same table, by any name the table answers to, or to nothing
 (`--tool-call-parser qwen_xml --reasoning-parser qwen3_tagged` names one table twice), else the
 gateway refuses to start, or refuses the worker's registration or label update. The crate knows a table by its own name only (`Table::named`). The Harmony family (gpt-oss) has a
-table, `gpt_oss`, that the registry does not list yet: no name and no model id selects it, and its requests stay on the gateway's Harmony pipeline.
+table, `gpt_oss`, that the registry lists under no repository name: its name selects it, and so does a
+model card whose architecture, model type or id the table's row names (`formats::table_for_card`).
+Under `--parser symphony` the gateway reads the family with it on the Messages route and on the chat
+requests its Harmony pipeline does not take; the chat and Responses requests that pipeline takes stay
+on it.
 
 <!-- models: begin -->
 Newest first; the status column reads ready, replaying the set, awaiting fixtures, or pending.

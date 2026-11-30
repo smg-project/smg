@@ -14,20 +14,25 @@ use std::sync::atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU32,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         Arc,
     },
 };
 
 use parking_lot::{Mutex, RwLock};
 use smg_worker::{
-    connection::engine::EngineConnector,
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
     identity::basic::Worker,
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
-    worker::WorkerStatus as ObjectStatus,
+    worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::pairing_descriptor;
@@ -38,12 +43,12 @@ use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 use super::{
-    credentials::{Credentials, RegistrationInFlight},
     found::engine_of,
     kv_tables::KvTables,
-    membership_writer::{MembershipWriteOutcome, MembershipWriteRefused, RowRevision},
+    membership_writer::RowRevision,
     object::{builder, dial_address, external, status, takes_default, thresholds, unchecked},
     remainder::RowRemainder,
+    steps::DISCOVERY,
 };
 #[cfg(feature = "in-process")]
 use crate::{
@@ -55,8 +60,8 @@ use crate::{
     },
 };
 use crate::{
-    engine::view::WorkerId,
-    store::{MemoryStore, Reachability, WorkerFacts, WorkerRow, WorkersStore},
+    engine::{framework::contained, view::WorkerId},
+    store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
 };
 
 mod host_count;
@@ -180,9 +185,10 @@ impl Held {
 ///
 /// A status change builds no object: an object's status leads its row's.
 ///
-/// A row that leaves ends its object. A row registered again under the
-/// same key and incarnation is another life under the same id, and starts
-/// at the same revision: its object is built anew.
+/// A row that leaves ends its object behind the store's write of the
+/// leave: the object stands in the registry until then. A row registered
+/// again under the same key and incarnation is another life under the
+/// same id, and starts at the same revision: its object is built anew.
 ///
 /// A store that took another store's rows whole holds another history: a
 /// row may stand there under the id and the revision an object was built
@@ -193,25 +199,14 @@ impl Held {
 /// set: a row that states others is laid again.
 /// A row whose facts and revision both stand keeps its object: one built
 /// again from them would state the same row, and its replacement would
-/// start every read of its worker again. A credential the host kept since
-/// is no fact of a row: the object takes it at its next build. Any other
+/// start every read of its worker again. Any other
 /// row is laid again and
 /// keeps its place: its object is replaced under its id in the registry,
 /// which carries the standing object's running state over. An entry's
 /// revision never moves under an object that stands.
 ///
-/// With a keeper ([`Self::with_credentials`]), a cut laid whole has the
-/// keeper forget the rows that left, whoever wrote the removal. An entry
-/// goes with its last row. A cut
-/// laid whole lays the cut's own rows, then reads the status the table
-/// holds for each. A write
-/// the store refuses reads no row. The
-/// keeper's clock is read ahead of the pass: a row bound behind that read
-/// stays, and a later pass forgets it where it left.
-/// Two turns forget with no read. A write call that takes a row
-/// out has the keeper forget that row. [`Self::lay_again`] has it forget
-/// each bound row that holds no object: an answer may bind a row that
-/// left before it.
+/// A cut laid whole lays the cut's own rows, then reads the status the
+/// table holds for each. A write the store refuses reads no row.
 ///
 /// The holder is the registry's one writer: an object any other writer left
 /// under a row's URL is replaced by the row's.
@@ -304,9 +299,14 @@ pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     /// What makes an object's engine connection, where the host handed one.
     connector: Option<Arc<dyn EngineConnector>>,
-    /// What the host keeps for its workers, by the address they dial and
-    /// the row a registration wrote.
-    credentials: Option<Arc<Credentials>>,
+    /// The one credential the host's own discovery stamps on the workers
+    /// it finds, where the host handed one
+    /// ([`Self::with_found_credential`]).
+    found: Option<String>,
+    /// The HTTP clients the object of a worker the host's own discovery
+    /// found dials with, where the host handed them
+    /// ([`Self::with_found_http_clients`]).
+    found_clients: Option<Arc<WorkerHttpClientCache>>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
     /// The overload thresholds an object built from an engine's row states
@@ -319,13 +319,9 @@ pub struct Objects<G> {
     /// ([`Self::state_overload_switch`]). On until a host says otherwise.
     /// Written under the holder's turn, so every build reads one word.
     defaults_on: AtomicBool,
-    /// One registration that keeps its credential at a time, from its keep
-    /// to the lay-again its keeper's answer asks for ([`Self::keeping`]).
-    keeping: Mutex<()>,
     /// The holder's turn: one runs at a time. It is held through a write
     /// of the holder's own ([`mod@write`]), a standby's event, a cut laid
-    /// whole, a door's read, a first copy, a lay-again and the overload
-    /// switch.
+    /// whole, a door's read, a first copy and the overload switch.
     ///
     /// The order of the locks, said here once: a door's turn or a document
     /// door's lock, then this one, then an object's mutation lock, then
@@ -334,6 +330,10 @@ pub struct Objects<G> {
     /// held over a write of the registry.
     turn: Mutex<()>,
     held: RwLock<Held>,
+    /// How many writes of the holder stand between the store's word that
+    /// takes a row out and the end of that row's object ([`Self::leaving`]).
+    /// Stepped under the holder's turn.
+    leaving: AtomicU32,
     /// How many members of a generation the holder held no row's object
     /// for when it cut the generation's lists ([`Self::unstated`]).
     #[cfg(feature = "in-process")]
@@ -402,16 +402,41 @@ impl<G: Generation> Objects<G> {
         Self {
             registry,
             connector: None,
-            credentials: None,
+            found: None,
+            found_clients: None,
             host_local_unchecked: false,
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
-            keeping: Mutex::new(()),
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
+            leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a write of the holder stands between the store's word that
+    /// took a row out and the end of that row's object. Such a write is a
+    /// removal, a key's next life, or a cut laid whole. Inside it the
+    /// row's worker is no member of the store, and a list lent still holds
+    /// it as its object states it.
+    ///
+    /// The holder counts such a write ahead of the store's write. It
+    /// counts it out behind the object's end, and where the store refused
+    /// the write. A write whose second step did not return stays counted:
+    /// the answer is yes from then on.
+    ///
+    /// A yes read behind a load of the store's world says nothing of that
+    /// world. A no read there says, of every row a write of the holder
+    /// had taken out of that world, that its object's end has returned:
+    /// the count is let go behind that end, and this read takes it with
+    /// it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's deciding thread asks it")
+    )]
+    pub(crate) fn leaving(&self) -> bool {
+        self.leaving.load(Acquire) != 0
     }
 
     /// Hand every object built from here on `connector`, which makes its
@@ -424,29 +449,45 @@ impl<G: Generation> Objects<G> {
         self
     }
 
-    /// Hand each object the credential the keeper holds for its row, at
-    /// the address it dials, when it is built. The host supplies the
-    /// keeper. An object is built without a credential if there is no
-    /// keeper, or no registration of this host bound its row.
+    /// Hand the object of each row the host's own discovery made
+    /// ([`DISCOVERY`]) `credential`, when it is built: the one key such a
+    /// host calls every worker it finds with. It is the host's own, read
+    /// at its start, and no row, log or watch holds it. So a replica that
+    /// did not register a found row builds that row's object with the key
+    /// all the same, where it was started with the same one: a standby
+    /// that applies its leader's rows, and the replica that takes the
+    /// lead behind it.
+    ///
+    /// A row of any other maker takes none of it. An object takes it at
+    /// its build: one that stands keeps what it was built with.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands it")
+    )]
     #[must_use]
-    pub fn with_credentials(mut self, credentials: Arc<Credentials>) -> Self {
-        self.credentials = Some(credentials);
+    pub(crate) fn with_found_credential(mut self, credential: String) -> Self {
+        self.found = Some(credential);
         self
     }
 
-    /// The keeper the holder reads at an object's build, where the host
-    /// handed one ([`Self::with_credentials`]). The registration line that
-    /// keeps is handed no keeper: the holder keeps for it in this one, so
-    /// the line's write and the build read one keeper.
-    pub fn credentials(&self) -> Option<&Arc<Credentials>> {
-        self.credentials.as_ref()
-    }
-
-    /// Whether the host handed the holder a keeper
-    /// ([`Self::with_credentials`]). A registration line that keeps is
-    /// built over such a holder alone.
-    pub(super) fn keeps_credentials(&self) -> bool {
-        self.credentials.is_some()
+    /// Hand the object of each row the host's own discovery made
+    /// ([`DISCOVERY`]) its HTTP client from `clients`, when it is built:
+    /// one that presents the host's client identity and trusts its private
+    /// CAs. They are the host's own, read at its start, as its found
+    /// credential is ([`Self::with_found_credential`]). So a replica that
+    /// did not register a found row dials that row's worker with them all
+    /// the same, where it was started with the same files.
+    ///
+    /// A row of any other maker keeps the worker crate's own client. An
+    /// object takes its client at its build: one that stands keeps it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands them")
+    )]
+    #[must_use]
+    pub(crate) fn with_found_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.found_clients = Some(clients);
+        self
     }
 
     /// Hand the holder the KV tables its rows' lanes are made in. The
@@ -468,52 +509,6 @@ impl<G: Generation> Objects<G> {
         self.held.read().tables.clone()
     }
 
-    /// Lay again the object of each row that dials the address of `facts`
-    /// and holds another credential than its row takes now. Each is built
-    /// anew from its row and takes its standing object's place, under its
-    /// id and with its running state. A registration calls it where its
-    /// token's answer says so
-    /// ([`KeptCredential::accepted`](super::KeptCredential::accepted),
-    /// [`KeptCredential::put_back`](super::KeptCredential::put_back)),
-    /// with the facts it kept. The call takes the holder's turn and reads
-    /// no store: each object is built anew from the row read back from it,
-    /// and `store` is handed the row's count. The keeper forgets first, by
-    /// the objects that stand: an answer may have bound a row that left
-    /// before it. The call reads the keeper as a build does:
-    /// where a registration is in flight at the address, an object that
-    /// holds what it stated marks the flight, and its put-back says so.
-    /// Return how many objects were laid again: none where no keeper was
-    /// handed in, where no row dials the address, or where each object
-    /// there holds what its row takes.
-    pub fn lay_again<S: WorkersStore + ?Sized>(&self, store: &S, facts: &WorkerFacts) -> usize {
-        let _turn = self.turn.lock();
-        let Some(credentials) = &self.credentials else {
-            return 0;
-        };
-        self.forget_left(self.keeper_clock());
-        let address = dial_address(facts);
-        let stale: Vec<WorkerId> = {
-            let held = self.held.read();
-            held.rows
-                .values()
-                .filter(|laid| {
-                    engine_of(laid.object.as_ref()) == address
-                        && credentials
-                            .of(address, laid.remainder.standing.row)
-                            .as_ref()
-                            != laid.object.api_key()
-                })
-                .map(|laid| laid.remainder.standing.row)
-                .collect()
-        };
-        let mut laid = 0;
-        for row in stale.into_iter().filter_map(|id| self.row(id)) {
-            self.lay(store, &row);
-            laid += 1;
-        }
-        laid
-    }
-
     /// State the overload switch of the host's document in force: whether
     /// the defaults of [`Self::with_overload_thresholds`] are stated at
     /// all. Off, the object of an engine's row states its row's own
@@ -525,9 +520,9 @@ impl<G: Generation> Objects<G> {
     /// an engine's row that names none for a signal the defaults state.
     /// Each is built anew from the row as the holder holds it, read back
     /// from its standing object, and takes that object's place, under its
-    /// id and with its running state, as a credential's lay-again does
-    /// ([`Self::lay_again`]). A row that names both of its own, and an
-    /// external row, keep their objects. The same word again lays nothing.
+    /// id and with its running state. A row that names both of its own,
+    /// and an external row, keep their objects. The same word again lays
+    /// nothing.
     /// The call holds the holder's turn from the word to the last lay, so
     /// every build reads one word. It reads no row of `store`: a row the
     /// holder has not read yet, and another life of a row under its id,
@@ -541,7 +536,7 @@ impl<G: Generation> Objects<G> {
     ///
     /// An object laid again loses its overload verdict until its worker's
     /// next load report, the verdict of its row's own threshold too: the
-    /// registry's replacement releases it, as at a credential's lay-again.
+    /// registry's replacement releases it.
     /// One laid with no threshold, which no report judges, keeps none that
     /// a report set inside that replacement: the holder releases it again
     /// behind the registry's swap.
@@ -591,89 +586,6 @@ impl<G: Generation> Objects<G> {
         laid
     }
 
-    /// Run `write`, the write of a registration that keeps its credential,
-    /// in a turn of its own, and return its answer. `write` is the whole of
-    /// it: the keep, the door's write, the keeper's answer and the
-    /// lay-again that answer asks for. One runs at a time, so a credential
-    /// is settled and its object laid again before the next registration
-    /// reads either.
-    ///
-    /// `over` is the object a guarded write replaces, the one its asker
-    /// read and built from. A registration that states another credential
-    /// alone moves no row and lays another object, so an object changes
-    /// while its row's revision stands. The call refuses the write as
-    /// moved, ahead of it, where another object stands under `url` by then.
-    fn keeping<T>(
-        &self,
-        url: &str,
-        over: Option<&Arc<dyn Worker>>,
-        write: impl FnOnce() -> T,
-    ) -> Result<T, MembershipWriteRefused> {
-        let _turn = self.keeping.lock();
-        if let Some(seen) = over {
-            let stands = self.registry.get_by_url(url);
-            if !stands.is_some_and(|stands| Arc::ptr_eq(&stands, seen)) {
-                return Err(MembershipWriteRefused::Moved);
-            }
-        }
-        Ok(write())
-    }
-
-    /// One registration that keeps its credential, whole, in a turn of its
-    /// own ([`Self::keeping`]). The holder keeps what `stated` holds, the
-    /// facts and the credential of the registration's first worker, ahead
-    /// of `write`: a row's object may be built inside the door's turn.
-    /// `write` writes the rows at the door, as a guarded write over `over`
-    /// under `url` where it names one. The holder answers its keeper with
-    /// the door's answer, with no await between the two: the rows the door
-    /// wrote are accepted, and a refusal puts back what stood. Where the
-    /// keeper says an object may hold another credential than its row
-    /// takes, the holder lays the address again and hands `store` each
-    /// row's count ([`Self::lay_again`]).
-    ///
-    /// One registration is in flight at an address: a second is refused
-    /// ahead of `write` ([`RegistrationInFlight`]), and its caller tries
-    /// again. A registration that states no worker keeps nothing and
-    /// writes all the same, and so does one over a holder with no keeper.
-    pub(super) fn register_keeping<S: WorkersStore + ?Sized>(
-        &self,
-        store: &S,
-        stated: Option<(&WorkerFacts, Option<String>)>,
-        (url, over): (&str, Option<&Arc<dyn Worker>>),
-        write: impl FnOnce() -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>,
-    ) -> Result<Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>, RegistrationInFlight>
-    {
-        let whole = || {
-            let kept = match (&self.credentials, stated) {
-                (Some(credentials), Some((facts, credential))) => {
-                    Some((credentials.keep(facts, credential)?, facts))
-                }
-                _ => None,
-            };
-            let answer = write();
-            if let Some((kept, facts)) = kept {
-                let rows: Vec<WorkerId> = answer
-                    .iter()
-                    .flatten()
-                    .filter_map(MembershipWriteOutcome::written_row)
-                    .collect();
-                let again = if rows.is_empty() {
-                    kept.put_back()
-                } else {
-                    kept.accepted_rows(&rows)
-                };
-                if again {
-                    self.lay_again(store, facts);
-                }
-            }
-            Ok(answer)
-        };
-        match self.keeping(url, over, whole) {
-            Ok(answer) => answer,
-            Err(moved) => Ok(Err(moved)),
-        }
-    }
-
     /// The registry the objects stand in.
     pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
         &self.registry
@@ -705,7 +617,7 @@ impl<G: Generation> Objects<G> {
 
     /// The row the object under `object` stands for, with the revision it
     /// was built from; `None` for an id the holder laid no object under, or
-    /// one whose row went.
+    /// one whose object ended.
     pub fn standing(&self, object: &ObjectId) -> Option<RowRevision> {
         let held = self.held.read();
         held.rows.get(object).map(|laid| laid.remainder.standing)
@@ -816,6 +728,24 @@ impl<G: Generation> Objects<G> {
             .is_some_and(|(_, laid)| laid.remainder.dp_rank == rank)
     }
 
+    /// The object that stands for the row `row`, owned; `None` for a row
+    /// the holder holds no object for. Asked of the worker a request's end
+    /// names, which may have left since its decision. One read of the
+    /// entry under its read lock, one lookup by the row's id, a leaf: the
+    /// caller may hold a turn of the leases' files. The lock is let go
+    /// before the answer returns, so nothing is asked of the object under
+    /// it.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's word to its engine asks it")
+    )]
+    pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Arc::clone(&laid.object))
+    }
+
     /// How many objects stand.
     pub fn len(&self) -> usize {
         self.held.read().objects.len()
@@ -826,38 +756,6 @@ impl<G: Generation> Objects<G> {
         self.len() == 0
     }
 
-    /// The keeper's clock, read ahead of a pass of the forgetting: a row a
-    /// registration bound behind it is kept by that pass.
-    fn keeper_clock(&self) -> Option<u64> {
-        self.credentials
-            .as_ref()
-            .map(|credentials| credentials.taken())
-    }
-
-    /// Have the keeper forget the rows that left: each row a registration
-    /// bound that no longer stands here, by the keeper's clock as it read
-    /// ahead of the pass. One pass over the keeper's rows, behind a cut
-    /// laid whole and at a lay-again.
-    fn forget_left(&self, read: Option<u64>) {
-        let (Some(credentials), Some(read)) = (&self.credentials, read) else {
-            return;
-        };
-        let held = self.held.read();
-        credentials.forget_left(read, |row| held.objects.contains_key(&row));
-    }
-
-    /// Have the keeper forget the one row `left`, where no object stands
-    /// for it any more: a write took it out. No other bound row is asked
-    /// about.
-    /// A row bound for a write the holder has not read yet so stays.
-    fn forget_one(&self, read: Option<u64>, left: WorkerId) {
-        let (Some(credentials), Some(read)) = (&self.credentials, read) else {
-            return;
-        };
-        let held = self.held.read();
-        credentials.forget_left(read, |row| row != left || held.objects.contains_key(&row));
-    }
-
     /// A cut's rows, whole: the objects of rows that went are dropped
     /// first, each leaving its URL to a later incarnation's, then every row
     /// its object does not state as it stands is laid again. No
@@ -866,7 +764,7 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
-    fn reconcile<S: WorkersStore + ?Sized>(&self, store: &S, rows: &[WorkerRow]) {
+    fn reconcile(&self, store: &MemoryStore, rows: &[WorkerRow]) {
         let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
         let gone: Vec<WorkerId> = self
             .held
@@ -963,7 +861,7 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Lay `row`'s object: one built from the row.
-    fn lay<S: WorkersStore + ?Sized>(&self, store: &S, row: &WorkerRow) {
+    fn lay(&self, store: &MemoryStore, row: &WorkerRow) {
         self.put(store, row, self.build(row));
     }
 
@@ -1013,12 +911,25 @@ impl<G: Generation> Objects<G> {
         if let Some(connector) = &self.connector {
             worker = worker.engine_connector(Arc::clone(connector));
         }
-        if let Some(credential) = self
-            .credentials
-            .as_ref()
-            .and_then(|credentials| credentials.of(dial_address(&row.facts), row.id))
-        {
-            worker = worker.api_key(credential);
+        // What the host handed the holder for the rows its own discovery
+        // made: its found credential, and the clients such a worker is
+        // dialed with. A row of any other maker takes neither. A row
+        // states no pool and no HTTP version of its own.
+        if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY) {
+            if let Some(credential) = &self.found {
+                worker = worker.api_key(credential.clone());
+            }
+            if let Some(clients) = &self.found_clients {
+                match clients.get(&HttpPoolConfig::default(), false) {
+                    Ok(client) => worker = worker.http_client(client),
+                    Err(reason) => warn!(
+                        worker = ?row.id,
+                        reason,
+                        "the HTTP client of a found worker was not built: its object dials with \
+                         the worker crate's own"
+                    ),
+                }
+            }
         }
         Arc::new(worker.build())
     }
@@ -1035,7 +946,7 @@ impl<G: Generation> Objects<G> {
     /// again under another address lays its rows in order: the first's
     /// object ends, and the last stands until a later row of the cut takes
     /// its address.
-    fn put<S: WorkersStore + ?Sized>(&self, store: &S, row: &WorkerRow, object: Arc<dyn Worker>) {
+    fn put(&self, store: &MemoryStore, row: &WorkerRow, object: Arc<dyn Worker>) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
@@ -1113,6 +1024,56 @@ impl<G: Generation> Objects<G> {
         self.registry
             .set_worker_overloaded(standing, !standing.is_overloaded());
         self.registry.set_worker_overloaded(laid, false);
+    }
+}
+
+/// A removal of the row `id` in its two steps: `told`, the store's write
+/// of it, then `behind`, what the removal does behind the store's yes.
+/// Answers what `told` answers. Where `told` answers yes, `behind` runs.
+/// Where a step unwinds, the store is asked for the row. Where it holds
+/// the row no more, `behind` runs, a second time where it had begun. A
+/// fault of that read or that run stops there ([`contained`]): its payload
+/// is released in the holder's turn, and what the run had not done stays
+/// undone. Once that release returns, the caught unwinding is resumed.
+///
+/// The read takes the store's membership lock and lets it go. `behind`
+/// runs there as it runs behind a yes: in the holder's turn, and under no
+/// lock of the two steps, whose frames have unwound.
+///
+/// The removal is counted in `leaving` ahead of `told`
+/// ([`Objects::leaving`]). It is counted out where `behind` returned, and
+/// where the row stands: `told` answered no, or the store holds the row
+/// behind an unwinding. A removal whose `behind` did not return stays
+/// counted.
+fn leave_whole(
+    store: &MemoryStore,
+    leaving: &AtomicU32,
+    id: WorkerId,
+    told: impl FnOnce() -> bool,
+    behind: impl Fn(),
+) -> bool {
+    leaving.fetch_add(1, Release);
+    let steps = || {
+        let taken = told();
+        if taken {
+            behind();
+        }
+        taken
+    };
+    match catch_unwind(AssertUnwindSafe(steps)) {
+        Ok(taken) => {
+            leaving.fetch_sub(1, Release);
+            taken
+        }
+        Err(unwinding) => {
+            contained(|| {
+                if !store.holds(id) {
+                    behind();
+                }
+                leaving.fetch_sub(1, Release);
+            });
+            resume_unwind(unwinding)
+        }
     }
 }
 
@@ -1408,5 +1369,5 @@ impl Objects<Members> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/worker_host/objects/tests.rs"]
+#[path = "../../tests/unit/worker_host/objects/tests/mod.rs"]
 pub(super) mod tests;

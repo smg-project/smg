@@ -80,8 +80,8 @@ use crate::{
             },
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
-                REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION, REASON_NO_AVAILABLE_WORKER,
-                REASON_WORKER_MUTATES_BODY,
+                REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
+                REASON_NO_AVAILABLE_WORKER, REASON_WORKER_MUTATES_BODY,
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils, overload, placement,
@@ -1059,7 +1059,7 @@ impl Router {
         // A replayable failure: the retry re-selects away from this engine
         // while another available worker is left to take the request.
         if is_retryable_response(&response) {
-            note_tried(&mut attempt.tried.lock(), worker.base_url());
+            placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
         }
 
         // Record worker errors for server errors (5xx)
@@ -1294,6 +1294,12 @@ impl Router {
     /// charged one breaker failure a request, and a worker's own 500 is
     /// definitive, so it moves to another available worker alone and is
     /// relayed with its body where none is left.
+    ///
+    /// Each attempt tells Grand Central its end where the breaker takes
+    /// its sample, with the same status: a failed send and a head left to
+    /// another worker through the placement's answer
+    /// ([`placement::Placed::ended`]), a collected answer through it too,
+    /// and a streamed one through its relay's handle on the request's end.
     async fn transcription_attempt<A: Borrow<AudioFile>>(
         &self,
         attempt: &TranscriptionAttempt<'_>,
@@ -1339,14 +1345,17 @@ impl Router {
         }
 
         // Streamed requests have no rid; the header is the whole sticky key.
-        let load_guard = placed.guard(self.policy_registry.sticky_header_key(attempt.headers));
+        // The attempt tells its outcome through the answer, which keeps a
+        // handle on the request's end from here.
+        let load_guard =
+            placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));
 
         let res = match Self::send_transcription(
             attempt.headers,
             attempt.body,
             audio,
             resend,
-            worker.as_ref(),
+            &placed,
             attempt.route,
             attempt.canonical_model,
             outcome,
@@ -1358,7 +1367,7 @@ impl Router {
             Ok(res) => res,
             Err(response) => {
                 if moves && is_retryable_response(&response) {
-                    note_tried(&mut attempt.tried.lock(), worker.base_url());
+                    placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
                 }
                 return response;
             }
@@ -1391,10 +1400,11 @@ impl Router {
             }
             if moves && is_retryable_response(&moved) {
                 // Another worker may serve the request: the breaker takes
-                // its sample and the answer is left unread for the next
-                // attempt's.
+                // its sample, the engine hears the same status of this
+                // attempt, and the answer is left unread for the next one's.
                 worker_outcome(attempt.ledger, worker.as_ref(), status);
-                note_tried(&mut attempt.tried.lock(), worker.base_url());
+                placed.ended(status.as_u16(), || worker_answered(&moved));
+                placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
                 return moved;
             }
             stands = !is_retryable_response(&moved);
@@ -1405,6 +1415,7 @@ impl Router {
                 res,
                 status,
                 worker,
+                placement::RequestEnd::of(&load_guard),
                 load_guard,
                 outcome.clone(),
                 attempt.ledger.charges().clone(),
@@ -1414,7 +1425,7 @@ impl Router {
             buffer_transcription_response(
                 res,
                 status,
-                worker.as_ref(),
+                &placed,
                 self.max_payload_size,
                 outcome,
                 attempt.ledger,
@@ -1528,6 +1539,9 @@ impl Router {
     /// sent once. A form the request cannot build or a send that fails is the
     /// finalized error answer; where `moves` holds, a send failure the retry
     /// layer replays is left for it with the worker's breaker sample alone.
+    /// A send that fails is told through `placed`, the attempt's answer,
+    /// with the status the breaker takes. A form that cannot be built
+    /// reached no worker, and tells nothing.
     #[expect(
         clippy::too_many_arguments,
         reason = "the form inputs and the dispatch accounting are passed separately"
@@ -1537,13 +1551,14 @@ impl Router {
         body: &TranscriptionRequest,
         audio: A,
         resend: bool,
-        worker: &dyn Worker,
+        placed: &placement::Placed,
         route: &'static str,
         canonical_model: Option<&str>,
         outcome: &RouteOutcome<'_>,
         ledger: &AttemptLedger,
         moves: bool,
     ) -> Result<reqwest::Response, Response> {
+        let worker = placed.worker().as_ref();
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
         let headers = Some(&headers_with_trace);
@@ -1602,6 +1617,7 @@ impl Router {
                     cause(&e)
                 );
                 let err_resp = convert_reqwest_error(e);
+                placed.ended(err_resp.status().as_u16(), || worker_answered(&err_resp));
                 if moves && is_retryable_response(&err_resp) {
                     // The retry layer takes it to another worker: the
                     // breaker's sample and the upstream-response counter of
@@ -2262,15 +2278,6 @@ impl RouteOutcome<'_> {
     }
 }
 
-/// Notes `engine` on a request's tried list, once however many of its
-/// attempts failed there: the list's length is the retry number a placement
-/// is handed, the count of engines the request tried.
-fn note_tried(tried: &mut Vec<String>, engine: &str) {
-    if !tried.iter().any(|noted| noted == engine) {
-        tried.push(engine.to_string());
-    }
-}
-
 /// The worker's side of a request's outcome: the status feeds its circuit
 /// breaker by the request's `ledger`, one failure a request however many
 /// of its attempts met the worker, and a server error the worker-error
@@ -2294,10 +2301,19 @@ fn worker_error(status: StatusCode) {
 /// Relays a streamed transcription body to the client; the worker's and the
 /// router's outcome is attributed when the stream ends, by the relay task,
 /// which holds the request's `charges` for the breaker's sample.
+///
+/// The task tells Grand Central the same status through `end`, its
+/// handle on the request's end. A client that left a good answer is told
+/// by nobody, as on the typed route's relay.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the answer, its accounting and the request's end are passed separately"
+)]
 fn relay_transcription_stream(
     res: reqwest::Response,
     status: StatusCode,
     worker: &Arc<dyn Worker>,
+    end: placement::RequestEnd,
     load_guard: WorkerLoadGuard,
     outcome: RouteOutcome<'_>,
     charges: Charges,
@@ -2384,6 +2400,11 @@ fn relay_transcription_stream(
         };
         charges.record_outcome(worker_for_stream.as_ref(), effective_status.as_u16());
         worker_error(effective_status);
+        // The engine hears the status the breaker took. A relay that failed
+        // is the gateway's word, not the worker's answer.
+        if !(client_disconnected && stream_header_status.is_success()) {
+            end.report(effective_status.as_u16(), || !stream_failed);
+        }
         // A client disconnect gets no terminal router metric: it is
         // neither a completed request (duration) nor a router or
         // worker failure (error). Worker-level attribution above
@@ -2404,22 +2425,25 @@ fn relay_transcription_stream(
 
 /// Buffers a transcription body, read under the ingress payload cap; the
 /// worker's and the router's outcome is attributed from the response the
-/// client sees.
+/// client sees. Grand Central hears that response's status through
+/// `placed`, the attempt's answer: the worker answered where its body was
+/// read whole, or was refused for its size.
 async fn buffer_transcription_response(
     res: reqwest::Response,
     status: StatusCode,
-    worker: &dyn Worker,
+    placed: &placement::Placed,
     max_payload_size: usize,
     outcome: &RouteOutcome<'_>,
     ledger: &AttemptLedger,
     start: Instant,
 ) -> Response {
+    let worker = placed.worker().as_ref();
     let response_headers = header_utils::preserve_response_headers(res.headers());
     // The same capped read as every typed route's buffered answer: a
     // body above the ingress payload limit is a misbehaving worker
     // and ends as a 502 before memory grows, and the request's own
     // timeout ends the request as it does before the head.
-    let (mut response, reason) =
+    let (mut response, reason, read) =
         match Router::read_worker_body_capped(res.bytes_stream(), max_payload_size, worker.url())
             .await
         {
@@ -2428,14 +2452,14 @@ async fn buffer_transcription_response(
                 *response.status_mut() = status;
                 *response.headers_mut() = response_headers;
                 // The worker's own answer: its status names the reason.
-                (response, error_reason_from_status(status))
+                (response, error_reason_from_status(status), true)
             }
             // The gateway's own answer for a read that failed (a body cut
             // short, one over the limit, the request's timeout): its code
             // names the reason, not the worker-style reason of its status.
             Err(error_response) => {
                 let reason = error_reason_for_response(&error_response);
-                (error_response, reason)
+                (error_response, reason, false)
             }
         };
     // The routed worker's id on the error answers too, as the typed
@@ -2448,6 +2472,7 @@ async fn buffer_transcription_response(
     // that. Streaming outcomes are owned by `relay_transcription_stream`.
     let final_status = response.status();
     worker_outcome(ledger, worker, final_status);
+    placed.ended(final_status.as_u16(), || read || worker_answered(&response));
     outcome.answered_as(final_status, reason, start);
 
     response
@@ -2665,6 +2690,16 @@ impl Router {
             }
             BodyPath::Stream(reason) => reason,
         };
+        // A streamed request reaches no extractor, and the extractor alone
+        // decodes a body under `gzip`. A request whose body it decodes is
+        // handed back for the buffered path; a body under any other coding
+        // streams as a plain body does, its bytes as they came. Asked here,
+        // where the body would stream, a request that buffers anyway is not
+        // asked.
+        if openai_protocol::validated::under_gzip_alone(&req) {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_CONTENT_ENCODING);
+            return Err(req);
+        }
         // A streamed request reaches no handler and none of its extractors:
         // the Messages route's version check is made here, with the route's
         // own answer, before a worker is selected. A refused request takes
@@ -5034,7 +5069,9 @@ mod tests {
         let handle = recorder.handle();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let client = http_client();
-        let worker = BasicWorkerBuilder::new("http://worker:8080").build();
+        let placed = placement::Placed::from(Arc::new(
+            BasicWorkerBuilder::new("http://worker:8080").build(),
+        ));
         let outcome = RouteOutcome {
             model_label: Cow::Borrowed("m"),
             endpoint: "transcriptions",
@@ -5046,7 +5083,7 @@ mod tests {
         let answer = buffer_transcription_response(
             res,
             status,
-            &worker,
+            &placed,
             1 << 20,
             &outcome,
             &AttemptLedger::default(),
@@ -5079,7 +5116,7 @@ mod tests {
         let answer = buffer_transcription_response(
             res,
             status,
-            &worker,
+            &placed,
             1 << 20,
             &outcome,
             &AttemptLedger::default(),
@@ -6147,9 +6184,10 @@ mod tests {
     /// masked (the URL's userinfo whole), and the request-sent event line
     /// the same; a worker registered without them keeps its header byte for
     /// byte (the tests beside this one read it so).
-    #[tracing_test::traced_test]
     #[tokio::test]
     async fn the_routed_worker_header_and_the_event_mask_a_workers_credentials() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (url, _cap) = spawn_capture_stub("application/json", "{}").await;
         let with_secret = url.replacen("http://", "http://user:secret@", 1);
         let router = streaming_router(
@@ -6162,8 +6200,8 @@ mod tests {
 
         assert_eq!(header, url.replacen("http://", "http://***@", 1));
         assert!(!header.contains("secret"), "{header}");
-        assert!(!logs_contain("secret"));
-        assert!(logs_contain(&url.replacen("http://", "http://***@", 1)));
+        assert!(!logs.contain("secret"));
+        assert!(logs.contain(&url.replacen("http://", "http://***@", 1)));
     }
 
     #[tokio::test]
@@ -8898,36 +8936,9 @@ mod tests {
     /// end of its own answer.
     #[tokio::test]
     async fn the_engine_hears_each_attempts_own_end() {
-        // Whichever worker takes the first attempt refuses it: the two
-        // share one count of the requests they saw.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub server lives for the duration of the test process"
-        )]
-        async fn refusing_first(seen: Arc<AtomicUsize>) -> String {
-            let app = axum::Router::new().route(
-                "/generate",
-                axum::routing::post(move || {
-                    let seen = Arc::clone(&seen);
-                    async move {
-                        if seen.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
-                            (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response()
-                        } else {
-                            (StatusCode::OK, "{}").into_response()
-                        }
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            });
-            format!("http://{addr}")
-        }
         let seen = Arc::new(AtomicUsize::new(0));
-        let first = refusing_first(Arc::clone(&seen)).await;
-        let second = refusing_first(Arc::clone(&seen)).await;
+        let first = refusing_first("/generate", Arc::clone(&seen)).await;
+        let second = refusing_first("/generate", Arc::clone(&seen)).await;
         let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -8945,6 +8956,186 @@ mod tests {
                 "dispatched Single",
                 "completed Ok 200"
             ]
+        );
+    }
+
+    /// A worker that answers `path` busy to the first request `seen` counts
+    /// and serves every later one. Workers that share one count refuse the
+    /// first attempt of a request, whichever of them takes it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn refusing_first(path: &'static str, seen: Arc<AtomicUsize>) -> String {
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post(move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if seen.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response()
+                    } else {
+                        (StatusCode::OK, "{}").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// The route a transcription's form is sent to.
+    const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+
+    /// A transcription Grand Central placed tells the engine its end, as
+    /// a typed request does: one dispatch, and one end with the status its
+    /// worker answered, classed by the gateway's one mapping.
+    #[tokio::test]
+    async fn the_engine_hears_the_status_a_transcriptions_worker_answered() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (StatusCode::BAD_REQUEST, "completed ClientError 400"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "completed ServerError 500",
+            ),
+        ] {
+            let (url, hits) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = transcribe_clip(&router).await;
+            assert_eq!(response.status(), status);
+            drop(response);
+
+            assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "{status}");
+            assert_eq!(
+                heard_of(&heard),
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// Each attempt of a transcription is a request of the engine's own: a
+    /// head its worker refused and the answer of the worker it moved to are
+    /// two leases, each with the end of its own answer.
+    #[tokio::test]
+    async fn the_engine_hears_each_attempt_of_a_transcription() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
+        let second = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
+        let mut router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            heard_of(&heard),
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 503",
+                "issued",
+                "dispatched Single",
+                "completed Ok 200"
+            ]
+        );
+    }
+
+    /// A transcription that reached no worker ends with a status the router
+    /// made: the engine hears a failed connection, not the server's error.
+    #[tokio::test]
+    async fn the_engine_hears_a_transcriptions_failed_send_as_the_routers_status() {
+        // A port nobody listens on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ConnectFailed 502"]
+        );
+    }
+
+    /// A streamed transcription's end is its relay's to tell, with the
+    /// status the breaker takes there: the head's, whether the worker
+    /// served the stream or answered it with its own failure.
+    #[tokio::test]
+    async fn the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (StatusCode::SERVICE_UNAVAILABLE, "completed ServerError 503"),
+        ] {
+            let (url, _) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = transcribe_clip_as(&router, true).await;
+            assert_eq!(response.status(), status);
+            drop(to_bytes(response.into_body(), usize::MAX).await);
+
+            assert_eq!(
+                heard_after(&heard, 3).await,
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// A client that leaves a streamed transcription under a good head is
+    /// reported by nobody, as on the typed route: the engine hears that end
+    /// as it did before, class cancelled and no status.
+    #[tokio::test]
+    async fn the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
+        /// A worker whose transcript streams one line and then parks.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        async fn parked() -> String {
+            let app = axum::Router::new().route(
+                TRANSCRIPTIONS,
+                axum::routing::post(|| async {
+                    let line = Ok::<_, std::io::Error>(Bytes::from_static(b"data: a\n\n"));
+                    let frames = stream::once(async { line }).chain(stream::pending());
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(frames),
+                    )
+                        .into_response()
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        }
+        let url = parked().await;
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip_as(&router, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Cancelled"]
         );
     }
 

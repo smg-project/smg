@@ -1124,8 +1124,12 @@ impl Rows {
     /// out a second time since. The count does not say which id it handed
     /// on: once it moved, any id of the rows may be another worker's, and
     /// every list's rows over that index are read again. The holder lookup
-    /// tests it ([`CacheAwarePolicy::overlap_holders`]). The warm-up's
-    /// reads of a row's block count do not.
+    /// tests it ([`CacheAwarePolicy::overlap_holders`]), and so does each
+    /// warm-up read of a row's block count
+    /// ([`CacheAwarePolicy::warmup_slice`],
+    /// [`CacheAwarePolicy::warmup_divert`]), behind the read: rows that
+    /// stand while another decision reads them again decide nothing by an
+    /// id that changed hands.
     fn numbered(&self, indexer: &KvIndex) -> bool {
         indexer.numbers_reused() == self.reused
     }
@@ -1338,6 +1342,14 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             accounting.release(worker_url);
         }
         self.selection.on_request_complete(worker_url);
+    }
+
+    /// Yes only while the policy books dispatches: its optimistic accounting
+    /// stands (`selection_accounting_ttl_ms > 0`) or the picker of its
+    /// selection policy acts on a request's end. Else `on_request_complete`
+    /// does nothing, and a registry need not walk to it.
+    fn hears_request_complete(&self) -> bool {
+        self.accounting.is_some() || self.selection.hears_request_complete()
     }
 
     fn name(&self) -> &'static str {
@@ -2048,6 +2060,12 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map(|id| indexer.worker_block_count(id));
+            // The count is this worker's while the index handed no id out
+            // again since the rows were read; behind that it may be another
+            // worker's, so nothing is sliced by it and no baseline booked.
+            if !table.rows().numbered(indexer) {
+                return None;
+            }
             let grown = indexed.map(|indexed| worker.warmup_growth(indexed));
             if !warmup.applies(
                 worker.admitted_age(),
@@ -2175,6 +2193,11 @@ impl CacheAwarePolicy {
                 continue;
             }
             let indexed = table.rows().id_at[row].map_or(0, |id| indexer.worker_block_count(id));
+            // As in the slice: a count read by an id that changed hands
+            // since the rows were read diverts no hit.
+            if !table.rows().numbered(indexer) {
+                return None;
+            }
             if !warmup.is_thin(indexed, table.rows().fleet_level) {
                 continue;
             }
@@ -3357,8 +3380,13 @@ impl CacheAwarePolicy {
     }
 
     /// Drop expired holders and empty keys; refresh the per-model entry
-    /// gauge. Returns total live entries across models.
-    fn sweep_placement_index(index: &ModelPlacements, ttl: Duration, now: Instant) -> usize {
+    /// gauge. Returns total live entries across models. The owner of the
+    /// maps Grand Central is lent sweeps them by this call too.
+    pub(super) fn sweep_placement_index(
+        index: &ModelPlacements,
+        ttl: Duration,
+        now: Instant,
+    ) -> usize {
         index.sweep(ttl, now, Metrics::set_cache_placement_entries)
     }
 

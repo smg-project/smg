@@ -153,7 +153,7 @@ async fn held(bed: &mut Bed) -> (u64, [WorkerId; 2], u64) {
 
 /// Files one issued lease of [`GATEWAY`] on `target`, under `id`.
 fn file(store: &MemoryStore, id: u64, target: WorkerId, now: Instant) {
-    let leases: &dyn LeasesStore = store;
+    let leases: &MemoryStore = store;
     let filed = leases.issue(crate::store::LeaseRecord {
         lease: Lease {
             id: LeaseId(1 << 63 | id),
@@ -275,7 +275,7 @@ async fn a_decode_calls_pick_inside_its_workers_registration_window_books_its_co
         ..WorkerFacts::default()
     };
     let late = rewritten(&bed, facts);
-    let row = bed.store.get(late).expect("the row");
+    let row = bed.store.row(late).expect("the row");
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
@@ -288,34 +288,98 @@ async fn a_decode_calls_pick_inside_its_workers_registration_window_books_its_co
     assert_eq!(booked(&bed, [prefill, chosen, other, late]), [2, 1, 1, 1]);
 }
 
-/// What [`Ends`] ends: the prefill side of a lease of [`GATEWAY`]'s on
-/// file in a store, once.
-type Armed = Arc<Mutex<Option<(Weak<MemoryStore>, LeaseId)>>>;
+/// A decode call whose pick is no member of the store issues nothing:
+/// `Busy` with no reason, counted, and the side stands chosen on the
+/// decode its first pick named. The call's own pick is the other decode,
+/// the one with nothing in flight, and its row is taken out around the
+/// holder.
+#[tokio::test]
+async fn a_decode_call_whose_pick_is_no_member_of_the_store_issues_nothing() {
+    let (mut bed, told, _) = later_bed();
+    let (id, [chosen, other], _) = held(&mut bed).await;
+    row_taken_out(&bed, other);
+    let store = Arc::clone(&bed.store);
+    let file = || (store.sides(GATEWAY, LeaseId(id)), told.lock().len());
+    let before = file();
+    let answer = bed.ask(call(1, id)).await;
+    assert_eq!(busy(&answer), Reason::Unspecified);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+    assert_eq!(file(), before, "the call moved the lease or told a stage");
+    assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
+}
 
-/// A filter that keeps every worker and, as a decision opens it, ends
-/// what its case armed it with: what another hand does to a lease
-/// between a decode call's first test of it and the call's issue.
+/// A decode call's pick of no member is the last word asked of its
+/// decision, as a single's is. A call whose last read of the clock shows
+/// the fence closed leaves as "not leader", and one whose budget is gone
+/// leaves under the late reason and its count. Neither is counted as a
+/// pick of no member, and the side stands chosen.
+#[tokio::test]
+async fn a_decode_calls_pick_of_no_member_leaves_under_a_lost_term_or_a_spent_budget() {
+    let ends = [
+        (FENCED, Reason::NotLeader, 0),
+        (BUDGET, Reason::BudgetGoneOnArrival, 1),
+    ];
+    for (last_read, reason, outlasted) in ends {
+        let (mut bed, _, _) = later_bed();
+        let (id, [chosen, other], _) = held(&mut bed).await;
+        row_taken_out(&bed, other);
+        let steps = [Step::At(Duration::ZERO), Step::At(last_read)];
+        bed.script.steps.lock().extend(steps);
+        assert_eq!(busy(&bed.ask(call(1, id)).await), reason);
+        let counts = (
+            bed.counts.no_member.load(Ordering::Relaxed),
+            bed.counts.outlasted.load(Ordering::Relaxed),
+        );
+        assert_eq!(counts, (0, outlasted), "{reason:?}");
+        assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
+    }
+}
+
+/// What another hand does to a lease between a decode call's first test
+/// of it and the call's issue.
+#[derive(Clone, Copy, Debug)]
+enum Moved {
+    /// The lease's prefill ends, which takes the lease off the file.
+    Ended,
+    /// A dispatch at the instant names the decode the first pick chose:
+    /// the side stands as sent.
+    Sent(Instant),
+}
+
+/// What [`Moves`] moves: a lease of [`GATEWAY`]'s on file in a store,
+/// once.
+type Armed = Arc<Mutex<Option<(Weak<MemoryStore>, LeaseId, Moved)>>>;
+
+/// A filter that keeps every worker and, as a decision opens it, moves
+/// the lease its case armed it with, as another hand does ([`Moved`]).
 #[derive(Debug)]
-struct Ends(Armed);
+struct Moves(Armed);
 
-impl Lifecycle for Ends {}
+impl Lifecycle for Moves {}
 
-impl DecisionScope for Ends {
+impl DecisionScope for Moves {
     fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {
-        let Some((store, lease)) = self.0.lock().take() else {
+        let Some((store, lease, moved)) = self.0.lock().take() else {
             return;
         };
         let store = store.upgrade().expect("the case's store");
-        let (prefill, gone) = (Some(Side::Prefill), ReleaseReason::ClientGone);
-        assert!(store.released(GATEWAY, lease, prefill, gone));
+        match moved {
+            Moved::Ended => {
+                let (prefill, gone) = (Some(Side::Prefill), ReleaseReason::ClientGone);
+                assert!(store.released(GATEWAY, lease, prefill, gone));
+            }
+            Moved::Sent(at) => {
+                assert!(store.dispatched(GATEWAY, lease, sent(Side::Decode), at));
+            }
+        }
     }
 
     fn close(&self) {}
 }
 
-impl Filter for Ends {
+impl Filter for Moves {
     fn name(&self) -> &'static str {
-        "ends"
+        "moves"
     }
 
     fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
@@ -334,17 +398,47 @@ impl Filter for Ends {
 /// issued, no stage hears an issue, and no count is booked.
 #[tokio::test]
 async fn a_lease_that_ends_under_a_decode_calls_decision_refuses_its_issue_by_name() {
+    a_lease_moves_under_a_decode_call(false, false).await;
+}
+
+/// The same where the call's pick is no member of the store. The lease's
+/// own test is run again ahead of that answer, as the file runs it at an
+/// issue: the call leaves under the lease's reason, and no pick of no
+/// member is counted.
+#[tokio::test]
+async fn a_lease_that_ends_under_a_decode_call_refuses_it_ahead_of_a_pick_of_no_member() {
+    a_lease_moves_under_a_decode_call(true, false).await;
+}
+
+/// A dispatch that names the chosen decode while a decode call's stages
+/// run refuses the call's issue as a side that stands: the refusal
+/// leaves under its own reason, with the call's pick a member and with
+/// it no member of the store. The dispatch books the decode it names,
+/// and the call books nothing beside it and tells no stage an issue.
+#[tokio::test]
+async fn a_decode_sent_under_a_decode_calls_decision_refuses_its_issue_as_one_that_stands() {
+    for orphan in [false, true] {
+        a_lease_moves_under_a_decode_call(orphan, true).await;
+    }
+}
+
+/// A decode call whose lease moves while the call's stages run
+/// ([`Moves`]): its prefill ends, or where `sent` says so a dispatch
+/// names its chosen decode. Where `orphan` says so, the row of the decode
+/// the call picks is taken out around the holder first
+/// ([`row_taken_out`]).
+async fn a_lease_moves_under_a_decode_call(orphan: bool, sent: bool) {
     let armed = Armed::default();
     let cell = Arc::clone(&armed);
     let mut catalog = StageRegistry::builtin();
     catalog
-        .filter("ends", move || Box::new(Ends(Arc::clone(&cell))))
+        .filter("moves", move || Box::new(Moves(Arc::clone(&cell))))
         .expect("a free name");
     let told = Arc::new(Mutex::new(Vec::new()));
     let spec = later_spec_in(catalog, 1, &told, |document| {
         let profile = document.profiles.get_mut("told");
         let profile = profile.expect("the decode side's profile");
-        profile.filter.push("ends".into());
+        profile.filter.push("moves".into());
     });
     let mut bed = bed(Some(spec), true, (1, 8), []);
     ready(
@@ -357,14 +451,35 @@ async fn a_lease_that_ends_under_a_decode_calls_decision_refuses_its_issue_by_na
     );
     let prefill = side_of(&bed, Role::Prefill);
     let (id, [chosen, other], _) = held(&mut bed).await;
-    *armed.lock() = Some((Arc::downgrade(&bed.store), LeaseId(id)));
+    if orphan {
+        row_taken_out(&bed, other);
+    }
+    let moved = if sent {
+        Moved::Sent(bed.script.taken)
+    } else {
+        Moved::Ended
+    };
+    *armed.lock() = Some((Arc::downgrade(&bed.store), LeaseId(id), moved));
     let heard = told.lock().len();
     let answer = bed.ask(call(1, id)).await;
-    assert_eq!(busy(&answer), Reason::DecodeNoLease);
     assert!(armed.lock().is_none(), "the call's stages ran");
-    assert_eq!(bed.store.sides(GATEWAY, LeaseId(id)), None);
-    assert_eq!(booked(&bed, [prefill, chosen, other]), [1, 1, 0]);
+    if sent {
+        assert_eq!(busy(&answer), Reason::DecodeStands);
+        let (state, target) = decode_on_file(&bed, id);
+        assert!(matches!(state, LeaseState::Dispatched { .. }), "{state:?}");
+        assert_eq!(target, chosen, "the side the dispatch named");
+        assert_eq!(booked(&bed, [prefill, chosen]), [2, 2]);
+    } else {
+        assert_eq!(busy(&answer), Reason::DecodeNoLease);
+        assert_eq!(bed.store.sides(GATEWAY, LeaseId(id)), None);
+        assert_eq!(booked(&bed, [prefill, chosen]), [1, 1]);
+    }
     assert_eq!(told.lock().len(), heard, "no stage heard an issue");
+    // A worker whose row left has no row to find its object by.
+    if !orphan {
+        assert_eq!(booked(&bed, [other]), [0]);
+    }
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 0);
 }
 
 /// A decode frame that names no lease has no decision under a plan that
@@ -547,6 +662,47 @@ async fn a_decode_call_that_outlasts_its_budget_gives_its_issue_back() {
     assert_eq!(told.lock()[heard..], issue);
 }
 
+/// A decode call cut for its budget gives back the claim it made for its
+/// key: its issue is taken back as a late decision. The pair's first
+/// frame stated no key, so the call's key is new, and its decision claims
+/// the one decode. The answer leaves as `Busy`, the side stands chosen
+/// again on the first pick's decode, and the key holds no pin. Behind
+/// that `Busy` the contract has the gateway send the decode the first
+/// pick named, on the pair's own side, which states no key.
+#[tokio::test]
+async fn a_decode_call_cut_for_its_budget_takes_its_keys_claim_back() {
+    let short = Duration::from_secs(1);
+    let spec = ruled_pair_plan(&StageRegistry::builtin(), "random");
+    let mut bed = bed(Some(spec), true, (1, 8), []);
+    let decode = side_of(&bed, Role::Decode);
+    let answer = bed.ask(pair_frame(1, true)).await;
+    let id = lease_of(&answer).id;
+    let at = bed.script.taken;
+    let prefill = sent(Side::Prefill);
+    assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+    let mut call = budgeted(call(2, id), short);
+    let facts = call.facts.as_mut().expect("the case's frame has facts");
+    facts.session_key = Some(proto::Identity {
+        form: Some(proto::identity::Form::Hash(9)),
+    });
+    // The call's session key, as its frame's own reader states it: a
+    // frame that names a lease is read at the decode phase.
+    let key = {
+        let request = checked(call.clone());
+        let mut lists = wire::Lists::default();
+        let read = lists.of(&request);
+        request.facts(&read, 0, 0).session()
+    };
+    assert_eq!(pins_of(&bed.store, key), None, "a new key");
+    let steps = [Step::At(Duration::ZERO), Step::At(short)];
+    bed.script.steps.lock().extend(steps);
+    let answer = bed.ask(call).await;
+    assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
+    assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, decode));
+    let none = Some([WorkerId(0); 2]);
+    assert_eq!(pins_of(&bed.store, key), none, "the call's claim goes");
+}
+
 /// A repeat of the call frees the lost issue and issues the side anew
 /// under the same lease id. The word takes back the first call's
 /// issue, ahead of the repeat's own decision, and the engine hears
@@ -662,7 +818,7 @@ async fn a_decode_frame_runs_no_search_by_its_ids_fingerprint() {
     let waits = LeaseId(lease_of(&single).id);
     let answer = bed.ask(again(call(9, id))).await;
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
-    let leases: &dyn LeasesStore = bed.store.as_ref();
+    let leases: &MemoryStore = bed.store.as_ref();
     assert!(leases.get(GATEWAY, waits).is_some(), "the single's lease");
     assert_eq!(asked_again(&bed), [1, 0]);
 }
@@ -751,7 +907,9 @@ fn queued(lease: LeaseId, beside: wire::Beside, at: Instant) -> wire::Leased {
 /// gives it up: the word waits in the file's ring. The decider applies
 /// it at its next take, ahead of its own decision: the issue goes back
 /// and the engine hears its release there, so no stage hears a word of
-/// a lease beside its decider at work.
+/// a lease beside its decider at work. A take-back in place and a
+/// give-up of the lease whole are that decider's alone: each refuses the
+/// other thread.
 #[tokio::test]
 async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
     let (mut bed, told, prefill) = later_bed();
@@ -773,8 +931,10 @@ async fn an_answer_given_up_beside_a_decider_at_work_is_left_to_that_decider() {
         .expect("the decider reads the clock");
     let hand = Hand::new(GATEWAY);
     let late = ReleaseReason::LateDecision;
-    // A take-back in place is refused beside the decider at work.
+    // A take-back in place is refused beside the decider at work, and
+    // so is a give-up of the lease whole.
     assert!(!store.take_back_decode(GATEWAY, lease, late));
+    store.with_snapshot(|world| store.give_up(world, GATEWAY, lease, late));
     answer.given_up(&store, &hand, late);
     assert_eq!(told.lock().len(), heard, "left to the decider at work");
     go.send(()).expect("the decider holds the other end");
@@ -886,12 +1046,12 @@ async fn a_decode_call_behind_a_reload_to_no_pair_plan_is_no_single() {
     let store = Arc::clone(&bed.store);
     let reloaded = store.apply(preset("random", 2));
     reloaded.expect("a later generation");
-    let live = LeasesStore::live(&*store, GATEWAY);
+    let live = MemoryStore::live(&store, GATEWAY);
     let answer = bed.ask(call(1, id)).await;
     assert!(matches!(outcome(&answer), Outcome::Shed(_)), "{answer:?}");
     assert!(sides_of(&answer).is_empty());
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
-    assert_eq!(LeasesStore::live(&*store, GATEWAY), live);
+    assert_eq!(MemoryStore::live(&store, GATEWAY), live);
     assert_eq!(booked(&bed, [prefill, chosen, other]), [2, 1, 0]);
 }
 

@@ -555,9 +555,23 @@ async fn run_health_loop<G: Generation>(
             }
         }
 
-        let sleep_until = next_check.values().min().copied().unwrap_or_else(|| {
-            deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
-        });
+        // The loop sleeps until the earliest deadline its next pass can
+        // serve. A deadline at or behind the clock of this pass is served by
+        // a probe that ends, where its worker's probe is in flight or no
+        // slot is free, and that wakes the loop by its own branch. A sleep
+        // until such a deadline returns at once, and the loop turned without
+        // a wait for as long as the probe ran.
+        let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
+        let sleep_until = next_check
+            .iter()
+            .filter(|(worker_id, deadline)| {
+                **deadline > now || (slot_free && !in_flight.contains(*worker_id))
+            })
+            .map(|(_, deadline)| *deadline)
+            .min()
+            .unwrap_or_else(|| {
+                deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
+            });
 
         tokio::select! {
             Some(completion) = probes.next(), if !probes.is_empty() => {
@@ -801,11 +815,21 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    let due_ids: Vec<WorkerId> = next_check
+    // The free slots go to the workers that have been due longest. Taken in
+    // map order, the same workers filled the slots of every round whose
+    // probes outlasted their interval, and the rest were never probed.
+    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
         .iter()
         .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, _)| worker_id.clone())
-        .take(capacity)
+        .map(|(worker_id, deadline)| (*deadline, worker_id))
+        .collect();
+    if due.len() > capacity {
+        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
+        due.truncate(capacity);
+    }
+    let due_ids: Vec<WorkerId> = due
+        .into_iter()
+        .map(|(_, worker_id)| worker_id.clone())
         .collect();
 
     let mut removals = Vec::new();

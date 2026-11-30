@@ -68,7 +68,7 @@
 //! the turn applies: the hand itself, as at a file no decider was
 //! started for, and the gateways' sweep, which ends the file's leases
 //! past their dispatch deadline
-//! ([`LeasesStore::expire`](crate::store::LeasesStore::expire)). The
+//! ([`MemoryStore::expire`]). The
 //! sweep applies at a watched file too while its decider waits, and so
 //! do a stream's end ([`MemoryStore::hand_back`]) and a hand that finds
 //! the ring full. So a frame of a lease on file waits one period at
@@ -1178,7 +1178,14 @@ impl MemoryStore {
     /// release of a decode still chosen that is named alone: the session
     /// table does, under the verdict the first decision stated, and no
     /// stage.
-    fn apply_frame(&self, at: usize, leases: &mut Leases, key: Key, said: Said, one: &mut OneLoad) {
+    pub(super) fn apply_frame(
+        &self,
+        at: usize,
+        leases: &mut Leases,
+        key: Key,
+        said: Said,
+        one: &mut OneLoad,
+    ) {
         // Read ahead of the door's change, for a release that can end the
         // decode: one that names it, or no side.
         #[cfg(feature = "controller")]

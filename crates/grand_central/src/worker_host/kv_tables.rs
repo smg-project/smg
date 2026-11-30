@@ -639,11 +639,15 @@ impl KvTables {
 
     /// The block size of record for `model`, in tokens: the size a request
     /// of the model is hashed by. A registration names it, provisionally
-    /// and only upward. A stored block confirms it: from then it is the
-    /// engines' own size, the widest block the model's indexed stores
-    /// named, which the next stored block puts back where a registration
-    /// raised it. It is dropped with the model's last events subscription.
-    /// `None` where none was named.
+    /// and only upward, while its worker host has learned no size for the
+    /// model from a stored block. A stored block confirms it: the host that
+    /// took the block puts the size to the engines' own, the widest block
+    /// the model's indexed stores named to it. From then that host passes
+    /// registrations over.
+    ///
+    /// The host drops the size when the model's last events subscription
+    /// leaves. A collector's stop tells no such leaving. `None` where none
+    /// was named.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         self.table.lock().block_sizes.get(model).copied()
     }

@@ -8,6 +8,9 @@ use super::*;
 #[derive(Debug)]
 struct Waits {
     told: Told,
+    /// Each lease as its issue was told: a case reads a key's session and
+    /// its decision's verdict off it.
+    issued: Arc<Mutex<Vec<Lease>>>,
     reached: std_mpsc::SyncSender<()>,
     go: Arc<Mutex<std_mpsc::Receiver<()>>>,
     /// Its release call panics.
@@ -17,6 +20,7 @@ struct Waits {
 impl Lifecycle for Waits {
     fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
         self.told.on_decision_issued(lease, decision);
+        self.issued.lock().push(*lease);
         self.reached.send(()).expect("the case waits for this call");
         let word = self.go.lock().recv_timeout(PATIENCE);
         word.expect("the case lets the call go on");
@@ -71,34 +75,80 @@ fn waits(
     std_mpsc::Receiver<()>,
     std_mpsc::SyncSender<()>,
 ) {
+    let (bed, told, _, (at_issue, word)) = staged("random", bursts);
+    (bed, told, at_issue, word)
+}
+
+/// The leases a waiting stage was told the issue of.
+type Issued = Arc<Mutex<Vec<Lease>>>;
+
+/// A case's two ends of a stage's wait: the call reached, and the word
+/// that lets it go on.
+type Wait = (std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>);
+
+/// A leader under the `manual` preset's sessions rule, whose profile's
+/// one picker waits inside its issue call. A new key is the profile's to
+/// place, so its decision claims the worker it picked. With the bed come
+/// the leases the stage was told the issue of, and the case's two ends of
+/// the wait.
+fn keyed_waiting() -> (Bed, Issued, Wait) {
+    let (bed, _, issued, wait) = staged("manual", false);
+    (bed, issued, wait)
+}
+
+/// The preset `preset` with the waiting picker in its profile's pick, on
+/// a leading bed: what [`waits`] and [`keyed_waiting`] hand their cases.
+/// A sessions rule the preset states leaves a new key to the profile.
+fn staged(preset: &str, bursts: bool) -> (Bed, Arc<Mutex<Calls>>, Issued, Wait) {
+    let (bed, told, issued, wait, _) = staged_with_later(preset, bursts);
+    (bed, told, issued, wait)
+}
+
+/// [`staged`], with its document one generation later, validated over
+/// the same catalog: a later document that keeps the waiting stage.
+fn staged_with_later(
+    preset: &str,
+    bursts: bool,
+) -> (Bed, Arc<Mutex<Calls>>, Issued, Wait, AppliedSpec) {
     let told = Arc::new(Mutex::new(Vec::new()));
+    let issued = Arc::new(Mutex::new(Vec::new()));
     let (reached, at_issue) = std_mpsc::sync_channel(1);
     let (word, go) = std_mpsc::sync_channel(1);
     let (kept, go) = (Arc::clone(&told), Arc::new(Mutex::new(go)));
+    let leases = Arc::clone(&issued);
     let mut catalog = StageRegistry::builtin();
     catalog
         .picker("waits", move || {
             Box::new(Waits {
                 told: Told(Arc::clone(&kept)),
+                issued: Arc::clone(&leases),
                 reached: reached.clone(),
                 go: Arc::clone(&go),
                 bursts,
             })
         })
         .expect("a free name");
-    let mut document = PolicySpec::preset("random").expect("a preset of this build");
-    let profile = document.profiles.get_mut("random");
+    let mut document = PolicySpec::preset(preset).expect("a preset of this build");
+    let profile = document.profiles.get_mut(preset);
     profile.expect("the preset's profile").pick = "waits".into();
+    if let Some(rule) = document.bindings[0].sessions.as_mut() {
+        rule.assignment = crate::document::Assignment::Delegate;
+    }
     let digest = document.digest().expect("the document digests");
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
         .expect("the catalog holds the stage");
-    (bed(Some(spec), true, (2, 8), []), told, at_issue, word)
+    document.generation += 1;
+    let digest = document.digest().expect("the document digests");
+    let later = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("the catalog holds the stage");
+    let bed = bed(Some(spec), true, (2, 8), []);
+    (bed, told, issued, (at_issue, word), later)
 }
 
 /// The budget is judged behind the lease's issue: what a stage's issue
 /// call takes is the decision's time too. A decision that call outlasts
-/// leaves as `Busy`, its lease is off the file, and the engine that
-/// heard the issue hears the release.
+/// leaves as `Busy`, its lease is off the file, and the stage that
+/// heard the issue hears the release, told by the store's own word.
 #[tokio::test]
 async fn a_decision_its_stages_issue_call_outlasts_leaves_as_busy_and_gives_its_lease_up() {
     let (mut bed, told, at_issue, word) = waiting();
@@ -145,6 +195,91 @@ async fn a_fence_closed_by_a_word_inside_a_stages_issue_call_stops_the_answer_an
     assert_eq!(*told.lock(), [(id, None), (id, abandoned)]);
 }
 
+/// The worker the decision of `lease` claimed for its key.
+fn claimed_by(lease: &Lease) -> WorkerId {
+    use crate::engine::sticky_sessions::SessionVerdict;
+    let SessionVerdict::Claimed(worker) = lease.session_verdict else {
+        let stated = lease.session_verdict;
+        panic!("a new key's decision claims its worker: {stated:?}");
+    };
+    worker
+}
+
+/// A lease given up as a late decision at its decider's last read takes
+/// back the claim that decision made for its key, under each cause that
+/// read knows. The first row's budget of a second is gone with four
+/// seconds of the lease's dispatch span left. The second row's budget of
+/// a minute stands, with under a millisecond of the span left. The key
+/// holds no pin behind either: its next request is the profile's to place
+/// again, and claims for itself.
+#[tokio::test]
+async fn a_lease_given_up_for_its_budget_or_its_span_takes_its_keys_claim_back() {
+    let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+    // Each row: the request's budget, and the time its decision's last
+    // read shows.
+    let rows = [
+        (second, second),
+        (minute, DISPATCH_TTL - Duration::from_micros(500)),
+    ];
+    for (budget, last) in rows {
+        let (mut bed, issued, (at_issue, word)) = keyed_waiting();
+        assert_eq!(bed.submit(budgeted(keyed(1, 1_001), budget)), None);
+        at_issue
+            .recv_timeout(PATIENCE)
+            .expect("the stage's issue call");
+        // The stage's call took the time the decision's last read shows.
+        bed.script.steps.lock().push_back(Step::At(last));
+        word.send(()).expect("the stage waits for the case");
+        let answer = bed.answer().await;
+        assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival, "{last:?}");
+        assert_eq!(bed.store.live(GATEWAY), 0);
+        let first = issued.lock()[0];
+        let claimed = claimed_by(&first);
+        assert_eq!(
+            pins_of(&bed.store, first.session),
+            Some([WorkerId(0); 2]),
+            "{last:?}: the claim on {claimed:?} goes with the lease"
+        );
+        // The key's next request, received at the hour the clock shows
+        // now.
+        assert_eq!(bed.submit_at(keyed(1, 1_002), GATEWAY, last), None);
+        at_issue
+            .recv_timeout(PATIENCE)
+            .expect("the stage's issue call");
+        word.send(()).expect("the stage waits for the case");
+        let worker = picked(&bed.answer().await);
+        let next = issued.lock()[1];
+        assert_eq!((next.session, claimed_by(&next)), (first.session, worker));
+        assert_eq!(
+            pins_of(&bed.store, first.session),
+            Some([worker, WorkerId(0)])
+        );
+    }
+}
+
+/// A lease given up for the fence keeps its key's claim. It is released
+/// as abandoned, the word a host's own give-up and the dispatch deadline
+/// share, and a release under that word takes no claim back.
+#[tokio::test]
+async fn a_lease_given_up_for_the_fence_keeps_its_keys_claim() {
+    let (mut bed, issued, (at_issue, word)) = keyed_waiting();
+    assert_eq!(bed.submit(keyed(1, 1_001)), None);
+    at_issue
+        .recv_timeout(PATIENCE)
+        .expect("the stage's issue call");
+    assert!(bed.elector.release().expect("the release"));
+    word.send(()).expect("the stage waits for the case");
+    let answer = bed.answer().await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(bed.store.live(GATEWAY), 0);
+    let first = issued.lock()[0];
+    let claimed = claimed_by(&first);
+    assert_eq!(
+        pins_of(&bed.store, first.session),
+        Some([claimed, WorkerId(0)])
+    );
+}
+
 /// A lease another hand ended while its decision ran is not the
 /// decision's to tell of. A release its gateway hands while the stage's
 /// issue call runs waits for the turn that call runs under: the
@@ -168,6 +303,37 @@ async fn a_lease_another_hand_ended_is_told_nothing_at_the_give_up() {
     assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
     assert_eq!(*told.lock(), [(id.0, None), (id.0, Some(gone))]);
     assert_eq!(bed.store.live(GATEWAY), 0);
+}
+
+/// A lease given up behind a document applied inside its decision is
+/// told by the document in force at the give-up, as a word that its
+/// gateway's frame brings is. Two rows. A later document that kept the
+/// stage: the stage hears the release, once. A later document that kept
+/// no stage of the one the decision read: the stage that heard the issue
+/// hears no release. The lease is off the file behind either.
+#[tokio::test]
+async fn a_lease_given_up_behind_a_reload_inside_its_decision_is_told_by_the_later_document() {
+    let (id, late) = (1 << 32 | 1, Some(ReleaseReason::LateDecision));
+    for kept in [true, false] {
+        let (mut bed, told, _, (at_issue, word), same) = staged_with_later("random", false);
+        assert_eq!(bed.submit(frame(1, 1)), None);
+        at_issue
+            .recv_timeout(PATIENCE)
+            .expect("the stage's issue call");
+        // A later generation starts while the stage's issue call runs.
+        let later = if kept { same } else { preset("random", 2) };
+        bed.store.apply(later).expect("a later generation");
+        bed.script.steps.lock().push_back(Step::At(BUDGET));
+        word.send(()).expect("the stage waits for the case");
+        let answer = bed.answer().await;
+        assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival, "{kept}");
+        assert_eq!(bed.store.live(GATEWAY), 0, "{kept}");
+        let mut heard = vec![(id, None)];
+        if kept {
+            heard.push((id, late));
+        }
+        assert_eq!(*told.lock(), heard, "kept: {kept}");
+    }
 }
 
 /// A decider that leaves its work on an empty queue applies what was
@@ -436,7 +602,7 @@ async fn a_slow_decisions_lease_says_what_is_left_of_its_span_and_none_left_is_n
     word.send(()).expect("the stage waits for the case");
     let answer = bed.answer().await;
     assert_eq!(lease_of(&answer).dispatch_ttl_ms, 1);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     let filed = store.get(GATEWAY, LeaseId(id(1)));
     let filed = filed.expect("the lease is on file");
     assert_eq!(filed.dispatch_deadline, bed.script.taken + DISPATCH_TTL);
@@ -476,7 +642,7 @@ async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispat
     for request in 1..=2 {
         bed.ask(frame(request, 1)).await;
     }
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert!(store.dispatched(
         GATEWAY,
         LeaseId(id(2)),
@@ -492,7 +658,7 @@ async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispat
     bed.answer().await;
     let abandoned = (id(1), Some(ReleaseReason::Abandoned));
     assert_eq!(told.lock()[2..], [(id(3), None), abandoned]);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.get(GATEWAY, LeaseId(id(1))), None);
     assert_eq!(store.live(GATEWAY), 2);
 }

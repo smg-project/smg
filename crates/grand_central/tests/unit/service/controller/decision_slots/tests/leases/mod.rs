@@ -107,7 +107,7 @@ async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
     let gone = Said::Released(None, ReleaseReason::ClientGone);
     let hand = Hand::new(GATEWAY);
     bed.store.hand(&hand, LeaseId(lease_of(&first).id), gone);
-    let live = LeasesStore::live(&*bed.store, GATEWAY);
+    let live = MemoryStore::live(&bed.store, GATEWAY);
     assert_eq!(live, 1, "the hand leaves the release to the decider");
     go.send(()).expect("the decider holds the other end");
     let second = bed.answer().await;
@@ -134,7 +134,7 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
         (0, 1, 0)
     );
     assert_eq!(u128::from(lease.dispatch_ttl_ms), DISPATCH_TTL.as_millis());
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     let filed = store
         .get(GATEWAY, LeaseId(lease.id))
         .expect("the lease is on file");
@@ -159,7 +159,7 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
         (lease_of(&next).id, lease_of(&next).tokens),
         (1 << 32 | 2, 48)
     );
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!((store.live(GATEWAY), store.live(OTHER)), (2, 0));
     // The lease carries its request's session, on the wire as on file:
     // never zero for a request that states one.
@@ -253,9 +253,72 @@ async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
     // not this leader's to answer, and no lease.
     let mut bed = leading([]);
     bed.store.set_term(2);
-    assert_eq!(busy(&bed.ask(frame(4, 1)).await), Reason::NotLeader);
+    let answer = bed.ask(frame(4, 1)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    // The `Busy` carries term 1, the term of the last lease this replica
+    // held, and not the store's later term.
+    assert_eq!(answer.term, 1);
     assert_eq!(bed.counts.unleased.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
+}
+
+/// A pick that is no member of the store gets no lease and is no answer:
+/// `Busy` with no reason, under a count of its own, and nothing goes on
+/// file. The row of each of the three members is taken out around the
+/// holder, so every object a decision is lent stands where neither the
+/// standing world nor the store's table names a slot of its count. A
+/// keyed pick is refused alike: its lease would count for its key. A
+/// store that stands under a later term than the fence showed answers
+/// for its term first, as it answers a member's pick: "not leader", and
+/// no pick of no member is counted.
+#[tokio::test]
+async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy() {
+    let mut bed = leading([]);
+    for worker in bed.workers.clone() {
+        row_taken_out(&bed, worker);
+    }
+    for asked in [frame(1, 1), keyed(7, 3)] {
+        assert_eq!(busy(&bed.ask(asked).await), Reason::Unspecified);
+    }
+    let counted = |count: &AtomicU64| count.load(Ordering::Relaxed);
+    assert_eq!(
+        (
+            counted(&bed.counts.no_member),
+            counted(&bed.counts.unleased)
+        ),
+        (2, 0)
+    );
+    bed.store.set_term(2);
+    assert_eq!(busy(&bed.ask(frame(2, 1)).await), Reason::NotLeader);
+    assert_eq!(counted(&bed.counts.no_member), 2, "under another term");
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+}
+
+/// A removal the store refuses moves nothing a decision reads: the row
+/// and the slot of its count stand, and the worker's next pick gets its
+/// lease as before, under no count. Each member's row moved in the store
+/// around the holder, so the holder's removal names a revision the store
+/// holds no more.
+#[tokio::test]
+async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
+    let mut bed = leading([]);
+    let (store, objects) = (Arc::clone(&bed.store), Arc::clone(&bed.reads.objects));
+    for &worker in &bed.workers {
+        let read = objects.read_row(worker).expect("the holder's row");
+        let late = WorkerPatch {
+            priority: Some(7),
+            ..WorkerPatch::default()
+        };
+        let moved = store.patch(worker, late, read.revision);
+        assert!(moved.is_some(), "the write around the holder");
+        let removed = objects.remove(&store, worker, read.revision);
+        assert_eq!(removed, None, "the store took the removal");
+    }
+    let answer = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    assert_eq!(lease_of(&answer).side(), proto::Side::Single);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 0);
+    assert_eq!(bed.store.live(GATEWAY), 1, "the pick's lease");
 }
 
 /// An abandoned lease is told to the engine whose generation issued it
@@ -277,7 +340,7 @@ async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     assert_eq!(bed.submit_at(frame(2, 1), GATEWAY, late), None);
     bed.answer().await;
     assert_eq!(*told.lock(), [(id(1), None), (id(2), None)]);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.get(GATEWAY, LeaseId(id(1))), None);
     assert_eq!(store.live(GATEWAY), 1);
 }
@@ -348,7 +411,7 @@ async fn a_pick_inside_its_workers_registration_window_books_its_count() {
         ..WorkerFacts::default()
     };
     let late = rewritten(&bed, facts);
-    let row = bed.store.get(late).expect("the row");
+    let row = bed.store.row(late).expect("the row");
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);

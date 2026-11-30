@@ -21,9 +21,9 @@ use smg_grand_central::{
 };
 
 use crate::{
-    bound_clock, bound_profile, counter_value, decide, facts, four, load, loaded, made_again,
-    off_cpu_since, pair_decide, pair_engine, pick_ids, plugin_engine, plugin_profile, pool,
-    profile_that, runtime, spec,
+    a_slow_try_an_instance_short_is_made_again, bound_profile, counter_value, decide, facts, four,
+    load, loaded, made_again, pair_decide, pair_engine, pick_ids, plugin_engine, plugin_profile,
+    pool, profile_that, runtime, spec,
     support::wasm_guest::{self as guest, counter, mode},
     tried, warmed, Inside, FRAME_MICROS, INIT_FRAME, TRIES,
 };
@@ -269,11 +269,13 @@ fn an_observe_fault_leaves_no_mark_for_a_decision_that_never_touched_the_slot() 
 /// very worker the plugin names there, and the instance the decider's next
 /// decision makes hears the changes told so far as one snapshot: one call
 /// fewer, on one instance more. A destructor's time costs an instance the
-/// same way, and the close rebuilds it. So a try that counts another
-/// instance than the two the case makes, where a decision's thread was off
-/// the CPU half the init frame, says so and is made again ([`tried`]). Each
-/// try reads its picks and its counts before it asserts any, and a try no
-/// hold reached asserts what it read.
+/// same way, and the close rebuilds it. The thread's own clock can count
+/// the time of such a hold the thread's ([`loaded`] says where), so the
+/// witness is read on the clock of the bound: a try that counts more
+/// instantiations than the two the case makes, where a decision took half
+/// the init frame or more on the wall clock, says so and is made again
+/// ([`tried`]). Each try reads its picks and its counts before it asserts
+/// any. Every other read is asserted, and so is the last try's.
 #[test]
 fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
     use smg_grand_central::tracking::Membership;
@@ -284,23 +286,24 @@ fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
         let engine = plugin_engine(&plugin);
         // The guest's pick names the row at the count of members its
         // instance heard: on a thread of its own, acting as the decider of
-        // that number. The longest any such thread was off the CPU is kept.
+        // that number. The longest any such decision took on the wall clock
+        // is kept.
         let worst = std::cell::Cell::new(std::time::Duration::ZERO);
         let acting = |number: u8| {
-            let (pick, held) = std::thread::scope(|scope| {
+            let (pick, took) = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
-                        let (wall, cpu) = (std::time::Instant::now(), bound_clock());
+                        let began = std::time::Instant::now();
                         let pick = {
                             let _turn = DecisionSlot::new(number).enter();
                             pick_ids(&decide(&engine, &pool(4), 1)).first().copied()
                         };
-                        (pick, off_cpu_since(wall, cpu))
+                        (pick, began.elapsed())
                     })
                     .join()
                     .expect("the acting thread")
             });
-            worst.set(worst.get().max(held));
+            worst.set(worst.get().max(took));
             pick
         };
         // Told on a thread that names no decider and never decides.
@@ -326,15 +329,15 @@ fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
         let removed = (acting(0), acting(1));
         let stats = plugin.stats();
         // The witness: the load's instance and the second decider's are the
-        // two a try makes. Another one, made or only begun, in a try where
-        // a decision's thread was off the CPU half the init frame, is the
-        // host's answer to that hold. With no such hold it is the host's
-        // own, and the try asserts.
-        let another = (stats.instantiations, stats.lazy_instantiations) != (2, 1);
+        // two a try makes. One more, made or only begun, in a try where a
+        // decision took half the init frame or more on the wall clock, can
+        // be the host's answer to a slow `init` or a slow destructor: the
+        // try says so and is made again. Every other read is asserted.
+        let another = stats.instantiations > 2;
         if another && worst.get() >= INIT_FRAME / 2 && made < TRIES {
             made_again(
                 CASE,
-                "a decision's thread was off the CPU half the init frame, the bound of a lazy init and of a close's rebuild",
+                "its plugin counted more instantiations than two, and a decision took half of the init frame or more on the wall clock: the frame bounds a lazy init and a close's rebuild",
             );
             return false;
         }
@@ -439,9 +442,23 @@ fn a_guest_level_with_the_feed_hears_the_models_a_worker_left() {
 /// The feed keeps its last 64 changes. An instance behind that many hears
 /// each, one call a change; one further behind, or behind a snapshot, hears
 /// the list as it stands, as one snapshot.
+///
+/// The last instance is made by its decision, a lazy `init` on the wall
+/// clock: one the host ended at its frame's deadline is the one
+/// instantiation the decision began and no instance made, in a decision that
+/// took the frame or more on that clock, and nothing hears the list. A try
+/// that counts the one and clocks the other says so and is made again
+/// ([`tried`]). That the decision picked is asserted in each try, and every
+/// other read in the try that stands, the last one too.
 #[test]
 fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot() {
+    tried(an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try(made: u32) -> bool {
     use smg_grand_central::tracking::Membership;
+    const CASE: &str = "an instance behind more than the feed keeps";
     let runtime = runtime();
     let plugin = load(
         &runtime,
@@ -484,11 +501,30 @@ fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot() {
     engine.on_membership(&Membership::replaced(WorkerId(303), WorkerId(304)));
     engine.on_membership(&Membership::Removed(WorkerId(304)));
     plugin.forget_instance();
-    assert_eq!(
-        pick(),
-        (Some(102), 1),
-        "the two that stand, as one snapshot"
+    let stood = plugin.stats();
+    let began = std::time::Instant::now();
+    let made_after = pick();
+    let took = began.elapsed();
+    let stats = plugin.stats();
+    let (begun, paid) = (
+        stats.instantiations - stood.instantiations,
+        stats.lazy_instantiations - stood.lazy_instantiations,
     );
+    assert!(
+        made_after.0.is_some(),
+        "the plugin or its fallback picks (try {made})"
+    );
+    if (begun, paid) == (1, 0)
+        && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+    {
+        return false;
+    }
+    assert_eq!(
+        made_after,
+        (Some(102), 1),
+        "the two that stand, as one snapshot (try {made}, the decision {took:?} on the wall clock)"
+    );
+    true
 }
 
 /// An instance hears the feed once a decision, at the first open that
@@ -531,14 +567,32 @@ fn a_change_handed_between_a_pairs_opens_is_heard_at_the_next_decision() {
 /// first side meets the open breaker and whose second side opens at the
 /// cool-down's end makes its instance there: that instance hears the list
 /// as it stands before the side reads it.
+///
+/// That instance is a lazy `init`, on the wall clock: one the host ended at
+/// its frame's deadline is the one instantiation the pair began and no
+/// instance made, in a pair that took the frame or more on that clock. A try
+/// that counts the one and clocks the other says so and is made again
+/// ([`tried`]). That the pair was placed, and that its first side met the
+/// open breaker, is asserted in each try, and every other read in the try
+/// that stands, the last one too.
 #[test]
 fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it() {
+    tried(a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it_in_a_try(
+    made: u32,
+) -> bool {
     use smg_grand_central::tracking::Membership;
+    const CASE: &str = "a pair that straddles the cool-down";
     const START: u64 = 1_000_000;
     const COOL_DOWN: u64 = 1_000_000;
     // The host's clock is the case's own: the cool-down ends when the first
     // side's scope says so, whatever the runner's clock reads.
     static CLOCK: AtomicU64 = AtomicU64::new(START);
+    // Each try begins at the case's start: an earlier one moved the clock.
+    CLOCK.store(START, Ordering::Relaxed);
     let runtime = Arc::new(
         Runtime::with_clock(&OpenDecisions::new(), || CLOCK.load(Ordering::Relaxed))
             .expect("a runtime"),
@@ -571,15 +625,35 @@ fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_i
     for id in [104, 103, 102, 101] {
         plain.on_membership(&Membership::Removed(WorkerId(id)));
     }
+    let began = std::time::Instant::now();
     let decision = pair_decide(&engine);
+    let took = began.elapsed();
     let paired = plugin.stats();
+    let (begun, paid) = (
+        paired.instantiations - warmed.instantiations,
+        paired.lazy_instantiations - warmed.lazy_instantiations,
+    );
+    assert!(
+        decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .is_some_and(|lead| lead.pair.is_some()),
+        "the plugin or its fallback places the pair (try {made}): {decision:?}"
+    );
     assert_eq!(
-        (
-            paired.bypassed - warmed.bypassed,
-            paired.lazy_instantiations - warmed.lazy_instantiations
-        ),
+        paired.bypassed - warmed.bypassed,
+        1,
+        "the first side met the open breaker (try {made}): {paired:?}"
+    );
+    if (begun, paid) == (1, 0)
+        && a_slow_try_an_instance_short_is_made_again(CASE, (begun, paid), took, made >= TRIES)
+    {
+        return false;
+    }
+    assert_eq!(
+        (paired.bypassed - warmed.bypassed, paid),
         (1, 1),
-        "the first side met the open breaker, the second made an instance: {paired:?}"
+        "the first side met the open breaker, the second made an instance (try {made}, the pair {took:?} on the wall clock): {paired:?}"
     );
     assert_eq!(
         (paired.observed - warmed.observed, paired.invalid),
@@ -593,6 +667,7 @@ fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_i
         .and_then(|lead| lead.pair)
         .map(|pair| pair.decode_id);
     assert_eq!(decode_id, Some(WorkerId(201)), "{decision:?}");
+    true
 }
 
 /// The pick of one decision over the pool of four that the plugin itself
@@ -737,4 +812,186 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
     let stats = plugin.stats();
     assert_eq!(picked, Some(100), "no name was counted: {stats:?}");
     assert_eq!(stats.observed - warmed, 1, "one snapshot: {stats:?}");
+}
+
+/// A plugin hears a lease to its end across a document that builds anew
+/// the stage it heard the lease's issue through. The stage of the same
+/// name the later document builds hears on for the plugin, in the same
+/// profile or under another profile's name, across two such documents,
+/// and behind a document that keeps no profile because its `view` or
+/// its `signals` changed: the plugin hears the lease's dispatch and its
+/// release once each. The later stage's fallback never heard the issue and hears
+/// neither. Where the later document names the plugin in no profile its
+/// hearing of that lease ends, and a document that names it again does
+/// not take the lease up. Nothing is carried over a stage table that took
+/// a stage between the two documents: one name is one stage only over a
+/// table as it stood.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_anew() {
+    use std::time::Instant;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            Candidate, InProcess, LendsLists, LentList, ListCell, Request, RequestMaker, Scorer,
+            TieBand, WorkerLists,
+        },
+        plugins::shared::PluginScorer,
+        stages::StageRegistry,
+        store::GatewayId,
+        tracking::{DecisionGuard, ReleaseReason},
+    };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    /// A fallback scorer that counts the words of a lease it is told.
+    #[derive(Debug)]
+    struct Counts(Arc<AtomicU64>);
+
+    impl Lifecycle for Counts {
+        fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_released(&self, _: &Lease, _: ReleaseReason) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::LEASE
+        }
+    }
+
+    impl Scorer for Counts {
+        fn name(&self) -> &'static str {
+            "counts"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    /// One request and the list its host lends.
+    struct Asks<'a> {
+        request: Request<'a>,
+        members: LentList<'a>,
+    }
+
+    impl RequestMaker for Asks<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
+        }
+    }
+
+    let runtime = runtime();
+    let list: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://worker-{at}:8000"), "m"))
+        .collect();
+    let named = r#""score":["hears"],"pick":"best""#;
+    let first = format!(r#""profiles":{{"p":{{{named}}}}}"#);
+    let anew = format!(r#""profiles":{{"p":{{"filter":["healthy"],{named}}}}}"#);
+    let elsewhere = format!(r#""profiles":{{"q":{{{named}}}}}"#);
+    let unnamed = r#""profiles":{"p":{"pick":"round-robin"}}"#.to_owned();
+    // The first document's profile under another `view`, and beside a
+    // `signals` block: each a document that keeps no profile, whatever
+    // its profiles' text.
+    let viewed = format!(r#""view":{{"max_report_age_ms":5000}},{first}"#);
+    let signalled = format!(r#""signals":{{"free":{{"unit":"blocks"}}}},{first}"#);
+    // The documents applied between the lease's issue and its dispatch,
+    // whether the stage table takes a stage ahead of them, and the words
+    // the plugin hears behind them: the dispatch and the release, or none.
+    let arms: [(&[&String], bool, u64); 8] = [
+        (&[&anew], false, 2),
+        (&[&anew, &first], false, 2),
+        (&[&elsewhere], false, 2),
+        (&[&viewed], false, 2),
+        (&[&signalled], false, 2),
+        (&[&unnamed], false, 0),
+        (&[&unnamed, &first], false, 0),
+        (&[&anew], true, 0),
+    ];
+    for (later, takes, heard) in arms {
+        let hears = load(
+            &runtime,
+            "hears",
+            guest::record_guest(),
+            mode::LEAST_IN_FLIGHT,
+        );
+        let calls = Arc::new(AtomicU64::new(0));
+        let (plugin, counted) = (Arc::clone(&hears), Arc::clone(&calls));
+        // Each stage is its build's one binding of the plugin, so each
+        // forwards, over a fallback of its own.
+        let scorer = move || -> Box<dyn Scorer> {
+            let fallback: Box<dyn Scorer> = Box::new(Counts(Arc::clone(&counted)));
+            Box::new(PluginScorer::new(plugin.bind(), Some(fallback)))
+        };
+        let mut stages = StageRegistry::builtin();
+        let free = stages.scorer("hears", scorer);
+        free.expect("a free name, the stage's own");
+        let applied = |stages: &StageRegistry, generation: usize, members: &str| {
+            let head = r#""apiVersion":"smg.policy/v1""#;
+            let text = format!(r#"{{{head},"generation":{generation},{members}}}"#);
+            let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+            let spec = AppliedSpec::validate_in(&document, stages, &[]);
+            spec.expect("the table holds the stage")
+        };
+
+        let host = InProcess::new(applied(&stages, 1, &first));
+        let cell = ListCell::default();
+        let asks = Asks {
+            request: Request::of(b"request", facts(1)),
+            members: LentList::of(&list, &cell),
+        };
+        let held = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now());
+        let mut held = held.expect("a decision");
+        let issued = (hears.stats().observed, calls.load(Ordering::Relaxed));
+        assert_eq!(issued, (1, 1), "{later:?}: the lease's issue");
+
+        if takes {
+            // One name is one stage only over a table as it stood at the
+            // first build: over one that took a stage nothing is carried.
+            let more = || -> Box<dyn Scorer> { Box::new(Counts(Arc::default())) };
+            let free = stages.scorer("counts", more);
+            free.expect("a free name, the stage's own");
+        }
+        for (at, members) in later.iter().enumerate() {
+            let applied = host.apply(applied(&stages, at + 2, members));
+            applied.expect("a number above the standing one");
+        }
+        assert!(held.take(0).is_some(), "{later:?}: the first target");
+        held.dispatched(Instant::now());
+        drop(held);
+        assert_eq!(
+            hears.stats().observed - 1,
+            heard,
+            "{later:?}: the lease's words behind the documents"
+        );
+        let told = calls.load(Ordering::Relaxed);
+        assert_eq!(
+            told, 1,
+            "{later:?}: no fallback built since hears the lease"
+        );
+    }
 }

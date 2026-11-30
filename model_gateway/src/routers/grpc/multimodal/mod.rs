@@ -86,8 +86,9 @@ pub(crate) use assemble::{
     assemble_tokenspeed_for_encode, encode_routing_hashes,
 };
 pub(crate) use capability::{
-    ensure_backend_supports_modalities, ensure_model_accepts_media, fleet_reads_format,
-    request_needs_vision, worker_language_model_only, worker_takes_stripped_refs_side, MediaFacts,
+    decode_takes_media_identity, ensure_backend_supports_modalities, ensure_model_accepts_media,
+    fleet_reads_format, media_counts, prefill_returns_media_identity, request_needs_vision,
+    worker_language_model_only, worker_takes_stripped_refs_side, MediaFacts,
 };
 #[cfg(test)]
 pub(crate) use config::tests::{hub_answering, HubEnv};
@@ -95,7 +96,7 @@ pub(crate) use config::{
     load_image_preprocessor_config, load_video_preprocessor_config, MultimodalComponents,
     MultimodalConfigRegistry, MultimodalModelConfig,
 };
-pub(crate) use detect::{media_plan_chat, media_plan_messages};
+pub(crate) use detect::{media_plan_chat, media_plan_chat_as_rendered, media_plan_messages};
 pub(crate) use encoder_budget::engine_encoder_budget;
 pub(crate) use inflight::{
     reserve_multimodal_inflight, InflightPermit, UNIT_BYTES as INFLIGHT_UNIT_BYTES,
@@ -106,15 +107,15 @@ pub(crate) use plan::{
     validate_rendered_media_anchors, DeploymentFault, MediaPlan, PlaceholderTokens, RequestRefusal,
 };
 pub(crate) use process::process_multimodal_plan;
-#[cfg(test)]
-pub(crate) use refs::MM_PROCESSOR_LABEL;
 pub(crate) use refs::{
-    assemble_media_refs, ensure_selection_supports_media_refs, media_refs_pipeline_pin,
-    models_without_media_processing, pool_processes_media_refs,
-    registration_lacks_media_processing, resolve_mm_processing, worker_accepts_media_refs,
-    worker_runs_gateway_pipeline, worker_supports_ec_transfer, MmProcessing, MmRefsError,
-    GATEWAY_PIPELINE_PROCESSOR,
+    assemble_media_refs, check_forwarded_references, ensure_selection_supports_media_refs,
+    media_refs_pipeline_pin, models_without_media_processing, pipeline_admits, plan_has_hints,
+    pool_processes_media_refs, registration_lacks_media_processing, resolve_mm_processing_for,
+    worker_accepts_media_refs, worker_applies_hints, worker_supports_ec_transfer, MmProcessing,
+    MmRefsError, GATEWAY_PIPELINE_PROCESSOR,
 };
+#[cfg(test)]
+pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
@@ -310,15 +311,15 @@ pub(crate) fn log_mm_timing_enabled() -> bool {
     mm_settings().log_mm_timing.value
 }
 
-/// How often the media crate's buffer pool is asked to trim. It frees its
-/// idle buffers at the second tick in a row with no take between them, so
-/// 30 to 60 seconds after the last image request took a buffer.
+/// How often the media crate's buffer pool is asked to trim. It frees an
+/// idle buffer at the second tick behind its return to the pool, so 30 to
+/// 60 seconds after the last image request used it.
 const POOL_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Trims the media crate's buffer pool for the life of the process: a
-/// gateway at rest behind a burst of image requests gives back the buffers
-/// the burst left idle, up to the pool's bound and its one buffer of the top
-/// class.
+/// gateway behind a burst of image requests gives back the buffers no
+/// request needed since, down to what its requests still use and at rest
+/// every one, up to the pool's bound and its one buffer of the top class.
 #[expect(
     clippy::disallowed_methods,
     reason = "a tick for the life of the process; nothing waits for it at shutdown"
@@ -356,13 +357,14 @@ impl Drop for TrimRole {
 
 /// Calls `trim` every [`POOL_TRIM_EVERY`] while this task holds the role
 /// behind `held`. A process may start more than one router, every start
-/// spawns this task, and the pool compares two calls in a row whoever makes
-/// them: so one task trims at a time and the others wait for the role, which
-/// comes free when its holder goes with its runtime.
+/// spawns this task, and the pool reads two calls in a row as a period apart
+/// whoever makes them: so one task trims at a time and the others wait for
+/// the role, which comes free when its holder goes with its runtime.
 async fn trim_on_a_period(held: &'static AtomicBool, trim: impl Fn() -> usize) {
     let mut tick = tokio::time::interval(POOL_TRIM_EVERY);
     // A late tick is not caught up: two ticks stay a period apart, so a
-    // trim always follows a whole period with no take.
+    // trim frees a buffer only behind a whole period in which no take
+    // needed it.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut role = None;
     loop {

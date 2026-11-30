@@ -1,5 +1,5 @@
 {
-  "recorded_from": "a4935a5acd15151641b1988e234016a95fd172da",
+  "recorded_from": "4b858cc724bf9ded3b911a4b39c83db0229b78ec",
   "policy": "media-refs",
   "rows": [
     {
@@ -12,6 +12,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -21,6 +22,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -30,6 +32,7 @@
           "mm_processor": "engine",
           "processes_references": true,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -39,6 +42,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -48,6 +52,7 @@
           "mm_processor": "engine",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -56,6 +61,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -65,6 +71,7 @@
           "mm_processor": "smg",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -74,6 +81,7 @@
           "mm_processor": "smg",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -172,6 +180,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -181,6 +190,7 @@
           "supports_vision": "false",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": false
         },
         {
@@ -190,6 +200,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -200,6 +211,7 @@
           "supports_vision": "false",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": false
         }
       ],
@@ -255,6 +267,7 @@
           "supports_vision": "false",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": false
         },
         {
@@ -264,6 +277,7 @@
           "supports_vision": "false",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": false
         }
       ],
@@ -305,6 +319,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -313,6 +328,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -322,6 +338,7 @@
           "mm_processor": "smg",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -374,6 +391,7 @@
           "mm_processor": "engine",
           "processes_references": true,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -382,6 +400,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -428,6 +447,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -437,6 +457,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -476,6 +497,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -484,6 +506,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -520,6 +543,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -529,6 +553,7 @@
           "mm_processor": "engine",
           "processes_references": true,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -537,6 +562,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -573,6 +599,7 @@
           "mm_processor": "smg",
           "processes_references": true,
           "gateway_pipeline": true,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -582,6 +609,7 @@
           "mm_processor": "engine",
           "processes_references": true,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         },
         {
@@ -590,6 +618,7 @@
           "state": "free",
           "processes_references": false,
           "gateway_pipeline": false,
+          "applies_hints": false,
           "vision": true
         }
       ],
@@ -647,6 +676,270 @@
             "code": "model_not_found",
             "retry_after": false,
             "message": "No worker available for model 'm'"
+          }
+        }
+      ]
+    },
+    {
+      "name": "hinted-references-go-to-the-workers-that-apply-hints",
+      "shed": false,
+      "workers": [
+        {
+          "runtime": "vllm",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "smg",
+          "mm_item_hints": "true",
+          "processes_references": true,
+          "gateway_pipeline": true,
+          "applies_hints": true,
+          "vision": true
+        },
+        {
+          "runtime": "vllm",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "smg",
+          "processes_references": true,
+          "gateway_pipeline": true,
+          "applies_hints": false,
+          "vision": true
+        },
+        {
+          "runtime": "vllm",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "engine",
+          "mm_item_hints": "true",
+          "processes_references": true,
+          "gateway_pipeline": false,
+          "applies_hints": true,
+          "vision": true
+        },
+        {
+          "runtime": "vllm",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "engine",
+          "processes_references": true,
+          "gateway_pipeline": false,
+          "applies_hints": false,
+          "vision": true
+        },
+        {
+          "runtime": "sglang",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "smg",
+          "mm_item_hints": "true",
+          "processes_references": true,
+          "gateway_pipeline": true,
+          "applies_hints": false,
+          "vision": true
+        }
+      ],
+      "requests": [
+        {
+          "references": "any",
+          "pixels": true
+        },
+        {
+          "references": "any",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "references": "only",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "references": "never",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "wire": {
+            "runtime": "vllm",
+            "transport": "grpc"
+          },
+          "references": "any",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "wire": {
+            "runtime": "sglang",
+            "transport": "grpc"
+          },
+          "references": "any",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "wire": {
+            "runtime": "sglang",
+            "transport": "grpc"
+          },
+          "references": "never",
+          "hints": true,
+          "pixels": true
+        }
+      ],
+      "answers": [
+        {
+          "placed": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        {
+          "placed": [
+            0,
+            2
+          ]
+        },
+        {
+          "placed": [
+            0
+          ]
+        },
+        {
+          "placed": [
+            2
+          ]
+        },
+        {
+          "placed": [
+            0,
+            2
+          ]
+        },
+        {
+          "refused": {
+            "status": 400,
+            "code": "multimodal_hint_unsupported_in_worker_mode",
+            "retry_after": false,
+            "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"
+          }
+        },
+        {
+          "refused": {
+            "status": 400,
+            "code": "multimodal_not_supported",
+            "retry_after": false,
+            "message": "the workers processing media references for model m all run the gateway's own pipeline (mm_processor=smg), which takes image and video references, not audio; a worker with --mm-processor inprocess or redis processes audio with the engine's own processor"
+          }
+        }
+      ]
+    },
+    {
+      "name": "no-worker-that-processes-references-applies-hints",
+      "shed": false,
+      "workers": [
+        {
+          "runtime": "vllm",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "smg",
+          "processes_references": true,
+          "gateway_pipeline": true,
+          "applies_hints": false,
+          "vision": true
+        },
+        {
+          "runtime": "vllm",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "engine",
+          "processes_references": true,
+          "gateway_pipeline": false,
+          "applies_hints": false,
+          "vision": true
+        },
+        {
+          "runtime": "sglang",
+          "transport": "grpc",
+          "state": "free",
+          "mm_processor": "smg",
+          "mm_item_hints": "true",
+          "processes_references": true,
+          "gateway_pipeline": true,
+          "applies_hints": false,
+          "vision": true
+        }
+      ],
+      "requests": [
+        {
+          "references": "any",
+          "pixels": true
+        },
+        {
+          "references": "any",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "references": "only",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "references": "never",
+          "hints": true,
+          "pixels": true
+        },
+        {
+          "wire": {
+            "runtime": "vllm",
+            "transport": "grpc"
+          },
+          "references": "any",
+          "hints": true,
+          "pixels": true
+        }
+      ],
+      "answers": [
+        {
+          "placed": [
+            0,
+            1,
+            2
+          ]
+        },
+        {
+          "refused": {
+            "status": 400,
+            "code": "multimodal_hint_unsupported_in_worker_mode",
+            "retry_after": false,
+            "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"
+          }
+        },
+        {
+          "refused": {
+            "status": 400,
+            "code": "multimodal_hint_unsupported_in_worker_mode",
+            "retry_after": false,
+            "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"
+          }
+        },
+        {
+          "refused": {
+            "status": 400,
+            "code": "multimodal_hint_unsupported_in_worker_mode",
+            "retry_after": false,
+            "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"
+          }
+        },
+        {
+          "refused": {
+            "status": 400,
+            "code": "multimodal_hint_unsupported_in_worker_mode",
+            "retry_after": false,
+            "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"
           }
         }
       ]

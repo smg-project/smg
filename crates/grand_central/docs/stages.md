@@ -88,7 +88,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 | `session-affinity` | The request's pin from the host. | The pinned worker: it scores 1 and the others 0. |
 | `prefix-affinity` | The matched prefix depth and the request's size, with requests in flight and an optional gate on active KV usage. | The deepest holders that meet its spill and pressure rules. |
 | `kv-pressure` | Nothing of its own: its score is flat. | No worker. It sets the gate that `prefix-affinity` and `warmup-slice` read. |
-| `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. A single request warms nobody while the model's index holds no block. |
+| `warmup-slice` | A worker's admission age, its cache's growth and size, the prefix depth and requests in flight. | Young or thin workers, for a share of the misses. Some single requests warm nobody: see [below](#warmup-slice). |
 | `bucket` | The prefill prompt's size and the tokens booked on each worker. | The owner of the prompt's size range, or a usable owner near it. |
 | `consistent-hash` | The routing key, or a prefix key where the stage sets one. | The key's owner on a ring, then its successors. |
 | `resident-work` | Reported resident context, requests, the host's counts and the sends no report shows yet. | The lowest total work. |
@@ -144,6 +144,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 
 - The slice gives young or thin workers a share of the misses.
 - A single request warms nobody while the model's index of cache events holds no block. A pair's side still warms a young worker there. So does a profile with a plugin's stage, or with warm-up stages that rule differently.
+- Under a `tree` index a single request warms nobody either where `prefix-affinity` reads sent prefixes alone (`source: predictor`) and no other stage reads the index's holders. The slice takes no miss there and diverts no hit. A pair's side and those two profiles still warm.
 - It can divert shallow hits to refill a thin cache.
 - It favors a warming worker on a miss only while that worker is under the profile's spill gate.
 - The gate is the `spill.rel` and `spill.abs` of the profile's `prefix-affinity` entries: the defaults for a bare name.
@@ -162,7 +163,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 
 - The scorer spills to the least booked worker when both spread thresholds are crossed.
 - At a phase other than prefill every worker ties.
-- The standalone validator refuses this stage, because it requires lifecycle reports.
+- The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
 | Parameter | Default | Bound |
 |---|---|---|
@@ -214,12 +215,13 @@ For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for 
 
 For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request just sent like one the report already shows queued.
 
-**When a send stops counting.** A send stops counting at the first of these events:
+**When a send stops counting.** A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
 
 - A report sampled at or after the send. Where the profile sets `sent_report_delay_ms`, the report is at least that long after it.
 - The profile's `sent_ttl_ms`.
 - The worker is removed, joins again, is replaced or changes its number of ranks.
-- As a rule a row keeps 8,192 sends, and a send past them lets the row's oldest go.
+
+A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones. A folded send stops counting when the newest send of its fold does. A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 These rules hold for the reports:
 
@@ -268,10 +270,12 @@ Over the wire these rules hold:
 - A caller of the crate's shared link is refused it on its own side, and the stream it shares stays up.
 - The serial client sends it, reads the stream's refusal and opens another stream at its next ask.
 
-`prefix-affinity` reads these hashes through the record of sent prefixes, under `source: merged` or `predictor`.
+Under an index of the kind `tree`, `prefix-affinity` reads these hashes through the record of sent prefixes on a pair's side, under `source: merged` or `predictor`. So it does for a single request whose profile is handed a whole column, as one that shows its rows to a plugin is.
+
+Under those two sources another single text request can be decided inside the string tree its host lends, where the host names the request's entry in that tree. With no tree lent, or no entry named, the engine names it no holder. Under the kind `hash` no tree is asked for.
 
 - Cache events are token blocks, so the index of cache events is never asked for a text request.
-- The record of sent prefixes speaks for every worker of a text request's list, whatever the index holds for the worker.
+- Where `prefix-affinity` reads the record of sent prefixes, it speaks for every worker of a text request's list, whatever the index holds for the worker.
 - Under an index of the kind `hash` the record keys no text request: [Index](policy-spec.md#index) has the rule.
 - A text request under a cache partition is hashed under the partition's whole identity, the extra key included. So it shares no window with a request of another partition.
 
@@ -288,14 +292,26 @@ Over the wire these rules hold:
 | `power-of-two-count-first` | Two random rows. | By the count of requests in flight, then by the combined score on equal counts. |
 | `passthrough` | The survivors' order. | The first worker in the host's order. |
 | `manual` | The binding's session assignment and pins. | The assigned or pinned worker. It uses `min_load` with no rule or for `delegate`. |
-| `best-with-temperature` | Nothing. | The name is reserved, and the validator refuses it. |
+| `best-with-temperature` | The combined scores and the request's seed. | It draws a worker by score under its temperature, then each alternate among the workers left. |
 <!-- pickers: end -->
 
 - `best` takes `sample`, unset by default. Write `best: { sample: 16 }` for a sample. Valid sizes are 1 to 64.
 - `power-of-two` and `power-of-two-count-first` require a scorer.
 - The validator refuses scorers with `manual`.
-- The reserved `temperature` of `best-with-temperature` must be finite and zero or above.
+- `best-with-temperature` requires `temperature`: a finite number, zero or above.
 - The other pickers take no parameter.
+
+### `best-with-temperature`
+
+- A worker's weight is `exp((score - best) / (spread * temperature))`. `best` is the highest combined score among the workers compared. `spread` is the highest less the lowest.
+- So the best worker weighs 1 and the lowest `exp(-1 / temperature)`. A lower temperature favors the best worker more.
+- The pick is drawn by weight from the request's seed, so a decision replays. Each alternate is drawn the same way among the workers left.
+- At `temperature: 0` the picker is `best`: the same targets for the same seed. One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). Under this picker that veto stands for the key.
+- Over a pool that no stage orders, `best` takes a single draw and names no alternate. This picker does not: at zero it still draws by the request's seed and names its alternates.
+- Where every score lies within the profile's tie band, the workers weigh alike. Elsewhere the band is not read: above zero, two workers that `best` ties are told apart by their scores.
+- Beside a `prefix-affinity` scorer the validator refuses a temperature above zero. The gateway's `--selection-temperature` writes that profile, so the flag is still refused.
+
+The classic `cache_aware` policy weighs by the same formula. It tempers the overlap alone, among the workers that hold the request's prefix, and load then settles the group it drew. This picker tempers the combined score over every worker the filters keep, so load is drawn too. Beside `prefix-affinity` it would send some requests to a worker that holds none of their prefix. So that profile waits for the draw among the holders.
 
 ### `round-robin`
 
@@ -306,6 +322,8 @@ Over the wire these rules hold:
 ### `best` with a sample
 
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
+- A scorer works on a draw when it scores each drawn row from that row alone. These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`. So do `prefix-affinity` and `warmup-slice` while the KV gate is off. The scores are normalized over the drawn rows.
+- A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 - It runs at 16 or more rows and more than twice the sample size.
 - It makes at most twice the sample size in draws, to keep up to the sample size in distinct usable rows.
 - The named lists join the draw.

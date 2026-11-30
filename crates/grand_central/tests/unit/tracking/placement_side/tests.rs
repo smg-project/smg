@@ -11,10 +11,9 @@ use crate::{
     document::spec::{AppliedSpec, DecodePick, PolicySpec},
     engine::{
         decision::{Decision, Target, Targets},
-        decision_engine::{DecisionEngine, Request, RequestMaker, WorkerLists},
+        decision_engine::{Decides, DecisionEngine, Request, RequestMaker},
         framework::{Picker, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         records::worker_id,
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
         PairAdmission, PairLists, PartnerClasses,
@@ -183,7 +182,9 @@ impl RequestMaker for Asks<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.0
     }
+}
 
+impl LendsLists for Asks<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.1
     }
@@ -876,19 +877,48 @@ fn a_single_requests_placement_with_a_decode_written_in_stops_a_debug_build() {
     drop(placement.sides());
 }
 
-/// A placement that holds no lease is no pair's, whatever its host
-/// wrote into it: one with a decode worker stops a debug build under
-/// the same words. The engine makes no such placement: a pair always
-/// holds a lease.
+/// A pair of which nothing is owed holds no lease: its document takes no
+/// word of one and its request states no later decode. Its placement
+/// answers two sides all the same: a placement is a pair's where it
+/// names a decode worker. Each side answers the label of the profile
+/// that picked it, as a leased pair's does. Each side keeps
+/// a placement of its own worker alone, of which nothing is owed. Its
+/// send, a report through its handle and its drop tell the engine
+/// nothing, its handle is empty, and its second ask is refused as any
+/// decode's that does not stand chosen. Before, a pair always held a
+/// lease, and a debug build stopped on such a placement.
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "names a decode worker where it is a pair's, and nowhere else")]
-fn a_placement_that_holds_no_lease_with_a_decode_written_in_stops_a_debug_build() {
+fn a_pair_that_holds_no_lease_answers_two_sides_that_tell_nothing() {
+    TAKES.set(EventSet::NONE);
     let host = Host::of_pairs();
-    let [worker, decode] = &host.workers;
-    let mut placement = Placement::alone(Arc::clone(worker), "prefill");
-    placement.decode = Some(Arc::clone(decode));
-    drop(placement.sides());
+    TAKES.set(EventSet::LEASE);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let placement = placed(host.engine, &host.workers, host.lists(&classes), false);
+    assert!(!placement.owes_events(), "no stage takes a word of it");
+    assert!(placement.decode.is_some(), "it names its decode worker");
+    let (mut prefill, decode) = placement.sides();
+    let mut decode = decode.expect("a pair's decode side");
+    for side in [&mut prefill, &mut decode] {
+        let alone = matches!(side.kept, Kept::Own(Of::Whole(_)));
+        assert!(alone, "nothing is shared, and no handle is told");
+        assert!(!owes(side) && !side.decode_chosen());
+        side.sent();
+        let end = side.side_end();
+        assert!(end.is_empty());
+        end.reported(read(200, TransportClass::Ok));
+    }
+    let request = later(host.lists(&classes));
+    let refused = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused::NotChosen));
+    assert_eq!(decode.decode_again(&request).err(), Some(refused));
+    drop((prefill, decode));
+    let request = PlaceRequest::of(MODEL, host.lists(&classes));
+    let placement = host.engine.place(&request).expect("a placement");
+    assert!(!placement.owes_events());
+    let (prefill, decode) = placement.kept().sides();
+    let decode = decode.expect("a pair's decode side");
+    assert_eq!((prefill.profile(), decode.profile()), ("prefill", "decode"));
+    drop((prefill, decode));
+    assert!(host.words().is_empty(), "nobody is told");
 }
 
 /// A side travels with its send: to the task that reads the response,

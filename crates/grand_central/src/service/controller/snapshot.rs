@@ -269,7 +269,7 @@ pub(crate) fn taken(
 
 /// A controller page keeps its bound on the encoded rows' bytes.
 fn rows(asked: &WorkerRowsQuery, read: Rows, now: Instant) -> (Vec<proto::WorkerRow>, bool) {
-    snapshot::worker_rows_page_with(asked, read, now, true, |row| {
+    snapshot::worker_rows_page_with(asked, read, now, |row| {
         let told = wire::snapshot_row(&row, now);
         let framed = message::encoded_len(1, &told);
         (told, framed)

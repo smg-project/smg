@@ -1,6 +1,10 @@
 //! `--entry place_ruled`: the one call ([`super::place`]) asked with a
 //! route's own rule stated, one that admits every worker. What stating a
 //! rule costs a request is this entry's count less the `place` entry's.
+//! In a pair's cell under `--refused limit` every call waits for a
+//! prefill's room: the rule is asked of both lists before the call waits,
+//! and one decision more says the wait. What that costs a waiting call is
+//! this entry's count less the `place` entry's there.
 //!
 //! `--entry place_held`: the one call asked with a rule that takes the
 //! last worker of each list and no other. A request's first decision names
@@ -12,7 +16,9 @@
 //!
 //! A single request's cell, a pair's and an encode request's take both
 //! entries. An encode request's rule is its pair's: it is asked of the
-//! prefills and of the decodes, and of no encoder.
+//! prefills and of the decodes, and of no encoder. An encode request's
+//! cell whose request states a hard demand takes neither entry: the one
+//! call's request there states none.
 //!
 //! `--entry place_alone`, in a pair's cell alone: the one call asked with
 //! a rule that takes every prefill behind the list's first and no decode.

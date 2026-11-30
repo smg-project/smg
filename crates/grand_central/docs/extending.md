@@ -24,10 +24,37 @@ Implement `Filter`, `Scorer` or `Picker`. Add a factory to `StageRegistry::built
 | `picker_with` | A picker that reads parameters. | The bare name, or `pick: { name: { .. } }`. |
 
 - A factory handed to `scorer`, `filter` or `picker` runs once at a registration that finds its name free: its stage's name is checked there. It runs again where a validation reads an entry that names the stage, a dry run too.
-- Under one of the engine's own refusal names, such as `binding`, such a factory runs at registration alone: validation refuses a spec that names the stage.
+- Under one of [the engine's own refusal names](#the-engines-own-refusal-names), such as `binding`, such a factory runs at registration alone: validation refuses a spec that names the stage.
 - A factory handed to `scorer_with`, `filter_with` or `picker_with` does not run at registration. [A stage with parameters](#a-stage-with-parameters) says when it runs.
 - Keep a factory's effects inside the stage it returns.
 - A stage's `name()` must return the name it is registered under. `scorer`, `filter` and `picker` refuse another name at registration. Validation refuses it at every build, for all six calls.
+
+### The engine's own refusal names
+
+The engine sheds and declines requests under names of its own, which no stock stage bears. The registry takes a host's stage under one of them. Validation then refuses a spec that names that stage. `engine::refuses_under` says whether a name is one, and a later release can keep more.
+
+| Name | Name | Name | Name |
+|---|---|---|---|
+| `wires` | `subset-hint` | `places` | `target-worker` |
+| `binding` | `vision` | `references` | `pipeline` |
+| `context-window` | `decoding` | `affinity-column` | `written-rows` |
+| `none` | `partners` | `partnered` | `prefill-gone` |
+| `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
+| `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
+| `encode-items` | `admits` | `budget` | `controller` |
+| `profile-override` | | | |
+
+### What a host says on its catalog
+
+A catalog also says what its host does for a request. The validator takes a field of this kind over a catalog that says so. Over any other it refuses the field as not in this build.
+
+| Call | What the host owes | The field it opens |
+|---|---|---|
+| `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding. |
+| `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
+
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway and the standalone service say none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
 
 ### The example program
 
@@ -195,7 +222,7 @@ pick:
 |---|---|---|---|
 | The map its factory gets | The entry's map less `weight`, which is the profile's. | The whole map: a filter has no weight. | The whole map: a picker has no weight. |
 | The path of a value refused with `StageError::bad` | `profiles.<profile>.score[<index>].<name>.<field>` | `profiles.<profile>.filter[<index>].<name>.<field>` | `profiles.<profile>.pick.<name>.<field>` |
-| Stock stages that take parameters | Every stock scorer: its `weight` at least. | `has-room` alone. | `best` alone. `best-with-temperature` is read and refused: it is not in this build. |
+| Stock stages that take parameters | Every stock scorer: its `weight` at least. | `has-room` alone. | `best`, which takes `sample`, and `best-with-temperature`, which requires `temperature`. |
 
 - Whatever a spec writes under a stock stage that takes no parameter is refused.
 - A Rust caller that makes a `ProfileSpec` by `ProfileSpec::of(pick)` and assigns its filters holds them as `document::FilterSpec`. `"healthy".into()` reads as before. A `String` pushed or compared does not: use `.into()` and `FilterSpec::name()`.
@@ -229,7 +256,9 @@ A factory of the three `_with` calls takes a build context, `StageBuild`. It rea
 - Membership words end it too, among them a removal, a replacement or a resize of the row's worker and a join told of it.
 - Where the profile sets `sent_report_delay_ms`, the report that ends a send is sampled at least that long after it.
 - In a standalone controller's decision the report is its load monitor's. A spec that holds a stage that keeps reports is given none yet, so there no report ends a send.
-- When a send arrives with 8,192 or more held on a row, the tally lets one of the row's sends go at any age, or none. As a rule it is the oldest. None goes where the row, the new send counted, holds no more than 8,192.
+- A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones. A folded send counts on, and stops counting when the newest send of its fold does.
+- `DispatchCreditPass::sends` hands the sends that have an entry of their own and no folded send.
+- A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 **The load report reader.**
 
@@ -312,7 +341,7 @@ stages.scorer_with("least-pending", |build| {
 
 - The stock schema takes any stage name, written bare or mapped to an object. It lists the stock names a spec can write bare as examples of each entry.
 - Validate an extended spec against the host's catalog: the validator refuses a name the catalog does not hold. Its refusal carries the path of the field that names the stage, such as `profiles.<profile>.score`.
-- The standalone validator refuses stages that declare a need for the full lifecycle.
+- The standalone controller serves a stage that declares a need for the full lifecycle. It reports each lease's issue, dispatch, completion and release.
 
 ### What a stateful stage hears
 
@@ -323,13 +352,16 @@ stages.scorer_with("least-pending", |build| {
 - A stage that observes membership may be told a join again of a worker that stands, and a leave of a worker it did not hear join. A stage takes each word as a statement of what stands.
 - Where the host handed a registry, `InProcess::apply` tells the scorers and pickers it builds new the workers that stand there: each as joined, then the list of them. A stage behind one that panics at a word does not hear that word.
 - The call tells a stage kept from the spec before none of them again. [A later spec](embedding.md#a-later-spec) has the rules.
+- A stage built anew hears no more of a lease issued before it. A stage that forwards to something that outlives it names the part that forwards (`Lifecycle::lasting_part`), and that part hears on.
+- A plugin's scorer or picker that forwards names such a part. Behind a spec that builds it anew, the plugin still hears the end of a lease it heard issued: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps).
 - A scorer of your own has a place for a pick's overlap too: `Scorer::states_overlap` and `Scorer::said`. Both have a default that says nothing, and no entry of the engine asks them now.
 
 **A stage that keeps load reports.**
 
 - A stage that keeps a number of each worker's load report says so through `Lifecycle::keeps_loads`. Its host then tells it the reports through `Lifecycle::on_signal`.
 - `InProcess` tells a stage that does not say so no report, and no stock stage says so.
-- A controller tells none yet: under it a spec that holds such a stage reads no load report.
+- A plugin's scorer or picker says so where its fallback stage does. It reads the fallback's answer once, where it is made. A load report told to such a stage goes to the fallback alone: the plugin hears none of it.
+- A controller tells none yet: under it a spec that holds such a stage reads no load report, in any of its profiles.
 - At each load snapshot it takes, `InProcess` tells the reports whose sample instant is new, before it keeps the snapshot for its decisions. It tells them for the workers its task follows in the host's registry.
 - In process the load signal names two more things: the report's sample instant and the named values the report states.
 - `InProcess` states a report's named values under a spec in which a stage that keeps load reports keeps a signal's column.
@@ -439,10 +471,12 @@ A host building a profile in Rust can bind several adapters to one plugin bindin
 - Exposure defaults to hashed tenant and session identities and no headers.
 - A host can withhold identities, expose the clear form it holds, and expose selected allow-listed header positions.
 - Request hashes are passed only when declared in the plugin's needs, up to 8,190.
-- Lifecycle events default to none. Scorer and picker adapters forward the subscribed events, and a filter adapter forwards none.
+- Lifecycle events default to none. Scorer and picker adapters forward the subscribed events, and a filter adapter forwards none. An adapter whose fallback stage said it keeps load reports forwards no load report: the fallback alone is told it.
 - Among the adapters made from one binder's bindings, the first scorer or picker made is the one that forwards. `Plugin::bind` takes a binder of its own.
 - So a catalog factory that keeps one binding has one adapter forward: the first made from that binder, which can be a name check's or an earlier validation's. Where it is one of those, no adapter made from that binder for the spec in force forwards.
 - One that calls `Plugin::bind` for each adapter has each scorer or picker adapter forward, so a plugin named in two profiles can hear one event twice.
+- A plugin hears a lease to its end across a spec that builds its stage anew, where the new stage forwards: that stage hands it the later events. Behind a factory that keeps one binding it forwards nothing. [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rule.
+- A spec that names the plugin under no `score` or `pick` ends that hearing: some leases the plugin heard issued never end for it. So a plugin that counts by lease bounds the life of each count.
 - A gRPC stream on protocol version 1 is not sent `Membership::Left`.
 - The gRPC observe queue holds 1,024 events. Gaps in the sequence identify lost events.
 

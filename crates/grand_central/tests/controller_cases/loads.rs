@@ -1,5 +1,6 @@
 //! The load monitor under a serve: its counts on the admin page, the overload
-//! thresholds a start states, and a document that switches the default off.
+//! thresholds a start states, a document that switches the default off, and
+//! the overload word a regime stream tells of a worker the monitor judges.
 
 use std::{
     net::SocketAddr,
@@ -10,18 +11,22 @@ use axum::{routing::get, Router};
 use openai_protocol::worker::RuntimeType;
 use smg_grand_central::{
     engine::{Role, WireModes, WorkerId},
-    service::controller::{Config, Controller},
+    service::{
+        controller::{Config, Controller, Scope, State},
+        proto::{grand_central_client::GrandCentralClient, OverloadRegime, RegimeRequest},
+    },
     store::{MemoryStore, Overload, WorkerFacts},
     worker_host::{Members, Objects},
 };
 use smg_worker::health::overload::OverloadThresholds;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
+use tonic::Code;
 
 use crate::{
     config,
     engines::polled_engine,
     net::{http_get, loopback},
-    ready,
+    ready, stating,
 };
 
 /// A metrics body of the first gauge family: three requests running, five
@@ -361,6 +366,123 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
         let (_, back) = counts(admin, "the switch on brings the verdict back", stands).await;
         assert!(back > still, "the verdict moved: {still} then {back}");
         stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// A served controller tells the overload word of a worker its load monitor
+/// judges, over the wire. One worker's page reads 5 queued requests, and
+/// the start vetoes a worker at 4. A regime stream on the control listener
+/// names the worker's model and a model no worker serves: each tick is a
+/// frame of each, by model. The worker is counted from the first frame,
+/// and once the monitor has judged its report the frame reads saturated
+/// with the report's queue. The stop ends the stream in its own words.
+#[tokio::test]
+async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_judges() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (worker, _worker) = metrics_server(METRICS_TEXT)
+        .await
+        .expect("a metrics server");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    configuration.worker_overload = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: Config::DEFAULT_WORKER_OVERLOAD.token_usage,
+    };
+    let mut controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("control")
+        .expect("a listener of the configuration");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses
+            .of(Scope::Control)
+            .expect("every scope is mounted");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("the listener accepts");
+        let asked = RegimeRequest {
+            models: vec!["m".to_owned(), "absent".to_owned()],
+            interval_ms: 0,
+        };
+        let mut frames = client
+            .watch_regime(stating(Some("autoscaler"), asked))
+            .await
+            .expect("the stream opens")
+            .into_inner();
+        let started = Instant::now();
+        loop {
+            let absent = timeout(PATIENCE, frames.message())
+                .await
+                .expect("a frame inside the patience")
+                .expect("the stream stands")
+                .expect("a frame");
+            assert_eq!(
+                (
+                    absent.model_group.as_str(),
+                    absent.regime(),
+                    absent.healthy_workers
+                ),
+                ("absent", OverloadRegime::Saturated, 0),
+                "{absent:?}"
+            );
+            let told = timeout(PATIENCE, frames.message())
+                .await
+                .expect("a frame inside the patience")
+                .expect("the stream stands")
+                .expect("a frame");
+            assert_eq!(
+                (
+                    told.model_group.as_str(),
+                    told.zone.as_str(),
+                    told.healthy_workers
+                ),
+                ("m", "", 1),
+                "{told:?}"
+            );
+            if told.regime() == OverloadRegime::Saturated {
+                assert_eq!(told.queued, 5, "{told:?}");
+                break;
+            }
+            assert_eq!(told.regime(), OverloadRegime::None, "{told:?}");
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the monitor judges the worker's report inside the patience: {told:?}"
+            );
+        }
+        stop.send(()).expect("the serve is listening for the stop");
+        // The stop's word ends the stream: a frame of a tick that fell due
+        // ahead of it can come first.
+        let ended = loop {
+            let next = timeout(PATIENCE, frames.message())
+                .await
+                .expect("the stream ends inside the patience");
+            match next {
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(status) => break Some(status),
+            }
+        };
+        let ended = ended.expect("the stream's last word");
+        assert_eq!(
+            (ended.code(), ended.message()),
+            (
+                Code::Aborted,
+                "this replica no longer leads under the WatchRegime stream's term"
+            )
+        );
     };
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");

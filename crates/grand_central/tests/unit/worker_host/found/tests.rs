@@ -4,10 +4,13 @@ use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
     pd::pairing::{layout_labels, PairingMismatch, PdPairingMode},
-    worker::{HealthCheckConfig, OverloadUpdate, RuntimeType, WorkerSpec},
+    worker::{
+        ConnectionMode, ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, RuntimeType,
+        WorkerSpec, WorkerType,
+    },
 };
 
-use super::{facts, pairing_descriptor};
+use super::{facts, pairing_descriptor, stated};
 use crate::{
     document::spec::Pairing,
     engine::{
@@ -20,7 +23,7 @@ use crate::{
         GatewayId, HealthPolicy, Overload, Reachability, Registrant, Signals, WorkerFacts,
         WorkerRow, WorkerStatus,
     },
-    worker_host::object,
+    worker_host::{membership_writer::Over, object},
 };
 
 const URL: &str = "http://worker:8000";
@@ -500,4 +503,192 @@ fn seconds_are_told_in_milliseconds() {
         (health.check_interval_ms, health.timeout_ms, health.probes),
         (u32::MAX, u32::MAX, true)
     );
+}
+
+/// A worker on `mode` whose cards state `windows`, a card a window in
+/// their order: `None` is a card that states none.
+fn carded(mode: ConnectionMode, windows: &[Option<u32>]) -> impl Worker {
+    let cards = windows.iter().zip(0_u32..).map(|(window, at)| {
+        let card = ModelCard::new(format!("model-{at}"));
+        match window {
+            Some(window) => card.with_context_length(*window),
+            None => card,
+        }
+    });
+    let spec = WorkerSpec {
+        models: cards.collect::<Vec<_>>().into(),
+        connection_mode: mode,
+        ..WorkerSpec::new(URL.to_owned())
+    };
+    <BasicWorkerBuilder>::from_spec(spec).build()
+}
+
+/// The demand facts of a row that states `window` and nothing else.
+fn windowed(window: u32) -> DemandFacts {
+    DemandFacts {
+        window,
+        ..DemandFacts::default()
+    }
+}
+
+/// A found worker on the gRPC wire states the widest context window its
+/// cards state, where every card states one above zero: of two cards and
+/// of three, wherever the walk meets the widest. One card that
+/// states none, or zero, leaves the worker held to no window, and so does
+/// a worker with no card. A worker on another wire states none. A prefill
+/// worker states its window as any other does, and cards set behind a
+/// worker's build are the ones read. No label is read: one that names a
+/// window moves nothing, beside a card that states one or that states
+/// none.
+#[test]
+fn a_found_worker_states_the_widest_window_its_cards_state_on_the_grpc_wire() {
+    let found = |mode, windows: &[Option<u32>]| facts(&carded(mode, windows), None).demand_facts;
+    let grpc = ConnectionMode::Grpc;
+    assert_eq!(found(grpc, &[Some(2_048)]), windowed(2_048));
+    assert_eq!(found(grpc, &[Some(1)]), windowed(1));
+    assert_eq!(found(grpc, &[Some(2_048), Some(4_096)]), windowed(4_096));
+    assert_eq!(found(grpc, &[Some(4_096), Some(2_048)]), windowed(4_096));
+    assert_eq!(found(grpc, &[Some(1), Some(u32::MAX)]), windowed(u32::MAX));
+    let rising = [Some(1_024), Some(2_048), Some(4_096)];
+    assert_eq!(found(grpc, &rising), windowed(4_096));
+    let falling = [Some(4_096), Some(2_048), Some(1_024)];
+    assert_eq!(found(grpc, &falling), windowed(4_096));
+    assert_eq!(found(grpc, &[Some(2_048), None]), windowed(0));
+    assert_eq!(found(grpc, &[None, Some(2_048)]), windowed(0));
+    assert_eq!(found(grpc, &[Some(2_048), Some(0)]), windowed(0));
+    assert_eq!(found(grpc, &[Some(0), Some(2_048)]), windowed(0));
+    assert_eq!(found(grpc, &[Some(0)]), windowed(0));
+    assert_eq!(found(grpc, &[]), windowed(0));
+    for other in [ConnectionMode::Http, ConnectionMode::Zmq] {
+        assert_eq!(found(other, &[Some(2_048)]), windowed(0), "{other:?}");
+    }
+
+    let spec = WorkerSpec {
+        models: vec![ModelCard::new("model").with_context_length(2_048)].into(),
+        connection_mode: grpc,
+        worker_type: WorkerType::Prefill,
+        ..WorkerSpec::new(URL.to_owned())
+    };
+    let prefill = facts(&<BasicWorkerBuilder>::from_spec(spec).build(), None);
+    assert_eq!(
+        (prefill.role, prefill.demand_facts),
+        (Role::Prefill, windowed(2_048))
+    );
+
+    let labelled = |window: Option<u32>| {
+        let card = match window {
+            Some(window) => ModelCard::new("model").with_context_length(window),
+            None => ModelCard::new("model"),
+        };
+        let spec = WorkerSpec {
+            models: vec![card].into(),
+            connection_mode: grpc,
+            labels: [("context_length".to_owned(), "8192".to_owned())].into(),
+            ..WorkerSpec::new(URL.to_owned())
+        };
+        facts(&<BasicWorkerBuilder>::from_spec(spec).build(), None).demand_facts
+    };
+    assert_eq!(labelled(Some(2_048)), windowed(2_048));
+    assert_eq!(labelled(None), windowed(0));
+
+    let late = carded(grpc, &[Some(2_048)]);
+    late.set_models(vec![ModelCard::new("later").with_context_length(8_192)]);
+    assert_eq!(facts(&late, None).demand_facts, windowed(8_192));
+    late.set_models(vec![ModelCard::new("later")]);
+    assert_eq!(facts(&late, None).demand_facts, windowed(0));
+}
+
+/// Over a standing row the context window goes the thresholds' way. A
+/// worker that states one states it over the row's, and one that states
+/// none leaves the row's: under a write that names no verb, as an upsert
+/// and an add are read, and under an update in place. A replacement by id
+/// states the worker's alone, none where it states none. The block's
+/// other parts are the row's under every verb, and with no standing row a
+/// worker states its own window or none.
+#[test]
+fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
+    let row = DemandFacts {
+        runtime: 7,
+        references: true,
+        host_pipeline: true,
+        window: 1_024,
+        decoding: 3,
+    };
+    let standing = WorkerFacts {
+        demand_facts: row,
+        ..WorkerFacts::default()
+    };
+    let with = |window| DemandFacts { window, ..row };
+    let object: Arc<dyn Worker> = Arc::new(carded(ConnectionMode::Grpc, &[]));
+    let read = |mode, windows: &[Option<u32>], verb: Option<Over<'_>>| {
+        stated(&carded(mode, windows), Some(&standing), verb).demand_facts
+    };
+    let (grpc, http) = (ConnectionMode::Grpc, ConnectionMode::Http);
+    for verb in [None, Some(Over::Updated(&object))] {
+        assert_eq!(read(grpc, &[Some(4_096)], verb), with(4_096));
+        assert_eq!(read(grpc, &[Some(512)], verb), with(512));
+        assert_eq!(read(grpc, &[None], verb), with(1_024));
+        assert_eq!(read(grpc, &[Some(0)], verb), with(1_024));
+        assert_eq!(read(grpc, &[], verb), with(1_024));
+        assert_eq!(read(http, &[Some(4_096)], verb), with(1_024));
+    }
+    let replaced = Some(Over::Replaced(&object));
+    assert_eq!(read(grpc, &[Some(4_096)], replaced), with(4_096));
+    assert_eq!(read(grpc, &[Some(512)], replaced), with(512));
+    assert_eq!(read(grpc, &[None], replaced), with(0));
+    assert_eq!(read(grpc, &[Some(0)], replaced), with(0));
+    assert_eq!(read(grpc, &[], replaced), with(0));
+    assert_eq!(read(http, &[Some(4_096)], replaced), with(0));
+
+    let alone =
+        |windows: &[Option<u32>], verb| stated(&carded(grpc, windows), None, verb).demand_facts;
+    for verb in [None, Some(Over::Updated(&object)), replaced] {
+        assert_eq!(alone(&[Some(4_096)], verb), windowed(4_096));
+        assert_eq!(alone(&[None], verb), windowed(0));
+    }
+}
+
+/// The policy a worker's spec states for constrained decoding reaches the
+/// row among its labels, under the label a worker reads where its spec
+/// states none, the spec's value over a label of the name. So the object
+/// built of the row is read through a grammar when the worker is, and the
+/// reading of that object states the row's labels again. A spec that
+/// states none leaves the label as it stands.
+#[test]
+fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
+    let found = |policy: Option<ConstrainedDecoding>, label: Option<&str>| {
+        let mut spec = WorkerSpec::new(URL.to_owned());
+        spec.constrained_decoding = policy;
+        spec.labels.insert("tier".to_owned(), "gold".to_owned());
+        if let Some(label) = label {
+            let name = ConstrainedDecoding::LABEL.to_owned();
+            spec.labels.insert(name, label.to_owned());
+        }
+        <BasicWorkerBuilder>::from_spec(spec).build()
+    };
+    let (always, requested) = (ConstrainedDecoding::Always, ConstrainedDecoding::Requested);
+    for (policy, label, laid, read) in [
+        (Some(always), None, Some("always"), always),
+        (Some(always), Some("requested"), Some("always"), always),
+        (
+            Some(requested),
+            Some("always"),
+            Some("requested"),
+            requested,
+        ),
+        (None, Some("always"), Some("always"), always),
+        (None, None, None, requested),
+    ] {
+        let worker = found(policy, label);
+        assert_eq!(ConstrainedDecoding::of(&worker.metadata().spec), read);
+        let stated = facts(&worker, None);
+        let named = stated.labels.get(ConstrainedDecoding::LABEL);
+        assert_eq!(named.map(String::as_str), laid, "{policy:?} {label:?}");
+        assert_eq!(stated.labels.get("tier").map(String::as_str), Some("gold"));
+        let built = object(&row(stated.clone()));
+        let of_row = ConstrainedDecoding::of(&built.metadata().spec);
+        assert_eq!(of_row, read, "{policy:?} {label:?}");
+        let back = facts(built.as_ref(), Some(&stated));
+        assert_eq!(back.labels, stated.labels, "{policy:?} {label:?}");
+    }
 }

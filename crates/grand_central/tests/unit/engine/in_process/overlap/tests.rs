@@ -1,6 +1,8 @@
 //! The naming of a decision's rows from a host's index of cache events, its
 //! token tree and its string tree of sent prefixes, and the engine's record
-//! of sent prefixes.
+//! of sent prefixes. The host lends a placement map in the cases of
+//! `placement_map` alone: what the others say of a hash index, they say of
+//! a host that lends none.
 
 use std::{borrow::Cow, cell::RefCell, sync::atomic::AtomicUsize, thread, time::Duration};
 
@@ -18,6 +20,7 @@ use crate::{
     engine::{
         decision::{OverlapSource, Pick, Shed, ShedReason, Target, Targets, Trace},
         framework::Scratch,
+        in_process::single::tests::{handed_whole_of, keyed_by_block},
         prompt_hashes::{HashSeeds, PromptHashes},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts},
@@ -28,9 +31,12 @@ mod column;
 mod hash_index;
 mod index;
 mod kept_writes;
+mod keying;
 mod leaves;
+mod placement_map;
 mod places;
 mod record;
+mod standing;
 mod stated;
 mod string_tree;
 mod table;
@@ -53,6 +59,17 @@ impl Affinity {
         let _readers: Vec<_> = held.iter().map(|record| record.predictor.read()).collect();
         run()
     }
+
+    /// The workers each record holds a place for, by its model, for the
+    /// cases of a host's membership.
+    pub(crate) fn held(&self) -> Vec<(Box<str>, Vec<WorkerId>)> {
+        let records = self.records.lock();
+        let held = |record: &Arc<PrefixRecord>| record.predictor.read().held().collect();
+        records
+            .iter()
+            .map(|(model, record)| (model.clone(), held(record)))
+            .collect()
+    }
 }
 
 const MODEL: &str = "model-a";
@@ -67,6 +84,15 @@ fn preset(name: &str) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
     AppliedSpec::validate(&document).expect("the preset validates")
+}
+
+/// The document of a built-in preset under a hash index with a boundary at
+/// every block ([`keyed_by_block`]): a decision that is named its rows can
+/// read and write the record of sent prefixes there.
+fn recorded(name: &str) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a built-in preset");
+    document.generation = 1;
+    AppliedSpec::validate(&keyed_by_block(document)).expect("the preset validates")
 }
 
 /// The cache-aware preset with its warm-up stage ruling by `secs` seconds
@@ -132,6 +158,12 @@ struct Host {
     asked: AtomicUsize,
     tree: Option<Arc<TokenTree>>,
     text: Option<Arc<StringTree>>,
+    /// The host's placement map of the prompts it sent, where it keeps one.
+    placed: Option<Arc<PlacementMap>>,
+    /// The host lends that map at every phase: it asks no phase.
+    everywhere: bool,
+    /// How often the host was asked for that map.
+    maps: AtomicUsize,
 }
 
 impl CacheIndexes for Host {
@@ -159,6 +191,64 @@ impl CacheIndexes for Host {
         let single = model == MODEL && phase == Phase::Single;
         self.text.as_ref().filter(|_| single).cloned()
     }
+
+    fn placement_map(&self, model: &str, phase: Phase) -> Option<Arc<PlacementMap>> {
+        self.maps.fetch_add(1, Ordering::Relaxed);
+        let lends = model == MODEL && (self.everywhere || phase == Phase::Single);
+        self.placed.as_ref().filter(|_| lends).cloned()
+    }
+}
+
+/// An engine's affinity over a host that keeps a placement map of the
+/// prompts it sent and lends it, as its policy reads and writes one under a
+/// hash index. With a chain index that holds a block beside it, or with
+/// none. The host too, for how often it was asked.
+fn lending_placed(indexed: bool) -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
+    let placed = Arc::new(PlacementMap::default());
+    let index = indexed.then(|| {
+        let index = Arc::new(ChainIndex::new());
+        store(&index, 0, &[7]);
+        index
+    });
+    let host = Arc::new(Host {
+        index,
+        placed: Some(Arc::clone(&placed)),
+        ..Host::default()
+    });
+    let affinity = Affinity::default();
+    affinity.set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    (affinity, host, placed)
+}
+
+/// An engine's affinity over a host that lends its placement map at every
+/// phase, and keeps no index of cache events. The host too, for how often
+/// it was asked, and its map.
+fn lending_everywhere() -> (Affinity, Arc<Host>, Arc<PlacementMap>) {
+    let placed = Arc::new(PlacementMap::default());
+    let host = Arc::new(Host {
+        placed: Some(Arc::clone(&placed)),
+        everywhere: true,
+        ..Host::default()
+    });
+    let affinity = Affinity::default();
+    affinity.set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    (affinity, host, placed)
+}
+
+/// The cache-aware preset under a hash index for every model: a holder
+/// lives `ttl_s` seconds, and a prompt's heads end at `boundaries` tokens.
+fn hashed_at(boundaries: &[u32], ttl_s: u32) -> AppliedSpec {
+    use crate::document::spec::IndexSpec;
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    document.view.boundaries = boundaries.to_vec();
+    let index = IndexSpec {
+        kind: IndexKind::Hash,
+        ttl_s,
+        ..IndexSpec::default()
+    };
+    document.index.insert("*".into(), index);
+    AppliedSpec::validate(&document).expect("the document validates")
 }
 
 /// An engine's affinity over a host with a chain index, or with none.
@@ -338,8 +428,23 @@ struct Named {
     holders: Vec<(u32, u32, u32)>,
     warming: Vec<u32>,
     thin: bool,
-    /// The match of the lent tree that named the rows, where one did.
+    /// The match of the lent tree that named the rows, where one did: a
+    /// placement map's read states its head's size the same way.
     tree: Option<TreeMatch>,
+}
+
+impl Named {
+    /// The rows a decision was handed, kept for a case's reads.
+    fn of(rows: AffinityRows<'_>) -> Self {
+        let holder =
+            |holder: &AffinityHolder| (holder.row, holder.overlap_blocks, holder.predicted_blocks);
+        Self {
+            holders: rows.holders.iter().map(holder).collect(),
+            warming: rows.warming.to_vec(),
+            thin: rows.thin,
+            tree: rows.tree,
+        }
+    }
 }
 
 fn picked(position: u32, id: WorkerId) -> Decision {
@@ -443,6 +548,11 @@ fn reading_alone(mut document: PolicySpec) -> PolicySpec {
 /// The cache-aware preset, its prefix stage reading sent prefixes alone,
 /// under a picker whose sample is `sample` rows.
 fn alone_sampled(sample: u32) -> AppliedSpec {
+    alone_sampled_as(sample, |document| document)
+}
+
+/// [`alone_sampled`], its document as `change` leaves it.
+fn alone_sampled_as(sample: u32, change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
     use crate::document::spec::{BestParams, PickStage};
 
     let mut document = PolicySpec::preset("cache_aware").expect("the preset");
@@ -452,7 +562,8 @@ fn alone_sampled(sample: u32) -> AppliedSpec {
         .get_mut("cache_aware")
         .expect("the preset's profile");
     profile.pick = PickStage::Best(BestParams { sample }).into();
-    let spec = AppliedSpec::validate(&reading_alone(document)).expect("the document validates");
+    let alone = change(reading_alone(document));
+    let spec = AppliedSpec::validate(&alone).expect("the document validates");
     assert!(spec.engine().reads_sent_alone_for(MODEL, Phase::Single));
     assert_eq!(
         spec.engine().affinity_rows_cap(MODEL, Phase::Single),
@@ -541,16 +652,7 @@ impl Bed {
             || text,
             |_| true,
             |facts| {
-                named = facts.named.map(|rows| Named {
-                    holders: rows
-                        .holders
-                        .iter()
-                        .map(|holder| (holder.row, holder.overlap_blocks, holder.predicted_blocks))
-                        .collect(),
-                    warming: rows.warming.to_vec(),
-                    thin: rows.thin,
-                    tree: rows.tree,
-                });
+                named = facts.named.map(Named::of);
                 match target {
                     Some(position) => picked(position, self.ids[position as usize]),
                     None => shed(),
@@ -559,6 +661,118 @@ impl Bed {
         );
         assert_eq!(decision.pick().is_some(), target.is_some());
         named
+    }
+
+    /// What a request is named whose host names `key` as its entry in the
+    /// placement map it lends: the prompt's tokens behind `marker` ids of a
+    /// partition's marker. Decided at `now` on the engine's own road, which
+    /// hands the lookup the decision's instant: by picking the worker at
+    /// `target`, which writes the request for it, or by a shed, which
+    /// writes nothing. The entry is asked for at a page of one token.
+    fn placed_at(&self, key: &[u32], marker: usize, target: Option<u32>, now: Instant) -> Named {
+        // No test of a pass's: each head stands as named.
+        self.placed_kept(key, marker, target, now, |_| None)
+    }
+
+    /// [`Self::placed_at`] with `kept`, the test a decision's own pass asks
+    /// of the holders a head names: whether the pass keeps one of them, and
+    /// `None` where the pass alone can say.
+    fn placed_kept(
+        &self,
+        key: &[u32],
+        marker: usize,
+        target: Option<u32>,
+        now: Instant,
+        kept: impl Fn(&[AffinityHolder]) -> Option<bool>,
+    ) -> Named {
+        self.placed_decided(MODEL, key, marker, target, now, kept).0
+    }
+
+    /// [`Self::placed_at`] for a request that names `model`, under no
+    /// partition.
+    fn placed_for(&self, model: &str, key: &[u32], target: Option<u32>, now: Instant) -> Named {
+        self.placed_decided(model, key, 0, target, now, |_| None).0
+    }
+
+    /// What the pick of the worker at `target` states of that worker, for a
+    /// request decided inside the placement map its host lends
+    /// ([`Self::placed_at`]).
+    fn stated_in_map(&self, key: &[u32], target: u32, now: Instant) -> Overlap {
+        let (_, decision) = self.placed_decided(MODEL, key, 0, Some(target), now, |_| None);
+        decision.pick().expect("a pick").overlap()
+    }
+
+    /// [`Self::placed_at`] for a request of `phase`, under no partition.
+    fn placed_in(&self, phase: Phase, key: &[u32], target: Option<u32>, now: Instant) -> Named {
+        self.placed_phased(MODEL, phase, key, 0, target, now, |_| None)
+            .0
+    }
+
+    /// [`Self::placed_kept`] for a request that names `model`, with the
+    /// decision it made.
+    fn placed_decided(
+        &self,
+        model: &str,
+        key: &[u32],
+        marker: usize,
+        target: Option<u32>,
+        now: Instant,
+        kept: impl Fn(&[AffinityHolder]) -> Option<bool>,
+    ) -> (Named, Decision) {
+        self.placed_phased(model, Phase::Single, key, marker, target, now, kept)
+    }
+
+    /// [`Self::placed_decided`] for a request of `phase`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the model, the phase, the entry and its marker, the target, the instant and the pass's test"
+    )]
+    fn placed_phased(
+        &self,
+        model: &str,
+        phase: Phase,
+        key: &[u32],
+        marker: usize,
+        target: Option<u32>,
+        now: Instant,
+        kept: impl Fn(&[AffinityHolder]) -> Option<bool>,
+    ) -> (Named, Decision) {
+        let hashes = hashed(&key[marker..]);
+        let entry = TokenKey {
+            tokens: Cow::Borrowed(key),
+            marker,
+        };
+        let mut named = None;
+        let decision = decide_hashed(
+            &self.affinity,
+            &self.pool,
+            &self.spec,
+            &self.workers,
+            &self.ids,
+            &mut RequestFacts {
+                model,
+                phase,
+                ..request(&hashes, 7, NOW)
+            },
+            None,
+            |page| {
+                assert_eq!(page, 1, "a placement map is keyed by the ids themselves");
+                Some(entry)
+            },
+            || None,
+            |_| true,
+            || None,
+            &|_, holders| kept(holders),
+            || now,
+            |facts| {
+                named = facts.named.map(Named::of);
+                match target {
+                    Some(position) => picked(position, self.ids[position as usize]),
+                    None => shed(),
+                }
+            },
+        );
+        (named.expect("rows named"), decision)
     }
 
     /// What the lookup states of the first target of `answer`, the decision
@@ -657,6 +871,53 @@ impl Bed {
         named.expect("rows named")
     }
 
+    /// Decides `facts` under a profile that is handed its column whole, by
+    /// picking the worker at `target` or by a shed, and says what each row
+    /// of that column holds: by the index, then by the record. A pick is
+    /// written to the record of sent prefixes where it speaks for the
+    /// worker.
+    fn handed(&self, facts: &RequestFacts<'_>, target: Option<u32>) -> Vec<(u32, u32)> {
+        let mut seen = None;
+        let decision = decide(
+            &self.affinity,
+            &self.pool,
+            &self.spec,
+            &self.workers,
+            &self.ids,
+            &mut { *facts },
+            None,
+            |_| None,
+            || None,
+            |_| true,
+            |facts| {
+                seen = Some(held(facts.affinity));
+                match target {
+                    Some(position) => picked(position, self.ids[position as usize]),
+                    None => shed(),
+                }
+            },
+        );
+        assert_eq!(decision.pick().is_some(), target.is_some());
+        seen.expect("a decision")
+    }
+
+    /// The rows that hold anything of a request of `prompt` in the column
+    /// of a profile that is handed its column whole, decided by a shed:
+    /// each row, what the index holds for it, then the record.
+    fn holding(&self, prompt: &PromptHashes, now: u64) -> Vec<(u32, u32, u32)> {
+        self.holding_of(&request(prompt, 7, now))
+    }
+
+    /// [`Self::holding`] for the request `facts`, which names its own
+    /// model.
+    fn holding_of(&self, facts: &RequestFacts<'_>) -> Vec<(u32, u32, u32)> {
+        let column = self.handed(facts, None);
+        let rows = (0..).zip(column);
+        rows.filter(|&(_, held)| held != (0, 0))
+            .map(|(row, (index, record))| (row, index, record))
+            .collect()
+    }
+
     /// The list's column for `facts` at `phase`, and what its fill read of
     /// the record of sent prefixes.
     fn column(
@@ -664,10 +925,16 @@ impl Bed {
         facts: &RequestFacts<'_>,
         phase: Phase,
     ) -> (Vec<AffinityFacts>, Option<PrefixRead>) {
-        let mut filled = vec![AffinityFacts {
+        // The thread's copy stands for no table and holds an entry of
+        // another fill: the fill writes over it.
+        let stale = AffinityFacts {
             overlap_blocks: 99,
             ..AffinityFacts::default()
-        }];
+        };
+        let mut filled = Column {
+            entries: vec![stale],
+            ..Column::default()
+        };
         let read = column(
             &self.affinity,
             &self.pool,
@@ -678,16 +945,21 @@ impl Bed {
             facts,
             &mut filled,
         );
-        (filled, read)
+        (filled.rows().to_vec(), read)
     }
 }
 
 /// The cache-aware preset on both sides of the pair plan.
 fn paired() -> AppliedSpec {
+    paired_as(|document| document)
+}
+
+/// [`paired`], its document as `change` leaves it.
+fn paired_as(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
     let mut document =
         PolicySpec::pair_presets("cache_aware", "cache_aware").expect("the pair presets");
     document.generation = 1;
-    AppliedSpec::validate(&document).expect("the pair document validates")
+    AppliedSpec::validate(&change(document)).expect("the pair document validates")
 }
 
 /// What each row of a column holds: by the index, then by the record.
@@ -700,7 +972,7 @@ fn held(column: &[AffinityFacts]) -> Vec<(u32, u32)> {
 /// before the sample cuts them. Of twenty warming workers, a request held
 /// to one is named it under every seed. The classic policy takes its
 /// pool's warming workers whole and passes over each that is no candidate
-/// (`model_gateway/src/policies/cache_aware.rs:2065-2069`).
+/// (`warmup_slice`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_its_warming_rows_among_its_places() {
     let (affinity, _, index) = hosted(true);
@@ -735,11 +1007,11 @@ fn a_held_request_is_named_its_warming_rows_among_its_places() {
 /// workers were sent the prompt, and a request held to two of them is named
 /// both under every seed, by the blocks they were sent. The classic policy
 /// takes every candidate among its tree's matched workers, with no cut
-/// (`model_gateway/src/policies/cache_aware.rs:2541-2552`).
+/// (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_the_workers_sent_its_prefix_among_its_places() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 20);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 20);
     let asked = prompt(1_000, 4);
     for at in 0..20 {
         bed.decide(&request(&asked, 7, NOW), Some(at));
@@ -757,7 +1029,7 @@ fn a_held_request_is_named_the_workers_sent_its_prefix_among_its_places() {
 /// sixteen never cuts them: under a sample of four, a request held to two of
 /// the eight is named both under every seed. The classic policy takes every
 /// candidate among the workers its tree hands
-/// (`model_gateway/src/policies/cache_aware.rs:2541-2552`).
+/// (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_a_trees_workers_among_its_places() {
     let (affinity, _) = lending(false);
@@ -788,7 +1060,7 @@ fn a_held_request_is_named_a_trees_workers_among_its_places() {
 #[test]
 fn the_record_names_the_worker_a_prefix_was_sent_to() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 4);
     assert!(bed.holders(&asked, NOW).is_empty());
     // A shed writes nothing.
@@ -831,7 +1103,7 @@ fn a_request_under_another_name_leaves_the_records_bound() {
     };
     document.index.insert("*".into(), one);
     document.index.insert(MODEL.into(), IndexSpec::default());
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec = AppliedSpec::validate(&keyed_by_block(document)).expect("the document validates");
     let bed = Bed::new(affinity, spec, 4);
     let asked = prompt(1_000, 4);
     bed.decide(&request(&asked, 7, NOW), Some(1));
@@ -875,7 +1147,8 @@ fn a_shared_model_of_its_workers_reads_its_own_record() {
         document.index.insert(first.into(), one);
     }
     document.index.insert(SHARED.into(), IndexSpec::default());
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
     let mut bed = Bed::new(affinity, spec, 2);
     for (at, first) in [MODEL, "model-b"].into_iter().enumerate() {
         // The first model's card lists the shared model's id as an alias,
@@ -1026,7 +1299,8 @@ fn a_shared_models_record_is_held_by_the_smallest_block_size_of_its_heads() {
         ..IndexSpec::default()
     };
     document.index.insert("*".into(), small);
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
     let mut bed = Bed::new(affinity, spec, 3);
     for (at, first) in [Some(MODEL), Some("model-b"), None].into_iter().enumerate() {
         let mut cards: Vec<_> = first.into_iter().map(ModelCard::new).collect();
@@ -1103,7 +1377,8 @@ fn a_shared_models_record_keeps_the_block_size_its_own_head_asked_with() {
         ..IndexSpec::default()
     };
     document.index.insert("*".into(), small);
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
     let mut bed = Bed::new(affinity, spec, 2);
     for (at, first) in [None, Some("model-b")].into_iter().enumerate() {
         let mut cards: Vec<_> = first.into_iter().map(ModelCard::new).collect();
@@ -1174,11 +1449,12 @@ fn two_lists_that_size_a_shared_record_at_once_leave_it_at_the_smallest_size() {
 
 /// A pick the binding's sessions rule placed alone is recorded by the
 /// rule's own word of it, at both of the record's writes: the one behind a
-/// decision named its rows, and the one behind a decision handed the column
-/// whole. A pick the rule keeps from the profile leaves no prefix. One that
-/// is the profile's own, the rule's default, is written as a pick by the
-/// profile's stages is. A pick is written for the first of its targets its
-/// caller sends to (`sends_to`), and for none where it sends to none. The
+/// decision named its rows under a hash index, and the one behind a
+/// decision handed the column whole. A pick the rule keeps from the profile
+/// leaves no prefix. One that is the profile's own, the rule's default, is
+/// written as a pick by the profile's stages is. A pick is written for the
+/// first of its targets its caller sends to (`sends_to`), and for none
+/// where it sends to none. The
 /// lookup returns the answer it is handed either
 /// way, but for what the pick states of its first target
 /// ([`a_pick_its_rule_keeps_from_the_profile_states_nothing`]): a pin the
@@ -1215,7 +1491,7 @@ fn a_pick_the_sessions_rule_placed_is_recorded_by_the_rules_word_at_both_writes(
             );
             AppliedSpec::validate(&document).expect("the document validates")
         } else {
-            preset("cache_aware")
+            recorded("cache_aware")
         };
         let cap = spec.engine().affinity_rows_cap(MODEL, Phase::Single);
         assert_eq!(cap == 0, whole, "the form of the write");
@@ -1374,8 +1650,8 @@ fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
     let short = &asked[..BLOCK as usize - 1];
     assert!(bed.keyed(short, 0, Some(2)).is_empty());
     assert!(bed.keyed(short, 0, None).is_empty());
-    // A host that names no entry reads the record of hashed prefixes, which
-    // no request above wrote.
+    // A request that states no entry reads no tree, and under a tree index
+    // no record: this host keeps no index, so it is named nobody.
     assert!(bed.holders(&prompt(1_000, 4), NOW).is_empty());
 }
 
@@ -1385,7 +1661,8 @@ fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
 ///
 /// The classic policy stores the worker it selected, among the candidates
 /// its router can send to
-/// (`model_gateway/src/policies/cache_aware.rs:3470-3491`, behind
+/// (`select_worker_with_tokens`,
+/// `model_gateway/src/policies/cache_aware.rs`, behind
 /// `model_gateway/src/routers/common/placement.rs:504-509`, `:536-553`).
 #[test]
 fn a_tree_stores_a_prompt_for_the_first_target_its_caller_sends_to() {
@@ -1488,8 +1765,8 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
     let short = &text(7_000, 1)[..WINDOW - 1];
     assert!(bed.worded(short, 0, Some(2)).is_empty());
     assert_eq!(bed.worded(short, 0, None), [(2, 0, 0)]);
-    // A host that names no entry reads the record of hashed windows, which
-    // no request above wrote.
+    // A text that states no entry reads no tree, and under a tree index no
+    // record: no index speaks of a text, so it is named nobody.
     assert!(bed.holders(&worded(&asked), NOW).is_empty());
 }
 
@@ -1497,8 +1774,8 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
 /// token blocks. So a host whose index holds a block still lends its string
 /// tree, and a request of text is decided inside it. A tokenized request
 /// under the same host is never asked for a text entry, and neither is a
-/// request of text whose host lends no string tree: that one is named its
-/// rows from the record of hashed windows, as before.
+/// request of text whose host lends no string tree: that one is named no
+/// holder.
 ///
 /// A host that keeps no index and lends both trees has each request
 /// decided in the tree of its kind. A request of text is asked for its
@@ -1540,11 +1817,11 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     let (tokenized, of_text) = (prompt(1_000, 4), worded(&text(2_000, 4)));
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 1);
     assert_eq!(asks(&bed, &request(&tokenized, 7, NOW)), 0);
-    // A host that lends its token tree alone: the record takes the text.
+    // A host that lends its token tree alone: a text is named nobody.
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 0);
-    assert_eq!(bed.holders(&of_text, NOW), [(1, 0, 4)]);
+    assert!(bed.holders(&of_text, NOW).is_empty());
 
     // A host that lends both trees. How often a decision of `facts` asks
     // for each entry, the token tree's first, where the request names
@@ -1598,10 +1875,12 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
 /// A pick that meets a held record waits for nobody and leaves nothing out:
 /// its thread keeps the write, reads it at its own namings and writes it on
 /// behind its next pick. Until then another thread reads the record alone.
+/// The picks here are named their rows under a hash index, where such a
+/// decision can read and write the record.
 #[test]
 fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 4);
     assert!(bed.holders(&asked, NOW).is_empty());
     let record = {
@@ -1660,7 +1939,7 @@ fn a_pick_that_meets_a_held_record_keeps_its_prefix_for_its_thread() {
 #[test]
 fn a_thread_keeps_eight_writes_and_a_conversations_turns_are_one() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let first = prompt(1_000, 4);
     let second = prompt(1_000, 6);
     let other = prompt(2_000, 4);
@@ -1715,8 +1994,8 @@ fn a_thread_keeps_eight_writes_and_a_conversations_turns_are_one() {
 fn a_stale_kept_write_leaves_for_the_write_that_continues_it() {
     let (affinity, _, _) = hosted(false);
     let (beside, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
-    let other = Bed::new(beside, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let other = Bed::new(beside, recorded("cache_aware"), 4);
     let (whole, leading) = (prompt(1_000, 4), prompt(1_000, 2));
     // The first reads make the two records.
     assert!(bed.holders(&whole, NOW).is_empty());
@@ -1765,8 +2044,8 @@ fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
     for leading in [false, true] {
         let (affinity, _, _) = hosted(false);
         let (beside, _, _) = hosted(false);
-        let bed = Bed::new(affinity, preset("cache_aware"), 4);
-        let other = Bed::new(beside, preset("cache_aware"), 4);
+        let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+        let other = Bed::new(beside, recorded("cache_aware"), 4);
         let (stale, behind) = (prompt(1_000, 4), prompt(8_000, 4));
         // The first reads make the two records.
         assert!(bed.holders(&stale, NOW).is_empty());
@@ -1780,8 +2059,13 @@ fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
         };
         thread::scope(|scope| {
             let keeper = scope.spawn(|| {
-                bed.affinity
+                let named = bed
+                    .affinity
                     .while_held(|| bed.decide(&request(&stale, 7, NOW), Some(1)));
+                // The second shape's kept write begins behind the two blocks
+                // the naming reads at the picked worker.
+                let named = named.expect("the record names its rows").holders;
+                assert_eq!(named, stood, "leading: {leading}");
                 bed.affinity.forget(bed.ids[3]);
                 other
                     .affinity
@@ -1803,6 +2087,55 @@ fn a_stale_kept_write_met_held_leaves_and_the_write_behind_it_is_written() {
         let left_out = (bed.affinity.left_out(), other.affinity.left_out());
         assert_eq!(left_out, (0, 0), "leading: {leading}");
     }
+}
+
+/// Under a tree index a named decision writes no kept write on. A write
+/// that met its record held is written on only where its thread comes to
+/// a record's write again. Under that kind a pair's side can come to one,
+/// and a single decision that is handed its column whole. A decision that
+/// is named its rows reads and writes no record under that kind, so it
+/// comes to no record's write and writes none on. A thread keeps a column
+/// decision's write and then decides a named request by a pick. The write
+/// still waits: a thread that keeps none reads nothing of it. The
+/// keeper's next column decision writes it on, and nothing is left out.
+///
+/// On its road of the token tree a gateway's own policy keeps no write for
+/// later: where it stores a request in its tree, it does so inside the walk
+/// that selects its worker (`select_worker_with_tokens` in
+/// `model_gateway/src/policies/cache_aware.rs`).
+#[test]
+fn a_named_decision_writes_no_kept_write_on() {
+    let (affinity, _, _) = hosted(false);
+    let (beside, _, _) = hosted(false);
+    let bed = Bed::new(affinity, handed_whole(), 4);
+    let named = Bed::new(beside, preset("cache_aware"), 4);
+    let (kept, next) = (prompt(1_000, 4), prompt(2_000, 4));
+    // The first read makes the record.
+    assert!(bed.holding(&kept, NOW).is_empty());
+    thread::scope(|scope| {
+        let keeper = scope.spawn(|| {
+            bed.affinity
+                .while_held(|| bed.handed(&request(&kept, 7, NOW), Some(1)));
+            // What a thread that keeps no write reads of the kept one.
+            let elsewhere = || {
+                thread::scope(|scope| {
+                    let reader = scope.spawn(|| bed.holding(&kept, NOW));
+                    reader.join().expect("a reader")
+                })
+            };
+            // A named decision's pick: it writes no record, and none on.
+            let rows = named.decide(&request(&prompt(8_000, 4), 7, NOW), Some(2));
+            assert!(rows.is_some(), "the request is named its rows");
+            let waits = elsewhere();
+            // The keeper's next column decision writes the kept write on.
+            bed.handed(&request(&next, 7, NOW), Some(3));
+            (waits, elsewhere())
+        });
+        let (waits, written) = keeper.join().expect("a keeper");
+        assert!(waits.is_empty(), "the kept write waits: {waits:?}");
+        assert_eq!(written, [(1, 0, 4)]);
+    });
+    assert_eq!(bed.affinity.left_out(), 0);
 }
 
 /// A pick of a worker the record holds the whole request for leaves nothing
@@ -1833,11 +2166,13 @@ fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
 /// A worker that leaves behind a decision's read of the record and ahead
 /// of its write is given no place: the record held none for it at the
 /// leave, and the pick's write gives it none. So where the worker is told
-/// gone, and where the standing workers are said whole without it.
+/// gone, and where the standing workers are said whole without it. Under
+/// a hash index: a decision that is named its rows can read and write the
+/// record there.
 #[test]
 fn a_worker_that_leaves_under_its_first_pick_is_given_no_place() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 4);
     let holders_behind = |leave: &dyn Fn()| {
         let decision = decide(
@@ -1862,6 +2197,8 @@ fn a_worker_that_leaves_under_its_first_pick_is_given_no_place() {
     assert!(holders_behind(&|| bed.affinity.forget(bed.ids[2])).is_empty());
     let standing = [bed.ids[0], bed.ids[1], bed.ids[3]];
     assert!(holders_behind(&|| bed.affinity.keep(&standing)).is_empty());
+    // With no leave under the pick its write stands.
+    assert_eq!(holders_behind(&|| ()), [(2, 0, 4)]);
 }
 
 /// A pin's answer made ahead of a leave and handed through the lookup
@@ -1869,7 +2206,7 @@ fn a_worker_that_leaves_under_its_first_pick_is_given_no_place() {
 #[test]
 fn an_answer_made_ahead_of_a_leave_gives_its_worker_no_place() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 4);
     let holders_behind = |leave: &dyn Fn()| {
         let (leaves, made) = (bed.affinity.leaves(), picked(2, bed.ids[2]));
@@ -1885,6 +2222,7 @@ fn an_answer_made_ahead_of_a_leave_gives_its_worker_no_place() {
             || None,
             |_| true,
             || None,
+            Instant::now,
             leaves,
             made,
         );
@@ -1904,7 +2242,7 @@ fn an_answer_made_ahead_of_a_leave_gives_its_worker_no_place() {
 #[test]
 fn a_record_leaves_behind_its_models_last_worker() {
     let (affinity, _, _) = hosted(false);
-    let mut bed = Bed::new(affinity, preset("cache_aware"), 1);
+    let mut bed = Bed::new(affinity, recorded("cache_aware"), 1);
     let asked = prompt(1_000, 4);
     bed.decide(&request(&asked, 7, NOW), Some(0));
     bed.affinity.records.lock()[MODEL]
@@ -1929,7 +2267,7 @@ fn a_record_leaves_behind_its_models_last_worker() {
 #[test]
 fn a_long_prompt_is_recorded_whole() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 40);
     let blocks = hashes_of(&asked).len() as u32;
     assert!(blocks > 32, "the document reads {blocks} blocks");
@@ -1938,11 +2276,11 @@ fn a_long_prompt_is_recorded_whole() {
 }
 
 /// A single request of token ids under a model whose index holds a block
-/// is decided by the index alone: the record of sent prefixes is neither
-/// read nor written for it. A worker the record holds the request for is
-/// named no more once the index holds a block, and a pick beside the index
-/// leaves no entry. A request of text reads no index, and the record speaks
-/// for it as before.
+/// is decided by the index alone, where its profile is handed the column
+/// whole too: the record of sent prefixes is neither read nor written for
+/// it. A worker the record holds the request for is read no more once the
+/// index holds a block, and a pick beside the index leaves no entry. A
+/// request of text reads no index, and the record speaks for it as before.
 ///
 /// The classic policy takes its event path wherever the model's index
 /// holds a block and the request holds token ids, and reads no tree there
@@ -1953,18 +2291,18 @@ fn the_index_decides_a_single_request_of_token_ids_alone() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     let asked = prompt(1_000, 4);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, handed_whole(), 4);
     // The index holds no block yet, so its host hands none: the record
     // takes the request's prefix for the fourth worker.
     bed.decide(&request(&asked, 7, NOW), Some(3));
-    assert_eq!(bed.holders(&asked, NOW), [(3, 0, 4)]);
+    assert_eq!(bed.holding(&asked, NOW), [(3, 0, 4)]);
     // A column filled beside no index keeps what it read of the record.
     let (filled_before, before) = bed.column(&request(&asked, 7, NOW), Phase::Single);
     let before = before.expect("the record speaks while the index holds no block");
     // The index holds two of the request's blocks for the first worker, and
     // decides alone from the table's next read.
     store(&index, 0, &hashes_of(&asked)[..2]);
-    assert_eq!(bed.holders(&asked, NOW + SECOND), [(0, 2, 0)]);
+    assert_eq!(bed.holding(&asked, NOW + SECOND), [(0, 2, 0)]);
     // The list's column reads no record either: the fourth worker's entry
     // holds no prefix.
     let later = request(&asked, 7, NOW + SECOND);
@@ -1978,7 +2316,7 @@ fn the_index_decides_a_single_request_of_token_ids_alone() {
     bed.decide(&later, Some(2));
     let (list, id) = (&bed.pool, bed.ids[1]);
     record_by_column(list, Phase::Single, &later, before, &filled_before, id);
-    assert_eq!(bed.holders(&asked, NOW + SECOND), [(0, 2, 0)]);
+    assert_eq!(bed.holding(&asked, NOW + SECOND), [(0, 2, 0)]);
     {
         let standing = bed.pool.table.load();
         let table = standing.as_deref().expect("the list's table");
@@ -1988,27 +2326,28 @@ fn the_index_decides_a_single_request_of_token_ids_alone() {
     // The same windows as text: the record takes the pick's write.
     let words = worded(&text(1_000, 4));
     bed.decide(&request(&words, 7, NOW + SECOND), Some(2));
-    assert_eq!(bed.holders(&words, NOW + SECOND), [(2, 0, 4)]);
+    assert_eq!(bed.holding(&words, NOW + SECOND), [(2, 0, 4)]);
 }
 
 /// A request hashed by its text asks no index, so the record of sent
-/// prefixes speaks for every worker of its list. The pick of a worker the
-/// index holds blocks for writes the text's prefix for it, and the repeat is
-/// named that worker. So is a write that met a held record and waits with
-/// its thread. The classic router sends a request with no token ids to its
-/// tree of sent texts whatever its index of cache events holds
-/// (`model_gateway/src/policies/cache_aware.rs:1511-1538`), and reads and
-/// writes that tree for any worker of the list (`:3519-3596`).
+/// prefixes speaks for every worker of its list's column. The pick of a
+/// worker the index holds blocks for writes the text's prefix for it, and
+/// the column of the repeat holds it. So does a write that met a held
+/// record and waits with its thread. Among its cache-aware roads the
+/// classic router sends a request with no token ids to its tree of sent
+/// texts, whatever its index of cache events holds (`select_worker_scanned`
+/// and `select_worker_with_text` in
+/// `model_gateway/src/policies/cache_aware.rs`).
 ///
 /// A request hashed by token blocks answers as before beside it: its pick of
-/// that worker writes no entry, and the index alone names the worker.
+/// that worker writes no entry, and the index alone speaks for the worker.
 #[test]
 fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     let tokens = prompt(1_000, 4);
     store(&index, 0, &hashes_of(&tokens)[..2]);
-    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let bed = Bed::new(affinity, handed_whole(), 4);
     let said = text(1_000, 4);
     let asked = worded(&said);
     let facts = request(&asked, 7, NOW);
@@ -2017,11 +2356,11 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
         (HashKind::Text, 4)
     );
     assert!(
-        bed.holders(&asked, NOW).is_empty(),
+        bed.holding(&asked, NOW).is_empty(),
         "nobody was sent the text, whatever the index holds"
     );
     bed.decide(&facts, Some(0));
-    assert_eq!(bed.holders(&asked, NOW), [(0, 0, 4)]);
+    assert_eq!(bed.holding(&asked, NOW), [(0, 0, 4)]);
     let record = {
         let records = bed.affinity.records.lock();
         Arc::clone(records.get(MODEL).expect("the model's record"))
@@ -2029,7 +2368,7 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
     assert_eq!(record.predictor.read().len(), 4, "one placement a window");
 
     bed.decide(&request(&tokens, 7, NOW), Some(0));
-    assert_eq!(bed.holders(&tokens, NOW), [(0, 2, 0)]);
+    assert_eq!(bed.holding(&tokens, NOW), [(0, 2, 0)]);
     assert_eq!(
         record.predictor.read().len(),
         4,
@@ -2044,7 +2383,7 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
         bed.decide(&request(&waiting, 7, NOW), Some(0));
     }
     assert_eq!(record.predictor.read().len(), 4, "the write waits");
-    assert_eq!(bed.holders(&waiting, NOW), [(0, 0, 4)]);
+    assert_eq!(bed.holding(&waiting, NOW), [(0, 0, 4)]);
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
@@ -2059,13 +2398,14 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
 ///
 /// The gateway's own cache-aware selection reads its approximate token tree
 /// alone where the model has no index of cache events that holds a block
-/// (`model_gateway/src/policies/cache_aware.rs:1511-1534`, `event_index_for`
-/// at `:1802-1818`). There one walk of the tree matches a request with token
-/// ids against every worker a prefix was sent to and stores it for the
-/// worker chosen (`select_worker_with_tokens`, `:3430-3516`). It has no
-/// setting that reads the tree alone beside an index that holds blocks, and
-/// it keeps one policy a model (`model_gateway/src/policies/registry.rs:242`):
-/// the reading beside an index is the engine's own.
+/// (`select_worker_scanned` and `event_index_for`,
+/// `model_gateway/src/policies/cache_aware.rs`). There one walk of the tree
+/// matches a request with token ids against every worker a prefix was sent
+/// to and stores it for the worker chosen (`select_worker_with_tokens`). It
+/// has no setting that reads the tree alone beside an index that holds
+/// blocks, and it keeps one policy a model
+/// (`model_gateway/src/policies/registry.rs:242`): the reading beside an
+/// index is the engine's own.
 ///
 /// The preset, whose prefix stage reads cache events too, answers as before
 /// over the same list: its pick of such a worker writes nothing. So the
@@ -2082,7 +2422,7 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
     let asked = prompt(1_000, 4);
     let facts = request(&asked, 7, NOW);
 
-    let merged = Bed::new(affinity, preset("cache_aware"), 2);
+    let merged = Bed::new(affinity, recorded("cache_aware"), 2);
     merged.decide(&facts, Some(1));
     assert!(
         merged.holders(&asked, NOW).is_empty(),
@@ -2092,7 +2432,7 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
     // The same list, index and record under the profile that reads alone.
     let alone = Bed {
         pool: PoolAffinity::default(),
-        spec: alone_sampled(2),
+        spec: alone_sampled_as(2, keyed_by_block),
         ..merged
     };
     assert!(
@@ -2127,8 +2467,9 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
     assert_eq!(alone.affinity.left_out(), 0);
 }
 
-/// Under a profile that reads sent prefixes alone, a worker the record and
-/// the index both name stands once in a naming, with both counts. The
+/// Under a hash index and a profile that reads sent prefixes alone, a
+/// worker the record and the index both name stands once in a naming, with
+/// both counts. The
 /// record's holders are named first and the index is asked in the room they
 /// leave. Such a worker has taken two of the sample's places before the two
 /// are made one, so the naming can stand short of the sample, by an entry
@@ -2141,7 +2482,7 @@ fn a_worker_the_record_and_the_index_both_name_stands_once_in_a_naming() {
     for at in 0..3 {
         store(&index, at, &hashes_of(&asked));
     }
-    let bed = Bed::new(affinity, alone_sampled(2), 3);
+    let bed = Bed::new(affinity, alone_sampled_as(2, keyed_by_block), 3);
     bed.decide(&request(&asked, 7, NOW), Some(1));
     let mut short = 0;
     for seed in 0..32 {
@@ -2177,7 +2518,7 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     store(&index, 1, &other);
     // The index holds no block for the third worker: the decode side's
     // sends to it are written, two blocks of each prompt.
-    let side = Bed::new(affinity, paired(), 3);
+    let side = Bed::new(affinity, paired_as(keyed_by_block), 3);
     let (written, waiting) = (prompt(1_000, 4), prompt(5_000, 4));
     for first in [1_000, 5_000] {
         let begun = prompt(first, 2);
@@ -2208,7 +2549,7 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     // a block: one write stands in the record, the other waits.
     let alone = Bed {
         pool: PoolAffinity::default(),
-        spec: alone_sampled(2),
+        spec: alone_sampled_as(2, keyed_by_block),
         ..side
     };
     alone.decide(&request(&written, 7, NOW), Some(1));
@@ -2230,14 +2571,14 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     // two blocks too, and neither its entry nor a naming holds them.
     let side = Bed {
         pool: PoolAffinity::default(),
-        spec: paired(),
+        spec: paired_as(keyed_by_block),
         ..alone
     };
     assert_eq!(holds(&side), [short.clone(), short]);
     // A single request under the preset is named neither profile's send.
     let merged = Bed {
         pool: PoolAffinity::default(),
-        spec: preset("cache_aware"),
+        spec: recorded("cache_aware"),
         ..side
     };
     assert!(merged.holders(&written, NOW).is_empty());
@@ -2270,9 +2611,11 @@ fn lending_whenever() -> (Affinity, Arc<ChainIndex>, Arc<TokenTree>) {
 /// worker's events store a block, the next decision finds the index's word
 /// moved and reads the table again inside its second. The index then names
 /// the request's holder alone, and no tree's match is made. The classic
-/// policy asks its index before every request
-/// (`model_gateway/src/policies/cache_aware.rs:1802-1808`) and decides by
-/// the index alone once it holds a block (`:1516-1524`).
+/// policy asks its index ahead of its trees, for a request of token ids
+/// under a tree index that it does not shed for KV pressure first
+/// (`event_index_for`, `model_gateway/src/policies/cache_aware.rs`), and
+/// decides by the index alone once it holds a block
+/// (`select_worker_scanned`).
 #[test]
 fn a_models_first_block_decides_the_next_request_by_the_index() {
     let (affinity, index, _tree) = lending_whenever();
@@ -2299,8 +2642,8 @@ fn a_models_first_block_decides_the_next_request_by_the_index() {
 /// token tree: it is named the worker the tree was written for, and not the
 /// worker picked under the index. The classic policy reads an index that
 /// holds no block as no index
-/// (`model_gateway/src/policies/cache_aware.rs:1806-1808`) and decides in
-/// its token tree (`:1525-1533`).
+/// (`event_index_for`, `model_gateway/src/policies/cache_aware.rs`) and
+/// decides in its token tree (`select_worker_scanned`).
 #[test]
 fn the_last_blocks_leaving_returns_the_next_request_to_the_tree() {
     let (affinity, index, _tree) = lending_whenever();
@@ -2322,9 +2665,9 @@ fn the_last_blocks_leaving_returns_the_next_request_to_the_tree() {
 
 /// A table handed an index that holds no block reads as a table handed
 /// none. No worker is asked for its number and the index's lookup is not
-/// made. Under a host that lends no tree, the record of sent prefixes
-/// speaks for every worker of the list: a pick is written there, and the
-/// next request is named its worker.
+/// made. Under a hash index the record of sent prefixes speaks for every
+/// worker of the list: a pick is written there, and the next request is
+/// named its worker.
 #[test]
 fn an_index_that_holds_no_block_is_read_as_no_index() {
     /// An index that holds no block, and counts what it is asked.
@@ -2376,7 +2719,7 @@ fn an_index_that_holds_no_block_is_read_as_no_index() {
     }
 
     let empty = Arc::new(Empty::default());
-    let bed = Bed::new(Affinity::default(), preset("cache_aware"), 2);
+    let bed = Bed::new(Affinity::default(), recorded("cache_aware"), 2);
     bed.affinity
         .set_indexes(Arc::new(Lends(Arc::clone(&empty))) as Arc<dyn CacheIndexes>);
     let asked = prompt(1_000, 4);
@@ -2450,6 +2793,287 @@ fn a_decision_that_meets_a_table_being_read_decides_by_the_one_that_stands() {
     assert!(met.tree.is_some(), "inside the tree");
 }
 
+/// Under a tree index a profile that reads sent prefixes, and no stage of
+/// which reads the index's holders, is decided inside the lent token tree
+/// under a model whose index holds a block too. Its table asks for the
+/// tree beside the index: its request is named the worker the tree was
+/// written for, and not the index's holder of the same prompt. Where its
+/// host names no entry, or lends no tree, it is named nobody: the index
+/// names it nothing. A profile that reads cache events is named the
+/// index's holder alone, over each of the two hosts. The classic policy
+/// takes at most one of its three cache-aware roads for a request
+/// (`select_worker_scanned` in `model_gateway/src/policies/cache_aware.rs`).
+#[test]
+fn a_reader_of_sent_prefixes_alone_is_decided_in_the_token_tree_beside_an_index() {
+    let (affinity, index, _tree) = lending_whenever();
+    let asked = tokens(1_000, 4);
+    // Worker 2 holds the prompt by its events.
+    store(&index, 2, &hashes_of(&hashed(&asked)));
+    let alone = Bed::new(affinity, alone_sampled(4), 4);
+    // The tree is written for worker 1, beside the index.
+    assert!(alone.keyed(&asked, 0, Some(1)).is_empty());
+    let in_tree = alone.keyed_whole(&asked, 0, None);
+    assert_eq!(in_tree.holders, [(1, 0, 4)]);
+    assert!(in_tree.tree.is_some(), "a tree's match");
+    assert!(alone.holders(&hashed(&asked), NOW).is_empty(), "no entry");
+    // A host that lends no tree: the index names such a profile nothing
+    // there either, though it holds the prompt for worker 2.
+    let (unlent, _, held) = hosted(true);
+    let held = held.expect("the host's index");
+    store(&held, 2, &hashes_of(&hashed(&asked)));
+    let bare = Bed::new(unlent, alone_sampled(4), 4);
+    assert!(bare.holders(&hashed(&asked), NOW).is_empty(), "no tree");
+    // That host's index names worker 2 to a profile that reads cache events.
+    let merged = Bed {
+        pool: PoolAffinity::default(),
+        spec: preset("cache_aware"),
+        ..bare
+    };
+    assert_eq!(merged.holders(&hashed(&asked), NOW), [(2, 4, 0)]);
+
+    let events = Bed {
+        pool: PoolAffinity::default(),
+        spec: preset("cache_aware"),
+        ..alone
+    };
+    let by_index = events.keyed_whole(&asked, 0, None);
+    assert_eq!(by_index.holders, [(2, 4, 0)]);
+    assert_eq!(by_index.tree, None, "no tree's match under the index");
+}
+
+/// A reader of its holders in a tree alone is named no warming row, beside
+/// an index that holds a block too. The index names its request nothing,
+/// and a tree's holders carry no block of the index's, which the warm-up
+/// stage tells a miss by: named a warming row, the request would be a miss
+/// to that stage whatever its tree matched. Two workers: the first was sent
+/// the prompt and holds it by its events, the second holds nothing and is
+/// thin. The warm-up stage's numbers take every miss for a warming worker
+/// and divert no hit. Named no warming row, the stages pick the first
+/// worker. A request that names no entry, or whose host lends no tree, is
+/// named nobody and no warming row either. A profile that reads cache
+/// events is named the thin worker as warming over the same list, and
+/// picks the first too: the index's holder is a hit. The classic policy
+/// calls its warm-up slice on its road of cache events alone
+/// (`select_worker_event_driven` in
+/// `model_gateway/src/policies/cache_aware.rs`).
+#[test]
+fn a_reader_of_a_tree_alone_is_named_no_warming_row() {
+    use crate::document::spec::{AffinitySource, ScoreSpec};
+
+    // The cache-aware preset under a warm-up stage that takes every miss
+    // and diverts no hit, its prefix stage reading sent prefixes alone
+    // where `alone`.
+    let spec = |alone: bool| {
+        let stage = WarmupSliceParams {
+            weight: 8.0,
+            share: Some(1.0),
+            blocks: Some(1),
+            thin_ratio: Some(0.5),
+            divert_every: Some(0),
+            ..WarmupSliceParams::default()
+        };
+        ruled_by(stage, |profile| {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    prefix.source = alone.then_some(AffinitySource::Predictor);
+                }
+            }
+        })
+    };
+    let (affinity, index, _tree) = lending_whenever();
+    let asked = tokens(1_000, 8);
+    let hashes = hashed(&asked);
+    // Worker 0 holds the prompt by its events, and worker 1 nothing.
+    store(&index, 0, &hashes_of(&hashes));
+    let rows = records(&[WorkerId(1), WorkerId(2)]);
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    // The row the profile's own stages pick for the request, its entry
+    // named in the lent tree.
+    let placed = |bed: &Bed| {
+        let key = TokenKey {
+            tokens: Cow::Borrowed(&asked[..]),
+            marker: 0,
+        };
+        let mut scratch = Scratch::new();
+        let decision = decide(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut request(&hashes, 7, NOW),
+            None,
+            |_| Some(key),
+            || None,
+            |_| true,
+            |request| {
+                let engine = bed.spec.engine();
+                engine.decide(request, &pool, &rows, &Constraints::default(), &mut scratch)
+            },
+        );
+        let pick = decision.pick().expect("a pick");
+        pick.targets.first().expect("a target").position
+    };
+    let alone = Bed::new(affinity, spec(true), 2);
+    // The tree is written for worker 0, beside the index.
+    assert!(alone.keyed(&asked, 0, Some(0)).is_empty());
+    let in_tree = alone.keyed_whole(&asked, 0, None);
+    assert_eq!(in_tree.holders, [(0, 0, 8)]);
+    assert!(in_tree.warming.is_empty(), "no warming row beside a tree");
+    assert_eq!(placed(&alone), 0, "the worker the tree names");
+    // No entry named: nobody holds the prompt, and nobody warms.
+    let unnamed = alone.decide(&request(&hashes, 7, NOW), None);
+    assert_eq!(unnamed, Some(Named::default()));
+    // Nor under a host that lends no tree, whose index holds the prompt
+    // for worker 0 the same.
+    let (unlent, _, held) = hosted(true);
+    store(&held.expect("the host's index"), 0, &hashes_of(&hashes));
+    let bare = Bed::new(unlent, spec(true), 2);
+    let bare = bare.decide(&request(&hashes, 7, NOW), None);
+    assert_eq!(bare, Some(Named::default()), "no tree lent");
+
+    let events = Bed {
+        pool: PoolAffinity::default(),
+        spec: spec(false),
+        ..alone
+    };
+    let by_index = events.keyed_whole(&asked, 0, None);
+    assert_eq!(by_index.holders, [(0, 8, 0)]);
+    assert_eq!(by_index.warming, [1], "the thin worker warms");
+    assert_eq!(placed(&events), 0, "the index's holder is a hit");
+}
+
+/// A filter or a picker that declares that it reads a request's holders
+/// from the cache events keeps the index's lookup beside a prefix stage
+/// that reads sent prefixes alone. Under a tree index a profile reads its
+/// holders in a tree alone where no stage of it reads those holders: a
+/// scorer, a filter or its picker can each turn the word. It is a word of
+/// its own: the record of sent prefixes speaks by the scorers' word,
+/// which no filter and no picker turns. So a filter its host registers
+/// is named the index's holder of a prompt. Named nobody, a filter that
+/// keeps a holder alone would refuse every worker.
+#[test]
+fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sent_prefixes() {
+    use crate::{
+        document::{spec::ProfileSpec, Needs},
+        engine::{
+            decision::Targets,
+            framework::{Filter, Picker, TieBand},
+            view::{Candidate, Constraints},
+        },
+        stages::{lifecycle::Lifecycle, registry::StageRegistry},
+    };
+
+    /// A stage that declares that it reads a request's holders from the
+    /// cache events: a filter that keeps every row, and a picker.
+    #[derive(Debug)]
+    struct ReadsHolders;
+    fn declared() -> Needs {
+        Needs {
+            affinity: true,
+            events: true,
+            token_hashes: true,
+            ..Needs::default()
+        }
+    }
+    impl Filter for ReadsHolders {
+        fn name(&self) -> &'static str {
+            "reads-holders"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn needs(&self) -> Needs {
+            declared()
+        }
+    }
+    impl Lifecycle for ReadsHolders {}
+    impl Picker for ReadsHolders {
+        fn name(&self) -> &'static str {
+            "picks-by-holders"
+        }
+
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            _: &[f32],
+            _: TieBand,
+            _: &mut Targets,
+        ) {
+        }
+
+        fn needs(&self) -> Needs {
+            declared()
+        }
+    }
+    let mut catalog = StageRegistry::builtin();
+    let added = catalog.filter("reads-holders", || Box::new(ReadsHolders));
+    let added =
+        added.and_then(|catalog| catalog.picker("picks-by-holders", || Box::new(ReadsHolders)));
+    added.expect("two free names");
+    // The cache-aware preset, its prefix stage reading sent prefixes
+    // alone, turned by `change`.
+    let under = |change: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = reading_alone(PolicySpec::preset("cache_aware").expect("the preset"));
+        document.generation = 1;
+        let profile = document.profiles.get_mut("cache_aware");
+        change(profile.expect("the preset's profile"));
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
+    };
+    // The scorers' word of the record, then the word of every stage.
+    let words = |spec: &AppliedSpec| {
+        let engine = spec.engine();
+        let sent = engine.reads_sent_alone_for(MODEL, Phase::Single);
+        (sent, engine.reads_tree_alone_for(MODEL, Phase::Single))
+    };
+    assert_eq!(words(&under(&|_| {})), (true, true), "no stage declares");
+    let picked = under(&|profile| profile.pick = "picks-by-holders".into());
+    assert_eq!(words(&picked), (true, false), "the picker declares it");
+    let filtered = under(&|profile| profile.filter.push("reads-holders".into()));
+    assert_eq!(words(&filtered), (true, false), "a filter declares it");
+
+    let (affinity, index, _tree) = lending_whenever();
+    let asked = tokens(1_000, 4);
+    // Worker 2 holds the prompt by its events.
+    store(&index, 2, &hashes_of(&hashed(&asked)));
+    let bed = Bed::new(affinity, filtered, 4);
+    let by_index = bed.keyed_whole(&asked, 0, None);
+    assert_eq!(by_index.holders, [(2, 4, 0)]);
+    assert_eq!(by_index.tree, None, "no tree's match under the index");
+}
+
+/// Under a tree index a host that lends no tree is named no holder for a
+/// single request that is named its rows, of text or of token ids under a
+/// model whose index holds no block: such a decision reads no record.
+/// A pick of such a request writes no prefix, so the next one is named
+/// nobody too, and the model's record of sent prefixes stays empty. Among
+/// its cache-aware roads the classic policy sends such a request to a tree
+/// of its own under its tree index (`select_worker_scanned` in
+/// `model_gateway/src/policies/cache_aware.rs`): a host that wants those
+/// holders named lends its trees.
+#[test]
+fn a_host_that_lends_no_tree_is_named_no_holder_for_a_single_request() {
+    let (affinity, _, _) = hosted(true);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    for asked in [prompt(1_000, 4), worded(&text(1_000, 4))] {
+        let picked = bed.decide(&request(&asked, 7, NOW), Some(1));
+        assert!(picked.expect("rows named").holders.is_empty());
+        assert!(bed.holders(&asked, NOW).is_empty(), "nobody is named");
+    }
+    let standing = bed.pool.table.load();
+    let table = standing.as_deref().expect("the list's table");
+    let record = table.record.as_ref().expect("the model's record");
+    assert_eq!(record.predictor.read().len(), 0, "nothing is written");
+}
+
 /// A profile whose stages read no affinity is named no row: its decision
 /// is handed the request as it stands, and the host is asked nothing. Under
 /// a document none of whose bindings reads affinity, its list keeps no
@@ -2490,7 +3114,7 @@ fn the_engine_decides_by_the_rows_named() {
         if let Some(index) = &index {
             store(index, 7, &hashes_of(&asked));
         }
-        let bed = Bed::new(affinity, preset("cache_aware"), WORKERS);
+        let bed = Bed::new(affinity, recorded("cache_aware"), WORKERS);
         let rows = records(&bed.ids);
         let facts = PoolFacts {
             pool_size: WORKERS as u32,
@@ -2570,7 +3194,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
         } else {
             (&prefills.pool, &prefills.spec)
         };
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &prefills.affinity,
             pool,
@@ -2582,7 +3206,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
             &mut filled,
         );
         let read = read.expect("the record speaks for the third prefill");
-        (filled, read, pool)
+        (filled.rows().to_vec(), read, pool)
     };
     let record = |(filled, read, pool): (Vec<AffinityFacts>, PrefixRead, &PoolAffinity)| {
         record_by_column(pool, Phase::Prefill, &facts, read, &filled, prefills.ids[1]);
@@ -2612,25 +3236,26 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// A single decision reads the record of sent prefixes by its own reader's
-/// word, and never by a pair's side's. A binding of the decode phase alone
-/// whose prefix stage reads cache events alone (`source: index`) is listed
-/// ahead of a pair whose decode profile reads sent prefixes alone. The
-/// decodes' pool keeps the record for that side, and a decode request asked
-/// alone is decided by a profile that reads none of it: the table's word is
-/// `false`. So that request is named the index's holder under a sample of
-/// one, though the side sent the prompt to another worker. Its pick of a
-/// worker the index holds a block for writes nothing, and its pick of a
-/// worker with no block is written, as under any profile that reads cache
-/// events. The side reads what it sent itself throughout.
+/// Under a tree index a decode asked alone and named its rows reads no
+/// record of sent prefixes, whatever the pair's decode side reads. A
+/// binding of the decode phase alone whose prefix stage reads cache
+/// events alone (`source: index`) is listed ahead of a pair whose decode
+/// profile reads sent prefixes alone. The decodes' pool keeps the record
+/// for that side, and the table holds the two readers' words apart:
+/// `false` for the request asked alone, `true` for the side. That request
+/// is named its rows. So it is named the index's holder under a sample of
+/// one, though the side sent the prompt to another worker, and none of its
+/// picks is written: not of a worker the index holds a block for, and not
+/// of a worker with no block. The side reads what it sent itself
+/// throughout.
 ///
-/// Before, the pool's word there was the side's, and the record's holders
-/// were named ahead of the index's for that request. The classic router has
-/// no twin: it keeps one policy a side
-/// (`model_gateway/src/policies/registry.rs:1338-1354`), so no second
-/// profile decides over a side's list.
+/// The classic router has no twin: it keeps one policy object for a pair's
+/// decode side (`get_decode_policy` in
+/// `model_gateway/src/policies/registry.rs`), which a pair's selection asks
+/// (`pair_pass` in `model_gateway/src/routers/common/placement.rs`), so no
+/// second policy decides over a side's list.
 #[test]
-fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
+fn a_decode_asked_alone_reads_no_record_beside_a_pairs_side() {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
 
     let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
@@ -2673,7 +3298,7 @@ fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
         ..paired
     };
     let side = || {
-        let mut filled = Vec::new();
+        let mut filled = Column::default();
         let read = column(
             &decodes.affinity,
             &decodes.pool,
@@ -2684,7 +3309,117 @@ fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
             &paired,
             &mut filled,
         );
-        (filled, read.expect("the record speaks to the side"))
+        let read = read.expect("the record speaks to the side");
+        (filled.rows().to_vec(), read)
+    };
+    let holds = || held(&side().0);
+
+    // The pair's side sends the prompt to the second decode.
+    let (filled, read) = side();
+    assert_eq!(held(&filled), [(0, 0), (0, 0), (4, 0), (0, 0)]);
+    record_by_column(
+        &decodes.pool,
+        Phase::Decode,
+        &paired,
+        read,
+        &filled,
+        decodes.ids[1],
+    );
+    let sent = [(0, 0), (0, 4), (4, 0), (0, 0)];
+    assert_eq!(holds(), sent);
+
+    // The decode request asked alone is named the index's holder, and
+    // neither of its picks is written.
+    let named = decodes.decide(&asked_alone, None).expect("rows");
+    assert_eq!(named.holders, [(2, 4, 0)]);
+    decodes.decide(&asked_alone, Some(0));
+    assert_eq!(holds(), sent, "a pick of a worker with a block");
+    decodes.decide(&asked_alone, Some(3));
+    assert_eq!(holds(), sent, "a pick of a worker with no block");
+
+    // The table holds the two words apart: the single decision's reader
+    // reads no record alone, and the side's own profile does.
+    let standing = decodes.pool.table.load();
+    let table = standing.as_deref().expect("the decodes' table");
+    assert!(!table.alone && table.side_alone && table.record.is_some());
+    assert_eq!(decodes.affinity.left_out(), 0);
+}
+
+/// A single decision reads the record of sent prefixes by its own reader's
+/// word, and never by a pair's side's. A binding of the decode phase alone
+/// whose prefix stage reads cache events alone (`source: index`) is listed
+/// ahead of a pair whose decode profile reads sent prefixes alone. The
+/// decodes' pool keeps the record for that side, and a decode request asked
+/// alone is decided by a profile that reads none of it: the table's word is
+/// `false`. So that request is named the index's holder under a sample of
+/// one, though the side sent the prompt to another worker. Its pick of a
+/// worker the index holds a block for writes nothing, and its pick of a
+/// worker with no block is written, as under any profile that reads cache
+/// events. The side reads what it sent itself throughout.
+///
+/// Before, the pool's word there was the side's, and the record's holders
+/// were named ahead of the index's for that request. The classic router has
+/// no twin: it keeps one policy a side
+/// (`model_gateway/src/policies/registry.rs:1338-1354`), so no second
+/// profile decides over a side's list.
+#[test]
+fn a_single_decision_reads_the_record_by_its_own_word_beside_a_pairs_side() {
+    use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
+
+    let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
+    let mut document = reading_alone(pair.expect("the pair presets"));
+    document.generation = 1;
+    let stock = PolicySpec::preset("cache_aware").expect("the preset");
+    let mut ahead = stock.bindings[0].clone();
+    ahead.matcher.phase = vec![Phase::Decode];
+    ahead.profile = Some("ahead".into());
+    document.bindings.insert(0, ahead);
+    let by_index = stock.profiles.into_values().next();
+    let mut by_index = by_index.expect("the preset's profile");
+    for stage in &mut by_index.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.source = Some(AffinitySource::Index);
+        }
+    }
+    by_index.pick = PickStage::Best(BestParams { sample: 1 }).into();
+    document.profiles.insert("ahead".into(), by_index);
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
+    let engine = spec.engine();
+    assert!(!engine.reads_sent_for(MODEL, Phase::Decode));
+    assert!(engine.side_reads_sent_alone(MODEL, Phase::Decode));
+    assert_eq!(engine.pool_record_for(MODEL, Phase::Decode), Some(false));
+    assert_eq!(engine.affinity_rows_cap(MODEL, Phase::Decode), 1);
+
+    // The index holds the prompt for the third decode, another prompt's
+    // block for the first two and nothing for the fourth.
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let asked = prompt(1_000, 4);
+    let other = hashes_of(&prompt(9_000, 1));
+    store(&index, 0, &other);
+    store(&index, 1, &other);
+    store(&index, 2, &hashes_of(&asked));
+    let decodes = Bed::new(affinity, spec, 4);
+    let paired = request(&asked, 7, NOW);
+    let asked_alone = RequestFacts {
+        phase: Phase::Decode,
+        ..paired
+    };
+    let side = || {
+        let mut filled = Column::default();
+        let read = column(
+            &decodes.affinity,
+            &decodes.pool,
+            &decodes.spec,
+            &decodes.workers,
+            &decodes.ids,
+            Phase::Decode,
+            &paired,
+            &mut filled,
+        );
+        let read = read.expect("the record speaks to the side");
+        (filled.rows().to_vec(), read)
     };
     let holds = || held(&side().0);
 
@@ -2784,7 +3519,8 @@ fn a_profile_named_no_row_is_handed_the_prefix_its_pick_sent() {
 /// the index holds blocks for: its pick of that worker is written, and the
 /// column of the repeat holds it. A request hashed by its text asks no
 /// index, as under the classic router
-/// (`model_gateway/src/policies/cache_aware.rs:1511-1538`, `:3519-3596`).
+/// (`select_worker_scanned` and `select_worker_with_text`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 /// A request hashed by token blocks answers as before beside it: its pick
 /// of that worker writes nothing, and its column holds the index's blocks.
 #[test]
@@ -2897,7 +3633,7 @@ fn a_pick_states_its_workers_entry_of_the_rows_the_engine_named() {
     let hashes = hashes_of(&asked);
     store(&index, 5, &hashes[..2]);
     store(&index, 2, &hashes);
-    let bed = Bed::new(affinity, preset("cache_aware"), 8);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 8);
     let facts = request(&asked, 7, NOW);
     assert_eq!(bed.states(&facts, 2), holds(4, 4, OverlapSource::Index));
     assert_eq!(bed.states(&facts, 5), holds(2, 4, OverlapSource::Index));
@@ -2912,7 +3648,7 @@ fn a_pick_states_its_workers_entry_of_the_rows_the_engine_named() {
     // No index: the miss's pick wrote the request's prefix for its worker
     // in the record.
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 8);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 8);
     assert_eq!(bed.states(&facts, 0), holds(0, 4, OverlapSource::None));
     assert_eq!(bed.states(&facts, 0), holds(4, 4, OverlapSource::Predictor));
 }
@@ -2976,8 +3712,9 @@ fn a_pick_made_inside_a_hosts_token_tree_states_the_matchs_tokens() {
     let longer = tokens(1_000, 6);
     let shared = holds(64, 96, OverlapSource::Tree);
     assert_eq!(stated_in_tree(&bed, &longer, 1), shared);
-    // No entry named: the record of hashed prefixes, which nothing wrote.
-    // Its rows carry no tree's match, and are read in whole blocks.
+    // No entry named: under a tree index, and with no index of the
+    // host's, nobody is named. The rows carry no tree's match, and the
+    // request is counted in whole blocks.
     let hashes = hashed(&asked);
     assert_eq!(bed.states(&request(&hashes, 7, NOW), 1), miss);
     let named = bed.decide(&request(&hashes, 7, NOW), None);
@@ -3021,7 +3758,7 @@ fn a_pick_made_inside_a_hosts_string_tree_states_the_matchs_chars() {
         // The match names the first worker alone, and the pick is the second.
         assert_eq!(stated(&asked, 2), miss, "{fill}");
     }
-    // No entry named: the record of hashed windows, which nothing wrote.
+    // No entry named: under a tree index a text is named nobody.
     let hashes = worded(&text(1_000, 4));
     assert_eq!(bed.states(&request(&hashes, 7, NOW), 1), miss);
 }
@@ -3067,7 +3804,8 @@ fn a_pick_its_rule_keeps_from_the_profile_states_nothing() {
 /// one its host filled. With the two profiles the other way round the pick
 /// states. The gateway's classic router observes a match ratio inside its
 /// cache-aware policy alone
-/// (`model_gateway/src/policies/cache_aware.rs:2686-2687`, `:3137`).
+/// (`select_worker_event_driven` and `log_tree_decision`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_shadow_that_reads_affinity_states_nothing_of_the_live_pick() {
     // One preset's profile live, and another's as its shadow.
@@ -3143,7 +3881,7 @@ fn a_worker_that_asks_for_events_and_publishes_none_keeps_its_prompt() {
     use crate::engine::view::LoadRow;
 
     let (affinity, _, index) = hosted(true);
-    let bed = Bed::new(affinity, preset("cache_aware"), 3);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 3);
     let index = index.expect("the cache index");
     for worker in &bed.workers {
         let number = index.intern_worker(worker.url()).expect("a worker number");
@@ -3202,7 +3940,7 @@ fn a_request_sent_a_moment_ago_writes_nothing() {
 
     for (last, depth_after_eviction) in [(NOW, 7), (NOW + (1 << 20), 8)] {
         let (affinity, _, _) = hosted(false);
-        let bed = Bed::new(affinity, preset("cache_aware"), 1);
+        let bed = Bed::new(affinity, recorded("cache_aware"), 1);
         bed.decide(&first, Some(0));
         assert_eq!(bed.holders(&asked, NOW), [(0, 0, 8)]);
 
@@ -3212,8 +3950,10 @@ fn a_request_sent_a_moment_ago_writes_nothing() {
             bed.decide(&request(&asked, 7, last), Some(0));
         }
 
-        // The older of the two ends loses one block.
-        let record = bed.affinity.record_of(MODEL, 8, 1, false, None);
+        // The older of the two ends loses one block. The record is the
+        // one the document keys at its boundaries.
+        let keyed = Some(bed.spec.boundaries());
+        let record = bed.affinity.record_of(MODEL, 8, 1, false, keyed);
         record.predictor.write().sweep(1);
         assert_eq!(
             bed.holders(&asked, last),
@@ -3233,7 +3973,7 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
         (3_000, 33, &[16, 32, 33]),
     ];
     let (affinity, _, _) = hosted(false);
-    let previous = Bed::new(affinity, preset("cache_aware"), 2);
+    let previous = Bed::new(affinity, recorded("cache_aware"), 2);
 
     // Give every block an older tick on a worker outside the next list.
     for &(first, blocks, _) in &cases {
@@ -3276,14 +4016,19 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
         assert_eq!(named.holders, [(0, 0, end)]);
     }
 
-    // A write at any repeated end puts it after the marker.
-    let record = bed.affinity.record_of(MODEL, 1, 1, false, None);
+    // A write at any repeated end puts it after the marker. The record is
+    // the one the document keys at its boundaries.
+    let keyed = Some(bed.spec.boundaries());
+    let record = bed.affinity.record_of(MODEL, 1, 1, false, keyed);
     record.predictor.write().sweep(usize::MAX);
     assert_eq!(
         bed.holders(&marker, NOW),
         [(0, 0, 1)],
         "the marker stays newest"
     );
+    // Behind the sweep the long prompt names no worker of the list: its
+    // blocks for worker 0, named above, left that record.
+    assert!(bed.holders(&prompt(1_000, 40), NOW).is_empty());
 }
 
 /// A repeat names the picked worker at a predicted depth of twelve blocks.
@@ -3291,7 +4036,7 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
 #[test]
 fn a_namespace_keeps_its_prefixes_apart() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 1);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 1);
     let asked = prompt(1_000, 12);
     let mut facts = request(&asked, 7, NOW);
 
@@ -3310,7 +4055,7 @@ fn a_text_request_is_recorded_and_absent_hashes_are_not() {
     use crate::engine::view::TEXT_BYTES_PER_TOKEN;
 
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 1);
+    let bed = Bed::new(affinity, handed_whole(), 1);
     let empty = PromptHashes::default();
     bed.decide(&request(&empty, 7, NOW), Some(0));
 
@@ -3336,7 +4081,7 @@ fn a_text_request_is_recorded_and_absent_hashes_are_not() {
         12,
         "one placement per window"
     );
-    assert_eq!(bed.holders(&asked, NOW), [(0, 0, 12)]);
+    assert_eq!(bed.holding(&asked, NOW), [(0, 0, 12)]);
 }
 
 /// A shed leaves the first prompt's twelve prefix keys in the buffer.
@@ -3350,7 +4095,8 @@ fn a_decision_that_names_no_row_writes_nothing_of_the_one_before() {
     binding.matcher.model = MODEL.into();
     document.bindings.insert(0, binding);
     document.profiles.extend(reader.profiles);
-    let spec = AppliedSpec::validate(&document).expect("both bindings validate");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("both bindings validate");
 
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, spec, 1);
@@ -3425,7 +4171,8 @@ fn a_cap_the_records_holders_fill_is_not_read_past() {
             prefix.source = Some(AffinitySource::Predictor);
         }
     }
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
 
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
@@ -3482,11 +4229,12 @@ fn a_cap_the_records_holders_fill_is_not_read_past() {
     });
 }
 
-/// Under a source that reads the record alone the record's holders are
-/// named ahead of the index's, and the index is asked in the room they
-/// leave. Where the record names fewer holders than the profile's sample
-/// and the index holds the request for another worker, each holder stands
-/// in the naming once: the record is not read again behind the index.
+/// Under a hash index and a source that reads the record alone, the
+/// record's holders are named ahead of the index's, and the index is asked
+/// in the room they leave. Where the record names fewer holders than the
+/// profile's sample and the index holds the request for another worker,
+/// each holder stands in the naming once: the record is not read again
+/// behind the index.
 #[test]
 fn a_record_named_ahead_is_not_named_again_behind_the_index() {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
@@ -3503,7 +4251,8 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
             prefix.source = Some(AffinitySource::Predictor);
         }
     }
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
     assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 3);
 
     let (affinity, _, index) = hosted(true);
@@ -3520,9 +4269,9 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
 }
 
 /// A naming is made once a decision, ahead of its filters. The holders the
-/// record names stand in it by row, each with its depth, and they stand
-/// whole where the filters refuse every worker. The model has no index: a
-/// single request of token ids beside one is named by the index alone.
+/// record names under a hash index stand in it by row, each with its depth,
+/// and they stand whole where the filters refuse every worker. The model
+/// has no index here, so the record alone names.
 #[test]
 fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
     use crate::document::spec::{BestParams, PickStage};
@@ -3534,7 +4283,8 @@ fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
         .get_mut("cache_aware")
         .expect("the profile");
     profile.pick = PickStage::Best(BestParams { sample: 2 }).into();
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
     assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 2);
 
     let (affinity, _, _) = hosted(false);
@@ -3593,12 +4343,13 @@ fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
     assert_eq!(named_when(false), first);
 }
 
-/// A list whose every worker the index holds a block for still reads the
+/// A column whose every worker the index holds a block for still reads the
 /// record for a request hashed by its text, and writes its pick there: such
 /// a request asks the index nothing. The classic router reads its tree of
 /// sent texts for a request with no token ids, however many workers its
 /// index of cache events names
-/// (`model_gateway/src/policies/cache_aware.rs:1511-1538`, `:3519-3596`). A
+/// (`select_worker_scanned` and `select_worker_with_text`,
+/// `model_gateway/src/policies/cache_aware.rs`). A
 /// request hashed by token blocks reads no record over the same list and
 /// writes none, as before.
 #[test]
@@ -3608,20 +4359,20 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     let other = hashes_of(&prompt(9_000, 1));
     store(&index, 0, &other);
     store(&index, 1, &other);
-    let bed = Bed::new(affinity, preset("cache_aware"), 2);
+    let bed = Bed::new(affinity, handed_whole(), 2);
     let said = text(1_000, 4);
     let asked = worded(&said);
     let tokens = prompt(1_000, 4);
 
-    let named = bed.decide(&request(&asked, 7, NOW), Some(1));
-    assert!(
-        named.expect("rows").holders.is_empty(),
+    assert_eq!(
+        bed.handed(&request(&asked, 7, NOW), Some(1)),
+        [(0, 0); 2],
         "nobody was sent the text before this pick"
     );
-    assert_eq!(bed.holders(&asked, NOW), [(1, 0, 4)]);
+    assert_eq!(bed.holding(&asked, NOW), [(1, 0, 4)]);
     bed.decide(&request(&tokens, 7, NOW), Some(1));
     assert!(
-        bed.holders(&tokens, NOW).is_empty(),
+        bed.holding(&tokens, NOW).is_empty(),
         "a token request's pick writes nothing"
     );
 
@@ -3634,8 +4385,14 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     let record = table.record.as_ref().expect("the model's record");
     assert_eq!(record.predictor.read().len(), 4, "the text's four windows");
     let reads = |prompt: &PromptHashes| {
-        let mut buffers = Buffers::new();
-        let read = table.name(&request(prompt, 7, NOW), None, &mut buffers);
+        let (mut buffers, mut column) = (Buffers::new(), Column::default());
+        let read = table.fill(
+            &request(prompt, 7, NOW),
+            table.alone,
+            &mut buffers,
+            &mut column,
+            table.column.len(),
+        );
         (read.is_some(), buffers.keys.len())
     };
     assert_eq!(reads(&asked), (true, 4), "a request of text reads it");
@@ -3645,14 +4402,14 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
 /// A single request of token ids under an index that holds a block reads
 /// no record and writes none, whoever of the list the index speaks for: a
 /// naming folds no key and a pick leaves no entry. Once the index holds no
-/// block it says so, the next decision reads the table again, and the
-/// record is read and written from that decision on: the table's second
-/// is not waited for.
+/// block it says so, the next decision reads the table again, and under a
+/// hash index, as here, the record is read and written from that decision
+/// on: the table's second is not waited for.
 #[test]
 fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
-    let bed = Bed::new(affinity, preset("cache_aware"), 2);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 2);
     let asked = prompt(1_000, 4);
     let other = hashes_of(&prompt(9_000, 1))[0];
 
@@ -3756,7 +4513,7 @@ fn an_empty_index_write_keeps_the_predicted_worker_named() {
 fn a_stale_prediction_cannot_name_a_worker_the_index_already_names() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
-    let bed = Bed::new(affinity, preset("cache_aware"), 2);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 2);
     let asked = prompt(1_000, 4);
 
     bed.decide(&request(&asked, 7, NOW), Some(1))
@@ -3784,7 +4541,8 @@ fn a_pool_past_one_word_of_workers_is_read_whole() {
         .get_mut("cache_aware")
         .expect("the profile");
     profile.pick = "best".into();
-    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates");
 
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
@@ -3820,7 +4578,7 @@ fn a_pool_past_one_word_of_workers_is_read_whole() {
 #[test]
 fn a_worker_outside_the_list_hides_no_shorter_prefix_inside_it() {
     let (affinity, _, _) = hosted(false);
-    let both = Bed::new(affinity, preset("cache_aware"), 2);
+    let both = Bed::new(affinity, recorded("cache_aware"), 2);
     let four = prompt(1_000, 4);
     let three = prompt(1_000, 3);
     both.decide(&request(&four, 7, NOW), Some(0));
@@ -3861,7 +4619,7 @@ fn a_source_that_reads_the_record_alone_names_its_holders_first() {
             }
         }
         profile.pick = PickStage::Best(BestParams { sample }).into();
-        AppliedSpec::validate(&document).expect("the document validates")
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("the document validates")
     };
 
     let (affinity, _, index) = hosted(true);
@@ -3896,7 +4654,7 @@ fn a_removal_waits_for_no_decider_of_another_model() {
     const READER_MODEL: &str = "model-b";
 
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 1);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 1);
     let asked = prompt(1_000, 4);
     let facts = request(&asked, 7, NOW);
     bed.decide(&facts, Some(0));
@@ -3952,6 +4710,11 @@ fn a_removal_waits_for_no_decider_of_another_model() {
 /// record alone, under a pick of the best of one: a profile one stage of
 /// which reads cache events and another does not.
 fn mixed() -> AppliedSpec {
+    mixed_as(|document| document)
+}
+
+/// [`mixed`], its document as `change` leaves it.
+fn mixed_as(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, PrefixAffinityParams};
 
     let mut document = PolicySpec::preset("cache_aware").expect("the preset");
@@ -3968,7 +4731,7 @@ fn mixed() -> AppliedSpec {
         })
         .into(),
     );
-    let spec = AppliedSpec::validate(&document).expect("valid mixed profile");
+    let spec = AppliedSpec::validate(&change(document)).expect("valid mixed profile");
     assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 1);
     spec
 }
@@ -3999,30 +4762,6 @@ fn a_stage_that_reads_cache_events_keeps_the_index_holders_first() {
     assert_eq!(warm.holders, [(1, 4, 0)], "row 1 keeps the only slot");
 }
 
-/// Under the same profile a request of text reads no index. The stage that
-/// reads the record alone is named what the record holds: the record takes
-/// the request's pick, and the next request is named its worker.
-///
-/// The classic policy sends a request of text to its string tree, whatever
-/// its index holds (`select_worker_scanned` in
-/// `model_gateway/src/policies/cache_aware.rs`).
-#[test]
-fn a_mixed_profiles_request_of_text_reads_and_writes_the_record() {
-    let (affinity, _, index) = hosted(true);
-    let index = index.expect("the host index");
-    store(&index, 1, &hashes_of(&prompt(1_000, 4)));
-    let bed = Bed::new(affinity, mixed(), 2);
-    let words = worded(&text(1_000, 4));
-    let facts = request(&words, 0, NOW);
-
-    let cold = bed.decide(&facts, Some(0)).expect("named rows");
-    assert!(cold.holders.is_empty(), "the index holds no text");
-    let (column, _) = bed.column(&facts, Phase::Single);
-    assert_eq!(held(&column), [(0, 4), (0, 0)], "the record holds the pick");
-    let warm = bed.decide(&facts, None).expect("named rows");
-    assert_eq!(warm.holders, [(0, 0, 4)]);
-}
-
 /// Nor does the index decide alone while it holds no block: its host hands
 /// no index then, and the record takes a request of token ids as it does
 /// under a profile whose every prefix stage reads cache events.
@@ -4032,7 +4771,7 @@ fn a_mixed_profiles_request_of_text_reads_and_writes_the_record() {
 #[test]
 fn a_mixed_profiles_request_under_an_empty_index_reads_and_writes_the_record() {
     let (affinity, _, _) = hosted(true);
-    let bed = Bed::new(affinity, mixed(), 2);
+    let bed = Bed::new(affinity, mixed_as(keyed_by_block), 2);
     let asked = prompt(1_000, 4);
     let facts = request(&asked, 0, NOW);
 
@@ -4057,7 +4796,7 @@ fn a_fresh_prefix_still_writes_for_a_new_target() {
         .get_mut("cache_aware")
         .expect("the preset profile");
     profile.pick = PickStage::Best(BestParams { sample: 1 }).into();
-    let spec = AppliedSpec::validate(&document).expect("valid profile");
+    let spec = AppliedSpec::validate(&keyed_by_block(document.clone())).expect("valid profile");
 
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, spec, 2);
@@ -4101,7 +4840,8 @@ fn a_fresh_target_outside_the_holder_cap_writes_nothing() {
     profile.pick = PickStage::Best(BestParams { sample: 1 }).into();
     // Four blocks per worker and one other block fill the record.
     document.index.entry(MODEL.into()).or_default().max_size = 9 * u64::from(BLOCK);
-    let spec = AppliedSpec::validate(&document).expect("valid bounded profile");
+    let spec =
+        AppliedSpec::validate(&keyed_by_block(document.clone())).expect("valid bounded profile");
 
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, spec, 2);
@@ -4144,7 +4884,7 @@ fn a_fresh_target_outside_the_holder_cap_writes_nothing() {
 #[test]
 fn the_last_slice_sweeps_placements_owed_by_a_lower_bound() {
     let (affinity, _, _) = hosted(false);
-    let mut bed = Bed::new(affinity, preset("cache_aware"), 1);
+    let mut bed = Bed::new(affinity, recorded("cache_aware"), 1);
     let first = prompt(1_000, 100);
     bed.decide(&request(&first, 7, NOW), Some(0))
         .expect("rows for the first pick");
@@ -4156,7 +4896,8 @@ fn the_last_slice_sweeps_placements_owed_by_a_lower_bound() {
     let mut smaller = PolicySpec::preset("cache_aware").expect("the preset");
     smaller.generation = 2;
     smaller.index.entry(MODEL.into()).or_default().max_size = u64::from(BLOCK);
-    bed.spec = AppliedSpec::validate(&smaller).expect("the smaller document");
+    bed.spec =
+        AppliedSpec::validate(&keyed_by_block(smaller.clone())).expect("the smaller document");
 
     let cold = prompt(50_000, 4);
     let now = NOW + SECOND;
@@ -4184,7 +4925,7 @@ fn the_last_slice_sweeps_placements_owed_by_a_lower_bound() {
 #[test]
 fn a_lower_bound_keeps_its_sweep_past_a_decider_that_holds_the_record() {
     let (affinity, _, _) = hosted(false);
-    let bed = Bed::new(affinity, preset("cache_aware"), 1);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 1);
     let first = prompt(1_000, 100);
     bed.decide(&request(&first, 7, NOW), Some(0))
         .expect("rows for the first pick");

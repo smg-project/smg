@@ -66,24 +66,29 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
-| `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, or `document_awaited`). |
+| `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
 | `smg_grand_central_decide_answers_dropped_total` | Dropped answers by `cause` (`stream_gone` or `queue_full`). |
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
-| `smg_grand_central_members_outside_list` | Members not classified by a configured list, by `list` (`engines` or `zones`). |
+| `smg_grand_central_members_outside_list` | Members that name an engine family or a zone that a configured list does not hold, by `list` (`engines` or `zones`). A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
+
+**`smg_grand_central_decide_no_decision_total`.** Its `document_awaited` counts the requests of a controller that holds no spec.
+
+- Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
+- It answers each request `Busy` with no reason, and the request's gateway decides it.
 
 **`smg_policy_faults_total`.** This is the family an embedded gateway publishes.
 
 - It is read from the store at each scrape and counted over every engine the store built. So it never starts again at a new policy spec.
 - `decision` is a decision that panicked, a shadow's beside a live decision among them. A live decision's panic also counts as `fault` in `smg_grand_central_decide_no_decision_total`.
 - `event` is a stage that panicked at a change of membership.
-- A stage's panic at a lease's word is held by the controller itself. It counts as `fault` where it unwinds the decision that told the word. That is the issue of a single request's or a pair's lease, or the release of a lease the decision gives up.
-- At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
+- A stage's panic at a lease's word is held by the controller itself. It counts as `fault` where it unwinds the decision that told the word. That is the issue of a single request's or a pair's lease, or the release of a decode call's issue the decision takes back.
+- At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them. So does one at the release of a lease a decision gives up.
 - `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep.
 
 ## Plugin stats
@@ -111,16 +116,17 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
-| `smg_worker_selection_total{policy}` | Same | Kept. Under the engine the `policy` label can hold the profile's name. |
+| `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
 | `smg_worker_overload_shed_total`, `smg_worker_overload_fallback_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
 | `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | — | Written by the classic sticky override alone, with `header` or `rid` as the source. |
 | `smg_cache_aware_policy_branch_total{branch}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
 | `smg_policy_inflight_reconciled_total{policy}` | — | Planned rename to `smg_policy_lease_expired_total{kind}`. No code writes the new name yet. |
 | `smg_cache_aware_match_ratio` | Same | Kept. [The match ratio](#the-match-ratio) has the rules. |
-| `smg_kv_index_lookup_seconds`, `smg_cache_placement_entries` | — | Written by the classic `cache_aware` policy alone: at its index lookup and at its placement sweep. |
+| `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
+| `smg_cache_placement_entries` | Same | Kept under a hash index: each sweep of the placement maps the gateway lends the engine writes it, as the classic policy's placement sweep does. |
 | `smg_cache_tree_tokens`, `smg_cache_tree_chars`, `smg_cache_tree_tenants` | Same | Kept for the trees the gateway lends the engine. See [The tree sizes](#the-tree-sizes). |
-| `smg_manual_policy_cache_entries` | — | Ends with the classic manual cache. |
+| `smg_manual_policy_cache_entries` | Same | Kept. Under the engine it shows the size of the engine's session table. See [The session table's size](#the-session-tables-size). |
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
@@ -135,6 +141,18 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
 
+### The selection's policy label
+
+Under the engine `smg_worker_selection_total` counts a single request, and each side of a pair, under the `policy` its entry states in the gateway's routing evidence. [Routing evidence per request](../../kv_index/README.md#routing-evidence-per-request) has that entry's rules. Such a selection with no entry is counted under the name its entry would state. An untraced request has none, nor has a decode picked behind its prefill.
+
+- Under the gateway's own routing settings a pair's side is counted under the name the settings give that side's policy. A classic pair's side is counted under that name too, where classic counts the side.
+- The settings' own policy document names a pair's two profiles `prefill` and `decode`. Neither name is counted there.
+- Under a supplied policy document a single request and a pair's side are counted under their profile's own name.
+- An encoder of an encode request is counted under the name the settings give the encode side's policy, under any policy document.
+- An entry with no worker counts no selection.
+- A placed request whose entry states no `policy` is counted under the policy the settings name, the main one or the side's. Under a supplied policy document that name runs nothing.
+- `worker_type` holds `prefill` and `decode` for a pair's two selections, whatever `policy` holds.
+
 ### The match ratio
 
 Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pick states.
@@ -143,7 +161,10 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - The gateway observes it from the placement the one call answers (`Placement::overlap`): once at most for each placement, a single request's or a pair's. A placement that states none observes nothing.
 - It does so where the placement's worker is the one its pick's first target names.
 - A pair's pick states what its prefill holds and nothing of its decode. So a pair's placement observes once at most, where a classic pair can observe each `cache_aware` side.
-- An encode request decided with its items states none yet, so it observes nothing.
+- An encode request decided with its items states none yet, so it observes nothing. One that names a worker and is answered as a pair states what a pair does.
+- Under a hash index a single request decided inside the placement map the gateway lends states no share. So the gateway observes nothing for it, as a classic hash decision observes none.
+- A pair under a hash index is lent no map. Where its prefill's profile reads cached blocks, its pick states its share by what the prefill's column holds. That is the engine's record of sent prefixes or the model's index of cache events. A classic hash pair observes none.
+- Such a pick states none where the sessions rule placed its prefill and states `rule_placed: untold`: that request is kept from the profile.
 - Where a lent tree's match names the chosen worker to the decision, the pick states the tree's own two numbers, so the gateway divides what a classic tree decision divides.
 
 These still differ there, among others:
@@ -158,6 +179,20 @@ These still differ there, among others:
 
 - Their size pass writes a token tree's tokens, a string tree's size and each tree's workers.
 - Under an `index` entry of the longest cadence no pass runs, and none of the three is written for its trees.
+
+### The session table's size
+
+Under the engine `smg_manual_policy_cache_entries` shows the session table's own count of the keys it holds. It is read from the engine at each scrape.
+
+- The table records a key where a sessions rule reads it to decide a request, placed or not, while the table has room.
+- The table keeps a key under its model and its side. So one routing key can count once for each model, and once for each side of a pair that the rule covers.
+- The rule can be of any kind. The name's word `manual` is history under the engine.
+- The series stands from the first scrape. It reads 0 while the table has recorded no key.
+- One table holds every model's keys and is full at 4,194,304 keys. Each classic manual policy's cache has that bound of its own. [Sessions](policy-spec.md#sessions) has what a full table does and when a key leaves.
+- Keys that an earlier spec's rule recorded stay to their end under a spec with no rule, and the gauge shows them.
+- The gauge moves at a scrape, to the count that scrape read. Of two scrapes at once the later write stands.
+- It shows the table of one gateway process.
+- A classic gateway's manual policy writes the gauge as before.
 
 ### Shadow decisions
 

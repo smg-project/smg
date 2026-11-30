@@ -71,6 +71,7 @@ mod spec_file;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 mod standby;
 pub(crate) mod tls;
+mod watch_regime;
 mod watch_workers;
 pub(crate) mod wire;
 mod worker_objects;
@@ -92,6 +93,10 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
+// The vetoes one gateway holds at most, for a link: it holds the bound at
+// its own door, so no hello of its lists more.
+#[cfg(feature = "client")]
+pub(crate) use self::gateways::VETOES_MAX;
 // The Decide call's two bounds, for the reference client: it holds them at
 // its own door and reads no second copy.
 #[cfg(feature = "client")]
@@ -113,12 +118,12 @@ use self::{
     service::{Service, Shared},
     spec_file::SpecFile,
     spec_store::SpecStore,
-    standby::{Lag, Standby},
+    standby::{Lag, LagWriter, Standby},
 };
 use crate::{
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
-    store::{MemoryStore, WorkersStore},
+    store::MemoryStore,
     worker_host::{KvFeed, KvTables, Members, Objects},
 };
 
@@ -179,6 +184,10 @@ pub struct Controller {
     /// What every listener's instance of the service reads. It holds the
     /// same store, and no method of it returns that store.
     shared: Arc<Shared>,
+    /// The one writer of the standby's lag, made with it at the bind: the
+    /// serve hands it to the standby it runs, and a serve that runs none
+    /// drops it unused.
+    lag: LagWriter,
     /// The spec's file source, once [`Controller::spec_file`] has read it:
     /// the serve watches it.
     spec_file: Option<SpecFile>,
@@ -383,11 +392,12 @@ impl Controller {
     /// connect. A policy document names the stages `catalog` holds: the
     /// stock build's and the ones the host added. One that needs the
     /// lifecycle's calls ([`crate::stages::Lifecycle::needs_lifecycle`]) is
-    /// refused as not in this build: the controller makes the membership call,
-    /// and a stage hears a lease's issue, its dispatch, completion and release
-    /// at its gateway's word and its end at the dispatch deadline or where its
-    /// answer does not leave here, and not yet the end of a lease whose gateway
-    /// was let go.
+    /// served: the controller makes the membership call, and a stage hears a
+    /// lease's issue, its dispatch, completion and release at its gateway's
+    /// word, and its end at the dispatch deadline, where its answer does not
+    /// leave here and where its gateway is let go. One whose sessions rule
+    /// keeps a pair's side from its profile is refused: the controller tells
+    /// a lease's words off its file, which keeps no word of a pair's side.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -402,10 +412,12 @@ impl Controller {
         );
         // The store makes the membership call. A served decision tells a
         // stage of its lease, a gateway's frame of the lease's dispatch,
-        // completion or release, and the dispatch deadline or an answer
-        // that does not leave of its end; no line tells one of a lease
-        // that left with its gateway yet: a stage that needs the calls is
-        // refused by name, never run on state half kept.
+        // completion or release, and the dispatch deadline, an answer that
+        // does not leave or the gateway's own end of the lease's end: a
+        // stage that needs the calls hears every one. Each word is told off
+        // the file of leases, which keeps no word of a pair's side: the
+        // catalog says so, and a sessions rule that keeps a pair's side
+        // from its profile stays refused by name.
         let catalog = Arc::new(catalog.without_lifecycle());
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {
@@ -486,9 +498,22 @@ impl Controller {
         let (standing, stood) = watch::channel(ElectionObservation::default());
         let steps = stood.clone();
         let journal = replication::journaled(&config.election.lease, config.decide_shards);
+        // What this replica's start gives for the workers its discovery
+        // finds, the key and the client identity: every replica holds them
+        // by its own start, so the object of a found row takes them
+        // whichever replica found the row.
+        #[cfg(feature = "discovery")]
+        let found = config
+            .discovery
+            .as_ref()
+            .map(DiscoverySettings::found_dial)
+            .unwrap_or_default();
+        #[cfg(not(feature = "discovery"))]
+        let found = worker_objects::FoundDial::default();
         let workers = Arc::new(worker_objects::WorkerObjects::stating(
             Arc::clone(&journal.0),
             config.worker_overload,
+            found,
         ));
         let kv_feed = KvFeed::new(workers.holder());
         // The engine reads the index the feed's streams write: the store is
@@ -509,9 +534,10 @@ impl Controller {
         // their receivers, as every listener's instance hears them.
         let (stop, stopped) = watch::channel(false);
         let (role, led) = watch::channel(None);
-        // The standby's lag, made once from the configured interval: the
-        // readiness reads the one `Shared` holds.
-        let lag = Arc::new(Lag::new(standby::synced_within(config.load_poll_interval)));
+        // The standby's lag, made once from the configured interval, with
+        // its one writer: the serve hands the writer to the standby it
+        // runs, and `Shared` and the readiness hold the lag to read it.
+        let (lag_writer, lag) = Lag::new(standby::synced_within(config.load_poll_interval));
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
@@ -524,14 +550,14 @@ impl Controller {
             config.controller_id.clone(),
             address.unwrap_or_default(),
             &elector,
-            (stood, stopped, led, lag),
+            (stood, stopped, led, Arc::clone(&lag)),
             (journal.0, journal.1, workers.holder(), monitor.loads()),
             (Arc::clone(&catalog), &config.election.lease),
             config.decide_shards,
         )
-        .map_err(Error::DecisionThreads)?;
-        let (phase, readiness) =
-            readiness::channel(elector.fence(), steps, Arc::clone(&shared.lag), log);
+        .map_err(Error::DecisionThreads)?
+        .polling(config.load_poll_interval);
+        let (phase, readiness) = readiness::channel(elector.fence(), steps, lag, log);
         let shared = Arc::new(shared);
         #[cfg(feature = "discovery")]
         let discovery = config
@@ -569,6 +595,7 @@ impl Controller {
             role,
             store,
             shared,
+            lag: lag_writer,
             spec_file: None,
             listeners,
             admin,
@@ -881,7 +908,9 @@ impl Controller {
     /// `ABORTED` when this replica stops leading, an idle one where the
     /// fence closes. A lead opens between two steps, a moment before its
     /// telling: a watch admitted in that moment is ended by any telling
-    /// that finds no leader here, the drain's first.
+    /// that finds no leader here, the drain's first. A watch a synced
+    /// standby opened is ended by no such telling: it ends when the telling
+    /// itself ends, with the serve.
     ///
     /// A listener, an election thread or a deciding thread that ends before
     /// the shutdown ends the serve with its error, the other listeners
@@ -915,6 +944,7 @@ impl Controller {
             role,
             store,
             shared,
+            lag,
             spec_file,
             listeners,
             admin,
@@ -997,9 +1027,9 @@ impl Controller {
                 "this replica follows its leader while it does not lead"
             );
             // From here this replica is ready as a follower only while
-            // its standby is synced.
-            shared.lag.follow();
-            let standby = Standby::new(Arc::clone(&shared), port);
+            // its standby is synced: the standby's build says so through
+            // the lag's one writer, which it takes.
+            let standby = Standby::new(Arc::clone(&shared), port, lag);
             let standby_stop = stop.subscribe();
             tasks.spawn(async move {
                 standby.run(standby_stop).await;

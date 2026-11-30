@@ -171,7 +171,8 @@ struct PdLoadGuards {
 /// dispatch at that call and the decode's end where that guard is dropped. A
 /// decode that is never sent (its prefill failed, the request was refused on
 /// the way) is dropped whole: its worker is counted no more, and the engine
-/// hears its side of the pair released.
+/// hears its side of the pair released. Of a pair the engine is owed nothing
+/// of, it hears none of the three.
 struct DecodeAhead {
     guard: WorkerLoadGuard,
     answer: Placed,
@@ -1434,9 +1435,7 @@ impl PDRouter {
         let named = failed_side_type(response);
         let mut tried = tried.lock();
         let mut join = |worker: &Arc<dyn Worker>| {
-            if !tried.iter().any(|engine| engine == worker.base_url()) {
-                tried.push(worker.base_url().to_string());
-            }
+            placement::note_tried(&mut tried, worker.base_url());
         };
         if named != Some(WorkerType::Decode) {
             join(prefill);
@@ -5227,8 +5226,9 @@ mod tests {
     /// written another way. (The line about a prefill body drained in the
     /// background is written from a detached task, outside this capture.)
     #[tokio::test]
-    #[tracing_test::traced_test]
     async fn a_failed_calls_line_names_the_worker_masked_without_the_clients_url() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         use PdSide::{Decode, Prefill};
 
         // What a row's failing server does: nothing listens at its address;
@@ -5451,7 +5451,7 @@ mod tests {
             lines_wanted.push((what, url));
         }
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let mut wrong = wrong.clone();
             for (what, masked) in &lines_wanted {
                 let named: Vec<_> = lines
@@ -6966,8 +6966,9 @@ mod tests {
     /// whatever the pair. Only a pair whose engine id was not discovered is
     /// warned about: the other pair's id is there.
     #[tokio::test]
-    #[tracing_test::traced_test]
     async fn vllm_pd_mooncake_fanout_warns_only_without_an_engine_id() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // The discovered pair goes first: a test's log only grows.
         for (engine_id, warned) in [(Some("eng0"), false), (None, true)] {
             let chat = json!({
@@ -6981,7 +6982,7 @@ mod tests {
             assert_eq!(decode.len(), 1, "{engine_id:?}: one decode request");
             assert_eq!(decode[0].1.get("kv_transfer_params"), None, "{engine_id:?}");
             assert_eq!(
-                logs_contain("Mooncake without a discovered kv_engine_id cannot be minted for"),
+                logs.contain("Mooncake without a discovered kv_engine_id cannot be minted for"),
                 warned,
                 "{engine_id:?}: the warning that names a missing engine id"
             );
@@ -7750,8 +7751,9 @@ mod tests {
     /// A pair refused for running two transfer modes is named in the warning
     /// by masked addresses.
     #[test]
-    #[tracing_test::traced_test]
     fn a_pair_refused_for_its_transfer_modes_is_named_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let worker = |url: &str, worker_type, mode: &str| {
             BasicWorkerBuilder::new(url)
                 .worker_type(worker_type)
@@ -7771,10 +7773,10 @@ mod tests {
             "write",
         );
         assert!(PDRouter::moriio_pair(&prefill, &decode).is_err());
-        assert!(logs_contain(
+        assert!(logs.contain(
             "prefill http://***@10.0.0.1:8100 runs Read but decode http://***@10.0.0.2:8200 runs Write"
         ));
-        assert!(!logs_contain("s3cret"));
+        assert!(!logs.contain("s3cret"));
     }
 
     #[test]

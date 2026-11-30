@@ -267,7 +267,7 @@ fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
         holds: AtomicUsize::new(0),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
 
@@ -304,7 +304,7 @@ fn losing(width: u32) -> (Arc<MemoryStore>, MembershipCalls, Arc<LosesTheLead>) 
     });
     let handed = Arc::clone(&journal);
     let store = Arc::new(MemoryStore::journaled(handed).with_decision_slots(1));
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     door.register(&operator(), under(TERM), &ask(wide(URL, width), Mode::Add))
@@ -368,7 +368,7 @@ fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCalls) {
         holds: AtomicUsize::new(0),
     });
     let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let log = Arc::clone(&feed.log);
     let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
     let lost = door
@@ -379,7 +379,7 @@ fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCalls) {
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
     assert_eq!((store.epoch(), store.all_rows().1.len()), (1, 1));
-    store::LeasesStore::set_term(store.as_ref(), TERM + 2);
+    MemoryStore::set_term(store.as_ref(), TERM + 2);
     (store, door)
 }
 

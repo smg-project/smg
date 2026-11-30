@@ -13,7 +13,8 @@
 mod answers;
 mod document_manager;
 pub(crate) mod reader;
-pub mod snapshot;
+#[cfg(feature = "controller")]
+pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod spec_store;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -28,6 +29,8 @@ pub use answers::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, NeedsRow, NotHeld,
     OnFile, SpecRejected, Status,
 };
+#[cfg(feature = "client")]
+pub(crate) use document_manager::pushed_against;
 #[cfg(feature = "controller")]
 pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line};
 pub use document_manager::{dry_run_against, DocumentManager};

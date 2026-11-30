@@ -16,13 +16,13 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 **With booking.**
 
 - A host that needs booking makes an `InProcess` from an `AppliedSpec`. That type needs the `in-process` Cargo feature.
-- The host asks `InProcess` for each decision, itself or through a `DecisionGuard`. It lends its worker lists with each request.
+- The host asks `InProcess` for each decision, itself or through a `DecisionGuard`. It lends its worker lists with each request. A maker of the host's own lends them by `engine::LendsLists`, beside `engine::RequestMaker`.
 - `InProcess` runs on the caller's thread.
 - A pick's lease books the pick's first target.
 - A single request's pick may come with no lease. The engine issues one where something under the spec in force would hear the lease's words.
 - The host takes a target, then reports its dispatch, and its completion or its release.
 - Of a pick with no lease the host owes the engine no word. It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
-- A host that hands a single list asks the engine itself, with `DecisionEngine::decide_under`. A place alone can answer it (`Decided::Alone`): the host sends to that worker and owes the engine no word.
+- A host that hands a single list asks the engine itself, with `Decides::decide_under`. A place alone can answer it (`Decided::Alone`): the host sends to that worker and owes the engine no word.
 - A whole answer (`Decided::Whole`) is held with `DecisionGuard::holding`. A guard has nothing to hold of a place: `DecisionGuard::decide_under` answers one as `DecisionRefused::Faulted`.
 
 **The upkeep.**
@@ -52,7 +52,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - It asks no stage, so no stage's threshold applies.
 - A worker the rows do not name is a miss of the request's blocks.
 - A pair's first pick states the same of its prefill, which its first target names, from the prefills' column. It states nothing of its decode.
-- Nothing is stated for a pair's decode decided again, nor for an encode request's pair.
+- Nothing is stated for a pair's decode decided again, nor for an encode request's pair. An encode request that names a worker and is answered as a pair states what a pair does.
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 - The word on the prefix margin stays `false`.
 - `Engine::decide` states nothing, and the controller's `Decide` answer does not carry it.
@@ -103,6 +103,8 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 **A lease of an earlier spec.**
 
 - What a stage hears of a lease, it hears of such a lease where it stood under the lease's spec and stands still. No stage built since hears it.
+- A plugin outlives its stage. Where an apply builds that stage anew, the new stage of the same name hears on for the plugin where it forwards, and its fallback stage hears nothing.
+- A spec that names the plugin under no `score` or `pick` ends that. The plugin then hears no more of a lease in flight, even where a later spec names it again.
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new. A dispatch told while an apply is under way can miss a tally that apply builds new.
 
 ## Worker objects
@@ -147,8 +149,9 @@ The crate defaults to `wasm`. Use `default-features = false` for the library wit
 - Its worker objects are written through the holder's write calls.
 - The stock controller hands its holder a gRPC connector (`Objects::with_connector`), which makes each object's engine connection. Without one, an object of a gRPC or a host-local worker refuses its connect.
 - The cache feed has two parts. `worker_host::KvAdapter` writes a worker's cache events to the index, and `worker_host::KvHost` gives each event subscription its row.
-- A controller built with the feature fills its index itself. Every replica asks a gRPC engine for its cache events through one row: the engine's row of rank 0, or its one row with no rank. That row must ask for events and name a model.
+- A controller built with the feature fills its index itself. Every replica asks a gRPC engine for its cache events through a row at rank 0: the engine's row of rank 0, or its one row with no rank. That row must ask for events and name a model.
 - The stream is its engine's: a row of a rank above 0 opens no stream of cache events, and its engine's rank 0 stream feeds it.
+- Several rows at rank 0 of one engine address open a stream each. One stream feeds a row above rank 0: the one that took it first. Another takes over, from nothing, once that stream has left, is routed there no longer, or lost its own row to another stream.
 - The stock controller is built with it: its binary requires `controller`, which enables it.
 
 [Cargo features](../Cargo.toml)
@@ -187,7 +190,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 
 - The engine tells a scorer or a picker a side's issue and its dispatch only where it names them (`Lifecycle::hears`). `InProcess` tells neither where the sessions rule keeps that side's pick from the profile. Each side of a pair answers for itself.
 - The engine reads what a stage names when the engine is built, and a plugin's fallback stage may hear more: [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) has both rules.
-- A plugin bound as a scorer or a picker hears the events its spec lists (`PluginSpec::observes`, `GrpcPluginSpec::observes`), and none by default.
+- A plugin bound as a scorer or a picker hears the events its spec lists (`PluginSpec::observes`, `GrpcPluginSpec::observes`), and none by default. It hears no load report through a stage whose fallback said it keeps load reports.
 - A filter hears no word of a lease.
 - As a rule a stage that keeps state by issue hears the issue of each decode it is told of, before that decode's dispatch.
 - Under a pair asked with `decode_later`, a decode call issues the decode side. That issue is the one the stage hears.
@@ -208,13 +211,13 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 
 ### A host that files leases itself
 
-- A host that files pairs directly through `LeasesStore::issue_pair` can set the decode side to `LeaseState::Chosen`.
+- A host that files pairs directly through `MemoryStore::issue_pair` can set the decode side to `LeaseState::Chosen`.
 - The side keeps the pick's decode targets without booking a worker or starting a dispatch deadline.
 - A side still chosen leaves the store when its prefill ends.
 - Once the prefill is dispatched, `store.issue_decode(gateway, id, decode, now)` can replace that choice once, while the prefill is held.
 - It books the new first target and gives the decode five seconds to dispatch.
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
-- `LeasesStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
+- `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
 
 `issue_decode` refuses with a reason:
 
@@ -299,7 +302,7 @@ The lists below take the rows in that order.
 
 - An embedded host can supply an affinity column itself. It can also supply sent-prefix predictions.
 - With regular standalone ingestion, worker age is available.
-- The stock controller records the prefixes it sends. [The record of sent prefixes](#the-record-of-sent-prefixes) has the rules.
+- The stock controller can record the prefixes it sends on a side of a pair, and for a single request whose profile is handed a whole column. Under a `hash` index it can for a single request named its rows too. [The record of sent prefixes](#the-record-of-sent-prefixes) has the rules.
 - The stock controller asks its gRPC engines for cache events, by the rows [Cargo features](#cargo-features) names. A controller of your own built with the `controller` feature does too.
 
 **Membership.**
@@ -330,9 +333,9 @@ The lists below take the rows in that order.
 
 ### Feeding the store and the cache index
 
-- An embedded host can implement or use the store's ingress traits for health and leases.
+- An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
-- That host reads no row of the store: it keeps the rows it handed the store. `WorkersStore` gives it the epoch of the store's last write, and holds no write.
+- That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.
@@ -351,18 +354,21 @@ The lists below take the rows in that order.
 
 - A standalone controller's engine keeps a record of the prefixes sent to its workers. It keeps the records by model, for a pool whose prefix stage reads sent prefixes.
 - A stage that says `source: index` reads cache events alone, and no such record.
-- A decision can write a placement there: a single request's, and each side of a pair's.
+- A decision that reads a column can write a placement there: each side of a pair's, and a single request's whose profile is handed a whole column. A profile that shows its rows to a plugin is handed one.
+- A single request that is named its rows writes none under an index of the kind `tree`. Under the kind `hash` it can write one for a request of token ids.
 - It writes for the first target its maker says the caller sends to. On the stock controller that is the pick's first. Under an encode request it writes none where the maker says the caller sends to a placed encoder no more.
 - It writes none for a pick the sessions rule keeps from the profile.
 - A model's record takes its room from the index's `max_size`, and has room for one placement at least. The index's `kind` says how the record is keyed. [Index](policy-spec.md#index) has both rules.
 - A placement is a prediction made at the decision.
 - A decision turned back after its lease's issue keeps the placement it wrote. A later request with that prefix can read it as a predicted hit, which must exceed the stage's `threshold`.
-- A decision does not wait to write its placement: a write that meets the record's lock held is kept by its thread and written behind the thread's next picks. A write that eight newer ones push out, or that its thread ends with, is left out.
-- Which record names a request's holders, this one or the model's KV tables, is by the profile's prefix stages and by the request. [The cache records](design.md#45-the-cache-records) in the design has the rule.
+- A decision does not wait to write its placement. A write that meets the record's lock held is kept by its thread. A write that eight newer ones push out, or that its thread ends with, is left out.
+- A kept write is written on only where its thread comes to a record's write again, whether or not the pick there adds a placement.
+- Which record names a request's holders, this one or the model's KV tables, is by the kind of index, by the profile's stages and by the request. [The cache records](design.md#45-the-cache-records) in the design has the rule.
+- Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column.
 - The store tells the engine each word of its membership. The record forgets a worker that left, was replaced, stopped serving a model or changed its role.
 - As a rule the record stands across a new spec. A new spec can start a model's record anew: one that states another `kind` for the model's index, or other `view.boundaries` under a `hash` index.
 - A standby starts with an empty record.
-- Under a `tree` index a text request is recorded as a token request is, by the hashes of its windows. Under `hash` it is not recorded.
+- Under a `tree` index a text request can be recorded too, by the hashes of its windows. Under `hash` it is not recorded.
 - Readers of the record wait for a writer. Under many callers that never pause, a fleet whose requests mostly grow decides slower than one that reads no record.
 - A host with a store of its own keeps a `tree` index's record with the crate's `PrefixPredictor`. It folds a request's keys once (`PrefixPredictor::fold_into`), reads by a shared reference, and writes with a tick of the host's clock.
 
@@ -387,7 +393,7 @@ These calls belong to a host's own code, not to a spec.
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 - The header fields say what the host reads. Sending the header in a `DecideRequest` alone creates no key.
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
-- A host in process does both inside `InProcess`: through `InProcess::place`, or with its own `engine::RequestMaker` through `InProcess::decide_under` or `DecisionGuard::decide_under`.
+- A host in process does both inside `InProcess`: through `InProcess::place`, or with its own `engine::RequestMaker` through `InProcess::decide_under` or `DecisionGuard::decide_under`. That maker lends the host's lists by `engine::LendsLists`.
 - `InProcess` hands `RequestMaker::make` the applied spec of the world the decision is made under. So the key's sources and the rule that pins the key are of one generation, whatever is applied meanwhile.
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.
 - The wire's request facts carry it to a standalone controller as `client_key`. So a controller at an address places a request with no session key on the plain ring by its client's key, as the host's own process does.
@@ -401,3 +407,11 @@ These calls belong to a host's own code, not to a spec.
 - Under a sessions rule the shadow then starts from the session pins that decision read, whether or not the decision is committed first.
 - With a scratch that holds no reading of that decision, it reads the pins as they stand.
 - A host that shadows a request decides it through `Engine::decide_keeping`, each time it decides it. A debug build can stop on a mix of the two entries on one request.
+
+**A request that names its profile.**
+
+- A host says that it hands names where it validates a spec: its catalog is `StageRegistry::builtin().naming_profiles()`. Over any other catalog the validator refuses `override: allowed`.
+- The host hands the name to `InProcess::place_overriding`, beside the request. It reads the name where its client states it. The engine reads no header for it.
+- Under a binding that says `override: allowed`, the named profile decides the request. Under any other binding the call places the request as `InProcess::place` does.
+- For such a binding `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs. A host that feeds what they say feeds a named request too.
+- A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.

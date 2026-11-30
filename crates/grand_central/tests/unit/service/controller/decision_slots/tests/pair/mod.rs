@@ -113,7 +113,7 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     let (prefill, decode) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
     let id = |count: u64| 1 << 32 | count;
     let on_file = |bed: &Bed, lease: u64| {
-        let store: &dyn LeasesStore = bed.store.as_ref();
+        let store: &MemoryStore = bed.store.as_ref();
         let sides = store.sides(GATEWAY, LeaseId(lease)).expect("on file");
         (sides.record.decode, sides.decode.map(|side| side.state))
     };
@@ -173,6 +173,92 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     );
 }
 
+/// The bed of a pair plan with the row of its one worker of `role` taken
+/// out around the holder ([`row_taken_out`]): that side of every pair's
+/// pick is no member of the store.
+fn pair_bed_less_the_row_of(role: Role) -> Bed {
+    let spec = pair_plan(&StageRegistry::builtin(), "random");
+    let bed = bed(Some(spec), true, (2, 8), []);
+    row_taken_out(&bed, side_of(&bed, role));
+    bed
+}
+
+/// A pair whose prefill is no member of the store gets no lease, for
+/// either side: the prefill's side is issued with every pair, with its
+/// decode beside it or with the decode asked for later. The request
+/// leaves as `Busy` with no reason, counted, and nothing goes on file.
+/// Under a store that stands under a later term than the fence showed it
+/// leaves as "not leader", as a pair of members does, and is not counted.
+#[tokio::test]
+async fn a_pair_whose_prefill_is_no_member_of_the_store_gets_no_lease() {
+    let mut bed = pair_bed_less_the_row_of(Role::Prefill);
+    for (request, later) in [(1, false), (2, true)] {
+        let answer = bed.ask(pair_frame(request, later)).await;
+        assert_eq!(busy(&answer), Reason::Unspecified, "later: {later}");
+        assert_eq!(
+            bed.counts.no_member.load(Ordering::Relaxed),
+            u64::from(request)
+        );
+    }
+    bed.store.set_term(2);
+    let answer = bed.ask(pair_frame(3, false)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 2);
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+}
+
+/// A pair whose decode is no member of the store gets no lease where the
+/// decode's side is issued with the prefill's: `Busy` with no reason,
+/// counted, and nothing on file for either side. Where its frame asks
+/// for the decode later, the side is filed chosen and books nothing: the
+/// pair is filed as before, and the answer carries the prefill's lease
+/// alone. Under a store that stands under a later term than the fence
+/// showed, the pair whose decode is issued leaves as "not leader", as a
+/// pair of members does, and is not counted.
+#[tokio::test]
+async fn a_pair_whose_decode_is_no_member_of_the_store_gets_no_lease_where_the_side_is_issued() {
+    let mut bed = pair_bed_less_the_row_of(Role::Decode);
+    let answer = bed.ask(pair_frame(1, false)).await;
+    assert_eq!(busy(&answer), Reason::Unspecified);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+    let answer = bed.ask(pair_frame(2, true)).await;
+    let [(lease, proto::Side::Prefill, 0)] = leases_of(&answer)[..] else {
+        panic!("the prefill's lease alone: {answer:?}");
+    };
+    assert_eq!(decode_on_file(&bed, lease).0, LeaseState::Chosen);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+    assert_eq!(bed.store.live(GATEWAY), 1, "the pair's one record");
+    bed.store.set_term(2);
+    let answer = bed.ask(pair_frame(3, false)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
+}
+
+/// A frame that stands alone and picks no member of the store gets no
+/// lease, as a single request's pick: its issue is the single's. A prefill
+/// frame and a decode frame that names no lease each leave as `Busy` with
+/// no reason, counted, and nothing goes on file.
+#[tokio::test]
+async fn a_frame_that_stands_alone_and_picks_no_member_of_the_store_gets_no_lease() {
+    let mut bed = leading([]);
+    let sides = [
+        (proto::Phase::Prefill, Role::Prefill),
+        (proto::Phase::Decode, Role::Decode),
+    ];
+    for (n, (phase, role)) in (1..).zip(sides) {
+        row_taken_out(&bed, side_of(&bed, role));
+        let answer = bed.ask(phased(frame(n, 1), phase)).await;
+        assert_eq!(busy(&answer), Reason::Unspecified, "{phase:?}");
+        assert_eq!(
+            bed.counts.no_member.load(Ordering::Relaxed),
+            u64::from(n),
+            "{phase:?}"
+        );
+    }
+    assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
+}
+
 /// A pair's frame is counted as a single's: the workers its gateway's
 /// wires take, on both sides, and a frame with more block hashes than
 /// its document reads. The fleet's two sides state no wire, so a
@@ -216,7 +302,7 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
         assert_eq!(picked(&answer), worker, "{phase:?}");
         let lease = id(u64::from(n));
         assert_eq!(sides_of(&answer), [(lease, proto::Side::Single, 0)]);
-        let store: &dyn LeasesStore = bed.store.as_ref();
+        let store: &MemoryStore = bed.store.as_ref();
         let filed = store.sides(GATEWAY, LeaseId(lease)).expect("on file");
         let no_decode = filed.record.decode.is_none() && filed.decode.is_none();
         assert_eq!(
@@ -335,6 +421,8 @@ async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_a
     }
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
+    // A document's shed is its decision: none is counted as no decision.
+    assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
 /// The `random` picker, keeping what the engine tells it of each side.
@@ -410,4 +498,161 @@ async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
         let heard: SideCalls = heard.collect();
         assert_eq!(*told.lock(), heard, "a later decode: {later}");
     }
+}
+
+/// The pair plan's document under a sessions rule that leaves a new key
+/// to each side's profile, as generation 1, with the stages of `catalog`
+/// and each side by `pick`: a side's decision claims the worker it picked
+/// for the side's key.
+fn ruled_pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
+    let document = format!(
+        r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{ "headers": ["x-session-id"] }},
+              "profiles": {{ "p": {{ "pick": "{pick}" }} }},
+              "bindings": [
+                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
+                  "profiles": {{ "prefill": "p", "decode": "p" }},
+                  "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
+                {{ "profile": "p" }}
+              ]
+            }}"#
+    );
+    let mut document: PolicySpec =
+        serde_json::from_str(&document).expect("a document of this build");
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the pair's rule").assignment = crate::document::Assignment::Delegate;
+    let digest = document.digest().expect("the document digests");
+    AppliedSpec::validate_digested(&document, digest, catalog, &[])
+        .expect("the catalog holds the stage")
+}
+
+/// Each side's session key of a pair's keyed frame: the prefill's as the
+/// frame's own reader states it, and the decode's as the same request's
+/// under the decode phase. A key's hash form states its session within
+/// the frame's own phase, so a frame of the decode phase reads another.
+fn side_keys(frame: &proto::DecideRequest) -> [view::Session; 2] {
+    let request = checked(frame.clone());
+    let mut lists = wire::Lists::default();
+    let read = lists.of(&request);
+    let facts = request.facts(&read, 0, 0);
+    let decode = RequestFacts {
+        phase: view::Phase::Decode,
+        ..facts
+    };
+    let keys = [facts.session(), decode.session()];
+    assert_ne!(keys[0], keys[1], "a key a side");
+    keys
+}
+
+/// A pair's answer cut for its request's budget takes back the claim its
+/// decision made for each side's key: its lease is given up as a late
+/// decision. A decode its frame asked for later was issued no lease and
+/// stood chosen under its claim, and that claim goes with the prefill's.
+/// The budget is a second here and the lease's dispatch span five, so the
+/// budget alone cuts the answer. The key's next pair, with budget left,
+/// claims a worker a side again.
+#[tokio::test]
+async fn a_pairs_answer_cut_for_its_budget_takes_each_sides_claim_back() {
+    let short = Duration::from_secs(1);
+    for later in [false, true] {
+        let steps = [Duration::ZERO, short].map(Step::At);
+        let spec = ruled_pair_plan(&StageRegistry::builtin(), "random");
+        let mut bed = bed(Some(spec), true, (2, 8), steps);
+        let (prefill, decode) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
+        let pair = |seed: u64| {
+            let mut frame = budgeted(phased(keyed(7, seed), proto::Phase::Prefill), short);
+            frame.decode_later = later;
+            frame
+        };
+        let keys = side_keys(&pair(1_001));
+        let pins = |bed: &Bed| keys.map(|session| pins_of(&bed.store, session));
+        let answer = bed.ask(pair(1_001)).await;
+        assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
+        assert_eq!(bed.store.live(GATEWAY), 0);
+        let none = Some([WorkerId(0); 2]);
+        assert_eq!(pins(&bed), [none; 2], "a later decode: {later}");
+        // The key's next pair, received at the hour the clock shows now.
+        assert_eq!(bed.submit_at(pair(1_002), GATEWAY, short), None);
+        let answer = bed.answer().await;
+        assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
+        let alone = |id| Some([id, WorkerId(0)]);
+        let claimed = [alone(prefill), alone(decode)];
+        assert_eq!(pins(&bed), claimed, "a later decode: {later}");
+    }
+}
+
+/// The `random` picker, keeping the side of each release it is told, whose
+/// release call panics for a prefill side.
+#[derive(Debug)]
+struct BurstsAtPrefill(Arc<Mutex<Vec<Side>>>);
+
+impl Lifecycle for BurstsAtPrefill {
+    fn on_released(&self, lease: &Lease, _: ReleaseReason) {
+        self.0.lock().push(lease.side);
+        let prefill = lease.side == Side::Prefill;
+        assert!(!prefill, "the case's stage panics at a prefill's release");
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([EventKind::Released])
+    }
+}
+
+impl Picker for BurstsAtPrefill {
+    fn name(&self) -> &'static str {
+        "bursts"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// A stage that panics at a give-up's release is held where the engine is
+/// told, as at a frame's release: the file's own word tells a give-up.
+/// Here a pair's answer is cut for its budget, both sides issued, and a
+/// stage panics at the prefill's release. The fault is the store's count
+/// of a lease's words and none of the decisions', and the answer leaves
+/// as the `Busy` it was cut for. The lease is off the file and the
+/// prefill's claim is gone. The file tells a pair's release a side at a
+/// time, so the decode side stays untold: no stage hears its end, and its
+/// claim stands. That last state is a limit of the telling, not what a
+/// give-up is meant to leave.
+#[tokio::test]
+async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_untold() {
+    let short = Duration::from_secs(1);
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heard);
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .picker("bursts", move || {
+            Box::new(BurstsAtPrefill(Arc::clone(&kept)))
+        })
+        .expect("a free name");
+    let steps = [Duration::ZERO, short].map(Step::At);
+    let spec = ruled_pair_plan(&catalog, "bursts");
+    let mut bed = bed(Some(spec), true, (2, 8), steps);
+    let decode = side_of(&bed, Role::Decode);
+    let frame = budgeted(phased(keyed(7, 1_001), proto::Phase::Prefill), short);
+    let keys = side_keys(&frame);
+    let answer = bed.ask(frame).await;
+    assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
+    let faults = bed.counts.faults.load(Ordering::Relaxed);
+    assert_eq!((bed.store.lifecycle_faults(), faults), (1, 0));
+    assert_eq!(bed.counts.outlasted.load(Ordering::Relaxed), 1);
+    assert_eq!(bed.store.live(GATEWAY), 0);
+    assert_eq!(*heard.lock(), [Side::Prefill], "the decode's end is untold");
+    let pins = keys.map(|session| pins_of(&bed.store, session));
+    let left = [Some([WorkerId(0); 2]), Some([decode, WorkerId(0)])];
+    assert_eq!(pins, left, "the prefill's claim goes, the decode's stands");
 }

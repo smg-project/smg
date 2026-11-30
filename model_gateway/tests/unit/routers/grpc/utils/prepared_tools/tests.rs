@@ -239,8 +239,8 @@ fn a_kept_set_is_charged_its_tojson_texts_by_their_compact_length() {
 
 /// A tool with no schema keeps its `tojson` texts with the `null` schema in
 /// them, 18 bytes a text that the tool serialized does not hold. The table
-/// charges those bytes, so such a tool weighs a little more than it did when
-/// its serialized bytes were the key and the charge.
+/// charges those bytes, so such a tool can weigh a little more than it did
+/// when its serialized bytes were the key and the charge.
 #[test]
 fn a_tool_without_a_schema_is_charged_the_null_schema_its_texts_hold() {
     let tools = [declared(json!({"name": "charged_bare"}))];

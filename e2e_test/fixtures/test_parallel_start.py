@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from infra import worker as worker_module
 from infra.constants import ENV_STARTUP_PROFILE, ENV_STARTUP_TIMEOUT, ConnectionMode, WorkerType
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 
 setup = import_module("fixtures.setup_backend")
 

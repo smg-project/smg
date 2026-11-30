@@ -4128,6 +4128,7 @@ async fn the_response_reads_the_parser_names_the_spec_carries() {
     ));
     let resolver = || utils::ParserResolver::with_flags(Arc::clone(&registry), None, None);
     let carried = utils::Names {
+        table: None,
         tool: None,
         reasoning: Some("qwen3".to_string()),
     };

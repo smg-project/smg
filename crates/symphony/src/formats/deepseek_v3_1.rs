@@ -705,14 +705,27 @@ mod tests {
         assert_eq!(first["format"]["elements"][1], closed["format"]);
         let unknown =
             payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
+        // The call is owed: the text cannot write the close, which follows it once or not at all.
         assert_eq!(
             unknown["format"]["elements"][0],
             value!({"type": "any_text", "excludes": [
                 "<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁call▁begin｜>",
-                "<｜tool▁call▁end｜>",
+                "<｜tool▁call▁end｜>", "</think>",
             ]})
         );
-        assert_eq!(unknown["format"]["elements"][1], closed["format"]);
+        assert_eq!(
+            unknown["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        // The lead writes the close, so the block behind it opens from its opener alone: the way
+        // in that writes the close first gives it up there.
+        let mut block = closed["format"].clone();
+        block["triggers"] = value!(["<｜tool▁calls▁begin｜>"]);
+        block["tags"]
+            .as_array_mut()
+            .expect("the ways in")
+            .truncate(1);
+        assert_eq!(unknown["format"]["elements"][2], block);
     }
 
     #[test]

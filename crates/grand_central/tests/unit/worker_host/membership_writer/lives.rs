@@ -87,7 +87,7 @@ fn a_changed_label_is_written_in_place_and_a_changed_role_is_another_life() {
         })
     );
     assert_ne!(row.id, old.id);
-    assert_eq!(store.get(old.id), None);
+    assert_eq!(store.row(old.id), None);
     assert_eq!(row.maker, maker);
     assert_eq!(
         row.facts.incarnation,
@@ -129,7 +129,7 @@ fn a_changed_demand_fact_is_another_life() {
             new: row.id
         })
     );
-    assert_eq!(store.get(old.id), None);
+    assert_eq!(store.row(old.id), None);
     assert_eq!(
         row.facts.demand_facts,
         DemandFacts {

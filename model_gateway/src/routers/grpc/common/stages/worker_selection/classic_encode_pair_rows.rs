@@ -11,9 +11,19 @@
 //! A worker is named by its place in its list. An encoder's `handoff` is the
 //! form its runtime hands an encoded item to a prefill worker in, as the
 //! gateway's table has it: a push to the prefill worker, a meeting at a
-//! rendezvous, or none. `offered` and `keys` are written down by a wrapper
+//! rendezvous, `prepared_input` when the worker advertises `sglang_prepared`,
+//! or none. `offered` and `keys` are written down by a wrapper
 //! around the encode policy, which passes every call on unchanged: they are
 //! what the selection handed that policy, in its order.
+//!
+//! A worker that advertises `sglang_prepared` records two facts more: its
+//! `contract`, the one text the selection states to Grand Central for it
+//! (`prepared_contract`), and the `limit` of running requests its
+//! registration states. A request placed on such a pair under
+//! `consistent_hashing` records each key's place on the model's ring
+//! (`places`) and the offered encoders in the order that ring's walk reaches
+//! them from there (`walks`): the encode policy passes an encoder at its
+//! load bound, so the replay needs the walk and not its first encoder alone.
 //!
 //! No row draws. Each side of the pair is picked by `power_of_two` under its
 //! `least_requests` metric (the metric follows the policy's name after a
@@ -48,6 +58,7 @@ use std::{
 
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde::{Serialize, Serializer};
+use smg_grand_central::policies::consistent_hashing::LentRing;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::*;
@@ -63,8 +74,9 @@ const MODEL: &str = "m";
 const PUSH: RuntimeType = RuntimeType::Vllm;
 /// The runtime whose encoder and prefill worker meet at a rendezvous.
 const MEET: RuntimeType = RuntimeType::TokenSpeed;
-/// A runtime that serves a prefill and decode pair and states no encode
-/// handoff.
+/// A runtime that serves a prefill and decode pair and, when registered
+/// without the `sglang_prepared` capability, serves no prepared-input encode
+/// item (so its `handoff` records as `null`).
 const BARE: RuntimeType = RuntimeType::Sglang;
 
 /// The policies, in their configuration spelling; the load metric follows
@@ -74,6 +86,19 @@ const RING: &str = "consistent_hashing";
 
 const C1: &str = "c1";
 const C2: &str = "c2";
+
+/// The key a prepared-input prefill and its decode pair by.
+const PAIRS: &str = "one-prepared-pair";
+
+/// The capability a prepared-input worker advertises, as its label's text:
+/// by its side, and for an encoder and a prefill under the contract `A` or
+/// the contract `B`. The two contracts differ in the embedding's backend
+/// alone, which the pair rule reads of no decode.
+const ENCODER_A: &str = r#"{"version":1,"role":"encoder","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"a","topology_contract":"single-host-tp1","tp_size":1}"#;
+const ENCODER_B: &str = r#"{"version":1,"role":"encoder","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"b","topology_contract":"single-host-tp1","tp_size":1}"#;
+const PREFILL_A: &str = r#"{"version":1,"role":"prefill","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"a","topology_contract":"single-host-tp1","tp_size":1}"#;
+const PREFILL_B: &str = r#"{"version":1,"role":"prefill","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"b","topology_contract":"single-host-tp1","tp_size":1}"#;
+const DECODE: &str = r#"{"version":1,"role":"decode","model_revision":"weights","processor_contract":"processor","layout_contract":"sglang_native_manifest_v1","embedding_dtype":"bfloat16","kv_backend":"kv","embedding_backend":"a","topology_contract":"single-host-tp1","tp_size":1}"#;
 
 /// The policy's configuration, as the gateway's own configuration file
 /// spells it.
@@ -170,9 +195,35 @@ fn meet() -> Reg {
     Reg::of(MEET, &[])
 }
 
-/// A worker of the runtime with no encode handoff, in any role.
+/// An SGLang worker registered without `sglang_prepared` labels, in any role.
 fn bare() -> Reg {
     Reg::of(BARE, &[])
+}
+
+/// An encoder that hands a prepared input on, advertising `capability`: it
+/// takes images and processes references itself.
+fn prepared_encoder(capability: &'static str) -> Reg {
+    Reg::of(
+        BARE,
+        &[
+            ("sglang_prepared", capability),
+            ("mm_processor", "smg"),
+            ("mm_media_ref_schemes", "http,https,data"),
+            ("supports_vision", "true"),
+        ],
+    )
+}
+
+/// A prefill or a decode worker of that runtime, advertising `capability`.
+fn prepared_side(capability: &'static str) -> Reg {
+    Reg::of(
+        BARE,
+        &[
+            ("sglang_prepared", capability),
+            ("sglang_prepared_key", PAIRS),
+            ("supports_vision", "true"),
+        ],
+    )
 }
 
 #[derive(Clone)]
@@ -204,7 +255,8 @@ fn closing(fleet: &Fleet, encoders: &[usize]) -> Fleet {
 struct Encoder {
     runtime: &'static str,
     /// The form the runtime hands an encoded item over in: `push`,
-    /// `rendezvous`, or nothing.
+    /// `rendezvous`, `prepared_input` (when `sglang_prepared` is advertised),
+    /// or nothing.
     handoff: Option<&'static str>,
     /// The registration states the producer role of a connector.
     ec_producer: bool,
@@ -217,6 +269,14 @@ struct Encoder {
     open: bool,
     /// The requests the router holds on the worker.
     in_flight: usize,
+    /// The contract the selection states to Grand Central for a worker
+    /// that advertises a prepared input: nothing for any other worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<String>,
+    /// The limit of running requests the registration states, for such a
+    /// worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u16>,
 }
 
 /// What the gateway reads of a prefill worker.
@@ -230,6 +290,10 @@ struct Prefill {
     in_flight: usize,
     /// The decode workers the gateway pairs it with, by their places.
     partners: Vec<usize>,
+    /// The contract the selection states to Grand Central for a worker
+    /// that advertises a prepared input: nothing for any other worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<String>,
 }
 
 /// What the gateway reads of a decode worker.
@@ -317,6 +381,14 @@ enum Answer {
         keys: Vec<String>,
         /// The encoder each key was placed on.
         encoders: Vec<usize>,
+        /// Where each key stands on the model's ring, for a pair that takes
+        /// a prepared input under a policy that is handed the ring.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        places: Vec<u64>,
+        /// The offered encoders in the order the ring's walk reaches them
+        /// from each key's place, for such a pair.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        walks: Vec<Vec<usize>>,
     },
     Refused {
         name: &'static str,
@@ -341,6 +413,9 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         EpdSelectionFailure::DecodeVisionUnsupported => named("decode_vision_unsupported"),
         EpdSelectionFailure::EncodeNotSupported => named("encode_not_supported"),
         EpdSelectionFailure::EncodeVisionUnsupported => named("encode_vision_unsupported"),
+        // No row of the recorder's sheet carries per-item hints, so none
+        // records this refusal. It has its name all the same.
+        EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
         // The recorder does not start Grand Central, so no row of its sheet
         // records this refusal. It has its name all the same.
         EpdSelectionFailure::EncodeUnderGrandCentral => named("encode_under_grand_central"),
@@ -379,6 +454,10 @@ struct Call {
     key: String,
     /// The place it answered in `offered`.
     picked: Option<usize>,
+    /// Where the key stands on the ring the policy was handed, and the
+    /// encoders of `offered` in the order that ring's walk reaches them
+    /// from there. Nothing where it was handed no ring.
+    walk: Option<(u64, Vec<String>)>,
 }
 
 /// The encode policy behind a wrapper that writes down each call and passes
@@ -393,21 +472,57 @@ struct Watched {
     calls: Mutex<Vec<Call>>,
 }
 
-impl LoadBalancingPolicy for Watched {
-    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+impl Watched {
+    /// Records one pick of the policy inside and hands it on.
+    fn told(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+        picked: Option<usize>,
+    ) -> Option<usize> {
         let key = info
             .headers
             .and_then(|headers| headers.get("x-smg-routing-key"))
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let picked = self.inner.select_worker(workers, info);
+        let walk = info.hash_ring.as_ref().map(|ring| {
+            let place = LentRing::position(ring.as_ref(), &key);
+            let mut reached: Vec<String> = Vec::new();
+            LentRing::walk(ring.as_ref(), place, &mut |url| {
+                let offered = workers.iter().any(|worker| worker.url() == url);
+                if offered && !reached.iter().any(|seen| seen == url) {
+                    reached.push(url.to_string());
+                }
+                reached.len() == workers.len()
+            });
+            (place, reached)
+        });
         self.calls.lock().expect("the calls").push(Call {
             offered: workers.iter().map(|w| w.url().to_string()).collect(),
             key,
             picked,
+            walk,
         });
         picked
+    }
+}
+
+impl LoadBalancingPolicy for Watched {
+    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        self.told(workers, info, self.inner.select_worker(workers, info))
+    }
+
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.told(
+            workers,
+            info,
+            self.inner.select_worker_bounded(workers, info),
+        )
     }
 
     fn name(&self) -> &'static str {
@@ -529,6 +644,9 @@ impl Bed {
             .map(|worker| Encoder {
                 runtime: runtime(worker).as_str(),
                 handoff: match PdProtocol::encode_handoff(runtime(worker)) {
+                    Some(EncodeHandoff::PreparedInput) => {
+                        worker.prepared_input().map(|_| "prepared_input")
+                    }
                     Some(EncodeHandoff::Push) => Some("push"),
                     Some(EncodeHandoff::Rendezvous) => Some("rendezvous"),
                     None => None,
@@ -539,6 +657,10 @@ impl Bed {
                 references: accepts_media_refs(worker.as_ref()),
                 open: worker.is_available(),
                 in_flight: worker.load(),
+                contract: prepared_contract(worker.as_ref()),
+                limit: worker
+                    .prepared_input()
+                    .and_then(|_| worker.max_running_requests()),
             })
             .collect();
         let prefills = self
@@ -561,6 +683,7 @@ impl Bed {
                             .collect()
                     })
                     .unwrap_or_default(),
+                contract: prepared_contract(worker.as_ref()),
             })
             .collect();
         let decodes = self
@@ -591,6 +714,7 @@ impl Bed {
                     vision: request.images,
                     pipeline: PipelinePin::Any,
                     refs_stripped_decode: false,
+                    hints: false,
                 },
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,
@@ -598,10 +722,11 @@ impl Bed {
             None,
         );
         let calls = std::mem::take(&mut *self.watched.calls.lock().expect("the calls"));
-        let (assignments, prefill, decode, _runtime) = match picked {
+        let (assignments, prefill, decode, runtime) = match picked {
             Ok(picked) => picked,
             Err(failure) => return refusal(failure),
         };
+        let prepared = PdProtocol::encode_handoff(runtime) == Some(EncodeHandoff::PreparedInput);
         let offered = calls
             .first()
             .map(|call| call.offered.clone())
@@ -613,6 +738,8 @@ impl Bed {
         );
         let mut keys = Vec::with_capacity(calls.len());
         let mut encoders = Vec::with_capacity(calls.len());
+        let mut places = Vec::new();
+        let mut walks = Vec::new();
         for (at, (call, assignment)) in calls.iter().zip(&assignments).enumerate() {
             assert_eq!(assignment.item_index, at, "the keys are placed in order");
             assert_eq!(call.offered, offered, "one request, one list of encoders");
@@ -623,6 +750,15 @@ impl Bed {
             );
             keys.push(call.key.clone());
             encoders.push(place_of(&self.encoders, assignment.worker.url()));
+            if let Some((place, reached)) = call.walk.as_ref().filter(|_| prepared) {
+                places.push(*place);
+                walks.push(
+                    reached
+                        .iter()
+                        .map(|url| place_of(&self.encoders, url))
+                        .collect(),
+                );
+            }
         }
         Answer::Placed {
             prefill: place_of(&self.prefills, prefill.url()),
@@ -633,6 +769,8 @@ impl Bed {
                 .collect(),
             keys,
             encoders,
+            places,
+            walks,
         }
     }
 }
@@ -1185,6 +1323,124 @@ fn rows() -> Vec<Row> {
             &[push_decode()],
         ),
         vec![items(&[1, 2, 3]).as_one(), items(&[1, 2, 3])],
+    ));
+
+    // A pair whose encoders hand a prepared input on, and a request of one
+    // item. Under consistent hashing the item is placed by the ring's walk
+    // under the load bound. The ceiling is 1 while the encoders' requests
+    // sum under their number, else five fourths of that sum plus one over
+    // their number, rounded up. An encoder's cap is the lesser of the
+    // ceiling and the limit its registration states. Three keys of three
+    // owners are three requests: `held` and `limits` are by an owner's
+    // place among those keys.
+    let prepared = |encoders: [&'static str; 3], prefill: &'static str| {
+        let encoders = encoders.map(prepared_encoder);
+        fleet(
+            &encoders,
+            &[prepared_side(prefill)],
+            &[prepared_side(DECODE)],
+        )
+    };
+    let idle = prepared([ENCODER_A; 3], PREFILL_A);
+    let keys = keys_of_different_owners(&idle, 3);
+    let owners = keys.clone().into_iter().map(|key| owner_of(&idle, key));
+    let owners: Vec<usize> = owners.collect();
+    let one_each = || {
+        keys.iter()
+            .map(|&key| items(&[key]))
+            .collect::<Vec<Request>>()
+    };
+    let loaded = |held: [u32; 3], limits: [Option<&'static str>; 3]| {
+        let mut fleet = idle.clone();
+        for (at, &owner) in owners.iter().enumerate() {
+            let mut encoder = fleet.encoders[owner].clone().holding(held[at]);
+            if let Some(limit) = limits[at] {
+                encoder = encoder.with("max_running_requests", limit);
+            }
+            fleet.encoders[owner] = encoder;
+        }
+        fleet
+    };
+    let none = [None; 3];
+    rows.push(row(
+        "prepared-one-item-goes-to-its-key-s-owner-while-every-encoder-is-idle",
+        RING,
+        &idle,
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-that-holds-a-request-beside-idle-encoders-is-passed",
+        RING,
+        &loaded([1, 0, 0], none),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-under-the-ceiling-keeps-its-key",
+        RING,
+        &loaded([4, 3, 3], none),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-at-the-ceiling-is-passed",
+        RING,
+        &loaded([5, 3, 3], none),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-an-owner-at-its-own-limit-is-passed",
+        RING,
+        &loaded([2, 2, 2], [Some("2"), None, None]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-no-encoder-under-its-cap-the-least-loaded-takes-the-key",
+        RING,
+        &loaded([2, 1, 1], [Some("2"), Some("1"), Some("1")]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-no-encoder-under-its-cap-one-under-its-limit-takes-the-key",
+        RING,
+        &loaded([9, 1, 1], [None, Some("1"), Some("1")]),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-every-encoder-at-its-limit-the-key-s-place-says-which",
+        RING,
+        &loaded([1, 1, 1], [Some("1"); 3]),
+        one_each(),
+    ));
+    // Two contracts: a prefill is offered the encoders that state its own.
+    rows.push(row(
+        "prepared-a-prefill-is-offered-the-encoders-of-its-contract",
+        RING,
+        &prepared([ENCODER_A, ENCODER_B, ENCODER_A], PREFILL_A),
+        one_each(),
+    ));
+    rows.push(row(
+        "prepared-a-prefill-of-the-other-contract-is-offered-its-one-encoder",
+        RING,
+        &prepared([ENCODER_A, ENCODER_B, ENCODER_A], PREFILL_B),
+        one_each(),
+    ));
+    // Under another policy the item is placed by that policy's plain pick,
+    // with no bound: the encoder that holds fewer requests takes it at its
+    // own limit.
+    let by_count = fleet(
+        &[
+            prepared_encoder(ENCODER_A).holding(2),
+            prepared_encoder(ENCODER_A)
+                .holding(1)
+                .with("max_running_requests", "1"),
+        ],
+        &[prepared_side(PREFILL_A)],
+        &[prepared_side(DECODE)],
+    );
+    rows.push(row(
+        "prepared-by-count-the-encoder-that-holds-fewer-takes-the-item-at-its-limit",
+        BY_COUNT,
+        &by_count,
+        vec![items(&[1]), items(&[2])],
     ));
     rows
 }

@@ -269,6 +269,54 @@ fn a_count_first_side_of_a_pair_is_decided_by_its_draw_as_the_whole_pass_decides
     }
 }
 
+/// [`drawing`]'s host with `least-requests` as each side's one scorer, as
+/// a document of an operator's own writes it. The scorer reads each row it
+/// is handed alone, so the binding's byte says that the pair is asked by
+/// its draws.
+fn drawing_by_requests(prefills: usize, decodes: usize) -> Host {
+    let mut document =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("the pair presets");
+    document.generation = 3;
+    for side in ["prefill", "decode"] {
+        let profile = document.profiles.get_mut(side).expect("the side's profile");
+        profile.score = vec!["least-requests".into()];
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let (unsaid, plain) = (pool(&[]), Constraints::default());
+    let draws = spec
+        .engine()
+        .pair_drawn_for(&facts(), &unsaid, [prefills, decodes], &plain)
+        .is_some();
+    assert!(draws, "over {prefills} and {decodes}");
+    Host::under((spec, Arc::default()), prefills, decodes)
+}
+
+/// A pair whose two sides pick of two by their requests in flight is
+/// decided by its draws as the whole pass decides it, seed for seed, in a
+/// pool where no place is refused: the whole pass hands a side's scorer the
+/// two rows its picker's narrowing draws, the rows the draw hands it.
+#[test]
+fn a_pair_that_picks_of_two_by_requests_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
+    for (prefills, decodes) in [(8_usize, 8_usize), (16, 16), (64, 64)] {
+        // Every count equal: the two rows a side draws tie, and the
+        // request's seed orders them.
+        let level = both_ways(&drawing_by_requests(prefills, decodes), prefills, decodes);
+        // Counts that differ: the row with fewer requests in flight
+        // leads, and two rows of one count still tie.
+        let host = drawing_by_requests(prefills, decodes);
+        for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+            for _ in 0..at % 3 {
+                worker.increment_load();
+            }
+        }
+        let loaded = both_ways(&host, prefills, decodes);
+        assert_ne!(
+            level, loaded,
+            "the counts move a pick over {prefills} and {decodes}"
+        );
+    }
+}
+
 /// A snapshot of one report a worker of `host`, every queue empty.
 fn reported(host: &Host) -> Arc<LoadSnapshot> {
     let report = |side: &str, at| {
@@ -281,23 +329,30 @@ fn reported(host: &Host) -> Arc<LoadSnapshot> {
 }
 
 /// Each side of a drawn pair pays the records it wrote without its
-/// list's rows toward its own list's conversion: two a decision. So the
-/// prefill list of eight converts at the fourth decision and the decode
-/// list of sixteen at the eighth, and the decisions behind copy the rows.
+/// list's rows toward its own list's conversion: two a decision. So a
+/// list converts at the decision that brings its paid records to its
+/// length, one of eight at the fourth and one of sixteen at the eighth,
+/// whichever side holds which, and the decisions behind copy the rows.
 #[test]
 fn each_side_of_a_drawn_pair_pays_toward_its_own_lists_conversion() {
-    let host = drawing(8, 16);
-    let (loads, classes) = (reported(&host), every(8, 16));
-    let converted = || {
-        host.lists
-            .each_ref()
-            .map(|list| host.engine.conversions(list.lent()))
-    };
-    for decision in 1..=40_u64 {
-        let asks = host.asks_by(&classes, (decision, false), Some(Arc::clone(&loads)));
-        let _ = host.first(&asks);
-        let want = [u64::from(decision >= 4), u64::from(decision >= 8)];
-        assert_eq!(converted(), want, "decision {decision}");
+    for lengths in [[8_u32, 16], [16, 8]] {
+        let host = drawing(lengths[0] as usize, lengths[1] as usize);
+        let (loads, classes) = (reported(&host), every(lengths[0] as usize, lengths[1]));
+        let converted = || {
+            host.lists
+                .each_ref()
+                .map(|list| host.engine.conversions(list.lent()))
+        };
+        for decision in 1..=40_u64 {
+            let asks = host.asks_by(&classes, (decision, false), Some(Arc::clone(&loads)));
+            let _ = host.first(&asks);
+            let want = lengths.map(|length| u64::from(2 * decision >= u64::from(length)));
+            assert_eq!(
+                converted(),
+                want,
+                "lists of {lengths:?}, decision {decision}"
+            );
+        }
     }
 }
 

@@ -47,10 +47,18 @@
 //!   `DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>`: the whole process's
 //!   allocator calls a decision, `stream` (the decision asked over one
 //!   stream, one at a time so every decision wakes the same threads
-//!   whatever its fleet, the client's own calls included) or
+//!   whatever its fleet, the client's own calls included),
 //!   `pair` (the `stream` cell under a pair plan, over that many prefills and
 //!   as many decodes: each request enters at the pair's prefill, and its one
-//!   answer names both workers under two leases of one id). A run's
+//!   answer names both workers under two leases of one id), `later` (the
+//!   `pair` cell whose requests say that the decode is sent later: the
+//!   answer names the decode and issues the prefill side alone, and the
+//!   stream ends the lease there, with no dispatch told) or `call` (the
+//!   `later` cell with each pair's decode call behind it: the stream tells
+//!   the prefill dispatched at the store's door and asks the decode under
+//!   the pair's lease, so a decision is the two exchanges and the dispatch
+//!   told between them, and this cell's count less the `later` cell's is
+//!   the call's with that dispatch's). A run's
 //!   instructions are read from outside it (`perf stat -e instructions:u`): two
 //!   runs of different length give a decision's by their difference. A counted
 //!   run's window holds whole exchanges: it opens before the first measured
@@ -82,6 +90,13 @@
 //! one-side row's binding a twin of its profile as its shadow. Set to
 //! `other`, a binding of another model names that shadow. No cell asks a
 //! shadow: each then counts a decision under a document that names one.
+//! `DECIDE_STREAM_REGIMES` names a count of `WatchRegime` streams the run
+//! holds open on the control listener, told every model each second, the
+//! shortest interval a stream is given: the load monitor polls every
+//! second then, under a count row too. A count of 0 opens none under the
+//! same monitor. A count row then counts the monitor's polls and the
+//! streams' ticks beside its decisions: it is read with four streams
+//! against none, over runs of one length.
 //!
 //! A measured run pins a cell's busy threads to a core each, over the
 //! cores the process was given, in their order: the deciders, the
@@ -110,7 +125,8 @@
 //! issue and its end. A build that files no lease answers with none: its
 //! rows run the same, and every wire row prints the leases its measured
 //! picks carried (`leases`). A row whose picks carry a lease for some and
-//! none for others stops the bench.
+//! none for others stops the bench, and so does a `call` count cell on a
+//! build that files none: its call names the lease.
 //! `DECIDE_STREAM_ROWS=round_trip`, `offered`, `rate` or `gateway` runs one
 //! kind alone, and `--test` runs every row for a moment. A run with no
 //! `--bench` is a test too, as criterion reads one: `cargo bench` passes
@@ -161,9 +177,9 @@
 //! not on that allocator and those settings is refused as it starts: the
 //! allocator is asked for each setting, and for the arena an oversize
 //! request of the global allocator must have stood up. Two runs of one
-//! count cell are up to a hundred thousand instructions or so apart under
-//! it, whatever their length: a decision's instructions are read by the
-//! difference of two lengths, as above, never from one run.
+//! count cell are millions of instructions apart, whatever their length: a
+//! decision's instructions are read by the difference of two lengths, as
+//! above, never from one run.
 //!
 //! The process installs a tracing subscriber that takes nothing, as the
 //! binary installs one of its own: with none, each span of the transport
@@ -285,6 +301,37 @@ fn each(count: u64, decisions: u64) -> String {
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
+/// The road a row's requests take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Road {
+    /// One worker of the row's one list.
+    Single,
+    /// A pair plan's row: `members` prefills and as many decodes, each
+    /// request asked at the pair's prefill and answered for both sides.
+    Pair,
+    /// [`Self::Pair`] where each request says that its pair's decode is
+    /// sent later: the answer names the decode and issues the prefill side
+    /// alone. The stream tells no dispatch and sends no decode.
+    Later,
+    /// [`Self::Later`] with each pair's decode call behind it: the stream
+    /// tells the prefill dispatched and asks the decode under the pair's
+    /// lease. A decision of the row is the two exchanges and the dispatch
+    /// told between them.
+    Call,
+}
+
+impl Road {
+    /// Whether the row runs under the pair plan.
+    fn pair(self) -> bool {
+        self != Self::Single
+    }
+
+    /// Whether a request of the row states that its decode is sent later.
+    fn later(self) -> bool {
+        matches!(self, Self::Later | Self::Call)
+    }
+}
+
 /// One row's shape.
 #[derive(Clone, Copy)]
 struct Shape {
@@ -314,9 +361,9 @@ struct Shape {
     /// The deciding thread's cycles and instructions are counted
     /// ([`Counters`]).
     cycles: bool,
-    /// A pair plan's row: `members` prefills and as many decodes, each
-    /// request asked at the pair's prefill and answered for both sides.
-    pair: bool,
+    /// The road the row's requests take. Every row but a count cell asks
+    /// one worker.
+    road: Road,
 }
 
 fn model(index: u32) -> String {
@@ -580,7 +627,7 @@ impl Shape {
             frames,
             pinned: true,
             cycles: false,
-            pair: false,
+            road: Road::Single,
         }
     }
 }
@@ -672,6 +719,13 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
     let (Some(members), Some(decisions)) = (number(), number()) else {
         return writeln!(out, "DECIDE_STREAM_COUNT is <mode>:<members>:<decisions>");
     };
+    let road = match mode {
+        "stream" => Road::Single,
+        "pair" => Road::Pair,
+        "later" => Road::Later,
+        "call" => Road::Call,
+        _ => return writeln!(out, "a count row's mode is stream, pair, later or call"),
+    };
     let shape = Shape {
         members: u32::try_from(members).expect("a fleet that fits"),
         deciders: 1,
@@ -687,15 +741,10 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         frames: false,
         pinned: false,
         cycles: false,
-        pair: mode == "pair",
+        road,
     };
-    let (calls, busy) = match mode {
-        "stream" | "pair" => {
-            let row = wire(shape);
-            (row.calls, row.busy)
-        }
-        _ => return writeln!(out, "a count row's mode is stream or pair"),
-    };
+    let row = wire(shape);
+    let (calls, busy) = (row.calls, row.busy);
     writeln!(
         out,
         "policy_decide_stream/count/{mode}/{members} decisions={decisions} allocator_calls={calls} calls_per_decision={}.{:02} busy={busy}",
@@ -818,8 +867,16 @@ fn main() -> io::Result<()> {
     let all = rows.is_empty();
     if quick && all {
         // A count cell takes any fleet, and one under three members has
-        // no third row to trace.
-        for cell in ["stream:1:200", "stream:2:200"] {
+        // no third row to trace. A pair's cell and each of its two roads
+        // run once: no other row of the bench asks them.
+        let cells = [
+            "stream:1:200",
+            "stream:2:200",
+            "pair:2:200",
+            "later:2:200",
+            "call:2:200",
+        ];
+        for cell in cells {
             count(cell, &mut out)?;
         }
     }
@@ -850,7 +907,7 @@ fn main() -> io::Result<()> {
                 frames: false,
                 pinned: false,
                 cycles: false,
-                pair: false,
+                road: Road::Single,
             });
             writeln!(
                 out,
@@ -891,7 +948,7 @@ fn main() -> io::Result<()> {
                 frames: false,
                 pinned: false,
                 cycles: false,
-                pair: false,
+                road: Road::Single,
             });
             writeln!(
                 out,

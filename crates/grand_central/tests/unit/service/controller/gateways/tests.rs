@@ -11,13 +11,13 @@ use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, Recovery, RulePlaced},
     engine::{
         sticky_sessions::{SessionRule, SessionVerdict},
-        view::{Role, Session, WorkerId},
+        view::{Session, WorkerId},
     },
     service::{
         controller::lifecycle::tests::worker,
         elector::{ElectionSettings, Elector, TickOutcome},
     },
-    store::{GatewayId, HealthSink, LeaseRecord, LeaseState, LeasesStore, MemoryStore, PickRecord},
+    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Lease, LeaseId},
 };
 
@@ -739,8 +739,8 @@ async fn the_sweeps_task_ends_a_lease_past_its_dispatch_deadline() {
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(LeasesStore::get(&*store, A, LeaseId(1)).is_none());
-    assert!(LeasesStore::get(&*store, A, LeaseId(2)).is_some());
+    assert!(MemoryStore::get(&store, A, LeaseId(1)).is_none());
+    assert!(MemoryStore::get(&store, A, LeaseId(2)).is_some());
 
     stop.send_replace(true);
     timeout(Duration::from_secs(20), task.join_next())
@@ -777,7 +777,7 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
         table.pins(key).map(|pins| pins[0])
     };
     let left = Instant::now();
-    let revision = store.get(w).expect("the row").revision;
+    let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     let never = SessionRule {
         assignment: Assignment::default(),
@@ -887,8 +887,8 @@ fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant)
     store.publish_now();
     let world = store.snapshot();
     assert!(world.booked_of(worker).is_some(), "the worker is published");
-    let vetoes = world.gateway_vetoes("m", Role::Single, gateway);
-    let veto = vetoes.standing_at(now).find(|veto| veto.id == worker);
+    let vetoes = world.gateway_vetoes(gateway);
+    let veto = vetoes.standing_among(&[(worker, 0)], now).next();
     veto.map_or((false, false), |veto| (veto.held, true))
 }
 
@@ -972,7 +972,7 @@ fn a_worker_registered_again_starts_clean_and_an_end_past_its_instant_is_not_kep
     let w = worker(&store, "http://a:8000");
     let seat = welcomed(&gateways, A, "gateway-a", TERM, t0);
     assert_eq!(seat.veto(w, BREAKER, Some(t0 + 60 * S), t0), Vetoed::Shown);
-    let revision = store.get(w).expect("the row").revision;
+    let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     assert_eq!(worker(&store, "http://a:8000"), w, "the same id");
     assert!(!store.vetoed(A, w, t0), "the veto left with the row");
@@ -1160,7 +1160,7 @@ fn a_workers_ceiling_of_kinds_leaves_with_its_row() {
         assert_eq!(seat.veto(w, kind, Some(t0 + 60 * S), t0), Vetoed::Shown);
     }
     assert_eq!(seat.veto(w, kinds + 1, Some(t0 + 60 * S), t0), Vetoed::Full);
-    let revision = store.get(w).expect("the row").revision;
+    let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     assert_eq!(worker(&store, "http://a:8000"), w, "the same id");
     assert_eq!(seat.veto(w, kinds + 1, Some(t0 + 5 * S), t0), Vetoed::Shown);
@@ -1255,7 +1255,7 @@ fn a_gateways_ceiling_counts_no_end_of_a_row_that_left() {
     // Every row but the first leaves, and its vetoes with it: the note
     // still holds their ends.
     for &w in &workers[1..] {
-        let revision = store.get(w).expect("the row").revision;
+        let revision = store.row(w).expect("the row").revision;
         store.remove(w, revision).expect("removed");
     }
     assert_eq!(gateways.kept(A), VETOES_MAX);
@@ -1291,7 +1291,7 @@ fn a_refusal_at_a_true_ceiling_asks_the_store_once_a_membership_epoch() {
     // The store loses one worker's veto behind the note, by no
     // membership write: under the same epoch the store is not asked
     // again, and the frame is refused as before.
-    HealthSink::gateway_veto(&*store, A, workers[1], None);
+    MemoryStore::gateway_veto(&store, A, workers[1], None);
     assert!(!store.vetoed(A, workers[1], t0 + S));
     assert_eq!(
         seat.veto(one_more, BREAKER, Some(t0 + 60 * S), t0 + S),
@@ -1323,7 +1323,7 @@ fn a_noted_worker_removed_under_a_kept_epoch_has_the_store_asked_again() {
     let frame = || seat.veto(one_more, BREAKER, Some(t0 + 60 * S), t0 + S);
     // Refused twice, the second time under the epoch the first kept.
     assert_eq!((frame(), frame()), (Vetoed::Over, Vetoed::Over));
-    let revision = store.get(workers[1]).expect("the row").revision;
+    let revision = store.row(workers[1]).expect("the row").revision;
     store.remove(workers[1], revision).expect("removed");
     assert_eq!(frame(), Vetoed::Shown);
     assert!(store.vetoed(A, one_more, t0 + S));
@@ -1349,7 +1349,7 @@ fn a_list_that_replaces_the_note_drops_the_epoch_its_walk_kept() {
     // The store loses one worker's veto behind the new note, by no
     // membership write: the frame asks the store all the same, that
     // worker's ends go and the veto is shown.
-    HealthSink::gateway_veto(&*store, A, workers[1], None);
+    MemoryStore::gateway_veto(&store, A, workers[1], None);
     assert_eq!(frame(), Vetoed::Shown);
     assert_eq!(gateways.kept(A), VETOES_MAX - KINDS_MAX + 1);
     drop(seat);

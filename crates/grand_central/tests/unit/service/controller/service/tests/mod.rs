@@ -37,7 +37,7 @@ use crate::{
             },
             replication::{journaled_at, tests::journaled_from},
             spec_store::{tests::names, SpecStore},
-            standby::Lag,
+            standby::{Lag, LagWriter},
             wire::Checked,
             PROTOCOL_FLOOR, PROTOCOL_VERSION,
         },
@@ -48,14 +48,16 @@ use crate::{
         proto::{self, busy::Reason, grand_central_server::GrandCentral},
     },
     stages::registry::StageRegistry,
-    store::{LeasesStore, Position, WorkersStore},
+    store::{MemoryStore, Position},
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
 mod admission;
 mod explain;
 mod policy_spec;
+mod regimes;
 mod snapshots;
+mod step_down;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
@@ -64,13 +66,27 @@ const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 /// A candidate over a lease of its own, the election's writer and one
 /// listener's service over that candidate's fence.
 fn service(scopes: &[Scope]) -> (Elector, watch::Sender<ElectionObservation>, Service) {
+    let (elector, standing, service, _) = service_written(scopes);
+    (elector, standing, service)
+}
+
+/// [`service`]'s three, and the one writer of the lag its state reads: for
+/// a case that writes that lag as a standby does.
+fn service_written(
+    scopes: &[Scope],
+) -> (
+    Elector,
+    watch::Sender<ElectionObservation>,
+    Service,
+    LagWriter,
+) {
     let elector = Elector::new(
         Box::new(MemoryLease::new()),
         IDENTITY,
         ElectionSettings::default(),
     )
     .expect("the default settings are in order");
-    over(elector, scopes)
+    written_in(elector, scopes, StageRegistry::builtin())
 }
 
 /// The same over a candidate alone over its lease: its take leads at
@@ -95,20 +111,38 @@ fn over_in(
     scopes: &[Scope],
     catalog: StageRegistry,
 ) -> (Elector, watch::Sender<ElectionObservation>, Service) {
+    let (elector, standing, service, _) = written_in(elector, scopes, catalog);
+    (elector, standing, service)
+}
+
+/// [`over_in`]'s three, and the one writer of the lag the service's state
+/// reads.
+fn written_in(
+    elector: Elector,
+    scopes: &[Scope],
+    catalog: StageRegistry,
+) -> (
+    Elector,
+    watch::Sender<ElectionObservation>,
+    Service,
+    LagWriter,
+) {
     let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (side, writer) = bed::written(stood);
     let shared = Arc::new(
         Shared::new(
             ID.to_owned(),
             ADDRESS.to_owned(),
             &elector,
-            bed::unserved(stood),
+            side,
             bed::followed(journaled_at(&LeasePlace::Process, 0, 2)),
             (Arc::new(catalog), &LeasePlace::Process),
             2,
         )
         .expect("the deciders start"),
     );
-    (elector, standing, Service::new(scopes.to_vec(), shared))
+    let service = Service::new(scopes.to_vec(), shared);
+    (elector, standing, service, writer)
 }
 
 /// Polls the answer until `met`, bounded: every answer's term is at or
@@ -232,7 +266,7 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     let ids = ["w0", "w1", "w2"].map(register);
     assert_eq!(named(), BTreeSet::from(ids));
     let leave = |id: WorkerId, drain: bool| {
-        let row = store.get(id).expect("the row stands");
+        let row = store.row(id).expect("the row stands");
         let request = proto::DeregisterWorkerRequest {
             worker_id: id.0,
             revision: row.revision,
@@ -326,7 +360,7 @@ async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() 
     assert_eq!(picks.iter().collect::<BTreeSet<_>>().len(), picks.len());
     // A lease of the term before stays on file, and its frame is taken.
     let last = LeaseId(*old.last().expect("a pick under the first term"));
-    let leases: &dyn LeasesStore = store.as_ref();
+    let leases: &MemoryStore = store.as_ref();
     assert!(leases.get(bed::GATEWAY, last).is_some());
     assert!(leases.released(bed::GATEWAY, last, None, ReleaseReason::ClientGone));
 
@@ -745,18 +779,18 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
         };
         from("operator-a", request)
     };
-    // A replica that does not lead follows no log in this build: a
-    // standby not yet synced, with the `NotLeader` a write's refusal
-    // carries.
+    // A replica that does not lead and applied no frame of a leader's
+    // is a standby not yet synced, with the `NotLeader` a write's
+    // refusal carries.
     let refused = service.watch_workers(watch()).await.expect_err("refused");
     assert_eq!(
         (refused.code(), refused.message()),
-        (Code::Unavailable, super::FOLLOWS_NO_LOG)
+        (Code::Unavailable, super::NOT_SYNCED)
     );
     let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
     assert_eq!(
         (details.code, details.message.as_str()),
-        (Code::Unavailable as i32, super::FOLLOWS_NO_LOG)
+        (Code::Unavailable as i32, super::NOT_SYNCED)
     );
     let [detail] = details.details.as_slice() else {
         panic!("one detail: {details:?}");
@@ -876,6 +910,54 @@ async fn a_watch_ends_at_a_role_told_after_its_open_and_at_none_before() {
     assert_eq!(service.shared.leading(Instant::now()), Some(1));
 }
 
+/// A standby serves the watch while it is synced with its leader's log:
+/// from the frame that left it at its leader's head, until that sync is
+/// forgotten. One that is not synced refuses the open and names the
+/// leader its last sight of the lease names. A watch it opened stands.
+#[tokio::test]
+async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
+    let (_elector, standing, service, writer) = service_written(&[Scope::Gateway]);
+    standing.send_replace(saw("controller-1@10.0.0.8:30100", 4));
+    let watch = || from("gateway-a", proto::WatchWorkersRequest::default());
+    let not_synced = async || {
+        let refused = service.watch_workers(watch()).await.expect_err("refused");
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (Code::Unavailable, super::NOT_SYNCED)
+        );
+        let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
+        let [detail] = details.details.as_slice() else {
+            panic!("one detail: {details:?}");
+        };
+        let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
+        assert_eq!(named.leader_address, "10.0.0.8:30100");
+    };
+    not_synced().await;
+
+    writer.applied(Instant::now());
+    let mut stream = service
+        .watch_workers(watch())
+        .await
+        .expect("a synced standby opens the watch")
+        .into_inner();
+    let page = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("a page within five seconds")
+        .expect("the stream is open")
+        .expect("a page, not a status");
+    assert!(
+        matches!(page.event, Some(proto::worker_event::Event::Snapshot(_))),
+        "{page:?}"
+    );
+
+    // The lease names another leader's term: the standby's loop forgets
+    // the sync, and the next open is refused until that leader's frame.
+    writer.forget();
+    not_synced().await;
+    let idle = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+    assert!(idle.is_err(), "the open watch stands: {idle:?}");
+}
+
 /// A watch that names two models is told the rows of both and no third
 /// model's: every name of its request reaches the watch's open.
 #[tokio::test]
@@ -928,9 +1010,10 @@ async fn a_watch_of_two_models_is_told_the_rows_of_both() {
 
 /// The calls a step serves, beside `Leader`, each with its refusal by a
 /// replica that never took the lease: a write is the leader's alone, as
-/// are Explain and a standby's batches. A watch of the rows and the operators'
-/// snapshot are a standby's once it follows the leader's log, which
-/// none does in this build.
+/// are Explain and a standby's batches. A watch of the rows is a standby's
+/// while it is synced with its leader's log, and this replica applied no
+/// frame of a leader's. The operators' snapshot and a regime stream are
+/// the leader's in this build.
 fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
     const NOT_LEADING: (Code, &str) = (Code::FailedPrecondition, "this replica does not lead");
     match call {
@@ -938,8 +1021,11 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::PatchWorker
         | Call::DeregisterWorker
         | Call::Explain
+        | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
-        Call::WatchWorkers | Call::GetSnapshot => Some((Code::Unavailable, super::FOLLOWS_NO_LOG)),
+        Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
+        Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
+        Call::WatchRegime => Some((Code::Unavailable, super::STANDBY_REGIME)),
         _ => None,
     }
 }
@@ -1138,6 +1224,12 @@ fn a_follower_names_the_holder_its_last_look_saw() {
         service.leader_info(now),
         answer("controller-1", "10.0.0.8:30100", 4, false)
     );
+    // The state's own deciders read that sight through their copy of the
+    // reader: a `Busy` of theirs carries its term, and `known_term`, which
+    // a `Credit` carries, says it too.
+    let deciders = &service.shared.deciders;
+    assert_eq!(deciders.busy(vec![1], Reason::NotLeader).term, 4);
+    assert_eq!(deciders.known_term(), 4);
 
     // A holder that advertises no address is named by its id alone.
     standing.send_replace(saw("controller-9", 5));
@@ -1204,13 +1296,13 @@ fn a_refused_call_names_its_holder_by_the_fence_at_the_calls_own_instant() {
 
 #[test]
 fn a_follower_says_its_lag_and_reads_synced_under_the_bound() {
-    let (mut elector, standing, service) = service(&[Scope::Replication]);
+    let (mut elector, standing, service, writer) = service_written(&[Scope::Replication]);
     standing.send_replace(saw("controller-1@10.0.0.8:30100", 4));
     let at = Instant::now();
     // No frame applied yet: no sync state.
     let info = service.leader_info(at);
     assert!(!info.is_leader && !info.synced && info.sync.is_none());
-    service.shared.lag.applied(at);
+    writer.applied(at);
     // The lag holds the frame's instant at a whole microsecond: read
     // from that instant, the bound is met to the nanosecond.
     let at = at - service.shared.lag.age(at).expect("a frame applied");
@@ -1234,7 +1326,7 @@ fn a_follower_says_its_lag_and_reads_synced_under_the_bound() {
     let wait = ElectionSettings::default().renew_deadline + Duration::from_secs(1);
     let now = took + wait;
     elector.tick(now).expect("the renewal");
-    service.shared.lag.applied(now);
+    writer.applied(now);
     let led = service.leader_info(now);
     assert!(led.is_leader && !led.synced && led.sync.is_none());
 }
@@ -1248,7 +1340,7 @@ fn a_follower_under_a_bound_its_clock_cannot_add_reads_synced() {
     // The lag is the case's own, under the bound of the longest interval
     // a host states: no clock holds a frame's instant plus it.
     let (stood, stop, role, _) = bed::unserved(stood);
-    let endless = Arc::new(Lag::new(Duration::from_secs(u64::MAX)));
+    let (writer, endless) = Lag::new(Duration::from_secs(u64::MAX));
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
@@ -1261,7 +1353,7 @@ fn a_follower_under_a_bound_its_clock_cannot_add_reads_synced() {
     .expect("the decider starts");
     let service = Service::new(vec![Scope::Replication], Arc::new(shared));
     let at = Instant::now();
-    service.shared.lag.applied(at);
+    writer.applied(at);
     // The sync reads the lag alone, whomever the standing names: nobody
     // before a look at the lease, nobody at a lease no replica holds, and
     // another replica that holds it, the last two under term 4.

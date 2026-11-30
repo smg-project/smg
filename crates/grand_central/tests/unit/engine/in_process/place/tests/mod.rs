@@ -1,10 +1,15 @@
 mod admission;
+#[cfg(feature = "client")]
+mod asked;
 mod encode;
 mod lent_ring;
 mod lent_ring_shadows;
+mod overriding;
 mod pair;
 mod prompt_entry;
 mod request;
+mod request_match;
+mod ring_owner;
 mod target;
 
 use std::{
@@ -39,8 +44,10 @@ use crate::{
         decision::{Queue, Shed, Target, Targets, Trace},
         decision_engine::{Decided, DecisionEngine},
         framework::{Filter, Picker, Place, PoolWord, Scorer, TieBand, DRAW_FROM},
-        in_process::single::tests::ruled_ahead,
-        list_cell::PublishedList,
+        in_process::{
+            lists::PublishedList,
+            single::tests::{keyed_cache_aware, ruled_ahead},
+        },
         records::worker_id,
         view::{fingerprint, Candidate, FixedFacts, HashKind},
         CacheIndex, CacheIndexes, EncodeLists, PairAdmission, PairLists, PartnerClasses,
@@ -428,12 +435,13 @@ fn placing_a_request_asks_the_table_of_names_for_nothing() {
 /// pair's cases (`a_pairs_placement_states_what_its_prefill_holds`).
 ///
 /// The classic policy observes the share of the worker it chose
-/// (`model_gateway/src/policies/cache_aware.rs:2676-2688`).
+/// (`select_worker_event_driven`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
     use crate::engine::decision::{Overlap, OverlapSource};
 
-    let engine = hosted(preset("cache_aware"));
+    let engine = hosted(InProcess::new(keyed_cache_aware(1)));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
@@ -535,7 +543,14 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     let shadowed = hosted(engine_of(&document));
     assert!(kept(shadowed).contains("top_len: 0"), "nor beside a shadow");
     assert_eq!(handed(shadowed), 3, "a caller reads them behind it");
-    let books = hosted(preset("bucket"));
+    // `bucket` takes the issue. Its preset's place is one pick's, which
+    // reads no row, so `least-load` orders the rows beside it here.
+    let mut document = PolicySpec::preset("bucket").expect("a built-in preset");
+    let profile = document.profiles.get_mut("bucket");
+    let profile = profile.expect("the preset's profile");
+    profile.score.push("least-load".into());
+    document.generation = 1;
+    let books = hosted(engine_of(&document));
     assert!(kept(books).contains("top_len: 3"), "a stage is handed them");
     // A document that keeps a sample keeps a placement's decision as it
     // stands: the record names them.

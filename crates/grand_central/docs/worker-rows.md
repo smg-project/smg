@@ -16,8 +16,8 @@ A registration states the row's facts. One that states a fact past its bound bel
 | The row as a whole | 16,384 bytes |
 
 - A URL, a runtime and a model id hold no blank and no control character. A model id is not empty.
-- No count bounds a row's model ids, and no bound of its own holds an encode offer's connector: the row's size does.
-- An encode offer's connector is held to no rule of its words. A control call's is read past the blanks around it, and a blank one states none.
+- No count bounds a row's model ids, and no bound of its own holds an encode offer's connector or its contract: the row's size does.
+- An encode offer's connector and its contract are held to no rule of their words. A control call's is read past the blanks around it, and a blank one states none.
 - A control call's row is weighed as the wire frames it.
 - A row that a job's step writes at the controller's door is weighed by the store's own measure (`WorkerFacts::weight`). Its numbers weigh 160 bytes, and each text it counts weighs its bytes and 5 more.
 - Such a row weighs 22 bytes more where its worker states a fact for a request's hard demands, and 3 more where it takes images. It weighs 11 more where its encode offer states anything. A priority other than zero weighs 7 more, and a drain window 7.
@@ -30,28 +30,22 @@ A registration states the row's facts. One that states a fact past its bound bel
 A host's registration and removal steps write rows at a membership door, `worker_host::MembershipWriter`.
 
 - The door lays a found worker's facts over the row at its URL, marks a row draining and takes a row away.
-- Only a row's maker lays facts over it, save for a refresh of its labels.
+- Only a row's maker lays facts over it.
 - Facts that name another URL than the call's are refused.
 - A removal names the row its asker saw, by id and revision. [Removal](#removal) says who may remove whose rows.
 - The crate holds one door, the controller's own, for a replica that may lead. It holds none over a store alone.
 - `worker_host::facts` reads a worker object back to a row's facts.
 - The steps of [Running worker jobs over a local store](#running-worker-jobs-over-a-local-store) call the door. A controller built with the `discovery` feature runs them for the workers its discovery finds.
 
-**A refresh of labels.**
+**What a worker object holds narrower.**
 
-- A health loop's refresh of a worker has an entry of its own, `MembershipWriter::refreshed`.
-- The entry asks no maker, and the row keeps the maker it has.
-- The refreshed worker may differ in its labels and its pairing descriptor from its row, or from the object `worker_host::object` builds of the row. One that states any other fact is refused, and nothing is written.
-- That object holds a part of a second as a whole one, a threshold of zero as one, and a runtime's name as the worker crate reads it. The row keeps its own word of every fact that object holds narrower.
-- The pair rule and the encode classes read a row's runtime name as that object does. A name that is not empty and that the worker crate does not know is the exception. The object holds no runtime for it, and the two rules compare it as written.
-- A wait wider than a row holds reads as the widest number a row holds. Where the row's object waits past that number, a worker that waits longer still passes as that object.
-- The controller's door reads no descriptor of the worker. The row keeps the one it has, so a refresh there moves labels alone.
-- Labels that change are bounded as a registration's are. Equal labels with an equal descriptor write nothing.
-- A row that is draining takes no refresh.
+- `worker_host::object` builds a row's object. It holds a part of a second as a whole one, a threshold of zero as one, and a runtime's name as the worker crate reads it. The row keeps its own word of every fact that object holds narrower.
+- The pair rule and the encode classes read a row's runtime name as that object does. So do the controller's count of members outside the `engines` list and its registration's check of a scrape family.
+- A name that is not empty and that the worker crate does not know is the exception. The object holds no runtime for it, and the four readers compare it as written.
 
 **What the controller's door also refuses.**
 
-- A fact that its log does not carry to a standby. Those are a pairing descriptor, an empty zone, an encode offer's empty connector, and a zero where the row means none.
+- A fact that its log does not carry to a standby. Those are a pairing descriptor, an empty zone, an encode offer's empty connector or contract, and a zero where the row means none.
 - A worker of the host-local ZMQ wire whose row names no gateway, as it refuses a control call's registration of that wire.
 - One gateway holds that socket, and such a row would stand in every gateway's pool.
 
@@ -114,11 +108,13 @@ A host that keeps the membership store in its own process can use `registration_
 - A `CreateOnly` job that a standing row fails answers "already exists", unless a row's own check fails first. That row may stand under a URL the job does not state: an add takes no row of its engine away.
 - The exception is the write step's own. Standing rows do not refuse its write where each row under a stated URL is the add's maker's, states equal facts and does not drain. The engine must have no other row, and a row must be left to write.
 - So a later attempt of the step, under a term that holds, can lay the ranks left unwritten.
+- A found worker's context window is among those facts. A standing rank fails the later attempt where its worker's cards state a window and its row states another, or none. An `Upsert` job whose rows fit their bound lays the ranks then, and the standing rank starts its next life.
 - An `Upsert` write takes away the engine's standing rows that the job's workers do not state. Another maker's row among them refuses the write, and nothing is written.
 - A `ReplaceById` job takes one built worker. A job that builds several is refused before any is written, as the gateway's own replacement is.
 - A `ReplaceById` job fails where that worker left or moved. It also fails while that worker drains: a removal wins over a replacement that lands inside its drain window.
-- A replacement that changes labels, checks or thresholds is made in place, and the worker keeps its id.
+- A replacement that changes labels, checks or thresholds is made in place, and the worker keeps its id, unless it moves the row's context window.
 - One that changes the role, the wire or the models is the URL's next life, and the worker takes a new id.
+- So is one that moves the context window the row states: the widest a gRPC worker's cards state. The widest can move by a card's own change, or by a label that a card reads its window from.
 - `registration_into_store` takes the object holder for that read.
 - It is a step of the local kind: it skips a registration of another kind, whose workers the host's own steps write.
 

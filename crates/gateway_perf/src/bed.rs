@@ -301,7 +301,10 @@ pub struct Bed {
     script: Box<dyn BedScript>,
 }
 
-pub const JEMALLOC_ENV: &str = "_RJEM_MALLOC_CONF=stats_print:true,stats_print_opts:Jaxe";
+/// The gateway prints jemalloc's statistics at its exit in the text form (`J` would ask
+/// the JSON form, which carries no request count for a large size class), without the
+/// per-arena tables, the mutexes and the extents.
+pub const JEMALLOC_ENV: &str = "_RJEM_MALLOC_CONF=stats_print:true,stats_print_opts:axe";
 
 impl Bed {
     pub fn new(cfg: &BedConfig, gateway_bin: &Path, run_dir: &Path, jemalloc_stats: bool) -> Self {

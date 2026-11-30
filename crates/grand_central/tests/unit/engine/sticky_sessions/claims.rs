@@ -852,7 +852,12 @@ fn a_decode_calls_date_is_written_into_no_life_the_call_did_not_read() {
 /// none, and the lease's refusal takes the call's claim back alone. A
 /// decode sent on another target of the call's pick, and a pin moved
 /// between the call's dating and the lease's dispatch, read as any claim
-/// and pin do.
+/// and pin do. A dispatch on the call's worker that the table takes for
+/// the key's life reads as the lease's own where it states no instant, or
+/// where its instant and the date of the call's claim are one in the low
+/// 32 bits the claim keeps: another request sent there so withdraws the
+/// first claim as the lease's own dispatch does, and one of another date
+/// leaves it a pin.
 #[test]
 fn a_decode_calls_dispatch_takes_the_keys_pin_with_it_from_its_leases_first_claim() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
@@ -900,6 +905,22 @@ fn a_decode_calls_dispatch_takes_the_keys_pin_with_it_from_its_leases_first_clai
         Some([id(3), id(2)]),
         "another request of the instant"
     );
+    // Another request is sent to the call's worker. Its dispatch reads as
+    // the lease's own where it states no instant, or where its instant and
+    // the date of the call's claim, the lease's 10, are one in the low 32
+    // bits the claim keeps: the first claim leaves. One of another date
+    // confirms the call's claim, and the first claim stays a pin.
+    let sent = [
+        (10, id(0), "the lease's instant"),
+        (10 + (1 << 32), id(0), "an instant alike in its low 32 bits"),
+        (0, id(0), "no instant"),
+        (20, id(2), "another instant"),
+    ];
+    for (at, first, site) in sent {
+        let table = called(id(2));
+        table.dispatched(s(1), SessionVerdict::Pinned, id(3), at);
+        assert_eq!(table.pins(s(1)), Some([id(3), first]), "{site}");
+    }
     // The lease's decode is sent on another target of the call's pick: the
     // call's claim leaves, as a decision's does that goes elsewhere, and
     // the first claim stays a pin.

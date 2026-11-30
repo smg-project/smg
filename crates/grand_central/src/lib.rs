@@ -33,10 +33,13 @@
 //!   a request; the [`Engine`] resolves a request to its binding and decides.
 //!   A scorer or picker allocates nothing per decision. The consistent-hash
 //!   scorer owns its ring ([`policies::consistent_hashing`]), fed by the
-//!   membership hooks. The
-//!   prefixes sent to a model's workers without cache events are kept by
-//!   the sent-prefix predictor ([`tracking`]). A profile that reads sent
-//!   prefixes reads that record at the naming.
+//!   membership hooks. The sent-prefix predictor ([`tracking`]) keeps
+//!   prefixes sent to a model's workers without cache events. A profile
+//!   that reads sent prefixes can read and write that record at two kinds
+//!   of decision: one whose column is filled, and under a hash index one
+//!   that is named its rows. Under a tree index a decision that is named
+//!   its rows reads and writes no record: a tree its host lends names it,
+//!   or the index of cache events, or nobody.
 //! - 4.5, the stages in code ([`stages`]): the [`StageRegistry`] of the stages
 //!   a build knows by name, the stock build's and the ones a host registers. A
 //!   document names either kind the same way, and the validator resolves every
@@ -48,14 +51,13 @@
 //!   A gateway's routing settings mean a document too, and
 //!   [`document::RoutingSettings`] writes it.
 //!
-//! - 5.1 and appendix A, the store ingress ([`store`]): the traits through
+//! - 5.1 and appendix A, the store ingress ([`store`]): the entries through
 //!   which the controller's store is fed (membership, health,
-//!   leases), the one-process
-//!   [`store::MemoryStore`] behind them and the contract tests over it. KV
+//!   leases), each the one-process
+//!   [`store::MemoryStore`]'s own, and the contract tests over it. KV
 //!   events are the worker host's: they feed the index its tables hold for
 //!   each model (`worker_host::KvTables`), which a controller lends its
-//!   engine. A gateway in the embedded mode implements the same traits over
-//!   its own structures.
+//!   engine.
 //! - 10, the election ([`service::elector`]): one [`service::elector::Elector`] over a
 //!   [`service::elector::LeaseBackend`] (the lease file and the in-process record
 //!   here, the Kubernetes `Lease` next), terms that only grow, and the
@@ -75,7 +77,7 @@
 //!   `plugins::shared` module.
 //! - Behind the `operator` feature, `document::operator::DocumentManager`
 //!   applies a host's start document and serves its status, document and dry
-//!   run. The feature also serves worker snapshots over the host's store.
+//!   run.
 //! - The engine ([`engine`]): an embedded host lends its worker lists to
 //!   `engine::InProcess` and asks it on the caller's thread. The
 //!   standalone controller asks the same engine on its deciders' threads.
@@ -90,10 +92,18 @@
 //!   engine over worker objects, and `worker-host`, so every controller
 //!   keeps its worker objects, probes them and reads cache events.
 //! - Behind the `client` feature, the gateway's side of the controller's
-//!   protocol (`client`). The reference client (`service::client::Client`) asks
+//!   protocol (`client`). `service::client::apply_pushes` has each policy
+//!   document a controller pushes put in force on the host's own engine.
+//!   The reference client (`service::client::Client`) asks
 //!   one request at a time, reports its lifecycle and watches workers'
 //!   rows, with a blocking form. A host's requests share `service::client::Link`
 //!   for concurrent asks on one decide stream and reports on one session.
+//! - Behind the same feature, a host's one call for a request under a
+//!   controller (`engine::InProcess::place_asked`, then
+//!   `engine::Asked::place`): a single request, a pair or an encode
+//!   request asked over the host's link and placed on the host's own
+//!   worker objects, and decided by the host's own engine where the
+//!   controller gives no answer.
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of
 //!   the controller's workers. It takes the watch's events in their order
 //!   into a [`store::MemoryStore`] of its own, through the holder of the
@@ -104,6 +114,12 @@
 //!   follows a controller's worker list with. It dials the controller,
 //!   keeps the watcher's watch open, waits and dials again after an error,
 //!   and goes to the leader a replica names.
+//! - Behind the same feature, the link keeper
+//!   (`service::worker_follower::LinkKeeper`): the task of a gateway that
+//!   asks a controller for its decisions. It keeps the gateway's one link
+//!   dialed, dials it again in place after a session's end, and follows
+//!   the same watch on the link's channel, under one session of the
+//!   gateway's name.
 //! - Behind the `worker-host` feature, a replica's worker objects
 //!   (`worker_host`): one object of the worker crate for every row of the
 //!   membership store, in a registry the host hands in, built, replaced and
@@ -168,7 +184,7 @@
 
 use std::{cell::Cell, collections::hash_map::RandomState, hash::BuildHasher, thread};
 
-#[cfg(feature = "operator")]
+#[cfg(feature = "controller")]
 mod address;
 pub mod document;
 pub mod engine;

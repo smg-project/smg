@@ -1,7 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use smg_worker::{
-    health::overload::OverloadThresholds, registry::WorkerRegistry, worker::HealthCheckConfig,
+    health::overload::OverloadThresholds,
+    identity::builder::BasicWorkerBuilder,
+    model_card::ModelCard,
+    registry::WorkerRegistry,
+    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
 };
 
 use super::RowRemainder;
@@ -16,7 +20,7 @@ use crate::{
         GatewayId, HealthPolicy, MemoryStore, Overload, Reachability, Registrant, Signals,
         WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
-    worker_host::{objects::tests::stand, Members, Objects},
+    worker_host::{facts, objects::tests::stand, Members, Objects},
 };
 
 fn holder() -> Objects<Members> {
@@ -34,15 +38,15 @@ fn at(key: &str) -> WorkerFacts {
 /// name, then the two whole.
 fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
     macro_rules! fact {
-            ($($name:ident),+) => {
-                $(assert_eq!(
-                    read.facts.$name,
-                    stood.facts.$name,
-                    "{case}: {}",
-                    stringify!($name)
-                );)+
-            };
-        }
+        ($($name:ident),+) => {
+            $(assert_eq!(
+                read.facts.$name,
+                stood.facts.$name,
+                "{case}: {}",
+                stringify!($name)
+            );)+
+        };
+    }
     fact!(
         key,
         engine,
@@ -268,6 +272,52 @@ fn a_row_reads_back_from_its_object_and_what_stands_beside_it() {
     }
 }
 
+/// A row's context window reads back as the row states it, and not as its
+/// object's cards do: the object a holder builds of a row has cards that
+/// state no window, and the read-back takes the demand facts from what
+/// stands beside the object. Two rows on the gRPC wire. One states its
+/// block as a registration over the wire does, whole. The other holds
+/// the facts a provider reads of a worker it found, whose card states a
+/// window.
+#[test]
+fn a_rows_context_window_reads_back_as_the_row_states_it() {
+    let store = MemoryStore::new();
+    let objects = holder();
+    let over_the_wire = WorkerFacts {
+        wire_modes: WireModes::GRPC,
+        models: vec!["m".to_owned()],
+        demand_facts: DemandFacts {
+            runtime: 7,
+            references: true,
+            host_pipeline: true,
+            window: 8_192,
+            decoding: 3,
+        },
+        ..at("grpc://stated:9000")
+    };
+    let spec = WorkerSpec {
+        models: vec![ModelCard::new("m").with_context_length(4_096)].into(),
+        connection_mode: ConnectionMode::Grpc,
+        ..WorkerSpec::new("grpc://found:9000".to_owned())
+    };
+    let found = facts(&<BasicWorkerBuilder>::from_spec(spec).build(), None);
+    assert_eq!(found.demand_facts.window, 4_096);
+    for row in [over_the_wire, found] {
+        laid(&objects, &store, row);
+    }
+    assert_eq!(read_back(&store, &objects, "windows"), 2);
+    let (_, rows) = store.all_rows();
+    let windows = rows.iter().map(|row| {
+        let id = objects.object(row.id).expect("the row's object");
+        let object = objects.registry().get(&id).expect("the object itself");
+        let of_its_cards = facts(object.as_ref(), None).demand_facts.window;
+        (row.facts.demand_facts.window, of_its_cards)
+    });
+    let mut windows: Vec<(u32, u32)> = windows.collect();
+    windows.sort_unstable();
+    assert_eq!(windows, [(4_096, 0), (8_192, 0)]);
+}
+
 /// A row's maker, its status and its later revisions read back too: a
 /// patch moves the revision and the facts it names, another incarnation
 /// is another row, and a row that left reads back nothing.
@@ -293,7 +343,7 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
         read_back(&store, &objects, &format!("{status:?}"));
     }
 
-    let revision = store.get(id).expect("the row").revision;
+    let revision = store.row(id).expect("the row").revision;
     let patch = WorkerPatch {
         labels: Some(BTreeMap::from([("tier".to_owned(), "gold".to_owned())])),
         priority: Some(3),
@@ -321,7 +371,7 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     assert_eq!(objects.object(id), None);
 
     let object = objects.object(next).expect("the row's object");
-    let revision = store.get(next).expect("the row").revision;
+    let revision = store.row(next).expect("the row").revision;
     objects.remove(&store, next, revision).expect("a removal");
     assert_eq!(read_back(&store, &objects, "a removal"), 1);
     assert_eq!(objects.row_of(&object), None);

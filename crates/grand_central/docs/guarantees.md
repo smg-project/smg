@@ -14,9 +14,12 @@ This page says what a decision books and what the service refuses. It also cover
 - A repeat marked `again` ends an earlier lease still waiting for dispatch. A decode call's repeat follows a rule of its own: [When a gateway loses its stream](#when-a-gateway-loses-its-stream) has it.
 - The service checks the leadership term and budget as it makes the decision. At send it checks the term again, and that the lease's dispatch span is not spent.
 - A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
+- A world holds each gateway's vetoes whole, by worker. A veto holds its worker back under every model the worker serves, and under one it takes later.
+- So a veto holds on a worker that list names ahead of the world, and for a decision in flight across a write that gives the worker one more model.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.
+- A plugin outlives its stage and hears on: its new stage under `score` or `pick`, where that stage forwards, hands it the lease's later words. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 
 ### When no worker is left
 
@@ -83,7 +86,9 @@ This page says what a decision books and what the service refuses. It also cover
 
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 - The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
-- They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a spec still awaited.
+- They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
+- `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names. The side gets no lease.
+- That holds where no other reason ends the decision. A lost term, a spent budget and a decode call's lease that refuses the call can each end it first.
 - Four more answer a decode call its lease refuses: `decode_no_lease`, `decode_not_chosen`, `decode_prefill_not_held` and `decode_stands`.
 
 ### A gateway's session
@@ -114,6 +119,8 @@ This page says what a decision books and what the service refuses. It also cover
 
 - `WatchWorkers` can require a fresh snapshot when history no longer matches. It ends a stalled watch when polling resumes after 30 seconds.
 - `GetSnapshot` can cap the worker rows returned. A cap of 0 lifts the count alone: the rows' bytes stay bound, but for a first row, which passes at any size. It takes one snapshot at a time.
+- As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
+- A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers and the spec alone. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 - It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
@@ -228,13 +235,10 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `standing` reads the generation that runs, and `apply_counts` the applies. `status` can read that generation too.
 - `document` hands the running spec's bytes where the manager holds them. It takes the number 0 or the running one, and answers `NotHeld` for any other.
 
-**Errors and rows a host can print.**
+**Errors a host can print.**
 
 - `EnforceRefused` and `NotHeld` are errors a host can print. `NotHeld` holds what was asked, what is held, what stands and what a spec store has on file.
 - Printed, `NotHeld` says what was asked, then what the spec store has on file. Where no store is bound it says what is held and what stands.
-- `document::operator::snapshot::worker_rows_page` gives the worker rows an operator reads.
-- As a rule an address is told without its userinfo, and so is a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
-- A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
 
 **No spec store is bound in process.**
 
@@ -248,7 +252,8 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - It validates its own file at startup, and watches without applying it while following.
 - On promotion it may apply its file after it settles. A file already observed running since the last change is skipped.
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older. An explicit generation keeps a stale number from taking over.
-- A new leader awaiting its first spec can return `Busy`.
+- A controller that holds no spec decides nothing. It answers each request `Busy` with no reason, and the request's gateway decides it.
+- So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
 
 **A file lease on slow storage.**
 
@@ -261,7 +266,9 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 ### Sends across specs
 
-A profile's tally of sends holds the host's sends to each row that still count (`StageBuild::dispatch_credit`). A read applies its own spec's limits. It lets go the sends made `sent_report_delay_ms` before the row's report sample or longer, and those made `sent_ttl_ms` before the read or longer, where the spec sets it. When a send arrives with 8,192 or more held on a row, the tally lets one of the row's sends go, or none: as a rule the oldest. A read at a request clock of zero (`RequestFacts::now_micros`) applies no `sent_ttl_ms`.
+A profile's tally of sends holds the host's sends to each row that still count (`StageBuild::dispatch_credit`). A read applies its own spec's limits. It lets go the sends made `sent_report_delay_ms` before the row's report sample or longer, and those made `sent_ttl_ms` before the read or longer, where the spec sets it. A folded send goes when the newest send of its fold does. A read at a request clock of zero (`RequestFacts::now_micros`) applies no `sent_ttl_ms`.
+
+A row folds what stands past 8,192 entries: its newest sends keep an entry each, and one or two folds hold the older ones. A folded send counts on. A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
 - The tally carries over to the next spec, when both have a stage that reads it.
 - A `least-load` in the new spec keeps the dispatches held under the standing one. So its estimate does not restart at a new spec.
@@ -288,12 +295,14 @@ A profile's tally of sends holds the host's sends to each row that still count (
 `InProcess::apply` puts a spec in force on an engine that stays.
 
 - A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again. A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
-- A dispatch can be said behind a new spec for a decision made under an earlier one. Every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
+- A dispatch can be said behind a new spec for a decision made under an earlier one. Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
+- A decision that holds no lease tells no dispatch. A spec that takes no word of a lease gives none. A spec whose session table alone takes that word gives none to a single request the table has no word for, nor to a pair with no session key.
+- A pair whose request states a later decode holds its lease under either spec. A tally that a later spec brings does not count a decision with no lease, and a later pick that reads the tally is made without that send.
 - A dispatch told while an apply is under way can miss a tally that apply builds new.
 - No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 - The session table can still hear that dispatch.
 - A pair's decode asked again behind a new spec tells its issue only to stages the spec in force kept from the pair's own spec. Among them it tells those that hear an issue. It tells none where a sessions rule keeps the side from the profile.
-- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads.
+- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads. The exception is a profile named `<preset>:<model id>`, the id not empty, that places that model's single requests: the preset's name labels it.
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so. Neither may call `forget`, `joined` or `apply`.
 - `InProcess::spec` counts a reference at each call, and `DecisionEngine::with_spec` borrows the spec for the call.
 
@@ -312,6 +321,16 @@ A profile's tally of sends holds the host's sends to each row that still count (
 - The words to hear and `Lifecycle::keeps_loads` are compared as the two stages answer at the apply, and as each answered at its own build.
 - A factory of the host's own may build such a stage: build the same stage from the same text.
 - A stage built again under another name is refused: validation holds every build to the name the stage is registered under.
+
+**A plugin's stage built anew.**
+
+- A plugin outlives the stage that forwards a lease's words to it. The stage of the same name in a profile built anew hears on for it, where that stage forwards too.
+- The engine tells that stage's plugin the later words of a lease the earlier stage could hear. The stage's fallback hears none of them.
+- The hearing is handed on whatever the spec keeps. Behind a spec that changes `signals` or `view`, every profile is built anew and the plugin still hears on.
+- Stages are matched by name, one for one in the profiles' order, over one stage table that took no stage between the two specs. Over a table that took one, nothing is carried.
+- A spec that names the plugin under no `score` or `pick` ends its hearing of the leases in flight. A later spec that names it again does not take them up.
+- So a plugin that counts by lease bounds the life of each count.
+- A stage of a host's own can hear on the same way: it names the part that hears on (`Lifecycle::lasting_part`).
 
 **The tally of sends.**
 
@@ -374,11 +393,12 @@ profile "default": unknown filter "ready"
 apiVersion: smg.policy/v1
 profiles:
   default:
-    score: [least-load]
-    pick:
-      best-with-temperature: { temperature: 0.5 }
+    pick: random
+bindings:
+  - match: { model: "*", tenant: acme }
+    profile: default
 ```
 
 ```text
-profiles.default.pick: the best-with-temperature picker is not in this build
+bindings[0].match.tenant: the tenant matcher is not in this build
 ```

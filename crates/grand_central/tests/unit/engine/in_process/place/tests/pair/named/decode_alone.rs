@@ -563,6 +563,61 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     }
 }
 
+/// Where no prefill the route's rule takes opens the pair, the decode's
+/// number is not read, and the call goes as one that names no worker: the
+/// wait its first decision says goes to the rule. Here the one prefill
+/// stands at its admission limit beside one open decode, and the request
+/// names that decode. Under a rule that refuses the prefill, the count
+/// asks the rule of the two workers and finds no prefill that opens the
+/// pair. The first decision, over the lists whole, says the wait, the
+/// rule is asked of the prefill again, and the pair is shed with no
+/// endpoint under `admits`. A rule that takes the prefill and no decode
+/// opens no pair either: it is asked of both workers again, and the pair
+/// is shed the same way. Under a rule that takes both workers the number
+/// is read: the call is held to the rule's prefill ahead of its first
+/// ask, and the wait that ask says answers it, with the rule asked of no
+/// worker behind it.
+///
+/// The classic router refuses for the prefill's role where its filter
+/// takes no prefill, and for the decode's role where it takes the prefill
+/// and no decode: each ahead of the prefills' limit and of the header
+/// (`P:3469-3472`, `P:3522-3540`, `P:3565-3592` on main `9db3fdac9`).
+#[test]
+fn a_decode_named_alone_whose_number_is_not_read_asks_its_rule_ahead_of_the_wait() {
+    let engine = ring_decode();
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let full = Gates(|_| false, |_| true);
+    let (prefill, decode) = (lists.prefills[0].url(), lists.decodes[0].url());
+    // The call's answer, and how often its rule was asked of a worker.
+    let waiting = |takes: [bool; 2]| {
+        let asked = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            asked.set(asked.get() + 1);
+            (takes[0] || worker.url() != prefill) && (takes[1] || worker.url() != decode)
+        };
+        let headers = [(TARGET, "0")];
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &full)))
+        };
+        (placed(engine, &lists, &request), asked.get())
+    };
+    let ruled = || {
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            emptied_by: "admits",
+            retry_after_secs: 1,
+            side: None,
+        })
+    };
+    let waits = Err(Unplaced::PrefillsFull);
+    assert_eq!(waiting([false, true]), (ruled(), 3), "no prefill taken");
+    assert_eq!(waiting([true, false]), (ruled(), 4), "no decode taken");
+    assert_eq!(waiting([true, true]), (waits, 3), "read");
+}
+
 /// A prefill opens the pair by a partner the call counts, and by no other
 /// decode. Here the first prefill can be sent to and its one partner is
 /// over its thresholds. The second prefill is not ready, and of its two

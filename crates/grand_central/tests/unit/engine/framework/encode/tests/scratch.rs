@@ -55,6 +55,7 @@ fn a_decision_that_is_no_pick_holds_nothing_placed() {
     for profile in engine.profiles.iter_mut().map(own) {
         profile.filters.push(Box::new(RefusesTheKey));
     }
+    refold(&mut engine);
     // Two items: the first is placed, the second's stage turns.
     let mut bed = Bed::new();
     bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
@@ -121,6 +122,7 @@ fn the_encode_side_is_asked_under_the_encode_phase() {
     for profile in engine.profiles.iter_mut().map(own) {
         profile.filters.push(Box::new(EncodersUnderTheirPhase));
     }
+    refold(&mut engine);
     let (decision, placed) = Bed::new().decide_with(&engine);
     assert!(decision.pick().is_some(), "a pick, not {decision:?}");
     assert_eq!(placed.encoders().len(), 1);
@@ -161,6 +163,7 @@ fn each_admitted_row_and_each_encoder_reads_its_own_cells() {
         let reads = ReadsHeld(held, Arc::clone(&read));
         profile.filters.push(Box::new(reads));
     }
+    refold(&mut engine);
     let cell = |value| SignalCell {
         value,
         sampled_at_micros: 0,

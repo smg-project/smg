@@ -26,6 +26,88 @@ fn a_whole_passs_lease_states_the_requests_three_sizes() {
     assert_eq!((lease.prompt_size(), size), (200, 200));
 }
 
+/// Under `bucket` no stage orders a single request's rows, so the
+/// request's place is one pick's. The preset takes the issue of a lease,
+/// so the pick is noted: its lease states the request's size and names
+/// the worker picked, and the stage books that size on that worker, as it
+/// books a request the whole pass decided. The booking shows in the
+/// stage's next prefill. A worker booked over the balance rule's 64
+/// tokens beside idle ones hands a prefill of its own size to the first
+/// idle worker, and one booked 64 keeps it. The pick names one target,
+/// where the whole pass names its alternates too.
+#[test]
+fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
+    use crate::engine::{view::Health, PoolFacts, Scratch};
+
+    for (tokens, spills) in [(64, false), (65, true)] {
+        for whole in [false, true] {
+            let engine = preset("bucket");
+            let document = engine.spec();
+            let place = document.place_for(MODEL, Phase::Single);
+            assert!(matches!(place, Place::Alone(_)), "{place:?}");
+            let list = pool(4);
+            let members = PublishedList::new(Arc::clone(&list));
+            // The list as a prefill decision of the stage is shown it.
+            let rows = list.iter().zip(0..).map(|(worker, position)| Candidate {
+                position,
+                id: worker_id(worker.as_ref()),
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            });
+            let view: Vec<Candidate> = rows.collect();
+            let facts = PoolFacts {
+                pool_size: 4,
+                generation: 1,
+                ..PoolFacts::default()
+            };
+            // The place of the worker a prefill of `size` tokens is led by.
+            let led = |size: u32| {
+                let prefill = RequestFacts {
+                    model: MODEL,
+                    phase: Phase::Prefill,
+                    prompt_tokens: size,
+                    now_micros: 1,
+                    ..RequestFacts::default()
+                };
+                let (cx, mut scratch) = (Constraints::default(), Scratch::new());
+                let stages = document.engine();
+                let decision = stages.decide(&prefill, &facts, &view, &cx, &mut scratch);
+                let pick = decision.pick().expect("a pick");
+                pick.targets.first().expect("the target").position
+            };
+            // The first prefill lists the four workers, a quarter of the
+            // 4,096 sizes each: with nothing booked each is led its own.
+            let own = |place: u32| place * 1_024;
+            for place in 0..4 {
+                assert_eq!(led(own(place)), place);
+            }
+            let mut sized = request();
+            sized.facts.prompt_tokens = tokens;
+            let asks = Asks::of(sized, Some(&members));
+            let outcome = if whole {
+                let whole = Whole(asks);
+                let decided = engine.decide_under(GatewayId::LOCAL, &whole, Instant::now());
+                decided.expect("an answer").whole().expect("no place").0
+            } else {
+                decided(&engine, &asks)
+            };
+            let road = if whole { "the whole pass" } else { "one pick" };
+            let said = format!("{tokens} tokens by {road}");
+            let pick = outcome.decision.pick().expect("a pick");
+            assert_eq!(pick.targets.len(), if whole { 4 } else { 1 }, "{said}");
+            let target = *pick.targets.first().expect("the target");
+            let lease = outcome.lease.expect("a lease").lease;
+            assert_eq!((lease.tokens, lease.booked), (tokens, target.id), "{said}");
+            let first_idle = u32::from(target.position == 0);
+            let leads = if spills { first_idle } else { target.position };
+            assert_eq!(led(own(target.position)), leads, "{said}");
+        }
+    }
+}
+
 /// The entry for a host that files leases itself answers the decision
 /// alone. Under a document whose stages take every word of a lease and
 /// whose picker places a plain request by itself, the entry still makes
@@ -57,7 +139,11 @@ fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
     }
     assert_eq!(asks.made.get(), 8, "each request is made once");
     assert!(heard.lock().is_empty(), "no stage heard an issue");
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
 
     // The host files the pick's lease and tells the stages under it.
     let decision = last.expect("a decision");
@@ -755,7 +841,11 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     assert!(Arc::ptr_eq(&placement.worker, worker));
     let named = (placement.id(), placement.profile);
     assert_eq!(named, (target.id, "round_robin"));
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
@@ -906,7 +996,12 @@ fn a_stage_that_needs_the_calls_and_names_no_word_is_told_each() {
             takes: EventSet::NONE,
         }))
     });
-    assert_eq!(engine.in_force().hears, EventSet::LEASE);
+    let document = engine.in_force();
+    assert_eq!(document.spec.engine().hears(), EventSet::LEASE);
+    for &kind in EventKind::ALL {
+        let named = EventSet::LEASE.contains(kind);
+        assert_eq!(document.takes(kind), named, "{kind:?}");
+    }
     assert_eq!(
         told(&engine, &heard, 0),
         ["issued", "dispatched", "completed", "issued", "released"]

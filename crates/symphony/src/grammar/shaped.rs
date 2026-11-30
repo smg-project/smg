@@ -102,7 +102,7 @@ pub(super) fn calls(
     let state = (0..format.states()).find(|&state| format.emits(state) == Emits::Arguments)?;
     let terminals = rows(format, |from, to| from != state && to == state);
     let exits = rows(format, |from, to| from == state && to != state);
-    let writing = Writing::of(shape, layout, &exits)?;
+    let writing = Writing::of(format, shape, layout, &exits)?;
     let call = &layout.call;
     let tail = format!(
         "{}{}{}",
@@ -256,14 +256,16 @@ enum Writing<'l> {
         parameters: Parameters<'l>,
         values: Values,
     },
-    Json,
+    /// The texts no string or key of the value may hold: the exits, for a table that keeps them
+    /// out of its JSON ([`Format::json_holds_no_exit`]), and nothing for any other.
+    Json { excludes: Vec<String> },
 }
 
 impl<'l> Writing<'l> {
     /// How `shape`'s arguments are written as `layout` says, with the terminals that take the
     /// call out of its region (`exits`), which no text value may hold. `None` for arguments the
     /// layout has no places for, or a value's end that holds no text.
-    fn of(shape: &CallShape, layout: &'l Layout, exits: &[&str]) -> Option<Self> {
+    fn of(format: &Format, shape: &CallShape, layout: &'l Layout, exits: &[&str]) -> Option<Self> {
         match &shape.arguments {
             Arguments::Params { ends, .. } => Some(Self::Parameters {
                 parameters: Parameters::of(layout),
@@ -272,7 +274,13 @@ impl<'l> Writing<'l> {
                     spellings: layout.values,
                 },
             }),
-            Arguments::Json(_) => Some(Self::Json),
+            Arguments::Json(_) => Some(Self::Json {
+                excludes: if format.json_holds_no_exit() {
+                    exits.iter().map(|exit| (*exit).to_string()).collect()
+                } else {
+                    Vec::new()
+                },
+            }),
             Arguments::Envelope { .. } => None,
         }
     }
@@ -282,7 +290,7 @@ impl<'l> Writing<'l> {
     fn closing(&self) -> &str {
         match self {
             Self::Parameters { parameters, .. } => parameters.closing,
-            Self::Json => "",
+            Self::Json { .. } => "",
         }
     }
 
@@ -299,7 +307,7 @@ impl<'l> Writing<'l> {
             Self::Parameters { parameters, values } => {
                 parameters.of_tool(shape, layout, values, tool, limited)
             }
-            Self::Json => Some(json::arguments(tool)),
+            Self::Json { excludes } => Some(json::arguments_without(tool, excludes)),
         }
     }
 }

@@ -10,13 +10,16 @@ use std::{
 use anyhow::Context as _;
 use futures::StreamExt as _;
 use mock_worker::{
-    config::{Config, Role, SchedulerWire},
+    config::{Config, ReplayConfig, Role, SchedulerWire},
     drain,
-    grpc::serve_with_listener,
+    grpc::{serve_with_listener, serve_with_listeners_until},
     http, script,
 };
+use prost::Message as _;
 use serde_json::{json, Value};
 use smg_grpc_client::{
+    sglang_encoder_proto as sg_enc,
+    sglang_managed::{proto as epd, LAYOUT, VERSION},
     sglang_proto as sg, tokenspeed_encoder_proto as enc, tokenspeed_proto as ts,
     vllm_proto as vllm, SglangSchedulerClient, TokenSpeedSchedulerClient,
 };
@@ -231,6 +234,118 @@ async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
         None,
         "no protocol named, none advertised"
     );
+}
+
+/// A canned worker of `role` on `port` as worker 0 of its process, with the
+/// base bootstrap port `bootstrap_base_port`.
+fn worker_zero(port: u16, role: Role, bootstrap_base_port: Option<u16>) -> Config {
+    Config {
+        model_id: "roles-test".to_string(),
+        grpc_base_port: port,
+        grpc_count: 1,
+        output_tokens: 3,
+        role: Some(role),
+        bootstrap_base_port,
+        ..Config::default()
+    }
+}
+
+/// Serve the worker `configure` makes of its free port and of the port of a
+/// bootstrap listener bound here and handed over as it stands: the worker's
+/// port, the bootstrap port and the worker's task.
+async fn start_handed(
+    configure: impl FnOnce(u16, u16) -> Config,
+) -> anyhow::Result<(u16, u16, tokio::task::JoinHandle<()>)> {
+    let bootstrap = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind a bootstrap port")?;
+    let bootstrap_port = bootstrap.local_addr().context("bootstrap address")?.port();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind a free port")?;
+    let port = listener.local_addr().context("listener address")?.port();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test reads the end of the task or leaves it to the test process"
+    )]
+    let server = tokio::spawn(serve_with_listeners_until(
+        Arc::new(configure(port, bootstrap_port)),
+        listener,
+        bootstrap,
+        std::future::pending(),
+    ));
+    Ok((port, bootstrap_port, server))
+}
+
+#[tokio::test]
+async fn a_prefill_worker_answers_the_bootstrap_listener_its_caller_bound() {
+    // The listener is bound before the worker exists and is never released:
+    // no other bind can take its number between the pick and the worker.
+    let (port, bootstrap_port, _server) =
+        start_handed(|port, bootstrap| worker_zero(port, Role::Prefill, Some(bootstrap)))
+            .await
+            .expect("the worker starts");
+    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
+        .await
+        .expect("connect to the mock worker");
+
+    let info = client.get_server_info().await.expect("server info");
+    assert_eq!(
+        server_arg(&info, "disaggregation_bootstrap_port"),
+        Some(bootstrap_port.to_string())
+    );
+    // The gateway's probe: a connection the worker accepts, then closes.
+    let mut probe = TcpStream::connect(("127.0.0.1", bootstrap_port))
+        .await
+        .expect("the bootstrap port accepts a connection");
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(10), probe.read(&mut buf))
+        .await
+        .expect("the worker closes the connection")
+        .expect("a clean close");
+    assert_eq!(read, 0, "the port says nothing and closes");
+}
+
+/// A worker that does not number the port of the bootstrap listener handed
+/// to it stops by itself, as on a bootstrap port it cannot bind: one that
+/// numbers another port, one that numbers none, and a recorder, which binds
+/// none whatever its configuration numbers.
+#[tokio::test]
+async fn a_worker_stops_on_a_bootstrap_listener_it_does_not_number() {
+    stops_on_a_handed_listener("another port", |port, bootstrap| {
+        worker_zero(port, Role::Prefill, Some(bootstrap ^ 1))
+    })
+    .await
+    .expect("the worker is spawned");
+    stops_on_a_handed_listener("no port", |port, _| worker_zero(port, Role::Decode, None))
+        .await
+        .expect("the worker is spawned");
+    let dir = tempfile::tempdir().expect("temp dir");
+    stops_on_a_handed_listener("a recorder", |port, bootstrap| Config {
+        replay: ReplayConfig {
+            record_upstream: Some(format!("grpc://127.0.0.1:{port}")),
+            record: Some(dir.path().join("session.jsonl")),
+            ..ReplayConfig::default()
+        },
+        ..worker_zero(port, Role::Prefill, Some(bootstrap))
+    })
+    .await
+    .expect("the worker is spawned");
+}
+
+/// Hand a bootstrap listener to the worker `configure` makes of its own port
+/// and of the listener's, and wait for the worker to stop by itself.
+async fn stops_on_a_handed_listener(
+    row: &str,
+    configure: impl FnOnce(u16, u16) -> Config,
+) -> anyhow::Result<()> {
+    let (_, _, server) = start_handed(configure).await?;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), server).await;
+    assert!(
+        matches!(stopped, Ok(Ok(()))),
+        "{row}: the worker serves on a listener it does not number: {stopped:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1223,12 +1338,237 @@ async fn a_disaggregated_worker_takes_a_room_of_zero_on_the_sglang_wire() {
     }
 }
 
+/// The SGLang wire's encode worker serves the engine's encoder service on
+/// the scheduler's port: the gateway's client for that wire hands it one
+/// part of a request's media references, under any index below the
+/// request's count of parts, and reads its acceptance; a part with no
+/// request id, no media, another modality, no prefill host or an index at
+/// or above the count is refused.
+#[tokio::test]
+async fn an_sglang_encode_worker_takes_one_part_of_a_requests_media_from_the_gateways_client() {
+    let client = start_sglang(Role::Encode).await.expect("the worker starts");
+    let part = sg_enc::EncodeRequest {
+        mm_items: vec!["https://example.com/a.png".to_string()],
+        req_id: "roles-sg-e1-p_local_part_0".to_string(),
+        num_parts: 1,
+        part_idx: 0,
+        prefill_host: "127.0.0.1".to_string(),
+        modality: "image".to_string(),
+        ..Default::default()
+    };
+    let bound = Duration::from_secs(10);
+    client
+        .encode_native(part.clone(), bound)
+        .await
+        .expect("a part of one modality is accepted");
+    client
+        .encode_native(
+            sg_enc::EncodeRequest {
+                modality: String::new(),
+                ..part.clone()
+            },
+            bound,
+        )
+        .await
+        .expect("a part that names no modality is an image part");
+    // Media split over several encoders reaches each as one part of the
+    // request's parts: every index below the count is taken, whatever the
+    // count.
+    for (part_idx, num_parts) in [(1, 2), (0, 3), (2, 3)] {
+        client
+            .encode_native(
+                sg_enc::EncodeRequest {
+                    part_idx,
+                    num_parts,
+                    ..part.clone()
+                },
+                bound,
+            )
+            .await
+            .unwrap_or_else(|status| {
+                panic!("part {part_idx} of {num_parts} is accepted: {status:?}")
+            });
+    }
+    for refused in [
+        sg_enc::EncodeRequest {
+            req_id: String::new(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            mm_items: Vec::new(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            modality: "audio".to_string(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            part_idx: 1,
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            prefill_host: String::new(),
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            num_parts: 0,
+            ..part.clone()
+        },
+        sg_enc::EncodeRequest {
+            num_parts: 3,
+            part_idx: 3,
+            ..part.clone()
+        },
+    ] {
+        let status = client
+            .encode_native(refused, bound)
+            .await
+            .expect_err("a part the engine's encoder refuses");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    }
+}
+
+/// On the prepared-input road of the SGLang wire a prefill worker handed a
+/// prepared control answers its layout before any frame, and a decode
+/// worker handed that layout under the request id it names answers its
+/// tokens; a prefill worker handed a control that names another request or
+/// carries a binding that is not whole, and a decode worker handed the
+/// control with no layout, refuse; a control of another version is answered
+/// ahead of a media batch the worker refuses beside it.
+#[tokio::test]
+async fn an_sglang_prefill_worker_answers_the_layout_its_decode_worker_takes() {
+    let whole = epd::PrefillStart {
+        version: VERSION,
+        timeout_ms: 120_000,
+        binding: Some(epd::InputBinding {
+            prefill_rid: "roles-sg-p1-p".to_string(),
+            decode_rid: "roles-sg-p1-d".to_string(),
+            bootstrap: Some(epd::Bootstrap {
+                host: "127.0.0.1".to_string(),
+                port: 8998,
+                room: 7,
+            }),
+            layout_contract: LAYOUT.to_string(),
+            processor_contract: "processor-1".to_string(),
+            model_revision: "weights-1".to_string(),
+        }),
+        encoder_receive_endpoint: "127.0.0.1:9000".to_string(),
+        image_count: 1,
+        ..Default::default()
+    };
+    let control = whole.encode_to_vec();
+    let prefill = start_sglang(Role::Prefill)
+        .await
+        .expect("the prefill worker starts");
+    let mut renamed = sglang_request("roles-sg-p1", 7);
+    renamed.prepared_control.clone_from(&control);
+    let refused = prefill
+        .generate(renamed)
+        .await
+        .err()
+        .expect("a prepared request its control does not name is refused, not answered");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let mut crossed = sglang_request("roles-sg-p1-p", 7);
+    crossed.prepared_control = epd::PrefillStart {
+        version: VERSION + 1,
+        ..whole.clone()
+    }
+    .encode_to_vec();
+    crossed.extra_mm_inputs = vec![sg::MultimodalInputs::default()];
+    let refused = prefill
+        .generate(crossed)
+        .await
+        .err()
+        .expect("a control of another version beside a media batch is refused, not answered");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::FailedPrecondition,
+        "the control is read ahead of the media batch: {refused:?}"
+    );
+    let mut loose = whole;
+    loose.binding.as_mut().expect("the binding").bootstrap = None;
+    let mut unwhole = sglang_request("roles-sg-p1-p", 7);
+    unwhole.prepared_control = loose.encode_to_vec();
+    let refused = prefill
+        .generate(unwhole)
+        .await
+        .err()
+        .expect("a control whose binding is not whole is refused, not answered");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    let mut start = sglang_request("roles-sg-p1-p", 7);
+    start.prepared_control.clone_from(&control);
+    let mut stream = prefill
+        .generate(start)
+        .await
+        .expect("the prefill side answers");
+    let first = stream
+        .next()
+        .await
+        .expect("the layout")
+        .expect("a response frame");
+    assert!(
+        first.response.is_none(),
+        "the layout comes alone: {first:?}"
+    );
+    while let Some(frame) = stream.next().await {
+        let frame = frame.expect("a response frame");
+        assert!(
+            frame.response.is_some() && frame.prepared_input.is_empty(),
+            "the frames follow the layout: {frame:?}"
+        );
+    }
+    stream.mark_completed();
+    let layout = epd::PreparedDecodeInput::decode(first.prepared_input.as_slice())
+        .expect("the layout decodes");
+    assert_eq!(
+        layout.unpadded_ids,
+        [1, 2, 3],
+        "the layout carries the prefill side's prompt"
+    );
+
+    let decode = start_sglang(Role::Decode)
+        .await
+        .expect("the decode worker starts");
+    let mut taken = sglang_request("roles-sg-p1-d", 7);
+    taken.tokenized = Some(sg::TokenizedInput::default());
+    taken.prepared_control.clone_from(&control);
+    taken.prepared_input.clone_from(&first.prepared_input);
+    let mut stream = decode
+        .generate(taken)
+        .await
+        .expect("the decode side takes the layout");
+    let mut last = None;
+    while let Some(frame) = stream.next().await {
+        last = Some(frame.expect("a response frame"));
+    }
+    stream.mark_completed();
+    assert!(
+        matches!(
+            last.as_ref().and_then(|frame| frame.response.as_ref()),
+            Some(sg::generate_response::Response::Complete(_))
+        ),
+        "{last:?}"
+    );
+
+    let mut bare = sglang_request("roles-sg-p1-d", 7);
+    bare.prepared_control = control;
+    let refused = decode
+        .generate(bare)
+        .await
+        .err()
+        .expect("a prepared request with no layout is refused, not answered");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+}
+
 #[tokio::test]
 async fn a_prefill_worker_refuses_a_rendezvous_naming_another_port() {
-    let bootstrap_port = free_port().expect("a free port");
-    let (client, _) = start(Role::Prefill, Some(bootstrap_port), None)
+    let (port, bootstrap_port, _server) =
+        start_handed(|port, bootstrap| worker_zero(port, Role::Prefill, Some(bootstrap)))
+            .await
+            .expect("the worker starts");
+    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
         .await
-        .expect("the worker starts");
+        .expect("connect to the mock worker");
     // Its decode partner would come to the named port for the handoff: a
     // port other than the one this worker bound is refused with both named.
     let elsewhere = client
@@ -1276,25 +1616,19 @@ async fn start_tokenspeed_encoder(
     String,
     String,
 )> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    let cfg = Config {
+    // The bootstrap listener is bound here and handed over as it stands: no
+    // other bind of this binary takes its number ahead of the worker.
+    let (port, _, _server) = start_handed(|port, bootstrap| Config {
         model_id: "roles-test".to_string(),
         grpc_base_port: port,
         grpc_count: 1,
         grpc_wire: SchedulerWire::TokenSpeed,
         realistic,
         role: Some(Role::Encode),
-        bootstrap_base_port: Some(free_port()?),
+        bootstrap_base_port: Some(bootstrap),
         ..Config::default()
-    };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(serve_with_listener(Arc::new(cfg), listener));
+    })
+    .await?;
     let endpoint = format!("http://127.0.0.1:{port}");
     let scheduler = TokenSpeedSchedulerClient::connect(&endpoint)
         .await

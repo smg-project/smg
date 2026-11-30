@@ -64,7 +64,10 @@
 //!
 //! Any other phase scores every survivor equal, and so does a prefill
 //! decision whose size no listed survivor owns a range for: the picker's
-//! draw places those.
+//! draw places those. The stage says so of every other phase
+//! ([`Scorer::orders_at`]), so a single request's place under the preset is
+//! one draw of its picker, and the issue of its lease is booked as any
+//! other.
 
 use std::{cmp::Ordering, collections::VecDeque, sync::Arc, time::Instant};
 
@@ -983,6 +986,13 @@ impl Scorer for Bucket {
             prompt_size: true,
             ..Needs::default()
         }
+    }
+
+    // A prefill alone is led by a worker. A request of any other phase is
+    // given one value a row ahead of its model's partition: it lists
+    // nobody, cuts nothing and takes no guard.
+    fn orders_at(&self, phase: Phase) -> bool {
+        phase == Phase::Prefill
     }
 
     fn score(

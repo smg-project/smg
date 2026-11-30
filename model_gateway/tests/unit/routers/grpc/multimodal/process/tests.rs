@@ -376,7 +376,7 @@ fn video_sampling_reads_the_processors_config() {
     );
 
     assert_eq!(
-        video_sampling(spec, &shared_only, None, None, None),
+        video_sampling(spec, &shared_only, None, None, None, None),
         (
             Some(1.0),
             FrameSampling::TemporalGroups {
@@ -386,7 +386,7 @@ fn video_sampling_reads_the_processors_config() {
         )
     );
     assert_eq!(
-        video_sampling(spec, &with_video, None, None, None),
+        video_sampling(spec, &with_video, None, None, None, None),
         (
             Some(2.0),
             FrameSampling::TemporalGroups {
@@ -398,15 +398,73 @@ fn video_sampling_reads_the_processors_config() {
     // A rate the engine's start states goes ahead of the config's, and a rate
     // the request states ahead of both.
     assert_eq!(
-        video_sampling(spec, &with_video, None, Some(4.0), None).0,
+        video_sampling(spec, &with_video, None, Some(4.0), None, None).0,
         Some(4.0)
     );
     for start_fps in [None, Some(4.0)] {
         assert_eq!(
-            video_sampling(spec, &with_video, None, start_fps, Some(0.5)).0,
+            video_sampling(spec, &with_video, None, start_fps, Some(0.5), None).0,
             Some(0.5)
         );
     }
+}
+
+/// A count of frames the request states lowers the frame budget in force (the
+/// engine start's, else the family's own) for every family sampled as
+/// [`FrameSampling::UpTo`], never raises it, and moves no other placement.
+#[test]
+fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
+    let registry = ModelRegistry::new();
+    let mut budgeted = 0;
+    for name in registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let placement =
+            |start, request| video_sampling(spec, &config, start, None, None, request).1;
+        let own = placement(None, None);
+        let FrameSampling::UpTo {
+            max_frames: own_budget,
+        } = own
+        else {
+            // No budget a count lowers: no count moves the placement.
+            let started = placement(Some(16), None);
+            for request in [Some(1), Some(60_000)] {
+                assert_eq!(placement(Some(16), request), started, "{name}: {request:?}");
+            }
+            continue;
+        };
+        budgeted += 1;
+
+        // (the start's budget, the request's count, the budget in force)
+        for (start, request, budget) in [
+            (Some(16), None, 16),
+            (Some(16), Some(8), 8),
+            (Some(16), Some(16), 16),
+            (Some(16), Some(64), 16),
+            (None, Some(1), 1),
+            (None, Some(60_000), own_budget.min(60_000)),
+            // A start's budget of 0 keeps every frame, and a count lowers it.
+            (Some(0), None, 0),
+            (Some(0), Some(8), 8),
+        ] {
+            assert_eq!(
+                placement(start, request),
+                own.with_frame_budget(Some(budget)),
+                "{name}: {start:?} {request:?}"
+            );
+        }
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
 }
 
 #[test]
@@ -1002,4 +1060,160 @@ fn test_expand_tokens_rejects_negative_replacement_token() {
     };
     let error = expand_tokens_for_modalities(&[100], &[expansion]).unwrap_err();
     assert!(error.to_string().contains("Invalid negative token ID"));
+}
+
+/// A long-side cap the request states reaches the part the gateway's own
+/// pipeline fetches under the family that sizes a part by a cap, and under no
+/// other: the frame the tracker hands back is sized by the aligned rule under
+/// the cap there, and keeps its source size elsewhere.
+#[tokio::test]
+async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use llm_multimodal::MediaContentPart;
+
+    use crate::routers::grpc::multimodal::{
+        config::MultimodalConfigRegistry, settings::MultimodalSettings,
+    };
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(448, 224))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let url = Arc::new(format!("data:image/png;base64,{}", STANDARD.encode(png)));
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    // (model type, the size of the frame the tracker hands back)
+    for (model_type, sized) in [("minimax_m3_vl", (224, 112)), ("qwen2_vl", (448, 224))] {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": model_type}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let spec = components
+            .model_registry
+            .lookup(&ModelMetadata {
+                model_id: model_type,
+                tokenizer: &NoTokenizer,
+                config: &config.config,
+            })
+            .unwrap_or_else(|| panic!("{model_type}: no spec"));
+        let ctx = PlanContext {
+            components: &components,
+            model_id: model_type,
+            model_type: Some(model_type),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &config,
+            vision_processors: config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        let plan = MediaPlan::new([MediaContentPart::ImageUrl {
+            url: url.clone(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+        .with_request_words(|| (None, None), || (Some(224), None));
+
+        let fetched = fetch_media(plan, &ctx).await.unwrap();
+        let size = fetched.images[0].size();
+        assert_eq!((size.width, size.height), sized, "{model_type}");
+    }
+}
+
+/// A count of frames the request states reaches the clips the gateway's own
+/// pipeline fetches: under every family sampled as [`FrameSampling::UpTo`]
+/// the one-second clip of eight frames comes back as the two frames the
+/// request asks for, where the family's own budget keeps all eight.
+#[tokio::test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skip says so; the harness shows it under --nocapture"
+)]
+async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
+    use std::num::NonZeroU16;
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use llm_multimodal::MediaContentPart;
+
+    use crate::routers::grpc::multimodal::{
+        config::MultimodalConfigRegistry, settings::MultimodalSettings,
+    };
+
+    // A clip decodes only where this process has a decoder: without one a
+    // failure where the video tools are required, else a skip said on stderr.
+    if let Some(why) = llm_multimodal::missing_video_decoder() {
+        let required =
+            std::env::var_os("SMG_REQUIRE_VIDEO_TOOLS").is_some_and(|value| !value.is_empty());
+        assert!(!required, "{why}, and SMG_REQUIRE_VIDEO_TOOLS is set");
+        eprintln!("{why}: skipping");
+        return;
+    }
+    let clip = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/multimodal/tests/fixtures/videos/testsrc_128x96_8fps_1s.mp4"
+    ));
+    let url = Arc::new(format!("data:video/mp4;base64,{}", STANDARD.encode(clip)));
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+    let mut budgeted = 0;
+    for name in components.model_registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = components.model_registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let own = video_sampling(spec, &config, None, None, None, None).1;
+        if !matches!(own, FrameSampling::UpTo { .. }) {
+            continue;
+        }
+        budgeted += 1;
+        let ctx = PlanContext {
+            components: &components,
+            model_id: name,
+            model_type: Some(name),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &config,
+            vision_processors: config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        // (the count the request states, the frames of the clip fetched)
+        for (count, frames) in [(None, 8), (NonZeroU16::new(2), 2)] {
+            let plan = MediaPlan::new([MediaContentPart::VideoUrl {
+                url: url.clone(),
+                uuid: None,
+                fps: None,
+                max_long_side_pixel: None,
+            }])
+            .with_request_words(|| (None, count), || (None, None));
+
+            let fetched = fetch_media(plan, &ctx).await.unwrap();
+            assert_eq!(fetched.counts().video_frames, frames, "{name}: {count:?}");
+        }
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
 }

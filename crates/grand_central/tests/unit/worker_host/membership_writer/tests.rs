@@ -4,13 +4,12 @@ use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
     settings::UnhealthyRemovalScope,
-    worker::{HealthCheckConfig, WorkerType},
 };
 
 use super::{
-    super::found, asks_events_under, awaits_connect, changed, drain, lay, lay_one, refresh,
-    refresh_stated, stating, take, MembershipWriteOutcome, MembershipWriteRefused,
-    MembershipWriter, Over, Precondition, Remover, RowRevision, Stated, Turn,
+    super::found, asks_events_under, awaits_connect, changed, drain, lay, lay_one, stating, take,
+    MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,
+    RowRevision, Stated, Turn,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -21,9 +20,8 @@ use crate::{
     service::replication::{Event, Log},
     store::{
         membership::{self, FactPastBound},
-        pairing::PairingDescriptor,
         HealthPolicy, MembershipChange, MemoryStore, Position, Registrant, Signals, WorkerFacts,
-        WorkerPatch, WorkerRow, WorkerStatus, WorkersStore,
+        WorkerRow, WorkerStatus,
     },
     worker_host::{kv_tables::indexed_under, Members, Objects},
 };
@@ -44,21 +42,12 @@ macro_rules! over_the_table {
             Some(self.$store.upsert_by(facts, maker))
         }
 
-        fn patch(
-            &self,
-            id: WorkerId,
-            patch: WorkerPatch,
-            revision: u64,
-        ) -> Option<MembershipChange> {
-            self.$store.patch(id, patch, revision)
-        }
-
         fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
             self.$store.remove(id, revision)
         }
 
         fn connect(&self, id: WorkerId, revision: u64) {
-            let standing = self.$store.get(id).map(|row| row.status);
+            let standing = self.$store.row(id).map(|row| row.status);
             if !matches!(standing, Some(WorkerStatus::Draining | WorkerStatus::Ready)) {
                 self.$store.set_status(id, WorkerStatus::Ready, revision);
             }
@@ -71,7 +60,7 @@ macro_rules! over_the_table {
         }
 
         fn row(&self, id: WorkerId) -> Option<WorkerRow> {
-            self.$store.get(id)
+            self.$store.row(id)
         }
 
         fn row_under(&self, url: &str) -> Option<WorkerRow> {
@@ -90,16 +79,16 @@ macro_rules! over_the_table {
 mod expectations;
 mod lives;
 mod ranks;
-mod refresh;
 mod removal;
 mod term;
+mod window;
 
 #[cfg(feature = "controller")]
 pub(crate) use self::{
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
-    refresh::check_refresh,
     removal::{check_guard, check_health_scope, check_maker, check_provider},
+    window::check_window,
 };
 
 /// A door over a store alone, with no election, no log and no holder:
@@ -172,15 +161,6 @@ impl MembershipWriter for StoreDoor {
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         take(self, by, url, seen)
     }
-
-    fn refreshed(
-        &self,
-        seen: RowRevision,
-        built: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        refresh(self, seen, built.as_ref(), found::stated)
-    }
 }
 
 /// A door over a store and the holder of its worker objects, with no
@@ -223,10 +203,6 @@ impl Turn for HolderDoor {
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
         self.objects.upsert(&self.store, facts, maker)
-    }
-
-    fn patch(&self, id: WorkerId, patch: WorkerPatch, revision: u64) -> Option<MembershipChange> {
-        self.objects.patch(&self.store, id, patch, revision)
     }
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
@@ -289,15 +265,6 @@ impl MembershipWriter for HolderDoor {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         take(self, by, url, seen)
-    }
-
-    fn refreshed(
-        &self,
-        seen: RowRevision,
-        built: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        refresh(self, seen, built.as_ref(), found::stated)
     }
 }
 
@@ -676,8 +643,9 @@ mod decided {
     use crate::{
         document::spec::{AppliedSpec, Pairing, PolicySpec},
         engine::{
-            Constraints, DecideOutcome, Decided, Decision, Demands, InProcess, PairLists, Phase,
-            Request, RequestFacts, RequestMaker, Role, ShedReason, WorkerId, WorkerLists,
+            Constraints, DecideOutcome, Decided, Decision, Demands, InProcess, LendsLists,
+            PairLists, Phase, Request, RequestFacts, RequestMaker, Role, ShedReason, WorkerId,
+            WorkerLists,
         },
         store::{Registrant, WorkerFacts, WorkerStatus},
         worker_host::{
@@ -699,7 +667,9 @@ mod decided {
         fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
             self.0
         }
+    }
 
+    impl LendsLists for Asks<'_> {
         fn workers(&self) -> WorkerLists<'_> {
             self.1
         }
@@ -1018,7 +988,7 @@ mod decided {
                 new: row.id
             })
         );
-        assert_eq!(store.get(old.id), None);
+        assert_eq!(store.row(old.id), None);
         assert!(!row.facts.vision);
         assert_eq!(row.status, WorkerStatus::Ready, "handed on by the store");
 

@@ -53,6 +53,7 @@ pub(super) const PROMPT: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>ass
 /// One source's names.
 pub(super) fn pair(tool: Option<&str>, reasoning: Option<&str>) -> Names {
     Names {
+        table: None,
         tool: tool.map(str::to_string),
         reasoning: reasoning.map(str::to_string),
     }
@@ -485,7 +486,10 @@ pub(super) fn request_span() -> tracing::Span {
 pub(super) fn json_lines(work: impl FnOnce()) -> Vec<Value> {
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    use crate::observability::log_format::{JsonLine, SpanFields};
+    use crate::observability::{
+        log_format::{JsonLine, SpanFields},
+        logging::test_support::Capture,
+    };
     let _own = telemetry::own_series();
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
@@ -498,33 +502,4 @@ pub(super) fn json_lines(work: impl FnOnce()) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("a JSON line"))
         .collect()
-}
-
-/// The bytes a test's log layer wrote.
-#[derive(Clone, Default)]
-pub(super) struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
-
-impl Capture {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().clone()).expect("utf-8 lines")
-    }
-}
-
-impl std::io::Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Capture;
-
-    fn make_writer(&'a self) -> Capture {
-        self.clone()
-    }
 }

@@ -67,7 +67,8 @@ pub use self::{
     shm::{
         cleanup_mm_shm_handles, collect_tokenspeed_generate_request_shm_handles,
         collect_tokenspeed_multimodal_inputs_shm_handles,
-        collect_vllm_generate_request_shm_handles, mm_shm_dev_writable, write_tokenspeed_shm_with,
+        collect_vllm_generate_request_shm_handles, mm_shm_dev_writable, write_epd_shm_with,
+        write_tokenspeed_shm_with, EpdShmGuard,
     },
 };
 pub(crate) use self::{
@@ -305,6 +306,29 @@ impl ProtoGenerateResponse {
                 Some(tokenspeed::generate_response::Response::Complete(c)) => c.cached_tokens,
                 None => 0,
             },
+        }
+    }
+
+    /// The prepared layout a prefill side exports ahead of its output (SGLang
+    /// only): the bytes of a control item, one with neither a chunk nor a
+    /// complete, that carries any. `None` for an item with output, for a
+    /// control item without a layout and for every item of another wire.
+    // Always in line: these lines stood in the prefill relay's timed wait,
+    // their one caller; on the hint alone the optimizer keeps a by-value
+    // method of this size as a call of its own there.
+    #[inline(always)]
+    pub(crate) fn into_prepared_layout(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Sglang(response)
+                if response.response.is_none() && !response.prepared_input.is_empty() =>
+            {
+                Some(response.prepared_input)
+            }
+            Self::Sglang(_)
+            | Self::Vllm(_)
+            | Self::Trtllm(_)
+            | Self::Mlx(_)
+            | Self::TokenSpeed(_) => None,
         }
     }
 

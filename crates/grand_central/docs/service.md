@@ -139,7 +139,7 @@ The last label is read with one closing dot set aside. It is a number in two for
 
 ## Worker discovery
 
-A controller built with the `discovery` feature looks for its workers by itself. The replica that leads registers each worker a pass finds, and removes each one its source lists no more. The feature is off by default, and the stock image does not build it yet.
+A controller built with the `discovery` feature looks for its workers by itself. The replica that leads registers each worker a pass finds, and removes each one its source lists no more. The stock image builds the feature. A build from a checkout leaves it off by default:
 
 ```sh
 cargo build --release --locked -p smg-grand-central --features discovery
@@ -154,10 +154,11 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--discovery-provider` | unset | One of `kubernetes`, `file`, `slurm` and `consul`. With neither this nor `--service-discovery`, the controller runs no provider. |
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
 | `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. |
-| `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | A key for discovered workers, or a file that holds it alone. Refused today: see [the worker key](#the-worker-key). |
+| `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
+| `--client-cert-path`, `--client-key-path`, `--ca-cert-paths` | none | A client certificate, its key and CA certificates, as PEM files, for the dial of discovered workers: see [the client identity](#the-client-identity). |
 | `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
 
-- The check interval is refused with no provider. So is a key flag.
+- The check interval is refused with no provider. So is a key flag, and so is a flag of the client identity.
 - The file and Consul providers refuse a record outside the selected roles. Slurm refuses job names that do not fit them.
 
 ### Kubernetes
@@ -195,6 +196,8 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
   --discovery-provider file --discovery-file /etc/smg/workers.json
 ```
 
+The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither command, so the provider cannot start there: run it from an image that adds the Slurm client commands.
+
 ### Who runs the provider
 
 - The replica that leads runs the provider. A standby runs none.
@@ -215,7 +218,24 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - The controller reads a key for discovered workers from `--api-key` or `SMG_API_KEY`, or from a file named by `--api-key-file` or `SMG_API_KEY_FILE`.
 - Each flag beats its own variable. A key and a key file together are refused, from any source. The key never prints.
 - The key is read only when a provider is selected. A key flag with no provider is refused.
-- With a provider a key from any source is refused at the start today, under `--api-key`. The controller keeps no key of a worker it finds, and it drops none in silence.
+- The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker. A gRPC call carries no key. A worker that a `RegisterWorker` call registered is called with none.
+- A registration's first call carries no key: its reach check of `/health`, as a gateway's registration sends it. An engine must answer `/health` without the key, or it is not registered.
+- The key stays in the process. No row, log, watch, snapshot or replication frame holds it.
+- Start every replica with the same key. A standby builds the object of each found worker's row with the key its own start gave. So the replica that takes the lead calls those workers with it at once, and registers none again.
+- A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls. While such a replica leads, the load polls of those workers fail and no new one is registered.
+
+### The client identity
+
+- `--client-cert-path` and `--client-key-path` name a client certificate and its key, as PEM files. They come together: one alone is refused.
+- `--ca-cert-paths` names CA certificates, as PEM files. It takes several paths, and the flag repeats.
+- The files are read once, at the start, and only when a provider is selected. A flag of them with no provider is refused.
+- A file that cannot be read and an empty one are refused at the start, under the flag that names the file, with its path. No PEM prints.
+- A CA file is held to its kind there. One that holds no certificate, or a certificate that does not read, is refused under `--ca-cert-paths` with its path.
+- A certificate and a key that make no identity are refused at the start, under `--client-cert-path`.
+- The controller dials every worker its discovery finds over HTTP with them. It presents the certificate, and it verifies the worker's certificate against the CAs beside the roots of the host's trust store.
+- A registration's dials carry them, and so do the health probes and the load polls behind it. A gRPC worker's channel is clear text and takes neither. A worker that a `RegisterWorker` call registered is dialed without them.
+- Start every replica with the same files, as with the worker key. A standby builds the object of each found worker's row with a client that holds what its own start gave.
+- A replica started without them dials found workers without them. A worker that requires mTLS refuses those dials: while such a replica leads, the probes of those workers fail and no new one is registered.
 
 ### What a pass writes
 
@@ -225,11 +245,14 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - No flag sets a registration's timing yet. A registration takes a gateway's defaults: a pause of 30 seconds between two probes of a starting worker, and a startup timeout of 1800 seconds.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role. A spec applied later does not write that word again.
+- A found gRPC worker's row states a context window: the widest its model cards state, where each card states one above 0. A worker on another wire, or with a card that states none, states none of its own.
+- A frame that states an input window or an output window past a row's window is not answered that worker. A prefill worker is held to the input alone, and an encoder that takes a pair's media to neither.
+- The row keeps its window until a registration whose cards state another, which starts the worker's next life under a new id. A pass that registers the worker again with cards that state none of their own leaves the row's window as it stands.
 
 ### What a pass does not register
 
-- The controller dials a found worker with no client identity and no CA of its own, and no flag sets either.
-- A worker that requires mTLS is never registered: every probe of it fails. So does every probe of a worker under a private CA that the host's trust store does not hold.
+- A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
+- So does every probe of a worker under a private CA that no `--ca-cert-paths` file and no root of the host's trust store holds.
 - A worker whose row another maker holds is not the provider's. A `RegisterWorker` call's row is one such.
 - Where a source lists that worker too, a pass can ask its registration again. Such a registration writes nothing: the row stays its maker's.
 
@@ -258,9 +281,11 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - Clone a `service::client::Link`: it shares one session and one decide stream.
 - An ask takes one credit and waits for its own answer inside its budget. With no credit left an ask does not wait for one: it is refused at once.
+- An ask the link sends again says so (`DecideRequest.again`), once, where a session's end left its id with no answer read. The controller then ends what the unread answer issued, unless it answers the ask busy before it decides it.
+- `Link::veto` says the host's veto of a kind on a worker for a length, about 71 minutes at most. A length of zero lifts it. Every hello of the link lists the vetoes that stand, so a controller holds them after each dial.
 - Reports go through a bounded queue, and a full queue ends the link.
 
-**What stays with the host.** The host handles dispatch, fallbacks, retries, lease ownership and reconnection. There is no bundled operator CLI.
+**What stays with the host.** The host handles dispatch, fallbacks, retries and lease ownership. It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link). There is no bundled operator CLI.
 
 [Reference client](../src/service/client.rs) · [Worker watcher](../src/service/watcher.rs)
 
@@ -271,13 +296,14 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Any gRPC listener | `Leader` | The known leader, its address and its term. |
 | Gateway | `Session` | A gateway's session: its hello, then its dispatch, completion, release and veto frames. |
 | Gateway | `Decide` | A bidirectional stream of decisions for a present gateway. |
-| Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. |
+| Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS` and `SLICE_SPEC`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
-| Control | `StepDown`, `WatchRegime` | Return `UNIMPLEMENTED` after admission. |
+| Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby. |
+| Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
 
 ### What each call does
@@ -287,9 +313,11 @@ A gateway you host can call the standalone service. Use the generated client or 
 **`Session`.**
 
 - Start with `Hello` naming the caller and a protocol range containing 1 or 2.
-- `Welcome` returns identity and limits. Its spec generation is 0 and it leaves needs and hashing unset.
+- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none. It leaves needs and hashing unset.
 - A new session replaces the earlier one for that gateway. Hello can restore vetoes.
-- Lease and pin restoration via `HelloPage`, `SpecAck` and pushing new specs to gateway sessions are unserved.
+- The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. A session welcomed ahead of the spec's bytes is pushed them when they arrive. It waits for no `SpecAck`.
+- A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
+- Lease and pin restoration via `HelloPage` is unserved.
 
 **`Decide`.**
 
@@ -299,11 +327,31 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
+- A controller that holds no spec answers every request so. It sheds nothing: a shed is a spec's own word.
+
+**A request's end.** A `Completed` frame on `Session` ends the side of the lease it names. For a lease on file, the controller also records it on the circuit breaker of the worker that served it.
+
+- The worker the frame says served must be the one the lease books on that side. A frame that names another records nothing.
+- The side must be live when the frame arrives. A second completion of a side records nothing, and neither does one behind its release.
+- Five failures in a row open the breaker for 30 seconds. Each must come within 60 seconds of the one before, and any gateway's success starts the count again.
+- After the 30 seconds every request passes. Two successes in a row close the breaker, and one failure opens it again.
+- A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default. A 429 records nothing.
+- A frame with no HTTP status is read by its class: a server's error and a timeout are failures.
+- A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release, nor a request the gateway decided itself.
+- An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
+- A standby's breakers start closed when it takes the lead.
+- The breaker's own series do not show on `/metrics`: the controller installs no recorder for them.
 
 **`WatchWorkers`.**
 
 - Resume from a term and sequence. A position outside the retained history can require a new snapshot.
 - The service refuses `with_needs`.
+- A standby serves the watch while its `Leader` answer says `synced`. It tells the leader's rows and events at the leader's positions and terms, as it applies them.
+- A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
+- A watch that resumes from a position its standby has not applied yet is held until the standby applies it. A position that standby's log cannot reach gets `SnapshotRequired`.
+- A watch on a standby stays open while the standby falls behind or its leader changes. It ends with `SnapshotRequired` when the standby is restored from a snapshot.
+- A standby that is cut off from its leader tells its open watches nothing. A watcher cannot tell that silence from no change: it reads `synced` in the `Leader` answer of the replica it watches.
+- A standby that takes the lead keeps its open watches. They end with `ABORTED` when it stops leading, as a leader's do, and when the replica stops.
 
 **The worker calls.**
 
@@ -316,7 +364,40 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 **`GetSnapshot`.** Name the slices explicitly. Empty requests ask for all nine and are refused. The spec slice includes retained generations with a store.
 
+**`StepDown`.**
+
+- The leader releases its lease and takes none for one lease duration. A replica alone over its lease takes it again at its next step.
+- `wait_ms` waits for one standby to hold the log's head, as the call read that head at its start. The wait is 30,000 ms at most: a higher value is `INVALID_ARGUMENT`. The lease is released when the wait ends, met or not.
+- The wait says that one standby held that head. It does not cover the writes of its own time, and it does not say that this standby takes the lease. A standby that acknowledged the head and left meets nothing.
+- The call answers `Ack` once the replica leads that term no more. A caller whose deadline runs out first reads `Leader`: the word to the election stays said.
+- A named `successor` is `UNIMPLEMENTED`. A replica that does not lead answers `FAILED_PRECONDITION` and names the leader. A replica that stops inside the call answers `ABORTED`.
+
+**`WatchRegime`.**
+
+- The leader sends one frame for each model and zone that holds a worker, at every interval. Frames leave by model, then by zone.
+- The word counts the overload verdicts over the pair's usable workers. It is `NONE` where the overload veto refuses none, `PARTIAL` for some, and `SATURATED` for every one or where the pair has no usable worker.
+- A usable worker is one a decision may take before the overload veto: ready, with no open breaker and no liveness veto. Workers of every role count in one pair.
+- A worker counts once in a pair, however often its registration states the model. A worker that states no model is told under its `model_id` label, or under `unknown`.
+- `queued` and `headroom` come from the load reports and are as old as the reports. `in_flight` is the controller's own count. `headroom` is 0 where no report states an admission window.
+- `interval_ms` of 0 is the load monitor's interval. A shorter interval is raised to it, and one above 60,000 is refused.
+- A named model that holds no worker gets one frame with no zone and the word `SATURATED`.
+- A principal holds four streams. The stream ends `ABORTED` when the replica stops leading.
+
 **`Replicate`.** Automatic following uses the advertised leader host and the same fixed replication port on each replica. A replica that follows refuses port 0 on its replication listener. It runs in cleartext with `--identity-as-told replication`.
+
+### A pushed policy spec
+
+Where a controller pushes its policy spec over a session, `apply_pushes` reads each push and has it put in force on the engine a host keeps beside the link.
+
+- It runs until its future is dropped, and ends nowhere else. Spawn it with a clone of the link. A panic of the host's function unwinds out of it.
+- The check and the host's function run on the thread that polls it, and a check takes tens of milliseconds. Poll it on a blocking thread to keep the request threads free.
+- Race a reader on a blocking thread against your shutdown signal: a blocking task cannot be aborted, and a runtime's drop waits for it.
+- Each push takes the pass every other source's spec takes: the size bound, the format, then the validator over the host's stages and denied header names.
+- A pushed spec runs under the next generation number of the host's own engine, whatever number its bytes write. The number the controller pushed it under goes back in the answer and into the link's later hellos, and nowhere else.
+- A spec the engine runs already is answered as taken and is not applied again. The test is the spec's digest, never a number.
+- Any other spec is handed to the host's function with the generation it validated into. A host with nothing to do around the apply passes `|_, spec| engine.apply(spec)`.
+- A push that the pass or the host's function refuses is answered as refused, in the refusal's own words. The spec in force stays, and nothing is tried again: the controller's next push is the retry.
+- Use one reader a link. It reads one push at a time. A reader that starts behind a push reads the last one first, and a push another replaced unread is answered by nothing.
 
 ### Health and admin
 
@@ -369,6 +450,44 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 - The caller handles an unanswered request.
 
+## Placing a request under a controller
+
+A host that keeps the controller's workers as its own worker objects has one call for a request. It stands in two halves around the wait, each with the `PlaceRequest` the host fills for `InProcess::place`:
+
+```rust
+let asked = engine.place_asked(&link, &objects, &request, wait).await;
+// The request is not `Send`: state it again behind the await.
+let placement = asked.place(&request)?;
+```
+
+**The first half.**
+
+- It makes the request under the host's own policy spec, as `InProcess::place` does, and sends its frame over the link.
+- `wait` bounds the wait for the answer, and is the time the frame gives the controller to decide.
+- The future holds the frame and nothing of the request, so a handler that awaits it stays `Send`.
+- The frame names each tried worker by its row id, which the host's `Objects` holds.
+- The ask goes under the request's own id. A request with none goes under the id its host states for it, or else under a number of the call's own.
+
+**The second half.**
+
+- It takes the answer's first target whose worker stands in the request's list, is ready and passes the route's own rule.
+- The worker is the host's own object for the target's row. A row the watch has not told yet is passed over.
+- A pair's target needs both its workers, each in its own list. It also needs the host's own word of the pair: the places a side may take, the host's vetoes, its pair classes and its admission.
+- An encode request's items go to the encoders the answer names beside its pair. Each must stand in the host's encoder list, be ready, and take the items by the host's own word of it.
+- The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.
+- Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
+- A controller's shed is the request's answer, as the engine's own shed is.
+
+**What the host decides itself.**
+
+- The host's engine decides the request, as `InProcess::place` does, where the controller gives no answer in time.
+- It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
+- One call asks the controller once. The route's own rule crosses in no frame.
+- The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
+- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. The controller then books the decode at its send.
+- No decode call crosses a link yet. `decode_chosen` answers `false` on such a placement, though nothing is booked for its decode until that decode's send. A host that keeps the placement whole says that send before the prefill's end.
+- An `Asked` that is dropped unplaced releases the answer's lease.
+
 ## Following a controller's workers
 
 With the `client` feature, a host can keep a copy of the controller's worker rows in a `MemoryStore` through a `Watcher`.
@@ -420,52 +539,23 @@ For example, the watch may start again while a request is running. Its lease sta
 - If the worker has left, the lease ends when the host reports the request's end.
 - A worker still present keeps its session pins through the snapshot.
 
+### A keeper of the link
+
+`LinkKeeper::start` does the following and the dialing above in one task, for a host that asks a controller for its decisions.
+
+- It takes the settings of the dial, the store, the host's `Objects` and a function it calls after each event the store takes.
+- `link()` is the host's one link, there from the start. With no session standing, an ask on it answers `DecisionUnavailable::Ended` and a report waits for the next session.
+- The keeper opens the watch on the link's channel, so one session stands for the gateway id.
+- After a session's end, or a dial that fails, it waits and dials the link again in place. The wait is 250 ms at first and doubles each time, up to five seconds.
+- A replica that does not lead names the leader, and the keeper dials that leader at once. It follows two such words in a row, then waits.
+- The wait starts again at 250 ms once the watch tells an event at a place. A quiet fleet tells none, so a session opened again with no change keeps the last wait.
+- A watch that fails while the session stands opens again on that session, behind the same wait. The asks the session carries go on.
+- `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
+- `stop()` ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
+
 ## Worker credentials
 
-A host built with `worker-host` can hand its worker objects a keeper with `Objects::with_credentials`. The keeper has one entry per address an object dials, and each entry is bound to the rows that host's registrations wrote.
+A worker object built from a membership row carries no credential, and no row, log or watch holds one.
 
-For example, two rank rows may name `http://worker:8000` as their engine. The keeper then holds their credential once at `http://worker:8000`, bound to both rows.
-
-### Around a registration
-
-- The host calls `keep` before it writes a registration. It gives the facts it writes, and `None` where the registration has no credential.
-- `keep` returns a token.
-- The host calls the token's `accepted` with the row the door answered, whether or not the write moved the row. For a registration of several ranks it calls `accepted_rows` with each row the write left standing.
-- It calls the token's `put_back` where the write was refused.
-- It answers at the door's answer, with no await between the two. A token dropped with no answer is put back.
-- Where either answer returns `true`, the host calls `Objects::lay_again` with the same facts. The holder then builds again each object at the address that holds another credential than its row takes now.
-
-One registration is in flight at an address. A `keep` at an address whose last `keep` has no answer yet takes nothing and returns `RegistrationInFlight`. The host waits, or tells its caller to ask again.
-
-### Which object takes a credential
-
-- A worker object takes its address's credential only where a registration of this host bound its row.
-- A worker that another replica registered is built here with no key.
-- So is a worker that takes an address after its last worker left: it is another row.
-- While a registration is in flight, an object built at its address takes what it stated, and the answer settles it.
-
-Registering the same worker again as an upsert, with a new key, moves no row that is not draining: the door answers `MembershipWriteOutcome::Unmoved` for equal facts. The host calls `accepted` all the same. It returns `true`, and `lay_again` builds the worker's objects with the new key.
-
-### What the keeper forgets
-
-The holder forgets by itself.
-
-- A snapshot laid whole drops the rows it finds gone from the keeper, whoever wrote the removal. An entry goes with its last row.
-- A snapshot laid whole lays its own rows, then reads the status the table holds for each.
-- A write the store refuses leaves the keeper as it was.
-- A write call of the holder that the store takes drops from the keeper the row it takes out. A removal a standby applies from its watch leaves the keeper's row for a snapshot or `lay_again`.
-- `lay_again` drops each bound row that has no object.
-
-The keeper lives in the host's process and starts empty at restart. The keeper's credentials go into no membership row and no watch. The stock controller builds its worker objects without a keeper.
-
-### The registration line
-
-A host that keeps credentials builds its registration line with `worker_host::registration_into_store_keeping_credentials`.
-
-- The line keeps in the keeper of the holder it is handed (`Objects::with_credentials`) and takes the store its door writes.
-- The door must write through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`. So a row's object stands when the door answers, and the line follows no store.
-- It returns `worker_host::NoCredentials` for a holder built with no keeper.
-- The write keeps what each worker states ahead of its row. It answers the keeper with the door's answer, and has the address laid again where the keeper says so.
-- The write runs in the holder's turn. A replacement by id is refused as moved where another object stands under its URL by then.
-- That is because a registration of another credential alone can lay another object and move no row.
-- `registration_into_store` keeps nothing.
+- The one exception is the stock controller's own. It hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
+- A host built with `worker-host` has no door that gives its worker objects a key. Its registration line, `worker_host::registration_into_store`, keeps none.

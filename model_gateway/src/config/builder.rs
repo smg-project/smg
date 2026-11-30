@@ -642,6 +642,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Send the debug response headers: the routed worker and the parser (off
+    /// by default).
+    pub fn debug_headers(mut self, enabled: bool) -> Self {
+        self.config.debug_headers = enabled;
+        self
+    }
+
     pub fn request_id_headers(mut self, headers: Vec<String>) -> Self {
         self.config.request_id_headers = Some(headers);
         self

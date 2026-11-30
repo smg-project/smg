@@ -77,7 +77,7 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `session-affinity` | The worker the request's session is pinned to. | None |
 | `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. | `threshold`, `source`, `spill` |
 | `kv-pressure` | No worker. It sets the KV pressure limits that the affinity stages read. | `spread`, `ceiling` |
-| `warmup-slice` | Young or thin-cache workers, for a share of the cache misses. A single request warms nobody while the model's index holds no block. | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
+| `warmup-slice` | Young or thin-cache workers, for a share of the cache misses. Some single requests warm nobody: see [`warmup-slice`](docs/stages.md#warmup-slice). | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | The worker that owns the prompt's size range, at prefill. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
 | `consistent-hash` | The routing key's owner on a hash ring, then its successors. | `prefix_tokens`, `bounded_load` |
 | `resident-work` | The least resident work. | `request_tokens` |
@@ -97,7 +97,7 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `power-of-two-count-first` | Of two random workers, the one with fewer requests in flight. | None. Needs a scorer. |
 | `passthrough` | The first worker in the host's order. | None |
 | `manual` | The worker that the binding's session rule assigns or pins. | None. Takes no scorer. |
-| `best-with-temperature` | Nothing yet. The name is reserved and the validator refuses it. | `temperature` |
+| `best-with-temperature` | A worker drawn by score under a temperature, with the request's seed. At 0 it picks as `best`. Not yet beside `prefix-affinity`. | `temperature` |
 <!-- pickers: end -->
 
 ## Run it
@@ -153,9 +153,9 @@ A *preset* is a complete policy spec under a name. `PolicySpec::preset("least_lo
 | `prefix_hash` | Places by the routing key, else by the prompt's prefix. |
 | `manual` | Places a routing key at random once, then keeps it there. |
 | `cache_aware` | Blends cache warm-up, prefix reuse and least load. |
-| `bucket` | Groups prefill prompts by size. The standalone service refuses it. |
+| `bucket` | Groups prefill prompts by size. |
 
-Each preset has one profile, the same three filters and a binding for every model. The reference shows [each preset's spec](REFERENCE.md#presets).
+Each preset has one profile, the same three filters and a binding for every model. [Presets](docs/presets.md) shows each preset's spec.
 
 ## Extend it
 
@@ -176,17 +176,18 @@ A host can add stages of its own in three ways:
 - [Decisions and refusals](docs/guarantees.md#decisions-and-refusals) and [updating a policy spec](docs/guarantees.md#updating-a-spec)
 - [Explain and metrics](docs/metrics.md)
 - [Worker discovery](docs/service.md#worker-discovery) for the standalone service
-- [Cost and regression gates](REFERENCE.md#cost-and-regression-gates)
+- [Benchmarks and regression gates](docs/benchmarks.md)
 - [The design document](docs/design.md)
 
 ## Not built yet
 
 - An SMG gateway that asks a standalone service for its decisions.
-- A binding that matches on a tenant, a priority, a header, a prompt size or labels.
-- `canary`, `override: allowed` and `admission` on a binding.
+- A binding that matches on labels.
+- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed`, or a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
+- A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
+- `canary` and `admission` on a binding.
+- `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A policy spec field that sets up a plugin. Host code sets up every plugin.
-- The `bucket` scorer in the standalone service. The library runs it.
-- The `best-with-temperature` picker.
-- Worker discovery in the stock image.
+- The `best-with-temperature` picker beside the `prefix-affinity` scorer. The gateway's `--selection-temperature` writes that profile.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

@@ -2,6 +2,10 @@
 //! the vetoes it holds, and the wires and the hint it states.
 
 use super::*;
+use crate::service::controller::gateways::SessionPlace;
+
+const BREAKER: i32 = proto::gateway_veto::Kind::Breaker as i32;
+const LIVENESS: i32 = proto::gateway_veto::Kind::Liveness as i32;
 
 #[tokio::test]
 async fn a_decision_is_made_for_the_gateway_its_request_came_from() {
@@ -9,15 +13,135 @@ async fn a_decision_is_made_for_the_gateway_its_request_came_from() {
     let vetoed = bed.workers[0];
     let until = bed.script.taken + Duration::from_secs(60);
     bed.store.gateway_veto(GATEWAY, vetoed, Some(until));
+    held_back_for_its_gateway_alone(&mut bed, vetoed).await;
+}
+
+/// 48 seeded requests of [`GATEWAY`], of which none picks `vetoed`, each
+/// asked of [`OTHER`] too: some of those pick it.
+async fn held_back_for_its_gateway_alone(bed: &mut Bed, vetoed: WorkerId) {
+    held_back_under(bed, MODEL, vetoed).await;
+}
+
+/// [`held_back_for_its_gateway_alone`] for requests that name `model`. No
+/// target of an answer to [`GATEWAY`] names `vetoed`, an alternate either.
+async fn held_back_under(bed: &mut Bed, model: &str, vetoed: WorkerId) {
     let mut theirs = Vec::new();
     for (id, seed) in (1..=48).zip(1..) {
-        let own = bed.ask(frame(id, seed)).await;
+        let own = bed.ask(frame_for(model, id, seed)).await;
         assert_ne!(picked(&own), vetoed, "seed {seed}");
-        assert_eq!(bed.submit_at(frame(id, seed), OTHER, Duration::ZERO), None);
+        assert!(!targets(&own).contains(&vetoed), "seed {seed}");
+        let other = frame_for(model, id, seed);
+        assert_eq!(bed.submit_at(other, OTHER, Duration::ZERO), None);
         theirs.push(picked(&bed.answer().await));
     }
     // The veto is the asking gateway's alone.
     assert!(theirs.contains(&vetoed), "{theirs:?}");
+}
+
+/// One more single of the bed's model, never published: its row is
+/// written as a registration call writes it, and its connect signal makes
+/// it ready. The build that lists it is still owed, and no world lists the
+/// worker.
+fn late_single(bed: &Bed) -> WorkerId {
+    let key = String::from("http://late:8000");
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    let late = rewritten(bed, facts);
+    let row = bed.store.row(late).expect("the row");
+    bed.reads
+        .objects
+        .connect_row(&bed.store, late, row.revision);
+    let listed = bed.store.snapshot().booked_of(late);
+    assert_eq!(listed, None, "no world lists the worker yet");
+    late
+}
+
+/// [`GATEWAY`]'s session in a presence table over the bed's store, taken
+/// at the bed's instant.
+fn seated(bed: &Bed) -> SessionPlace {
+    let fence = bed.elector.fence();
+    let gateways = Arc::new(Gateways::new(GRACE, 1_024, fence, Arc::clone(&bed.store)));
+    gateways
+        .welcome(GATEWAY, "gateway-a", 1, bed.script.taken)
+        .expect("the table takes the Hello")
+}
+
+/// A gateway's veto holds a worker back from that gateway's decisions
+/// inside the worker's registration window too. The worker's objects
+/// follow its registration as the write lands, so a decision can pick it
+/// while the build that lists it is still owed, and the veto is written
+/// in that window.
+#[tokio::test]
+async fn a_gateways_veto_on_a_worker_inside_its_registration_window_holds_it_back() {
+    let mut bed = leading([]);
+    let late = late_single(&bed);
+    let until = bed.script.taken + Duration::from_secs(60);
+    bed.store.gateway_veto(GATEWAY, late, Some(until));
+    held_back_for_its_gateway_alone(&mut bed, late).await;
+}
+
+/// A veto frame of the gateway's session holds such a worker back too. It
+/// is the door a served gateway's report of an open breaker takes: the
+/// presence table writes the frame's end through its note.
+#[tokio::test]
+async fn a_veto_frame_on_a_worker_inside_its_registration_window_holds_it_back() {
+    let mut bed = leading([]);
+    let seat = seated(&bed);
+    let late = late_single(&bed);
+    let now = bed.script.taken;
+    let until = Some(now + Duration::from_secs(60));
+    assert_eq!(seat.veto(late, BREAKER, until, now), Vetoed::Shown);
+    held_back_for_its_gateway_alone(&mut bed, late).await;
+}
+
+/// So does a veto the gateway's `Hello` lists: the table writes each
+/// listed worker's end through the same door of the store.
+#[tokio::test]
+async fn a_hellos_veto_on_a_worker_inside_its_registration_window_holds_it_back() {
+    let mut bed = leading([]);
+    let seat = seated(&bed);
+    let late = late_single(&bed);
+    let now = bed.script.taken;
+    let list = [(late, BREAKER, now + Duration::from_secs(60))];
+    assert_eq!(seat.restore(&list, now), 1);
+    held_back_for_its_gateway_alone(&mut bed, late).await;
+}
+
+/// A gateway's veto holds a listed worker back from that gateway's requests
+/// for a model the worker takes under its id, too. Two members of the bed
+/// are written again in place with one more model, through the holder of
+/// the worker objects, and the registry names both under it when the write
+/// returns. The vetoed member's write is the last, so no later build lists
+/// it. The veto stood at the write in one bed and is written behind it in
+/// the other.
+#[tokio::test]
+async fn a_veto_on_a_worker_given_one_more_model_in_place_holds_it_back_there() {
+    const ADDED: &str = "model-b";
+    for stood in [true, false] {
+        let mut bed = leading([]);
+        let (vetoed, beside) = (bed.workers[0], bed.workers[1]);
+        let until = bed.script.taken + Duration::from_secs(60);
+        if stood {
+            bed.store.gateway_veto(GATEWAY, vetoed, Some(until));
+        }
+        for worker in [beside, vetoed] {
+            let mut facts = bed.store.row(worker).expect("the row").facts;
+            facts.models.push(ADDED.to_owned());
+            assert_eq!(rewritten(&bed, facts), worker, "the id stands");
+        }
+        if !stood {
+            bed.store.gateway_veto(GATEWAY, vetoed, Some(until));
+        }
+        held_back_under(&mut bed, ADDED, vetoed).await;
+    }
 }
 
 /// The kinds of a gateway's vetoes reach its decisions. A pool it doubts
@@ -28,17 +152,11 @@ async fn a_decision_is_made_for_the_gateway_its_request_came_from() {
 /// another gateway reads none of it.
 #[tokio::test]
 async fn a_pool_behind_the_gateways_open_breakers_is_refused_and_one_it_doubts_is_steered() {
-    const BREAKER: i32 = proto::gateway_veto::Kind::Breaker as i32;
-    const LIVENESS: i32 = proto::gateway_veto::Kind::Liveness as i32;
     let mut bed = leading([]);
     let now = bed.script.taken;
     let until = now + Duration::from_secs(60);
     let workers = bed.workers.clone();
-    let fence = bed.elector.fence();
-    let gateways = Arc::new(Gateways::new(GRACE, 1_024, fence, Arc::clone(&bed.store)));
-    let seat = gateways
-        .welcome(GATEWAY, "gateway-a", 1, now)
-        .expect("the table takes the Hello");
+    let seat = seated(&bed);
     let veto = |worker: WorkerId, kind: i32, until: Option<Instant>| {
         assert_eq!(seat.veto(worker, kind, until, now), Vetoed::Shown);
     };

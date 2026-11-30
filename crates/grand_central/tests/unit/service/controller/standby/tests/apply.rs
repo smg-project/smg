@@ -4,6 +4,7 @@
 //! ignored case measures an apply and a restore.
 
 use super::*;
+use crate::{service::controller::Config, store::Registrant, worker_host::DISCOVERY};
 
 /// A standby's applier over a replica's store and log, with the holder
 /// of its worker objects as a controller keeps one.
@@ -47,7 +48,7 @@ fn told(log: &Log) -> Vec<(Position, String)> {
 /// Writes under the first term: registrations, a status change, a
 /// relabel and a resize.
 fn first(leader: &MemoryStore) {
-    let revision = |id| leader.get(id).expect("the row").revision;
+    let revision = |id| leader.row(id).expect("the row").revision;
     let a = leader.upsert(facts("http://a:8000", 1)).id();
     leader.upsert(facts("http://b:8000", 1));
     leader.set_status(a, WorkerStatus::Ready, revision(a));
@@ -176,6 +177,46 @@ fn a_standby_derives_its_leaders_pair_classes_of_the_rows_it_followed() {
     let generation = generation.expect("the model's generation");
     let lenient = follower.objects.pair_classes(&generation, Pairing::Lenient);
     assert_eq!([lenient.pairs(0, 0), lenient.pairs(1, 0)], [false, true]);
+}
+
+/// A standby started with the worker key builds the object of a row its
+/// leader's discovery made with that key, at the apply: the replica that
+/// takes the lead behind it calls the worker with the key, and learns
+/// none. A control call's row takes none. A standby started with no key
+/// builds the found row's object with none.
+#[test]
+fn a_standby_started_with_the_worker_key_builds_its_leaders_found_row_with_it() {
+    const KEY: &str = "found-key";
+    const FOUND: &str = "http://found:8000";
+    const CALLED: &str = "http://called:8000";
+    let (leader, led) = replica();
+    leader.set_term(1);
+    let leading = WorkerObjects::new(Arc::clone(&leader)).holder();
+    let maker = Registrant::provider(DISCOVERY, FOUND).expect("a whole maker");
+    let found = leading.upsert(leader.as_ref(), facts(FOUND, 1), maker);
+    let called = leading.upsert(leader.as_ref(), facts(CALLED, 1), Registrant::Control);
+    assert!(
+        found.is_some() && called.is_some(),
+        "the leader's two writes"
+    );
+
+    for started_with in [Some(KEY), None] {
+        let (store, log) = replica();
+        let found = FoundDial {
+            credential: started_with.map(str::to_owned),
+            ..FoundDial::default()
+        };
+        let overload = Config::DEFAULT_WORKER_OVERLOAD;
+        let objects = WorkerObjects::stating(Arc::clone(&store), overload, found).holder();
+        let follower = Follower::new(Arc::clone(&store), log, Arc::clone(&objects));
+        follow(&follower, &led, Instant::now());
+        let key_at = |url: &str| {
+            let object = objects.registry().get_by_url(url).expect("an object");
+            object.api_key().cloned()
+        };
+        assert_eq!(key_at(FOUND).as_deref(), started_with);
+        assert_eq!(key_at(CALLED), None);
+    }
 }
 
 /// What the applier's way through the holder is for: a replica that
@@ -336,6 +377,18 @@ fn a_batch_that_is_not_its_snapshots_next_part_is_refused_by_its_path() {
     assert_eq!(refused(carried), ("batch.events", why));
     let why = "a part out of its snapshot's order";
     assert_eq!(refused(parts[0].clone()), ("batch.snapshot.part", why));
+    // A part out of its order that states a generation is refused for its
+    // order: its number is read as a first part's or a later one's only
+    // behind that test.
+    let ahead = proto::ReplicationBatch {
+        snapshot: Some(proto::ReplicationSnapshot {
+            part: part.part + 1,
+            generation: Some(Box::default()),
+            ..part.clone()
+        }),
+        ..next.clone()
+    };
+    assert_eq!(refused(ahead), ("batch.snapshot.part", why));
     let elsewhere = [
         proto::ReplicationBatch {
             first_seq: next.first_seq + 1,
@@ -410,7 +463,7 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     let ((leader, led), follower, (standby, _followed)) = pair();
     let at = Instant::now();
     let a = leader.upsert(facts("http://a:8000", 1)).id();
-    let revision = leader.get(a).expect("the row").revision;
+    let revision = leader.row(a).expect("the row").revision;
     leader.set_status(a, WorkerStatus::Ready, revision);
     let sent = entries(&led, start(&led));
     let [term, registered, readied] = &sent[..] else {
@@ -515,7 +568,7 @@ fn the_standbys_numbers() {
             } else {
                 WorkerStatus::NotReady
             };
-            let row = leader.0.get(id).expect("the row");
+            let row = leader.0.row(id).expect("the row");
             leader.0.set_status(id, status, row.revision);
         }
         let sent = entries(&leader.1, place);
@@ -699,11 +752,46 @@ fn a_snapshot_that_states_no_generation_hands_on_none() {
     assert_eq!(stated, None);
 }
 
-/// Two parts of one snapshot that each state a generation: the last part
-/// hands on the one stated first. A leader of this build states its
-/// generation on the first part alone.
+/// `part` as it states `stated`.
+fn stating(
+    part: &proto::ReplicationBatch,
+    stated: &proto::GenerationEvent,
+) -> proto::ReplicationBatch {
+    let mut part = part.clone();
+    part.snapshot.as_mut().expect("a part").generation = Some(Box::new(stated.clone()));
+    part
+}
+
+/// The refusal of `last` where the parts of `staged` are staged ahead of
+/// it, each in its order: its path and its reason.
+fn refused_behind(
+    staged: &[proto::ReplicationBatch],
+    last: &proto::ReplicationBatch,
+    at: Instant,
+) -> (&'static str, &'static str) {
+    let mut staging = Staged::default();
+    for part in staged {
+        assert!(matches!(staging.take(part, at), Ok(None)));
+    }
+    let refused = staging
+        .take(last, at)
+        .expect_err("a generation past the first part");
+    (refused.path, refused.why)
+}
+
+/// The path and the reason of a part behind the first that states a
+/// generation.
+const PAST_THE_FIRST: (&str, &str) = (
+    "batch.snapshot.generation",
+    "a generation past its snapshot's first part",
+);
+
+/// Two parts of one snapshot that each state a generation: the second is
+/// refused by its path, whether it states another generation or the first
+/// part's own again. A leader of this build states its generation on the
+/// first part alone.
 #[test]
-fn a_later_parts_generation_does_not_replace_the_one_stated_first() {
+fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
 
     let (leader, _, _) = pair();
@@ -715,19 +803,48 @@ fn a_later_parts_generation_does_not_replace_the_one_stated_first() {
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
     let told = leading.standing_sent().expect("a held document");
+    // Another generation, by its status and by its document.
     let mut later = told.clone();
     later.status.as_mut().expect("a status").generation += 1;
-    let mut parts = snapshot(&leader, at);
+    later.document.as_mut().expect("a document").generation += 1;
+    let parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
-    parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
-    parts[1].snapshot.as_mut().expect("a part").generation = Some(Box::new(later));
-    let mut staging = Staged::default();
-    assert!(matches!(staging.take(&parts[0], at), Ok(None)));
-    let (_, stated) = staging
-        .take(&parts[1], at)
-        .expect("the snapshot's next part")
-        .expect("the last part");
-    assert_eq!(stated, Some(told));
+    let staged = [stating(&parts[0], &told)];
+    for again in [&later, &told] {
+        let second = stating(&parts[1], again);
+        assert_eq!(refused_behind(&staged, &second, at), PAST_THE_FIRST);
+    }
+}
+
+/// A snapshot whose first part states no generation and whose second
+/// states one: the second is refused by its path. So is a third part that
+/// states one behind two that state none. A part behind the first states
+/// none, whether the first stated one or not, and whatever its number.
+#[test]
+fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
+    use crate::service::controller::generations::{tests::LEAST_LOAD, Format};
+
+    let (leader, _, _) = pair();
+    let leading = door(&leader);
+    let at = Instant::now();
+    first(&leader.0);
+    a_page_and_one(&leader.0);
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    let told = leading.standing_sent().expect("a held document");
+    let parts = snapshot(&leader, at);
+    assert_eq!(parts.len(), 2, "two parts of rows");
+    let second = stating(&parts[1], &told);
+    assert_eq!(refused_behind(&parts[..1], &second, at), PAST_THE_FIRST);
+    // The second part again as a third in its order, behind a second that
+    // is not the last.
+    let mut between = parts[1].clone();
+    between.snapshot.as_mut().expect("a part").last = false;
+    let mut third = second;
+    third.snapshot.as_mut().expect("a part").part = 2;
+    let two = [parts[0].clone(), between];
+    assert_eq!(refused_behind(&two, &third, at), PAST_THE_FIRST);
 }
 
 /// A restore lands the snapshot's generation behind the cut's rows: the
@@ -773,7 +890,7 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
 
     // A first restore under no generation: the row takes the start's.
     let row = leader.0.upsert(facts(a, 1)).id();
-    let revision = leader.0.get(row).expect("the row").revision;
+    let revision = leader.0.row(row).expect("the row").revision;
     leader.0.set_status(row, WorkerStatus::Ready, revision);
     let cut = staged(&snapshot(&leader, at), at);
     assert_eq!(follower.restore(cut, None), Ok(true));

@@ -359,7 +359,12 @@ fn a_file_above_the_bound_enters_without_its_bytes() {
 }
 
 /// A link back up the tree is walked until the entries bound: such a
-/// tree is not read.
+/// tree is not read. Eleven entries a level pass the bound 23 links down,
+/// short of the links a path resolves through (40 on Linux, 32 on macOS);
+/// past those an entry is passed by, so a loop beside fewer entries can be
+/// read whole. The link names the directory's canonical path, so a level
+/// costs one link where the path as given passes through another (`/var`
+/// on macOS).
 #[cfg(unix)]
 #[test]
 fn a_link_loop_below_the_directory_is_not_read() {
@@ -369,7 +374,8 @@ fn a_link_loop_below_the_directory_is_not_read() {
     for n in 0..9 {
         fs::write(dir.path().join(format!("file-{n}")), "x").unwrap();
     }
-    symlink(dir.path(), dir.path().join("loop")).unwrap();
+    let target = fs::canonicalize(dir.path()).unwrap();
+    symlink(target, dir.path().join("loop")).unwrap();
 
     assert!(FilesRead::of(&source(&dir), None).is_none());
 }

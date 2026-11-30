@@ -574,12 +574,12 @@ struct Opens([Open; 4]);
 
 /// One engine build's hold on a plugin. A lifecycle event the engine
 /// tells may reach several stages of a build, in more than one profile,
-/// and a plugin bound to several of them hears it once: the bound sets a
-/// build takes from its one binder share the build's observer, the first
-/// scorer or picker adapter made from any of them. A later build over the
-/// same connected plugin (a spec applied again) takes a binder of its own,
-/// so its adapters forward for it while the earlier build stands and once
-/// it is gone.
+/// and a plugin bound to several of them hears it once at most: the bound
+/// sets a build takes from its one binder share the build's observer, the
+/// first scorer or picker adapter made from any of them. A later build over
+/// the same connected plugin (a spec applied again) takes a binder of its
+/// own, so its adapters forward for it while the earlier build stands and
+/// once it is gone.
 #[derive(Debug)]
 pub struct Binder {
     plugin: Arc<Plugin>,
@@ -642,8 +642,9 @@ impl PluginBinding {
     }
 
     /// The first scorer or picker adapter made from any bound set of the
-    /// build forwards the lifecycle; the others do not, so an event reaches
-    /// the plugin once per build, whichever of its profiles bind the plugin.
+    /// binder forwards the lifecycle; the others do not, so an event reaches
+    /// the plugin once at most through them, whichever of its profiles bind
+    /// the plugin.
     pub(crate) fn take_observer(&self) -> bool {
         !self.observer_taken.swap(true, Ordering::Relaxed)
     }

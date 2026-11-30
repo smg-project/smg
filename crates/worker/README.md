@@ -420,7 +420,7 @@ is always there.
 | `connection` | `runtime` | The engine handle a host implements, the HTTP client factory and the cache of worker-directed clients. |
 | `jobs` | `runtime` | The worker jobs port, the jobs it submits, and the queue that dispatches and tracks a host's jobs. |
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
-| `pd` | `runtime` | What a prefill or decode worker says of its side of a pair. |
+| `pd` | | The prepared-input capability a worker reports and its pair rule. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |

@@ -37,7 +37,7 @@ use crate::{
         proto,
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
-    store::{GatewayId, HealthSink, LeasesStore, MemoryStore},
+    store::{GatewayId, MemoryStore},
     worker_host::{Members, Objects},
 };
 
@@ -64,7 +64,7 @@ fn pair_store_in(
     store
         .apply(staged(&document, catalog))
         .expect("above the unbound start");
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     store
 }
 
@@ -184,8 +184,8 @@ fn booked_pair(
     let taken = taken_at(&request, GATEWAY, (now, now), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
-    let decided =
-        store.deciding(|world| decide_pair(world, objects, &taken, &mut frames, &loads, &own));
+    let decided = store
+        .deciding(|world| decide_pair(store, world, objects, &taken, &mut frames, &loads, &own));
     decided.expect("the engine decides")
 }
 

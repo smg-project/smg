@@ -15,7 +15,7 @@ use openai_protocol::worker::{
 pub use queue::{JobOutcomeError, JobQueueConfig};
 use smg_mcp::McpConfig;
 use smg_worker::{
-    identity::endpoint::Endpoint,
+    identity::endpoint::{grpc_registration_url, Endpoint},
     jobs::{
         queue::{self, JobHost, JobRun, QueueJob},
         WorkerJob, WorkerJobAsker,
@@ -880,6 +880,11 @@ impl JobHost for AppContext {
 
                 // Process all workers with unified loop
                 for (url, worker_type, bootstrap_port) in workers {
+                    let url = if router_config.is_sglang_epd() {
+                        grpc_registration_url(&url)
+                    } else {
+                        url
+                    };
                     let url_for_error = url.clone(); // Clone for error message
                     let proto_worker_type = match worker_type {
                         "prefill" => WorkerType::Prefill,

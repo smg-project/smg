@@ -625,7 +625,9 @@ pub enum OverlapSource {
 /// statement, so nothing is stated of the decode. A decision given no rows
 /// states nothing. Neither does a pair's decode decided again, an encode
 /// request's pair, or a pick the binding's sessions rule keeps from the
-/// profile.
+/// profile. A single request decided inside a placement map its host
+/// lends under a hash index states no share, as the classic policy
+/// observes no match ratio under that index.
 /// [`Engine::decide`](crate::engine::Engine::decide) itself states nothing.
 ///
 /// A request decided inside a tree its host lends is given the rows the
@@ -683,9 +685,9 @@ impl Overlap {
     /// index where `indexed` and else from the predictor, with a margin's
     /// word. Whoever states blocks ends here: a prefix stage's own word
     /// ([`Scorer::said`](crate::engine::Scorer::said)) and the engine over
-    /// worker lists ([`Self::held`]), so the two name one source for one
-    /// count. The counts are halved where every statement ends
-    /// ([`Self::halved`]).
+    /// worker lists (`Self::held`, a method of the `in-process` feature),
+    /// so the two name one source for one count. The counts are halved
+    /// where every statement ends ([`Self::halved`]).
     pub(crate) fn of(blocks: u32, indexed: bool, request_blocks: u32, margin_held: bool) -> Self {
         let source = if blocks == 0 {
             OverlapSource::None
@@ -755,10 +757,11 @@ impl Overlap {
 /// (`lease_events::stages_hear`): by the front in a gateway's own process,
 /// and by a controller where it files the pick's lease. Under `untold` no
 /// stage hears the issue or the dispatch of such a single request, the
-/// record of sent prompts takes no entry behind it and a lent tree
-/// stores no prompt for it, as a gateway's sticky map keeps a request it
-/// places from the gateway's policy. Under `told`, the default, the stages
-/// hear both and where the prompt went is kept as behind any pick. The
+/// record of sent prompts takes no entry behind it, and a lent tree or
+/// placement map stores no prompt for it, as a gateway's sticky map keeps
+/// a request it places from the gateway's policy. Under `told`, the
+/// default, each of the two is heard by the stages that name it, and
+/// where the prompt went is kept as behind any pick. The
 /// session table hears the dispatch under either. Each side of a pair is
 /// placed by a decision of its own and states its own word: the pick the
 /// prefill side's, and its pairs the decode side's
@@ -948,9 +951,19 @@ pub struct Shed {
     /// side it reaches nobody on, the prefills' first. A pair whose named
     /// workers cannot be sent to after all names the decode side where a
     /// pair of the call's last decision lost its decode alone, and the
-    /// prefill side otherwise: that selection asks the prefill first. It
-    /// names none where the route's rule is asked then and takes no worker
-    /// of a list: the call ends on the rule's refusal. A call's shed as
+    /// prefill side otherwise: that selection asks the prefill first.
+    /// A pair held to its named prefill alone, whose route's rule is
+    /// asked then and takes no worker of a list, names that list's
+    /// side: the call ends on the rule's refusal. It names the prefill
+    /// side where the rule refuses the named prefill, whatever the rule
+    /// would say of the decodes: no decode is asked behind it. That
+    /// selection judges every prefill it can pair. There it can place
+    /// the pair on another prefill, by its fallback over a veto too.
+    /// Where another prefill is open and none left pairs with an open
+    /// decode, it refuses for the decode's role, unless that fallback
+    /// finds a pair.
+    /// An encode request the pass is laid for names none there. A
+    /// call's shed as
     /// saturated that stands behind a route's rule names the side of the
     /// list that selection judges among the rule's workers: the prefill
     /// side where none of the rule's prefills can take the request,
@@ -965,7 +978,8 @@ pub struct Shed {
     /// encoders or an item, for the pairs they serve, for the decodes
     /// that take its images, for a list's places), for a call's shed
     /// with no endpoint that stands
-    /// behind a route's rule, whose lists the rule narrowed, and for a
+    /// behind a route's rule, whose lists the rule narrowed (a pair held
+    /// to its named prefill alone apart, as above), and for a
     /// refusal that came over a link: the protocol's message has no field
     /// for it. A shed made where no prefill of the lists pairs with any
     /// decode keeps its side under a route's rule: the rule is not asked
@@ -1131,13 +1145,20 @@ pub const TARGET_WORKER: &str = "target-worker";
 /// it.
 pub const BINDING: &str = "binding";
 
+/// The name a request that names its profile is declined under
+/// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
+/// and the name is of no profile that binding could name. The call that
+/// takes a name says it (`InProcess::place_overriding`). A caller that
+/// reads the name may answer that no retry changes it.
+pub const PROFILE_OVERRIDE: &str = "profile-override";
+
 /// Whether `name` is one of the engine's own refusal words: a name the
 /// engine sheds or declines under that no stock stage bears. The registry
 /// takes a host's stage of such a name, and no document can name that
-/// stage, so a host asks this of a name before it ships a stage. The
-/// public [`BINDING`] and [`TARGET_WORKER`] are among the words. A stock
-/// stage's name is none of them: the registry itself refuses a host's
-/// stage under one. The name is matched whole and by case. A later
+/// stage, so a host asks this of a name before it ships a stage. The public
+/// [`BINDING`], [`TARGET_WORKER`] and [`PROFILE_OVERRIDE`] are among the
+/// words. A stock stage's name is none of them: the registry itself refuses
+/// a host's stage under one. The name is matched whole and by case. A later
 /// release may keep more names.
 #[must_use]
 pub fn refuses_under(name: &str) -> bool {
@@ -1257,6 +1278,9 @@ pub(crate) const DECODE_LATER: &str = "decode-later";
 
 /// What a request that carries encode items over other lists than an
 /// encode request's three is declined under: no list of it holds an encoder.
+/// A request of several items that no encoder takes but ones of a prepared
+/// input is declined under it too: the encode pass places one item of that
+/// form.
 pub(crate) const ENCODE_ITEMS: &str = "encode-items";
 
 /// What a request is shed under where its route's rule takes no worker of
@@ -1282,7 +1306,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// it, and at the name it answers
 /// [`SpecError::BadStage`](crate::document::SpecError::BadStage): no
 /// document runs a stage registered under one. The validator holds a
-/// stage to its registered name at every build, so no stage it builds
+/// stage to its registered name at every build, so no stage it takes
 /// answers such a name then. A stage can still bear one in ways the
 /// validator does not see. Two are known: a profile a host builds in
 /// code, and a stage that answers one name where the registry or the
@@ -1291,12 +1315,13 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 28] = [
+pub(crate) const KEPT: [&str; 29] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
     TARGET_WORKER,
     BINDING,
+    PROFILE_OVERRIDE,
     VISION,
     REFERENCES,
     PIPELINE,

@@ -45,8 +45,15 @@
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
 //! profiles, as one that gives each model a profile does. No request
-//! names one of them. A single request's cell alone takes the switch,
-//! and a run under it says `N` on its row.
+//! names one of them: the cell's own binding, of every model, stands
+//! behind them. Each one's id is as long as the cell's own, up to
+//! 100,000 of them: a lookup that compares two ids reads their letters.
+//! A cell the engine picks alone for finds its binding once a list: a
+//! timed decision that keeps that pick looks no binding up. A call that
+//! decides again looks one up, as under `--entry place_held` where the
+//! rule refuses the first pick.
+//! A single request's cell alone takes the switch, and a run under an
+//! `N` over 0 says `N` on its row.
 //! `--runtimes N` has the host state a
 //! fact of each worker beside its object: the number of one of `N` runtimes
 //! by the worker's place, as a gateway that dials several runtimes states
@@ -103,6 +110,8 @@ mod conversations;
 mod counting_alloc;
 #[path = "in_process/encode.rs"]
 mod encode;
+#[path = "in_process/handed.rs"]
+mod handed;
 #[path = "in_process/indexed.rs"]
 mod indexed;
 #[path = "in_process/pair.rs"]
@@ -135,10 +144,10 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
-        Decided, FixedFacts, Identity, InProcess, Phase, Plain, PromptEntry, PublishedList,
-        Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
+        Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
+        PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -274,11 +283,11 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
-    // The cache-aware preset over one prompt at every turn, under a host
-    // that lends no tree. Asked by the one call (`--entry place`), a turn
-    // is named its worker by the engine's record of sent prefixes. Under
-    // `--entry place_text` the prompt is stated as text, hashed by its
-    // windows and read from the same record.
+    // The cache-aware preset over one prompt at every turn, under a tree
+    // index and a host that lends no tree and keeps no index. A turn is
+    // named no holder, asked by the one call (`--entry place`) or with its
+    // prompt stated as text (`--entry place_text`): the preset's other
+    // stages decide it.
     Cell {
         name: "cache_aware_one_prompt",
         document: || preset("cache_aware"),
@@ -293,9 +302,12 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The cache-aware preset under a hash index and a host that lends no
+    // tree and no placement map: a turn is named its worker by the
+    // engine's record of sent prefixes, and its pick is written there.
     Cell {
         name: "cache_aware_recorded",
-        document: || preset("cache_aware"),
+        document: || keyed_by_block("cache_aware"),
         caller: Some(conversations::caller),
         fits: conversations::fits,
         words: conversations::words,
@@ -378,6 +390,15 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // An encode request with items that demands vision: its encoders alone
+    // are held to the demand, and neither side of its pair is.
+    Cell {
+        name: "encode_vision_round_robin",
+        document: || encode::of("round_robin"),
+        request: encode::seeing,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "least_load",
         document: || preset("least_load"),
@@ -448,6 +469,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "pair_power_of_two_requests",
+        document: pair_two_by_requests,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "pair_round_robin",
         document: || pair::of("round_robin"),
         request: pair::request,
@@ -492,6 +519,20 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "power_of_two_requests",
+        document: two_by_requests,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "prefix_affinity_requests",
+        document: affinity_by_requests,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
         ..Cell::PLAIN
     },
     Cell {
@@ -545,6 +586,20 @@ fn preset(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a preset's name")
 }
 
+/// The preset `name` under a hash index whose view holds a boundary at
+/// every block, as deep as a request carries hashes. The engine's record
+/// of sent prefixes then holds a request by one key a block, the keys a
+/// tree index's record holds, and a decision that is named its rows can
+/// read and write it. Under a tree index such a decision reads no record.
+fn keyed_by_block(name: &str) -> PolicySpec {
+    let mut document = preset(name);
+    let applied = AppliedSpec::validate(&document).expect("a preset validates");
+    let (block, deepest) = (applied.block_size(), document.view.max_block_hashes);
+    document.view.boundaries = (1..=deepest).map(|blocks| blocks * block).collect();
+    document.index.entry("*".into()).or_default().kind = IndexKind::Hash;
+    document
+}
+
 /// The pair document of a round-robin prefill beside the hash ring's
 /// decode: the decode's side alone reads a request's target source.
 fn ring_decode() -> PolicySpec {
@@ -559,6 +614,44 @@ fn resident_work() -> PolicySpec {
         request_tokens: 2_048,
     };
     PolicySpec::power_of_two(metric).expect("a form of the preset")
+}
+
+/// The `power_of_two_requests` cell's document, one an operator writes: the
+/// `power_of_two` preset's profile with `least-requests` as its one scorer.
+/// The picker's two draws are compared by their requests in flight.
+fn two_by_requests() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let profile = document.profiles.get_mut("power_of_two");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec!["least-requests".into()];
+    document
+}
+
+/// The `pair_power_of_two_requests` cell's document: the pair of that
+/// profile, `least-requests` as the one scorer of each side.
+fn pair_two_by_requests() -> PolicySpec {
+    let mut document = pair::of("power_of_two");
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+    }
+    document
+}
+
+/// The `prefix_affinity_requests` cell's document, one an operator writes:
+/// the `cache_aware` preset's profile with two scorers, its
+/// `prefix-affinity` and `least-requests`, under the preset's picker,
+/// `best` over a sample of 16. The cell's callers are the `cache_aware`
+/// cell's.
+fn affinity_by_requests() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let affinity = r#"{"prefix-affinity":{"weight":4}}"#;
+    profile.score = vec![
+        serde_json::from_str(affinity).expect("a scorer"),
+        "least-requests".into(),
+    ];
+    document
 }
 
 /// The `sent_cost` cell's document: the `least_load` preset costed by its
@@ -581,7 +674,8 @@ fn sent_cost() -> PolicySpec {
 /// `untold` for the sticky override's rule: a pinned request is kept from
 /// the profile, and its prompt is handed to no record. Under `told`, the
 /// rule's default, a pinned request is the profile's own: it is named its
-/// prompt's holders, and its prompt is handed to the record for its worker.
+/// prompt's holders, and its prompt is written for its worker where the
+/// profile's own decisions write theirs.
 fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     let mut document = preset("manual");
     document.profiles = preset(name).profiles;
@@ -909,12 +1003,14 @@ impl RequestMaker for Stated<'_> {
         self.host.plain
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::Single(self.host.list.lent())
-    }
-
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.prompt?.token_key(page)
+    }
+}
+
+impl LendsLists for Stated<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Single(self.host.list.lent())
     }
 }
 
@@ -1124,7 +1220,9 @@ fn main() {
         let live = own.profile.as_ref().expect("a binding of one profile");
         let profile = document.profiles[live].clone();
         let others = (0..run.other_models).map(|at| {
-            let name = format!("other-model-{at:05}");
+            // An id as long as the cell's own, up to 100,000 of them: a
+            // lookup that compares the two ids reads their letters.
+            let name = format!("other-{at:05}");
             document.profiles.insert(name.clone(), profile.clone());
             let mut other = own.clone();
             name.clone_into(&mut other.matcher.model);
@@ -1182,9 +1280,16 @@ fn main() {
             });
             return;
         }
+        if handed::stated(&run) {
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                place::one::<true>(&host, rule, ring)
+            });
+            return;
+        }
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
-            place::one(&host, rule, ring)
+            place::one::<false>(&host, rule, ring)
         });
         return;
     }

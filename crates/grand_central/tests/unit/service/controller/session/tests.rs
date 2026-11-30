@@ -1,11 +1,16 @@
 use std::{
     io,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
+use axum::body::Bytes;
+use http_body_util::StreamBody;
 use parking_lot::Mutex;
+use prost::Message as _;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -14,17 +19,22 @@ use tokio::{
 };
 use tonic::{
     client::Grpc,
-    codegen::{http::uri::PathAndQuery, tokio_stream::wrappers::ReceiverStream},
+    codec::Codec as _,
+    codegen::{
+        http::uri::PathAndQuery,
+        tokio_stream::{wrappers::ReceiverStream, Stream as _},
+    },
     transport::{server::TcpIncoming, Channel, Error, Server},
     Code, Request, Status, Streaming,
 };
 use tonic_prost::ProstCodec;
 
 use super::{
-    floor, judge, refusal, release, spoken, Answers, GRACE_PERIOD, HELLO_DEADLINE, LEADER_POLL,
-    LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
+    floor, judge, refusal, release, serve, spoken, Answers, Frames, GRACE_PERIOD, HELLO_DEADLINE,
+    LEADER_POLL, LISTED_MAX, OUT_QUEUE, PRESENT_MAX, RELEASE_MAX,
 };
 use crate::{
+    document::{AppliedSpec, PolicySpec},
     engine::view::WorkerId,
     service::{
         controller::{
@@ -34,8 +44,9 @@ use crate::{
             floor::{FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH},
             gateways::{
                 tests::{lease, PATIENT},
-                Gateways, Refused, KINDS_MAX, VETOES_MAX,
+                Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX, VETOES_MAX,
             },
+            generations::{tests::switched, Format},
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
             principal::{tests::told, Layer, ENTRY},
             replication::journaled_at,
@@ -47,7 +58,7 @@ use crate::{
             self, controller_frame, gateway_frame::Frame, grand_central_client::GrandCentralClient,
         },
     },
-    store::{HealthSink, LeaseState, LeasesStore, LookOutcome},
+    store::{LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
 };
 
@@ -63,7 +74,7 @@ struct Bed {
     standing: watch::Sender<ElectionObservation>,
     shared: Arc<Shared>,
     /// The store the bed's own `journaled_at` made, which the state holds.
-    store: Arc<crate::store::MemoryStore>,
+    store: Arc<MemoryStore>,
     addr: SocketAddr,
     /// Aborted at its drop, at the case's end.
     _serving: JoinSet<Result<(), Error>>,
@@ -573,11 +584,11 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     // field's name, and no word.
     let far = 2 + FLOOR_BELIEVED;
     let unbelieved = (
-            Code::InvalidArgument,
-            format!(
-                "term_floor is {far}: a floor is believed up to {FLOOR_BELIEVED} above this controller's term 1"
-            ),
-        );
+        Code::InvalidArgument,
+        format!(
+            "term_floor is {far}: a floor is believed up to {FLOOR_BELIEVED} above this controller's term 1"
+        ),
+    );
     let mut session = open(bed.addr).await;
     session.send(hello_under(far)).await;
     assert_eq!(session.status().await, unbelieved);
@@ -718,11 +729,6 @@ async fn a_kind_no_step_serves_yet_is_refused_by_its_name() {
             "HelloPage is not served by this build",
         ),
         (
-            Frame::SpecAck(proto::SpecAck::default()),
-            Code::Unimplemented,
-            "SpecAck is not served by this build",
-        ),
-        (
             Frame::Hello(proto::Hello::default()),
             Code::FailedPrecondition,
             "a session stands on this stream: a second Hello needs a new stream",
@@ -805,13 +811,13 @@ async fn a_take_under_a_later_term_ends_the_session_welcomed_under_the_earlier_o
     assert!(bed.elector.release().expect("the release"));
     bed.leads(2);
     assert_eq!(
-            session.status().await,
-            (
-                Code::Aborted,
-                "this controller leads under term 2 now and welcomed the session under term 1: say Hello again"
-                    .to_owned()
-            )
-        );
+        session.status().await,
+        (
+            Code::Aborted,
+            "this controller leads under term 2 now and welcomed the session under term 1: say Hello again"
+                .to_owned()
+        )
+    );
 
     // The gateway says Hello again, on a new stream, under the term
     // that stands.
@@ -926,6 +932,139 @@ async fn a_stream_that_says_no_hello_is_ended_at_its_deadline() {
     assert_eq!(HELLO_DEADLINE, Duration::from_secs(5));
 }
 
+/// One `Session` stream of [`GATEWAY`] with no listener under it. The
+/// case feeds the stream the session reads and polls the session itself,
+/// so the case says at which poll a frame stands.
+struct Driven {
+    frames: mpsc::Sender<Result<http_body::Frame<Bytes>, Status>>,
+    answers: Frames,
+}
+
+impl Driven {
+    fn over(shared: &Arc<Shared>) -> Self {
+        let (frames, sent) = mpsc::channel(1);
+        let inbound = Streaming::new_request(
+            ProstCodec::<proto::ControllerFrame, proto::GatewayFrame>::default().decoder(),
+            StreamBody::new(ReceiverStream::new(sent)),
+            None,
+            None,
+        );
+        Self {
+            frames,
+            answers: serve(Arc::clone(shared), told(GATEWAY), inbound),
+        }
+    }
+
+    /// `frame` stands in the stream from here, as the wire frames it: no
+    /// poll is made.
+    fn hand(&self, frame: &proto::GatewayFrame) {
+        let size = u32::try_from(frame.encoded_len()).expect("a small frame");
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&size.to_be_bytes());
+        frame.encode(&mut bytes).expect("a vector takes it");
+        self.frames
+            .try_send(Ok(http_body::Frame::data(Bytes::from(bytes))))
+            .expect("the stream takes the frame");
+    }
+
+    /// One poll of the session: what it answers at this instant, with no
+    /// turn of the runtime.
+    fn poll(&mut self) -> Poll<Option<Result<proto::ControllerFrame, Status>>> {
+        Pin::new(&mut self.answers).poll_next(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// The session's wait begins: one poll, at which nothing stands. Its
+    /// deadline is made at this poll.
+    fn begins(&mut self, run: usize) {
+        assert!(self.poll().is_pending(), "run {run}: nothing stands");
+    }
+
+    /// The session's next poll ends its stream by the deadline's word: the
+    /// deadline had ended and no frame stood.
+    fn ends_silent(&mut self, run: usize) {
+        match self.poll() {
+            Poll::Ready(Some(Err(ended))) => assert_eq!(
+                (ended.code(), ended.message()),
+                (
+                    Code::DeadlineExceeded,
+                    "no Hello came within 5s of the stream's open"
+                ),
+                "run {run}"
+            ),
+            other => panic!("run {run}: the deadline's word was not said: {other:?}"),
+        }
+    }
+}
+
+/// How many times a case of a late poll runs its sessions. A wait that
+/// names no order draws the branch it polls first among its three at each
+/// poll.
+const LATE_POLLS: usize = 64;
+
+/// What a case of a late poll moves the paused clock by, between two polls
+/// of a session: past the deadline that session's first poll made.
+const PAST_THE_DEADLINE: Duration = HELLO_DEADLINE.saturating_add(Duration::from_millis(1));
+
+/// A Hello that stands in the stream at the poll that finds the deadline
+/// ended is read, and its gateway is welcomed. The case polls two sessions
+/// itself: once each, so that both waits begin and both deadlines are
+/// made. It hands the Hello to one stream and moves the paused clock past
+/// the deadline with no poll between. The silent session's next poll ends
+/// it by the deadline's word, so the deadline has ended; the other's next
+/// poll finds its Hello beside that end. A wait that names no order takes
+/// either there, so [`LATE_POLLS`] pairs are run and each Hello is read.
+#[tokio::test(start_paused = true)]
+async fn a_hello_that_stands_at_a_late_poll_is_read_ahead_of_its_deadline() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    for run in 0..LATE_POLLS {
+        let (mut silent, mut said) = (Driven::over(&bed.shared), Driven::over(&bed.shared));
+        silent.begins(run);
+        said.begins(run);
+        said.hand(&hello(GATEWAY));
+        tokio::time::advance(PAST_THE_DEADLINE).await;
+        silent.ends_silent(run);
+        match said.poll() {
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(_)),
+                ..
+            }))) => {}
+            other => panic!("run {run}: a Hello stood and was not read: {other:?}"),
+        }
+    }
+}
+
+/// A deadline that ended closes a silent stream whatever step stands
+/// beside it: the stream is ended by the deadline's word, so steps that
+/// keep coming hold no silent stream open. The lease is given up; each
+/// session is polled once, the election publishes its look, and the paused
+/// clock passes the deadline with no poll between. The case's own receiver
+/// of the steps, marked where the session's is, shows the step unheard,
+/// and the fence reads closed: a wait that hears the step first tells the
+/// stream that its replica does not lead. A wait that names no order says
+/// either word, so [`LATE_POLLS`] sessions are run and each is ended by
+/// the deadline's.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_ended_closes_a_silent_stream_whatever_step_stands() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    assert!(bed.elector.release().expect("the release"));
+    for run in 0..LATE_POLLS {
+        let mut silent = Driven::over(&bed.shared);
+        let mut unheard = bed.shared.steps();
+        unheard.mark_unchanged();
+        silent.begins(run);
+        bed.step("", 1);
+        tokio::time::advance(PAST_THE_DEADLINE).await;
+        assert!(
+            matches!(unheard.has_changed(), Ok(true)),
+            "run {run}: a step stands"
+        );
+        assert_eq!(bed.shared.leading(Instant::now()), None, "run {run}");
+        silent.ends_silent(run);
+    }
+}
+
 /// A stream that said no Hello yet ends at the step that finds the
 /// fence closed, as a Hello under a closed fence does: the drain's
 /// give-up is such a step.
@@ -989,8 +1128,7 @@ async fn the_lifecycles_three_frames_are_applied_by_the_session() {
         )
     );
     let behind = Instant::now();
-    let state =
-        |id: u64| LeasesStore::get(&*store, gateway, LeaseId(id)).map(|record| record.state);
+    let state = |id: u64| MemoryStore::get(&store, gateway, LeaseId(id)).map(|record| record.state);
     assert!(
         matches!(state(1), Some(LeaseState::Dispatched { at }) if t0 <= at && at <= behind),
         "{:?}",
@@ -1022,7 +1160,7 @@ async fn a_lifecycle_frame_under_a_closed_fence_is_not_applied() {
     assert_eq!(session.frame().await, not_leader(2, 1, ""));
     assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         Some(LeaseState::ISSUED),
         "a fenced replica releases nothing"
     );
@@ -1043,8 +1181,7 @@ async fn a_replaced_sessions_frame_is_not_applied() {
     for id in 1..=3 {
         store.issue(lease(gateway, id, now)).expect("a lease");
     }
-    let state =
-        |id: u64| LeasesStore::get(&*store, gateway, LeaseId(id)).map(|record| record.state);
+    let state = |id: u64| MemoryStore::get(&store, gateway, LeaseId(id)).map(|record| record.state);
     let seat = bed
         .shared
         .gateways
@@ -1140,7 +1277,7 @@ async fn a_lifecycle_frame_under_a_floor_above_the_term_is_not_applied() {
         )
     );
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         Some(LeaseState::ISSUED),
         "a frame the floor refuses is not applied"
     );
@@ -1193,7 +1330,7 @@ async fn a_hand_given_back_hands_on_for_its_gateway() {
     hand.back();
     hand.released(&a_released(1)).expect("the frame reads");
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         None,
         "the release reached the gateway's lease"
     );
@@ -1234,7 +1371,7 @@ async fn a_sessions_end_applies_its_frame_at_a_watched_file_while_its_decider_wa
     );
     assert_eq!(place.look(), LookOutcome::Quiet, "no frame waited");
     assert_eq!(
-        LeasesStore::get(&*store, gateway, LeaseId(1)).map(|record| record.state),
+        MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state),
         None,
         "the release was applied"
     );
@@ -1245,9 +1382,9 @@ fn a_hello_the_table_refused_is_answered_by_its_reason() {
     let collides = refusal(Refused::AnotherSubject);
     assert_eq!(collides.code(), Code::AlreadyExists);
     assert_eq!(
-            collides.message(),
-            "Hello's gateway id collides with another present gateway's in the controller's key: use another id"
-        );
+        collides.message(),
+        "Hello's gateway id collides with another present gateway's in the controller's key: use another id"
+    );
     let exhausted = refusal(Refused::Exhausted);
     assert_eq!(exhausted.code(), Code::ResourceExhausted);
     assert_eq!(
@@ -1686,14 +1823,14 @@ async fn a_veto_of_one_kind_more_than_a_worker_holds_ends_the_session_by_name() 
     }
     session.send(veto(w, kinds + 1, MINUTE, false)).await;
     assert_eq!(
-            session.status().await,
-            (
-                Code::ResourceExhausted,
-                format!(
-                    "GatewayVeto would stand one kind more than the {KINDS_MAX} a worker holds for one gateway"
-                )
+        session.status().await,
+        (
+            Code::ResourceExhausted,
+            format!(
+                "GatewayVeto would stand one kind more than the {KINDS_MAX} a worker holds for one gateway"
             )
-        );
+        )
+    );
     assert!(vetoed(&bed, w), "the kinds that stood stand");
 }
 
@@ -1734,4 +1871,183 @@ async fn a_veto_frame_of_a_session_replaced_since_the_question_ends_it_the_same_
         )
     );
     assert!(!vetoed(&bed, w), "a replaced session writes no veto");
+}
+
+/// The policy spec a case applies through the controller's own door: its
+/// first document, or a second one that differs from it.
+fn spec(second: bool) -> String {
+    if second {
+        switched(Some(false), Some(false))
+    } else {
+        switched(None, None)
+    }
+}
+
+/// `document` applied as the controller's next generation.
+fn applied(bed: &Bed, document: &str) {
+    bed.shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("the document validates");
+}
+
+/// The session's next frame is the push of `generation` over `document`,
+/// numbered `seq` under term 1.
+async fn pushed(session: &mut Opened, seq: u64, generation: u64, document: &str) {
+    let answer = session.frame().await;
+    assert_eq!((answer.seq, answer.term), (seq, 1), "{answer:?}");
+    let Some(controller_frame::Frame::Spec(push)) = answer.frame else {
+        panic!("a SpecPush is the next frame: {answer:?}");
+    };
+    assert_eq!(push.generation, generation);
+    assert_eq!(push.document, document.as_bytes());
+    assert_eq!(push.format, "yaml");
+    assert!(!push.digest.is_empty());
+    assert_eq!(push.needs, None);
+}
+
+/// The welcome states the generation the store runs, and that generation's
+/// document follows it. A hello that states the same number is pushed the
+/// document all the same: a controller that starts again counts anew, so a
+/// number names no document across two starts.
+#[tokio::test]
+async fn a_welcome_states_the_generation_in_force_and_its_document_follows() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let first = spec(false);
+    applied(&bed, &first);
+
+    let mut session = open(bed.addr).await;
+    let mut said = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
+        hello.generation = 1;
+    }
+    session.send(said).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers a Hello: {answer:?}");
+    };
+    assert_eq!(welcome.generation, 1);
+    pushed(&mut session, 2, 1, &first).await;
+}
+
+/// A session welcomed where the store runs no document is pushed nothing
+/// behind its welcome. Each generation that enters while it stands is
+/// pushed, in the order they entered.
+#[tokio::test]
+async fn a_standing_session_is_pushed_each_generation_that_enters() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let mut session = open(bed.addr).await;
+    assert_eq!(session.welcomed(1).await.generation, 0);
+
+    // The frames are numbered in a row: the first push is the session's
+    // second frame, so nothing left between the welcome and it.
+    let (first, second) = (spec(false), spec(true));
+    applied(&bed, &first);
+    pushed(&mut session, 2, 1, &first).await;
+    applied(&bed, &second);
+    pushed(&mut session, 3, 2, &second).await;
+}
+
+/// A `SpecAck` ends nothing, taken or refused. The gateway's row keeps the
+/// last one its standing session said, its reason cut to
+/// [`ANSWER_ERROR_MAX`] bytes on a character's boundary, and the gateway's
+/// next session starts with none.
+#[tokio::test]
+async fn a_spec_ack_is_kept_with_the_seat_and_ends_nothing() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let (first, second) = (spec(false), spec(true));
+    applied(&bed, &first);
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+    pushed(&mut session, 2, 1, &first).await;
+    assert_eq!(bed.shared.gateways.answers(), []);
+
+    let ack = |accepted: bool, error: &str| {
+        let ack = proto::SpecAck {
+            generation: 1,
+            accepted,
+            error: error.to_owned(),
+        };
+        frame(0, Some(Frame::SpecAck(ack)))
+    };
+    session.send(ack(true, "")).await;
+    // A reason longer than the row keeps, with a character of two bytes
+    // across the cut: the kept text ends ahead of that character.
+    let long = format!("{}\u{e9} and more", "x".repeat(ANSWER_ERROR_MAX - 1));
+    session.send(ack(false, &long)).await;
+    let kept = SpecAnswer {
+        generation: 1,
+        accepted: false,
+        error: "x".repeat(ANSWER_ERROR_MAX - 1),
+    };
+    // A session's frames are read in their order: the row shows the
+    // second answer once both were read.
+    let shown = async {
+        while bed.shared.gateways.answers() != [(GATEWAY.to_owned(), kept.clone())] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), shown)
+        .await
+        .expect("the row shows the session's last answer");
+
+    // The session stands behind both answers: the next generation is its
+    // next frame.
+    applied(&bed, &second);
+    pushed(&mut session, 3, 2, &second).await;
+
+    // The gateway's next session has answered nothing yet.
+    let mut again = open(bed.addr).await;
+    again.welcomed(1).await;
+    assert_eq!(bed.shared.gateways.answers(), []);
+}
+
+/// A generation that enters while the fence stands closed is not pushed:
+/// the wake asks the fence first, and the session ends as at an election's
+/// step, its `NotLeader` ahead of the status.
+#[tokio::test]
+async fn a_generation_that_enters_under_a_closed_fence_ends_the_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+
+    // The lease is given up and no step is published: the wake is the
+    // session's first word of it.
+    assert!(bed.elector.release().expect("the release"));
+    applied(&bed, &spec(false));
+    assert_eq!(session.frame().await, not_leader(2, 1, ""));
+    assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
+}
+
+/// A session welcomed where the store runs a generation whose bytes the
+/// door does not hold is pushed nothing behind its welcome, which states
+/// the generation. When a source shows the door that document, the door
+/// keeps its bytes and the session is pushed them. Shown once more, the
+/// document tells nothing: the session's next frame is the next
+/// generation's push.
+#[tokio::test]
+async fn a_session_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_they_arrive() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let (first, second) = (spec(false), spec(true));
+    // The store takes the document by its own entry, which passes no door.
+    let mut running: PolicySpec = serde_yaml::from_str(&first).expect("a document");
+    running.generation = 1;
+    let running = AppliedSpec::validate(&running).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+
+    let mut session = open(bed.addr).await;
+    assert_eq!(session.welcomed(1).await.generation, 1);
+
+    // The frames are numbered in a row: the push is the session's second
+    // frame, so nothing left between the welcome and it.
+    applied(&bed, &first);
+    pushed(&mut session, 2, 1, &first).await;
+    applied(&bed, &first);
+    applied(&bed, &second);
+    pushed(&mut session, 3, 2, &second).await;
 }

@@ -342,17 +342,36 @@ fn role_and_content_in_one_event_put_the_role_first() {
 #[test]
 fn prompt_text_goes_out_once_with_its_events_own_keys() {
     // The first event carries the rendered prompt the request asked
-    // back, a role, text and a usage object: it leaves as an opening
-    // event, its text under the envelope, and a closing event, and the
-    // prompt rides the opening alone.
+    // back, a role, text and a usage snapshot (the event does not finish):
+    // it leaves as an opening event and its text under the envelope, the
+    // snapshot riding the text, and the prompt rides the opening alone.
     let first = "data: {\"id\":\"x\",\"prompt_text\":\"user: hi\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi there\"}}],\"usage\":{\"total_tokens\":5}}\n\n";
     let evs = events(&run(&[first]));
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert_eq!(evs[0]["prompt_text"], Value::from("user: hi"));
+    assert!(
+        evs[1..].iter().all(|e| e.get("prompt_text").is_none()),
+        "{evs:?}"
+    );
+    assert_eq!(
+        evs[1]["choices"][0]["delta"]["content"],
+        Value::from("Hi there")
+    );
+    assert_eq!(evs[1]["usage"]["total_tokens"], Value::from(5), "{evs:?}");
+
+    // The same event finishing as well opens and closes: it leaves as an
+    // opening event, its text under the envelope and a closing event, and
+    // the prompt rides the opening alone.
+    let finishing = "data: {\"id\":\"x\",\"prompt_text\":\"user: hi\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":5}}\n\n";
+    let evs = events(&run(&[finishing]));
     assert_eq!(evs.len(), 3, "{evs:?}");
     assert_eq!(evs[0]["prompt_text"], Value::from("user: hi"));
     assert!(
         evs[1..].iter().all(|e| e.get("prompt_text").is_none()),
         "{evs:?}"
     );
+    assert_eq!(evs[2]["choices"][0]["finish_reason"], Value::from("stop"));
+    assert_eq!(evs[2]["usage"]["total_tokens"], Value::from(5), "{evs:?}");
 
     // A content event that brings the prompt behind the role, with no
     // finish and no usage, would leave as synthesized text alone: an
@@ -1246,4 +1265,396 @@ async fn stream_adapter_ends_on_the_observers_stop_and_lets_the_upstream_go() {
     assert!(out.next().await.is_none());
     assert!(tx.is_closed());
     assert!(tx.send(Ok(chunk("more"))).await.is_err());
+}
+
+/// A cumulative usage snapshot of `tokens` completion tokens, as the
+/// engine writes it on every delta under continuous usage.
+fn usage_json(tokens: u64) -> String {
+    format!(
+        "{{\"prompt_tokens\":3,\"completion_tokens\":{tokens},\"total_tokens\":{}}}",
+        tokens + 3
+    )
+}
+
+/// A content delta carrying the snapshot of `tokens` completion tokens
+/// after its choices, where the engine's events carry it.
+fn content_with_usage(text: &str, tokens: u64) -> String {
+    format!(
+        "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}],\"usage\":{}}}\n\n",
+        serde_json::to_string(text).unwrap(),
+        usage_json(tokens)
+    )
+}
+
+/// `frame`, one of this module's fixtures, with the snapshot of `tokens`
+/// completion tokens after its choices.
+fn with_usage(frame: &str, tokens: u64) -> String {
+    let body = frame
+        .strip_suffix("]}\n\n")
+        .expect("a fixture ending with its choices");
+    format!("{body}],\"usage\":{}}}\n\n", usage_json(tokens))
+}
+
+/// The `completion_tokens` of the events carrying a snapshot, in order.
+fn snapshots(evs: &[Value]) -> Vec<u64> {
+    evs.iter()
+        .filter_map(|e| e["usage"]["completion_tokens"].as_u64())
+        .collect()
+}
+
+/// Under continuous usage (`stream_options.continuous_usage_stats`) every
+/// token delta carries a cumulative usage snapshot. It rides the slices:
+/// 100 two-character deltas leave as the three slices the policy cuts,
+/// each carrying the latest snapshot after its choices. Read as a
+/// barrier, every such delta left as a two-character event and an
+/// empty-delta usage event: 200 events, every slice the tiny delta the
+/// contract forbids. The observer sees the slices as it does without
+/// usage: their text, nothing of the usage.
+#[test]
+fn a_usage_snapshot_on_every_token_makes_no_event_per_token() {
+    let frames: Vec<String> = (1..=100).map(|i| content_with_usage("ab", i)).collect();
+    let watcher = Watcher::recording();
+    let all = run_watched(&frames, watcher.clone());
+    let evs = events(&all);
+    assert_eq!(evs.len(), 3, "{}", String::from_utf8_lossy(&all));
+    assert_eq!(content_sizes(&evs), vec![80, 80, 40]);
+    assert_eq!(snapshots(&evs), vec![40, 80, 100]);
+    let first = format!(
+        "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}],\"usage\":{}}}\n\n",
+        "ab".repeat(40),
+        usage_json(40)
+    );
+    let text = String::from_utf8(all.clone()).unwrap();
+    assert!(text.starts_with(&first), "{text}");
+    let mut expected = vec![Seen::Open];
+    expected.extend(emitted_slices(&all));
+    expected.push(Seen::End);
+    assert_eq!(watcher.seen(), expected);
+}
+
+/// A cut carries the latest snapshot, and the snapshot rides whole (the
+/// prompt tokens and their details with it); nothing is summed or
+/// derived: 90 characters in three deltas with snapshots of 11, 25 and
+/// 45 tokens leave as one slice (the policy cuts up to 160 once 80 are
+/// held) carrying 45, and a fourth delta of 10 with 49 leaves at the end
+/// carrying 49.
+#[test]
+fn a_slice_carries_the_latest_cumulative_snapshot_whole() {
+    let mut r = SseRechunker::new(policy());
+    let mut all = Vec::new();
+    for (width, tokens) in [(30, 11), (30, 25), (30, 45), (10, 49)] {
+        let frame = format!(
+            "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":{tokens},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":2}}}}}}\n\n",
+            "中".repeat(width),
+            tokens + 3
+        );
+        all.extend_from_slice(r.feed(bytes(frame)).as_ref());
+    }
+    all.extend_from_slice(r.finish().as_ref());
+    let evs = events(&all);
+    assert_eq!(content_sizes(&evs), vec![90, 10]);
+    assert_eq!(snapshots(&evs), vec![45, 49]);
+    for e in &evs {
+        assert_eq!(e["usage"]["prompt_tokens"], 3);
+        assert_eq!(e["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+        assert_eq!(
+            e["usage"]["total_tokens"].as_u64().unwrap(),
+            e["usage"]["completion_tokens"].as_u64().unwrap() + 3
+        );
+    }
+}
+
+/// A delta the policy splits repeats its snapshot on every slice: 200
+/// characters with one snapshot of 50 leave as a slice of 160 and one of
+/// 40, both carrying 50. The snapshot is the engine's count for the
+/// whole delta; a slice's share of it is not derived.
+#[test]
+fn a_split_delta_repeats_its_snapshot_on_every_slice() {
+    let all = run(&[&content_with_usage(&"x".repeat(200), 50)]);
+    let evs = events(&all);
+    assert_eq!(content_sizes(&evs), vec![160, 40]);
+    assert_eq!(snapshots(&evs), vec![50, 50]);
+}
+
+/// Text held with one snapshot that leaves because of a later event
+/// carrying text and a finish (the one arm where the event's snapshot
+/// is remembered before the held text leaves, so the merged text is not
+/// split) carries that later snapshot, and so does the finish frame.
+/// Where the finish opens something too (a role with it), the opener,
+/// its text and the closing frame all carry it: a snapshot ends nothing,
+/// so no chunk of a stream under continuous usage goes without one.
+#[test]
+fn text_merged_with_a_finishing_delta_carries_the_finishing_snapshot() {
+    let last = format!(
+        "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"!\"}},\"finish_reason\":\"stop\"}}],\"usage\":{}}}\n\n",
+        usage_json(8)
+    );
+    let all = run(&[&content_with_usage("hello", 7), &last]);
+    let evs = events(&all);
+    assert_eq!(evs.len(), 2, "{}", String::from_utf8_lossy(&all));
+    assert_eq!(
+        evs[0]["choices"][0]["delta"]["content"],
+        Value::from("hello!")
+    );
+    assert_eq!(evs[0]["choices"][0]["finish_reason"], Value::Null);
+    assert_eq!(evs[1]["choices"][0]["finish_reason"], Value::from("stop"));
+    assert!(evs[1]["choices"][0]["delta"]["content"].is_null());
+    assert_eq!(snapshots(&evs), vec![8, 8]);
+
+    let opening_finish = format!(
+        "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"!\"}},\"finish_reason\":\"stop\"}}],\"usage\":{}}}\n\n",
+        usage_json(9)
+    );
+    let all = run(&[&content_with_usage("hello", 7), &opening_finish]);
+    let evs = events(&all);
+    assert_eq!(evs.len(), 4, "{}", String::from_utf8_lossy(&all));
+    assert_eq!(
+        evs[0]["choices"][0]["delta"]["content"],
+        Value::from("hello")
+    );
+    assert_eq!(
+        evs[1]["choices"][0]["delta"]["role"],
+        Value::from("assistant")
+    );
+    assert_eq!(
+        evs[1]["usage"]["completion_tokens"], 9,
+        "the opener carries the snapshot"
+    );
+    assert_eq!(evs[1]["choices"][0]["finish_reason"], Value::Null);
+    assert_eq!(evs[2]["choices"][0]["delta"]["content"], Value::from("!"));
+    assert_eq!(evs[3]["choices"][0]["finish_reason"], Value::from("stop"));
+    assert_eq!(snapshots(&evs), vec![7, 9, 9, 9]);
+}
+
+/// A snapshot on an empty delta (a token that decoded to no text, a
+/// consumed parser marker) updates what the held text will carry and
+/// neither flushes it nor makes an event; the role that opens the stream
+/// goes out as it came, its own snapshot with it.
+#[test]
+fn an_intermediate_snapshot_on_an_empty_delta_updates_it_without_flushing() {
+    for field in ["content", "reasoning_content"] {
+        let frame = |text: &str, tokens: u64| {
+            format!(
+                "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"{field}\":\"{text}\"}}}}],\"usage\":{}}}\n\n",
+                usage_json(tokens)
+            )
+        };
+        let mut r = SseRechunker::new(policy());
+        let opener = events(&r.feed(bytes(frame("abc", 3))));
+        assert_eq!(opener.len(), 1, "{field}");
+        assert_eq!(
+            opener[0]["choices"][0]["delta"]["role"],
+            Value::from("assistant")
+        );
+        assert!(opener[0]["choices"][0]["delta"][field].is_null());
+        assert_eq!(opener[0]["usage"]["completion_tokens"], 3);
+        for (text, tokens) in [("", 4), ("def", 7), ("", 8), ("ghi", 11), ("", 12)] {
+            assert!(
+                r.feed(bytes(frame(text, tokens))).is_empty(),
+                "{field} at {tokens}"
+            );
+        }
+        let evs = events(&r.finish());
+        assert_eq!(evs.len(), 1, "{field}");
+        assert_eq!(evs[0]["choices"][0]["delta"][field], "abcdefghi");
+        assert_eq!(evs[0]["usage"]["completion_tokens"], 12);
+    }
+}
+
+/// A snapshot with nothing to ride on is forwarded whole, and the final
+/// usage frame (`choices: []`) stays a barrier: the held text leaves
+/// first with the snapshot it was held with, then the frame as it came.
+#[test]
+fn a_snapshot_with_nothing_to_ride_on_is_forwarded_and_the_final_frame_stays_a_barrier() {
+    let empty = |tokens: u64| {
+        format!(
+            "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{}}}}],\"usage\":{}}}\n\n",
+            usage_json(tokens)
+        )
+    };
+    assert_eq!(run(&[&empty(4)]), empty(4).as_bytes());
+    let terminal = format!(
+        "data: {{\"id\":\"x\",\"choices\":[],\"usage\":{}}}\n\n",
+        usage_json(8)
+    );
+    let mut r = SseRechunker::new(policy());
+    assert!(r.feed(bytes(content_event("hello"))).is_empty());
+    assert!(
+        r.feed(bytes(empty(7))).is_empty(),
+        "the held text carries the snapshot instead"
+    );
+    let all = r.feed(bytes(&terminal));
+    assert!(r.finish().is_empty());
+    let evs = events(&all);
+    assert_eq!(evs.len(), 2, "{}", String::from_utf8_lossy(&all));
+    assert_eq!(
+        evs[0]["choices"][0]["delta"]["content"],
+        Value::from("hello")
+    );
+    assert_eq!(evs[0]["usage"]["completion_tokens"], 7);
+    assert_eq!(evs[1]["choices"], serde_json::json!([]));
+    assert_eq!(evs[1]["usage"]["completion_tokens"], 8);
+    assert!(String::from_utf8_lossy(&all).ends_with(&terminal));
+}
+
+/// `usage: null` is not a snapshot: a stream of such deltas is sliced
+/// as one without usage, its slices keep the placeholder and carry no
+/// usage object, and a null after a snapshot leaves the snapshot
+/// standing.
+#[test]
+fn a_null_usage_is_not_a_snapshot() {
+    let with_null = |text: &str| {
+        format!(
+            "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}}}}],\"usage\":null}}\n\n",
+            serde_json::to_string(text).unwrap()
+        )
+    };
+    let frames: Vec<String> = (0..50)
+        .flat_map(|_| [with_null("ab"), with_null("")])
+        .collect();
+    let refs: Vec<&str> = frames.iter().map(String::as_str).collect();
+    let all = run(&refs);
+    let evs = events(&all);
+    assert_eq!(evs.len(), 2, "{}", String::from_utf8_lossy(&all));
+    assert_eq!(content_sizes(&evs), vec![80, 20]);
+    assert!(
+        evs.iter().all(|e| e.get("usage") == Some(&Value::Null)),
+        "{evs:?}"
+    );
+    let mut r = SseRechunker::new(policy());
+    assert!(r.feed(bytes(content_with_usage("abc", 3))).is_empty());
+    assert!(r.feed(bytes(with_null("de"))).is_empty());
+    let evs = events(&r.finish());
+    assert_eq!(
+        evs[0]["choices"][0]["delta"]["content"],
+        Value::from("abcde")
+    );
+    assert_eq!(snapshots(&evs), vec![3]);
+}
+
+/// A stream without any snapshot keeps its bytes: the slices carry no
+/// usage member.
+#[test]
+fn a_stream_without_usage_keeps_its_bytes() {
+    let content = "c".repeat(100);
+    let arguments = "{\"path\":\"a.txt\"}";
+    let all = run(&[
+        &content_event(&content),
+        &tool_identity_event(),
+        &arguments_event(arguments),
+        FINISH_EVENT,
+    ]);
+    let expected = format!(
+        "data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\n\
+         {identity}\
+         data: {{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{args}}}}}]}},\"finish_reason\":null}}]}}\n\n\
+         {FINISH_EVENT}",
+        identity = tool_identity_event(),
+        args = serde_json::to_string(arguments).unwrap(),
+    );
+    assert_eq!(String::from_utf8(all).unwrap(), expected);
+}
+
+/// Tool-call argument slices carry the snapshot too, and a structural
+/// frame (the call's identity, the finish) carries its own: text held
+/// ahead of it leaves with the snapshot it was held with.
+#[test]
+fn tool_argument_slices_and_structural_frames_carry_their_snapshots() {
+    let arguments = "{\"path\":\"a.txt\"}";
+    let all = run(&[
+        &content_with_usage("hi there", 1),
+        &with_usage(&tool_identity_event(), 2),
+        &with_usage(&arguments_event(arguments), 3),
+        &with_usage(FINISH_EVENT, 4),
+    ]);
+    let evs = events(&all);
+    assert_eq!(evs.len(), 4, "{}", String::from_utf8_lossy(&all));
+    assert_eq!(snapshots(&evs), vec![1, 2, 3, 4]);
+    assert_eq!(
+        evs[0]["choices"][0]["delta"]["content"],
+        Value::from("hi there")
+    );
+    assert_eq!(
+        evs[2]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+        Value::from(arguments)
+    );
+    assert_eq!(
+        evs[3]["choices"][0]["finish_reason"],
+        Value::from("tool_calls")
+    );
+}
+
+/// An event forwarded whole for its choice metadata (logprobs) brings a
+/// snapshot the slices after it carry: the text held before it leaves
+/// with the snapshot it was held with, and a later `usage: null` chunk
+/// keeps the newer one standing, so the usage the client reads never
+/// goes back (1, 2, 2, not 1, 2, 1).
+#[test]
+fn a_snapshot_on_a_forwarded_metadata_event_is_carried_on() {
+    let with_logprobs = format!(
+        "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"cd\"}},\"logprobs\":{{\"content\":[{{\"token\":\"cd\",\"logprob\":-0.1}}]}},\"finish_reason\":null}}],\"usage\":{}}}\n\n",
+        usage_json(2)
+    );
+    let with_null = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ef\"}}],\"usage\":null}\n\n";
+    let evs = events(&run(&[
+        &content_with_usage("ab", 1),
+        &with_logprobs,
+        with_null,
+    ]));
+    assert_eq!(evs.len(), 3, "{evs:?}");
+    assert_eq!(evs[0]["choices"][0]["delta"]["content"], "ab");
+    assert!(evs[1]["choices"][0]["logprobs"].is_object(), "{evs:?}");
+    assert_eq!(evs[2]["choices"][0]["delta"]["content"], "ef");
+    assert_eq!(snapshots(&evs), vec![1, 2, 2]);
+}
+
+/// A stream that states its usage once keeps the usage object on its
+/// closing event alone: where that event opens something too, neither
+/// the opener nor the text carries it (the text keeps the `usage: null`
+/// placeholder).
+#[test]
+fn a_once_only_usage_stays_on_the_closing_half() {
+    let with_null = "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}],\"usage\":null}\n\n";
+    let closing = format!(
+        "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"!\"}},\"finish_reason\":\"stop\"}}],\"usage\":{}}}\n\n",
+        usage_json(6)
+    );
+    let evs = events(&run(&[with_null, &closing]));
+    let last = evs.last().unwrap();
+    assert_eq!(last["choices"][0]["finish_reason"], "stop", "{evs:?}");
+    assert_eq!(snapshots(&evs), vec![6], "{evs:?}");
+    assert!(
+        evs[..evs.len() - 1].iter().all(|e| !e["usage"].is_object()),
+        "{evs:?}"
+    );
+    let texts: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e["choices"][0]["delta"]["content"].is_string())
+        .collect();
+    assert_eq!(texts.len(), 2, "{evs:?}");
+    assert!(texts.iter().all(|e| e.get("usage") == Some(&Value::Null)));
+}
+
+/// Only the event that ends the stream holds a once-only usage object
+/// back. An event that closes earlier text for a field this module does
+/// not merge (`refusal`) ends nothing: its usage object is a snapshot
+/// even after `usage: null` chunks, and the slices from it on carry it.
+#[test]
+fn an_unmerged_field_does_not_make_a_snapshot_once_only() {
+    let with_null = |text: &str| {
+        format!(
+            "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}}}}],\"usage\":null}}\n\n"
+        )
+    };
+    let unmerged = format!(
+        "data: {{\"id\":\"x\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"cd\",\"refusal\":\"note\"}},\"finish_reason\":null}}],\"usage\":{}}}\n\n",
+        usage_json(2)
+    );
+    let evs = events(&run(&[&with_null("ab"), &unmerged, &with_null("ef")]));
+    let texts: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(texts, ["abcd", "ef"], "{evs:?}");
+    assert_eq!(snapshots(&evs), vec![2, 2, 2], "{evs:?}");
 }

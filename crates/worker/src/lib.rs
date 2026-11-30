@@ -21,6 +21,10 @@
 //! holds the thresholds past which a load report marks a worker overloaded.
 //! The gateway re-exports each module at the path it had there.
 //!
+//! [`pd`] holds the prepared-input capability a worker reports and its pair
+//! rule; the `runtime` feature adds what a prefill or decode worker says of
+//! its side of a pair and the rules over workers that carry the capability.
+//!
 //! [`kv_events`] holds the port between the collector of the KV cache events
 //! an engine pushes and a host's sink: the sink's calls and the facts that
 //! cross them. The collector itself comes with the `runtime` feature: it
@@ -84,7 +88,6 @@ pub mod metrics_labels;
 pub mod model_card;
 pub mod model_type;
 pub mod models;
-#[cfg(feature = "runtime")]
 pub mod pd;
 #[cfg(feature = "runtime")]
 pub mod periodic_task;

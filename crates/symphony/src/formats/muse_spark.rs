@@ -62,6 +62,7 @@ pub fn muse_spark() -> Format {
         .transition("call", "eot", "message")
         .calls(CallSyntax::Shaped(shape::intern(call_shape())))
         .framing("message")
+        .addressed_messages()
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|end_of_text|>", "<|eot|>"])

@@ -868,11 +868,11 @@ fn a_take_that_would_reach_the_term_ceiling_is_an_error_at_every_step() {
     for step in 1..=2 {
         let err = c.tick(t0 + step * S).expect_err("no term is left");
         assert_eq!(
-                err.to_string(),
-                format!(
-                    "election term: the next term {TERM_CEILING} is not below the ceiling {TERM_CEILING}"
-                )
-            );
+            err.to_string(),
+            format!(
+                "election term: the next term {TERM_CEILING} is not below the ceiling {TERM_CEILING}"
+            )
+        );
         assert!(!c.is_holder());
     }
     let stored = lease.clone().read().expect("read").expect("the record");

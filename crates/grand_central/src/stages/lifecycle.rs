@@ -15,15 +15,16 @@ use crate::{
 ///
 /// A served controller tells a lease's issue, its dispatch, its completion
 /// and its release while it holds the turn of the lease's file, and the
-/// release of a lease its decision gives up right after that turn: those
-/// hooks are bounded, and call no door of the leases' store. A hook that
-/// panics at a dispatch, a completion or a release that a frame brings,
-/// or at a dispatch deadline's end, is held there: the lease's
+/// release of a decode call's issue its decision takes back right after
+/// that turn: those hooks are bounded, and call no door of the leases'
+/// store. A hook that panics at a dispatch, a completion or a release that
+/// a frame brings, at a dispatch deadline's end, or at the release of a
+/// lease its decision gives up, is held there: the lease's
 /// event stands as applied, and so does one that panics at the issue a
 /// dispatch or a decode call brings: that call still hands its host the
 /// pick on file. One that panics at another decision's issue, or at the
-/// release of a lease its decision gives up, costs that request its
-/// decision.
+/// release of a decode call's issue its decision takes back, costs that
+/// request its decision.
 ///
 /// The engine of a gateway's own process tells every word of a lease
 /// under a catch, the issue of a first decision among them. A hook that
@@ -140,11 +141,9 @@ pub trait Lifecycle: Send + Sync {
     /// these calls: `true` for one whose state the calls keep, as the
     /// workers it lists or the bookings it learns from. The standalone
     /// controller makes the membership call and tells a stage of a lease's
-    /// issue, of its dispatch, completion and release at its gateway's word
-    /// and of its end at the dispatch deadline or where its answer does not
-    /// leave, and not yet of the end of a lease whose gateway was let go: it
-    /// refuses a document that names such a stage as not in this build
-    /// ([`crate::document::SpecError::NotInBuild`]). A host that embeds the engine
+    /// issue, of its dispatch, completion and release at its gateway's word,
+    /// and of its end at the dispatch deadline, where its answer does not
+    /// leave and where its gateway is let go. A host that embeds the engine
     /// makes every call, and under a sessions rule that says so it leaves
     /// out the two the trait's own note names. `false` by
     /// default: a stage that takes a call to shed state early decides the
@@ -179,8 +178,10 @@ pub trait Lifecycle: Send + Sync {
     /// same: a stage kept is told by its first answers still.
     ///
     /// A change of membership and a signal are told to every stage,
-    /// whatever it answers: no host reads those two kinds of the answer
-    /// yet.
+    /// whatever it answers here: no host reads those two kinds of the
+    /// answer yet. A load report is a signal apart: the engine over a
+    /// host's worker lists tells it to the stages that keep reports and to
+    /// no other ([`Self::keeps_loads`]).
     ///
     /// A plugin's stage answers its fallback stage's kinds, and the kinds it
     /// forwards to its plugin. Of the stages made through one binder, the
@@ -188,7 +189,11 @@ pub trait Lifecycle: Send + Sync {
     /// the others none. A plugin's stage hands each word it is told on to
     /// its fallback, behind its plugin's call where it makes one, whatever
     /// the fallback names: a fallback may hear a word it does not name, and
-    /// none at which that call panics.
+    /// none at which that call panics. A plugin's stage answers
+    /// [`Self::keeps_loads`] as its fallback answered where the stage was
+    /// made, and no where it has none. Where it answers yes, a load report
+    /// ([`Signal::Load`]) is its fallback's alone: it makes no plugin's
+    /// call for that one word.
     ///
     /// The two answers part for a stage that takes a word only to drop
     /// state early: it decides the same without the call and declares no
@@ -200,6 +205,43 @@ pub trait Lifecycle: Send + Sync {
         } else {
             EventSet::NONE
         }
+    }
+
+    /// The part of the stage that hears for something that outlives the
+    /// stage, where the stage has one: none by default. A stage holds what
+    /// it keeps of a lease, and one a later document's build made anew
+    /// holds nothing of a lease issued before it: the engine tells it no
+    /// word of that lease. A stage that hands a lease's words on to
+    /// something its later build hands them on to as well answers here
+    /// the part that hands them on. A plugin's stage does, for its plugin.
+    ///
+    /// A later document's engine may build anew the profile such a stage
+    /// stood in. A stage of the same name it builds in a profile built
+    /// anew then hears on in that one's place. The engine tells the part
+    /// that stage answers here the later words of each lease the standing
+    /// stage of its name heard issued, and of each lease that stage heard
+    /// on for in the same way. It tells the part nothing of a lease issued
+    /// while no stage of that name stood. A lease's word reaches the stage
+    /// whole or its part, and never both.
+    ///
+    /// The stages are matched by name, one for one in the engine's order,
+    /// over one stage table that took no stage between the two builds:
+    /// there one name is one stage, and nothing is carried otherwise. Of
+    /// the stages of one build that hear for one thing, one answers a
+    /// part: a plugin's binder gives its lifecycle to one stage of a
+    /// build. The engine tells the part each word of a kind the stage
+    /// names ([`Self::hears`]) and asks the part nothing: a part lets a
+    /// word it does not take go by. A part takes what the stage's own
+    /// hooks would hand on and nothing else of the stage: a plugin's stage
+    /// answers no part of its fallback stage. A stage that only wraps
+    /// another, and forwards every hook to it, forwards this call too.
+    ///
+    /// A later document that builds no stage of the name ends the
+    /// hearing: what the stage heard for hears no more of the leases in
+    /// flight, though a document after it names the stage again. So what
+    /// counts by lease bounds the life of a count.
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        None
     }
 }
 
@@ -245,6 +287,10 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn hears(&self) -> EventSet {
         (**self).hears()
+    }
+
+    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+        (**self).lasting_part()
     }
 }
 

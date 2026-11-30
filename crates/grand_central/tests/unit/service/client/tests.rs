@@ -37,7 +37,7 @@ use super::{
 };
 use crate::service::proto::{
     busy, Completed, Credit, Dispatched, EncodePlaced, LeaderInfo, LeaderRequest, NotLeader,
-    Released, RequestFacts, Target,
+    Released, RequestFacts, Target, VetoAssertion,
 };
 
 /// The bound a case gives a wait it wants ended.
@@ -74,7 +74,12 @@ fn an_id_no_metadata_entry_carries_is_refused_before_the_dial() {
 
 #[test]
 fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
-    let frame = hello("gateway-1", 7, 3);
+    let standing = vec![VetoAssertion {
+        worker_id: 9,
+        kind: 1,
+        remaining_micros: 5,
+    }];
+    let frame = hello("gateway-1", 7, 3, standing.clone());
     assert_eq!((frame.seq, frame.term_floor), (1, 7), "{frame:?}");
     let hello = match frame.frame {
         Some(gateway_frame::Frame::Hello(hello)) => Some(hello),
@@ -88,6 +93,8 @@ fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
         (hello.protocol_min, hello.protocol_max),
         (PROTOCOL_FLOOR, PROTOCOL_VERSION)
     );
+    // The list goes whole, and the count is its length.
+    assert_eq!((hello.veto_count, hello.vetoes), (1, standing));
 }
 
 /// A peer that answers each call with gRPC headers and `body`, for as
@@ -1091,7 +1098,7 @@ async fn a_busy_is_handed_out_as_it_came_and_its_term_raises_the_floor() {
     let answer = asked(&mut stream, &mut floor, b"a").await;
     assert!(
         matches!(&answer, Ok(Answer::Busy(busy))
-                if busy.reason() == busy::Reason::NotLeader && busy.retry_after_micros == 7),
+            if busy.reason() == busy::Reason::NotLeader && busy.retry_after_micros == 7),
         "{answer:?}"
     );
     assert_eq!(floor, 9);
@@ -1216,7 +1223,7 @@ async fn an_ask_into_a_stream_whose_peer_stopped_reading_ends_at_its_bound() {
 /// An ask named by `id` bytes that holds `hashes` block hashes, counted
 /// from zero, and is `size` bytes as encoded: its model's name is as
 /// long as the rest.
-fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
+pub(crate) fn sized(id: usize, hashes: usize, size: usize) -> DecideRequest {
     let mut request = DecideRequest {
         request_id: vec![7; id],
         facts: Some(RequestFacts {

@@ -990,6 +990,7 @@ impl PolicyRegistry {
     /// follow each of those specs.
     pub(crate) fn set_respec(&self, respec: super::labels::Respec, workers: Arc<WorkerRegistry>) {
         self.labels
+            .host()
             .set_respec(respec, workers, Arc::clone(&self.lent_trees));
     }
 
@@ -1012,7 +1013,7 @@ impl PolicyRegistry {
     /// single request of the model.
     #[cfg(test)]
     pub(crate) fn placing_profile(&self, model_id: &str) -> Option<String> {
-        super::labels::placing_profile(self.engine()?, model_id)
+        self.engine()?.placing_profile(model_id)
     }
 
     /// Whether Grand Central decides under a document the gateway was
@@ -1325,8 +1326,7 @@ impl PolicyRegistry {
         let Some(engine) = self.label_engine() else {
             return;
         };
-        let own = self.default_policy_config.name();
-        if self.labels.registered(engine, model_id, hint, own) {
+        if self.labels.registered(engine, model_id, hint) {
             self.read_spec_again(engine);
         }
     }
@@ -1366,7 +1366,7 @@ impl PolicyRegistry {
     /// Under Grand Central no policy object stands for the model. What
     /// its deciding registration said goes with its last worker instead,
     /// and where its label stood in the spec in force, the spec without it
-    /// is put in force (`Labels::unserved`, `policies/labels.rs`).
+    /// is put in force ([`Labels::unserved`](super::labels::Labels::unserved)).
     pub fn on_model_unserved(&self, model_id: &str) {
         if let Some(engine) = self.label_engine() {
             if self.labels.unserved(engine, model_id) {
@@ -3150,8 +3150,9 @@ mod tests {
     /// The sticky decision line and the two removal lines name a worker
     /// registered with a password and a query token by its masked address.
     #[test]
-    #[traced_test]
     fn the_debug_lines_name_a_worker_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         // What tells each line among the test's lines.
         const LINES: [(&str, &str); 3] = [
             ("the sticky decision", "Sticky routing decision"),
@@ -3188,7 +3189,7 @@ mod tests {
         registry.set_prefill_policy(cache_aware_policy());
         registry.remove_worker_from_pd_cache_aware(&address("w4"));
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let written = |told_by: &str| -> Vec<&str> {
                 lines
                     .iter()
@@ -3376,8 +3377,9 @@ mod tests {
     }
 
     #[test]
-    #[traced_test]
     fn busy_worker_does_not_respill_idle_key() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (reg, policy, workers) = delegating_registry_with_two_workers();
         let info = SelectWorkerInfo {
             rid_key: Some("convD"),
@@ -3394,8 +3396,8 @@ mod tests {
             WorkerLoadGuard::with_key(workers[pinned].clone(), None),
         ];
         assert_eq!(reg.select_worker(&policy, &workers, &info), Some(pinned));
-        assert!(logs_contain("occupied_hit"));
-        assert!(!logs_contain("cap_respill"));
+        assert!(logs.contain("occupied_hit"));
+        assert!(!logs.contain("cap_respill"));
     }
 
     #[test]
@@ -4133,9 +4135,10 @@ mod tests {
         );
     }
 
-    /// Of the stock policies cache_aware alone hears a request's end, and a
-    /// policy that hears is noted on every road it enters the registry by:
-    /// as the default, for a model's hint and on each side.
+    /// Of the stock policies cache_aware alone hears a request's end, and
+    /// only while it books dispatches (`selection_accounting_ttl_ms` above
+    /// 0). A policy that hears is noted on every road it enters the registry
+    /// by: as the default, for a model's hint and on each side.
     #[test]
     fn a_policy_that_hears_is_noted_on_every_road_it_enters_by() {
         let heard = |registry: &PolicyRegistry| registry.completion_heard.load(Ordering::Acquire);
@@ -4151,6 +4154,7 @@ mod tests {
             "manual",
             "consistent_hashing",
             "prefix_hash",
+            "cache_aware",
         ] {
             let registry = quiet();
             let policy = registry.on_worker_added("model", Some(name));
@@ -4158,14 +4162,33 @@ mod tests {
             assert!(!heard(&registry), "{name}");
         }
 
-        let by_hint = quiet();
+        // A cache_aware that books nothing, the default, is the tenth that
+        // does not hear.
+        assert!(!heard(&PolicyRegistry::new(cache_aware_config())));
+
+        let booking = || {
+            let mut config = cache_aware_config();
+            if let PolicyConfig::CacheAware {
+                selection_accounting_ttl_ms,
+                ..
+            } = &mut config
+            {
+                *selection_accounting_ttl_ms = 500;
+            }
+            PolicyRegistry::new(config)
+        };
+        assert!(heard(&booking()));
+
+        // A hinted cache_aware takes the operator's settings and so books
+        // too. The default policy set the word already: it is cleared to
+        // show the hint's road alone.
+        let by_hint = booking();
+        by_hint.completion_heard.store(false, Ordering::Release);
         assert_eq!(
             by_hint.on_worker_added("model", Some("cache_aware")).name(),
             "cache_aware"
         );
         assert!(heard(&by_hint));
-
-        assert!(heard(&PolicyRegistry::new(cache_aware_config())));
 
         for set in [
             PolicyRegistry::set_prefill_policy,
@@ -4272,9 +4295,10 @@ mod tests {
     /// The PD bucket init reaches a bucket prefill policy by its type: the
     /// partition exists after it, so the largest size is placed in the last
     /// range and not by the no-partition fallback.
-    #[traced_test]
     #[test]
     fn init_pd_bucket_policies_reaches_the_bucket_policy() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(Arc::new(BucketPolicy::with_config(BucketConfig {
             balance_abs_threshold: usize::MAX,
@@ -4289,9 +4313,7 @@ mod tests {
 
         registry.init_pd_bucket_policies(&prefill);
 
-        assert!(logs_contain(
-            "Initializing prefill bucket policy with 3 workers"
-        ));
+        assert!(logs.contain("Initializing prefill bucket policy with 3 workers"));
         let text = "a".repeat(10_000);
         let info = SelectWorkerInfo {
             request_text: Some(&text),
@@ -4306,7 +4328,7 @@ mod tests {
             "http://prefill-3:8000",
             "the largest size falls in the last range of the even split"
         );
-        assert!(!logs_contain("No bucket found for model"));
+        assert!(!logs.contain("No bucket found for model"));
     }
 
     /// Every kind the factory builds by name, set on both sides of a pair:
@@ -4314,9 +4336,10 @@ mod tests {
     /// two init calls hand their workers, so a registration lists a side's
     /// workers for every kind that reads them. A kind the factory learns is
     /// added to the list here.
-    #[traced_test]
     #[test]
     fn pd_lists_read_names_the_sides_the_init_calls_hand_their_workers() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         const KINDS: [&str; 10] = [
             "random",
             "round_robin",
@@ -4354,7 +4377,7 @@ mod tests {
             registry.init_pd_bucket_policies(&prefill);
 
             let read = registry.pd_lists_read();
-            logs_assert(|lines: &[&str]| {
+            logs.assert(|lines: &[&str]| {
                 let handed = |role: &str| {
                     let start = format!("Initializing {role} ");
                     let end = format!("policy with {count} workers");

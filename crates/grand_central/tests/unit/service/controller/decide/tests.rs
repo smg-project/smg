@@ -39,12 +39,12 @@ use crate::{
                 tests::{
                     busy,
                     encode::{encode_plan_in, frame_of, member_of, ENCODED, PUSHING},
-                    fleet, followed, frame, frame_for, gone, hearing, lease_of, picked, preset,
-                    settled, unserved, Script, Step, BUDGET, PATIENCE,
+                    fleet, followed, frame, frame_for, gone, hearing, lease_of, picked, pins_of,
+                    preset, settled, unserved, Script, Step, BUDGET, PATIENCE,
                 },
                 Clock, DecideStats, DecisionSlots, Job, Reads,
             },
-            election::{ElectionObservation, LeasePlace},
+            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads,
             gateways::{tests::PATIENT, SessionPlace},
             principal::{tests::told, Layer, ENTRY},
@@ -58,7 +58,7 @@ use crate::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
     },
     stages::StageRegistry,
-    store::{HealthSink, LeasesStore, MemoryStore},
+    store::MemoryStore,
     tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
 };
 
@@ -164,6 +164,9 @@ async fn bed_over(
     // One holder for the service's calls, the store's word to the engine
     // and the bed's own deciders, as a replica has one.
     let (store, feed, objects, loads) = followed((store, feed));
+    // The bed's own deciders read through a reader over the feed's log, as
+    // the state's deciders do.
+    let log = Arc::clone(&feed.log);
     // The listeners' close is the case's to say: the bed keeps its
     // sender, and the state its receiver.
     let (stop, stopped) = watch::channel(false);
@@ -184,8 +187,7 @@ async fn bed_over(
         objects,
         loads: frame_loads::tests::silent(),
         store: Arc::clone(&store),
-        fence: elector.fence(),
-        standing: stood,
+        lead: Leadership::new(ID.to_owned(), ADDRESS.to_owned(), &elector, stood, log),
         clock,
         counts: Arc::default(),
     };
@@ -449,13 +451,13 @@ async fn a_stream_is_refused_at_its_open_where_no_session_of_its_gateway_stands(
     // Another gateway's session is not this one's.
     let _other = bed.welcomed(OTHER, 1);
     assert_eq!(
-            bed.refused(NAME).await,
-            (
-                Code::FailedPrecondition,
-                "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)"
-                    .to_owned()
-            )
-        );
+        bed.refused(NAME).await,
+        (
+            Code::FailedPrecondition,
+            "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)"
+                .to_owned()
+        )
+    );
     let mut theirs = bed.opened(OTHER).await;
     bed.decides(&mut theirs, 1, 1).await;
 }
@@ -1063,6 +1065,17 @@ async fn two_queued(
     at_read: std_mpsc::Receiver<()>,
     release: &std_mpsc::SyncSender<()>,
 ) -> (Frames, ByHand) {
+    two_queued_of(bed, at_read, release, |id| frame(id, 1)).await
+}
+
+/// [`two_queued`], with the frame of each of the two requests made by
+/// `made` from its id.
+async fn two_queued_of(
+    bed: &Bed,
+    at_read: std_mpsc::Receiver<()>,
+    release: &std_mpsc::SyncSender<()>,
+    made: impl Fn(u8) -> proto::DecideRequest,
+) -> (Frames, ByHand) {
     let gateway = told(NAME);
     let (frames, inbound) = mpsc::channel(4);
     let mut stream = match serve(
@@ -1075,7 +1088,7 @@ async fn two_queued(
     };
     for id in [1, 2] {
         frames
-            .send(Ok(frame(id, 1)))
+            .send(Ok(made(id)))
             .await
             .expect("the stream's side is open");
     }
@@ -1150,7 +1163,7 @@ async fn a_decision_stopped_for_the_fence_gives_its_lease_up_at_the_send() {
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Two leases of the stream's decisions and the case's own.
     assert_eq!(store.live(gateway), 3);
     assert_eq!(*heard.lock(), [(id(1), None), (id(2), None), (id(3), None)]);
@@ -1197,7 +1210,7 @@ async fn an_answer_queued_before_its_request_is_asked_again_leaves_with_the_ende
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 3);
     // Request 1 again, as on a second stream of its gateway, while the
     // answer to its first ask waits in the open stream's queue.
@@ -1247,7 +1260,7 @@ async fn a_stream_that_ends_gives_up_the_leases_of_the_decisions_in_its_queue() 
     let (_frames, stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Two leases of the stream's decisions and the case's own.
     assert_eq!(store.live(gateway), 3);
     drop(stream);
@@ -1295,7 +1308,7 @@ async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     // The repeat found no lease that waits: `none` is counted, not `ended`.
     let again = bed.counts().again.each_ref();
     assert_eq!(again.map(|count| count.load(Ordering::Relaxed)), [1, 0]);
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 2);
 }
 
@@ -1358,7 +1371,7 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
         (busy(&second), second.request_id.as_slice(), second.term),
         (Reason::BudgetGoneOnArrival, &[2][..], 1)
     );
-    let store: &dyn LeasesStore = bed.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // The lease's release was handed at the send: its file's decider
     // applies it as it leaves its work, or this read does.
     settled(|| store.get(gateway, LeaseId(id(2))).is_none()).await;
@@ -1367,6 +1380,63 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
     assert_eq!(heard.lock()[3..], [late]);
     assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), 1);
     assert_eq!(bed.counts().outlasted.load(Ordering::Relaxed), 0);
+}
+
+/// A decision sent with under a millisecond of its lease's dispatch span
+/// left gives its key's claim back with the lease: that is no span to
+/// hand over. Under a sessions rule the decisions of two new keys each
+/// claimed a worker. The one sent with a millisecond left keeps its claim
+/// for its dispatch. The one sent a microsecond later leaves as `Busy`.
+/// Its stream hands its release to its file at the send, and its key
+/// holds no pin once that release is applied.
+#[tokio::test]
+async fn a_decision_sent_with_under_a_millisecond_of_its_span_takes_its_keys_claim_back() {
+    use crate::engine::sticky_sessions::SessionVerdict;
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let ruled = bed.store.apply(preset("manual", 2));
+    ruled.expect("a later generation");
+    let _seat = bed.welcomed(NAME, 1);
+    let keyed = |id: u8| {
+        let mut frame = frame(id, 1);
+        let facts = frame.facts.as_mut();
+        facts.expect("the case's frame has facts").session_key = Some(proto::Identity {
+            form: Some(Form::Hash(u64::from(id))),
+        });
+        frame
+    };
+    let (_frames, mut stream) = two_queued_of(&bed, at_read, &release, keyed).await;
+    let gateway = told(NAME).gateway();
+    let store: &MemoryStore = bed.store.as_ref();
+    // Both decisions wait in the queue: each lease is on file, and each
+    // key holds its decision's claim.
+    let filed = |count: u64| {
+        let filed = store.get(gateway, LeaseId(1 << 32 | count));
+        filed.expect("the lease is on file").lease
+    };
+    let (first, second) = (filed(1), filed(2));
+    let pins = |session| pins_of(&bed.store, session);
+    let claim = |verdict: SessionVerdict| {
+        let SessionVerdict::Claimed(worker) = verdict else {
+            panic!("a new key's decision claims its worker: {verdict:?}");
+        };
+        Some([worker, WorkerId(0)])
+    };
+    let claims = (claim(first.session_verdict), claim(second.session_verdict));
+    assert_eq!((pins(first.session), pins(second.session)), claims);
+    let mut next = async || match timeout(PATIENCE, stream.next()).await {
+        Ok(Some(Ok(answer))) => answer,
+        other => panic!("an answer within the case's patience: {other:?}"),
+    };
+    bed.at(DISPATCH_TTL - MS);
+    assert_eq!(lease_of(&next().await).id, first.id.0);
+    bed.at(DISPATCH_TTL - MS + Duration::from_micros(1));
+    assert_eq!(busy(&next().await), Reason::BudgetGoneOnArrival);
+    // The lease's release was handed at the send: its file's decider
+    // applies it as it leaves its work, or this read does.
+    settled(|| store.get(gateway, second.id).is_none()).await;
+    assert_eq!(pins(first.session), claims.0, "a millisecond left");
+    assert_eq!(pins(second.session), Some([WorkerId(0); 2]), "given up");
 }
 
 /// The controller stops for a deciding thread that ended. Until it has,

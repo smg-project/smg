@@ -183,7 +183,10 @@ use http::{header::AUTHORIZATION, HeaderMap};
 
 use super::*;
 use crate::{
-    connection::engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::{
+        engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+        http_client::LazyHttpClient,
+    },
     health::circuit_breaker::CircuitState,
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
@@ -1453,6 +1456,54 @@ async fn a_timeout_past_the_clock_leaves_the_other_workers_probed() {
     manager.shutdown().await;
 }
 
+/// A worker its host built no client for does not stop the loop: its probe
+/// fails with the cause, which demotes it at its threshold as any failed
+/// probe does, and a worker registered after it is probed on its own
+/// interval.
+#[tokio::test]
+async fn a_worker_with_no_client_leaves_the_other_workers_probed() {
+    let serving = Arc::new(AtomicBool::new(true));
+    let near_hits = Arc::new(AtomicUsize::new(0));
+    let near_url = start_health_stub(serving.clone(), near_hits.clone()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = manager_over(&registry);
+    let start = tokio::time::Instant::now();
+
+    let mut unasked = BasicWorkerBuilder::new("http://engine-a.invalid:8000")
+        .worker_type(WorkerType::Regular)
+        .health_config(HealthCheckConfig {
+            success_threshold: 1,
+            failure_threshold: 1,
+            timeout_secs: 1,
+            check_interval_secs: 1,
+            disable_health_check: false,
+            drain_settle_secs: 0,
+        })
+        .build();
+    unasked.http_client = Arc::new(LazyHttpClient::unbuildable());
+    let unasked: Arc<dyn Worker> = Arc::new(unasked);
+    unasked.set_status(WorkerStatus::Ready);
+    registry.register(unasked.clone()).unwrap();
+    wait_until(
+        start + Duration::from_secs(5),
+        "the failed probe of the worker with no client did not demote it",
+        || unasked.status() == WorkerStatus::NotReady,
+    )
+    .await;
+    registry
+        .register(probed_worker_with(&near_url, ConnectionMode::Http, 1, 1))
+        .unwrap();
+
+    wait_until(
+        start + Duration::from_secs(10),
+        "the worker registered after it was not probed on its interval",
+        || near_hits.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
+
 /// A deadline whose sum the clock cannot hold is put thirty years out: the
 /// worker keeps its slot, and the slot is never due.
 #[test]
@@ -2561,6 +2612,61 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
 
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0].url, "http://10.130.99.80:30000");
+}
+
+/// With more workers due than probe slots are free, the slots go to the
+/// workers that have been due longest, so a worker a full round left out
+/// goes ahead of every worker that round probed. Taken in map order, the
+/// same workers filled every round and the rest were never probed.
+#[tokio::test]
+async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let start = tokio::time::Instant::now();
+    let left_out = 16;
+    let mut next_check = HashMap::new();
+    for i in 0..MAX_CONCURRENT_HEALTH_PROBES + left_out {
+        let worker_id = registry
+            .register(make_worker(&format!("http://worker-{i}:1"), 2, 3))
+            .unwrap();
+        next_check.insert(worker_id, start);
+    }
+    let config = test_config();
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+
+    let first_round = start + Duration::from_secs(1);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        first_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    // Every probe of the first round has ended and every worker is due
+    // again: the workers of that round since their interval passed, the
+    // workers it left out since the start.
+    let probed_first = std::mem::take(&mut in_flight);
+    let second_round = first_round + Duration::from_secs(60);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        second_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    let never_probed = next_check
+        .keys()
+        .filter(|worker_id| !probed_first.contains(*worker_id) && !in_flight.contains(*worker_id))
+        .count();
+    assert_eq!(never_probed, 0, "workers that no round has probed");
 }
 
 /// Under the discovery default, a failed static or API-added worker is
@@ -3674,4 +3780,140 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
         .expect("the channel has its receiver");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(told(&sink, 5));
+}
+
+/// Counts the wakes of a future polled by hand.
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl std::task::Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A health loop over `workers` workers whose probes are never answered,
+/// the first `gone` of which left the registry before the loop began, and
+/// the listeners that hold the probes.
+async fn a_loop_with_held_probes(
+    workers: usize,
+    gone: usize,
+    check_interval_secs: u64,
+) -> (
+    Pin<Box<impl Future<Output = ()>>>,
+    Vec<tokio::net::TcpListener>,
+) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut next_check = HashMap::new();
+    // Nothing accepts or answers: the host takes each connection, and the
+    // probe waits for its answer until its own timeout.
+    let mut listeners = Vec::new();
+    for index in 0..workers {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .health_config(HealthCheckConfig {
+                    timeout_secs: 60,
+                    check_interval_secs,
+                    ..HealthCheckConfig::default()
+                })
+                .build(),
+        );
+        let worker_id = registry.register(worker).expect("a worker");
+        next_check.insert(worker_id.clone(), tokio::time::Instant::now());
+        // A worker that left keeps its deadline: the loop hears of no event
+        // from before it began.
+        if index < gone {
+            registry.remove(&worker_id);
+        }
+        listeners.push(listener);
+    }
+    let sink: Arc<dyn HealthSink> = Arc::new(RecordingSink::answering(ProbeAnswer::Stood(
+        WorkerStatus::Pending,
+    )));
+    let health_loop = Box::pin(run_health_loop(
+        registry.clone(),
+        sink,
+        registry.subscribe_events(),
+        HeldSignals::take(&registry),
+        next_check,
+        test_config(),
+        None,
+        Arc::new(Notify::new()),
+    ));
+    (health_loop, listeners)
+}
+
+/// Whether a health loop comes to rest while the probes of its `workers`
+/// workers are held. A little over a second in, the loop is polled by hand
+/// until one poll leaves it unwoken. A loop with nothing to wait for turns
+/// until its task's budget is spent and is woken once the task yields, by
+/// every poll; a loop that waits is left unwoken once its probes have
+/// settled.
+async fn a_loop_with_held_probes_rests(workers: usize, check_interval_secs: u64) -> bool {
+    let (mut health_loop, _listeners) =
+        a_loop_with_held_probes(workers, 0, check_interval_secs).await;
+    // The probes start, and an interval of one second passes while they
+    // are held.
+    tokio::select! {
+        () = &mut health_loop => panic!("the loop ended"),
+        () = tokio::time::sleep(Duration::from_millis(1100)) => {}
+    }
+
+    let wakes = Arc::new(WakeCount::default());
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let bound = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < bound {
+        let before = wakes.0.load(Ordering::Relaxed);
+        let polled = Future::poll(
+            health_loop.as_mut(),
+            &mut std::task::Context::from_waker(&waker),
+        );
+        assert!(polled.is_pending());
+        // A poll that spent its task's budget is woken once the task yields.
+        tokio::task::yield_now().await;
+        if wakes.0.load(Ordering::Relaxed) == before {
+            return true;
+        }
+    }
+    false
+}
+
+/// While a probe outlasts its worker's interval the loop waits for the
+/// probe to end: the worker's deadline lies behind the clock, and a sleep
+/// until it returns at once. A loop that slept until it turned without a
+/// wait for as long as the probe ran.
+#[tokio::test]
+async fn the_loop_waits_while_a_probe_outlasts_its_interval() {
+    assert!(a_loop_with_held_probes_rests(1, 1).await);
+}
+
+/// While every probe slot is taken the loop waits for a probe to end: the
+/// worker left out is due, and no pass can probe it before.
+#[tokio::test]
+async fn the_loop_waits_while_every_probe_slot_is_taken() {
+    let workers = MAX_CONCURRENT_HEALTH_PROBES + 1;
+    assert!(a_loop_with_held_probes_rests(workers, 3600).await);
+}
+
+/// A due worker a pass left out while a slot stayed free is probed by the
+/// next pass at once: the worker picked ahead of it had left the registry
+/// and took no slot. A loop that waited for a probe to end left it
+/// unprobed for as long as the probes ran.
+#[tokio::test]
+async fn the_loop_turns_at_once_for_a_due_worker_beside_a_free_slot() {
+    let workers = MAX_CONCURRENT_HEALTH_PROBES + 1;
+    let (mut health_loop, listeners) = a_loop_with_held_probes(workers, 1, 3600).await;
+    // The first pass picks the worker that left ahead of the one registered
+    // last, and leaves that one out.
+    let left_out = listeners.last().expect("a listener");
+    let probed = tokio::select! {
+        () = &mut health_loop => panic!("the loop ended"),
+        probed = tokio::time::timeout(Duration::from_secs(30), left_out.accept()) => probed,
+    };
+    assert!(probed.is_ok(), "the worker left out was not probed");
 }

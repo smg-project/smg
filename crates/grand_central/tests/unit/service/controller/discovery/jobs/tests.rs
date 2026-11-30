@@ -11,8 +11,8 @@ use smg_worker::{
 use tonic::Status;
 
 use super::{
-    super::tests::grpc_engine, Jobs, Registration, WorkerKind, WorkflowId, ENDED_RUN_KEPT,
-    WORKER_REGISTRATION_WORKFLOW,
+    super::tests::grpc_engine, ClientTls, Jobs, Registration, WorkerKind, WorkflowId,
+    ENDED_RUN_KEPT, WORKER_REGISTRATION_WORKFLOW,
 };
 use crate::{
     service::controller::{
@@ -23,7 +23,7 @@ use crate::{
         replication::tests::journaled_from,
         Config,
     },
-    store::{self, MemoryStore, Registrant, WorkerStatus, WorkersStore},
+    store::{MemoryStore, Registrant, WorkerStatus},
 };
 
 const TERM: u64 = 3;
@@ -53,7 +53,7 @@ fn host_stating(
     overload: OverloadThresholds,
 ) -> (Arc<MemoryStore>, Arc<Jobs>) {
     let (store, feed) = journaled_from(&LeasePlace::Process, 0);
-    store::LeasesStore::set_term(store.as_ref(), TERM);
+    MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
     let calls = MembershipCalls::based(Arc::clone(&store), feed.log, 0, Arc::clone(&objects));
     let leading = move || {
@@ -65,7 +65,9 @@ fn host_stating(
     };
     let door =
         ReplicaMembershipWriter::new(Arc::new(calls), Principal::replica("controller-a"), leading);
-    let jobs = Jobs::swept(&objects, Arc::new(door), overload, kept).expect("the two definitions");
+    let dial = ClientTls::default();
+    let jobs = Jobs::swept(&objects, Arc::new(door), overload, &dial, kept);
+    let jobs = jobs.expect("the two definitions");
     (store, jobs)
 }
 

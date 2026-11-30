@@ -693,9 +693,9 @@ fn the_stores_entry_is_called_under_the_documents_lock() {
 }
 
 /// The validator's word comes before the digest's. A `kind` line is in
-/// no digest and the validator refuses it: the standing document with
-/// one added is refused by name, under no line and under the standing
-/// one, and where no bytes are held yet these are not kept.
+/// no digest and one with a value is refused: the standing document with
+/// `kind: PolicySpec` added is refused by name, under no line and under
+/// the standing one, and where no bytes are held yet these are not kept.
 #[test]
 fn a_document_the_validator_refuses_is_refused_though_its_digest_stands() {
     let kind = || SpecRejected::Invalid(SpecError::Kind("PolicySpec".to_owned()));
@@ -958,34 +958,44 @@ impl crate::engine::Scorer for Kept {
     }
 }
 
-/// A dry run answers a stage in need of the lifecycle's calls as an
-/// apply does: refused by the stage's field, as not in this build.
+/// A dry run answers by the host's own catalog, as an apply does. In the
+/// build of a host whose leases are on file both refuse a sessions rule
+/// that keeps a pair's side from its profile, by that field. Both take a
+/// stage in need of the lifecycle's calls, under one number.
 #[test]
-fn a_dry_run_refuses_a_stage_in_need_of_the_lifecycle_as_an_apply_does() {
+fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
     stages
         .scorer("kept", || Box::new(Kept))
         .expect("a free name");
     let store = Arc::new(MemoryStore::new());
-    let generations = DocumentManager::new(store, Arc::new(stages.without_lifecycle()), Vec::new());
-    let document =
-        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n"
-            .to_vec();
+    let on_file = Arc::new(stages.without_lifecycle());
+    let generations = DocumentManager::new(store, on_file, Vec::new());
+    let untold: &[u8] = b"apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n      rule_placed: untold\n";
     let refused = generations
-        .dry_run("", &document, Format::Yaml)
+        .dry_run("", untold, Format::Yaml)
         .expect("no guard")
         .would_run
         .expect_err("refused");
     assert_eq!(
         refused.field_path(),
-        "profiles.default.score[0].kept",
+        "bindings[0].sessions.rule_placed",
         "{refused}"
     );
-    assert!(
-        refused.to_string().contains("is not in this build"),
-        "{refused}"
+    assert_eq!(yaml(&generations, untold), Err(refused));
+    let kept: &[u8] =
+        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";
+    let would = generations
+        .dry_run("", kept, Format::Yaml)
+        .expect("no guard")
+        .would_run;
+    let number = would
+        .map(|(number, _)| number)
+        .expect("every host makes the calls");
+    assert_eq!(
+        yaml(&generations, kept),
+        Ok(ApplyOutcome::Generation(number))
     );
-    assert_eq!(yaml(&generations, document), Err(refused));
 }
 
 /// A dry run refuses what an apply would, by the same name: a changed

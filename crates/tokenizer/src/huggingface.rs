@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ops::Range,
     path::Path,
@@ -39,9 +40,8 @@ use crate::{
         UnknownId,
     },
     chat_template::{
-        load_chat_template_from_file, wrap_string_content_in_place, ChatTemplateContentFormat,
-        ChatTemplateParams, ChatTemplateState, ConfigChatTemplates, ThinkingKeyName,
-        ThinkingToggle,
+        load_chat_template_from_file, ChatTemplateContentFormat, ChatTemplateParams,
+        ChatTemplateState, ConfigChatTemplates, ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
@@ -273,7 +273,10 @@ pub(crate) const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|
 
 #[derive(Deserialize)]
 struct AddedTokenConfig {
-    content: String,
+    /// Missing or null in the file is the empty text: no token, as the
+    /// reference's binding reads it.
+    #[serde(default)]
+    content: Option<String>,
     #[serde(default)]
     single_word: bool,
     #[serde(default)]
@@ -799,6 +802,21 @@ impl EncoderCore {
     }
 }
 
+/// What a configured token the pipeline cannot place on its declared id
+/// means to the loader (the rule is on `add_config_tokens`).
+#[derive(Clone, Copy)]
+enum MisplacedToken {
+    /// The configuration is the only source of the added tokens
+    /// (vocab.json + merges.txt): the load fails, as it always has.
+    RefusesTheLoad,
+    /// tokenizer.json holds the model's added tokens; the configuration's
+    /// special tokens ride along where they fit, and one that does not is
+    /// left out with a warning, as every configured token was before this
+    /// path read the configuration. A token declared `special: false` that
+    /// the file lacks is never added here: it stays text.
+    IsLeftOut,
+}
+
 impl HuggingFaceTokenizer {
     /// The path this tokenizer's encodes take, chosen at load (see
     /// [`EncodePath`]).
@@ -1009,27 +1027,72 @@ impl HuggingFaceTokenizer {
         tokenizer.with_decoder(Some(ByteLevel::default()));
         tokenizer.with_post_processor(Some(ByteLevel::default().trim_offsets(false)));
 
+        let (added_tokens, unread) = Self::config_added_tokens(&config, &config_path);
+        // The configuration is the only source of the added tokens here: an
+        // entry that does not read refuses the load, as it always has.
+        if let Some(unread) = unread.into_iter().next() {
+            return Err(Error::msg(unread));
+        }
+        Self::add_config_tokens(
+            &mut tokenizer,
+            &added_tokens,
+            MisplacedToken::RefusesTheLoad,
+        )?;
+
+        Ok(tokenizer)
+    }
+
+    /// The added tokens `tokenizer_config.json` declares (`added_tokens_decoder`:
+    /// the id, the content and the matching flags of each), sorted by id, and
+    /// the entries that do not read (a key that is not an id, a shape the
+    /// parser rejects), each as the error text that names it. The file names
+    /// a token's normalization or leaves it to the `transformers` default (a
+    /// special token raw, any other normalized). What an entry that does not
+    /// read means is the caller's: the vocab.json + merges.txt path refuses
+    /// the load, the tokenizer.json path leaves that entry out.
+    fn config_added_tokens(
+        config: &serde_json::Value,
+        config_path: &Path,
+    ) -> (Vec<(u32, AddedToken)>, Vec<String>) {
         let mut added_tokens = Vec::new();
+        let mut unread = Vec::new();
         if let Some(decoder) = config
             .get("added_tokens_decoder")
             .and_then(serde_json::Value::as_object)
         {
             for (raw_id, raw_token) in decoder {
-                let id = raw_id.parse::<u32>().map_err(|error| {
-                    Error::msg(format!(
-                        "Invalid added token ID '{raw_id}' in {}: {error}",
-                        config_path.display()
-                    ))
-                })?;
-                let entry: AddedTokenConfig =
-                    serde_json::from_value(raw_token.clone()).map_err(|error| {
-                        Error::msg(format!(
+                let id = match raw_id.parse::<u32>() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        unread.push(format!(
+                            "Invalid added token ID '{raw_id}' in {}: {error}",
+                            config_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                let entry: AddedTokenConfig = match serde_json::from_value(raw_token.clone()) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        unread.push(format!(
                             "Invalid added token {raw_id} in {}: {error}",
                             config_path.display()
-                        ))
-                    })?;
+                        ));
+                        continue;
+                    }
+                };
+                let content = entry.content.unwrap_or_default();
+                if content.is_empty() {
+                    // No text is no token: the pipeline's add ignores it, and so
+                    // does the placement below.
+                    warn!(
+                        config_id = id,
+                        "tokenizer_config.json declares an added token without text; ignored"
+                    );
+                    continue;
+                }
                 let normalized = entry.normalized.unwrap_or(!entry.special);
-                let token = AddedToken::from(entry.content, entry.special)
+                let token = AddedToken::from(content, entry.special)
                     .single_word(entry.single_word)
                     .lstrip(entry.lstrip)
                     .rstrip(entry.rstrip)
@@ -1038,11 +1101,147 @@ impl HuggingFaceTokenizer {
             }
         }
         added_tokens.sort_unstable_by_key(|(id, _)| *id);
+        (added_tokens, unread)
+    }
 
+    /// Adds the configuration's tokens the pipeline lacks, each on the id the
+    /// configuration names. `transformers` and the engine's tokenizer read
+    /// `tokenizer_config.json`'s tokens on top of `tokenizer.json`'s, so a
+    /// token only the configuration declares (a checkpoint's audio or
+    /// speech controls, say) is a token of the model: without it the text
+    /// encodes as plain pieces, its id decodes to nothing, and the gateway's
+    /// bound reads the id as unknown. The configuration is read against the
+    /// pipeline's added tokens, as `transformers` reads it, not against the
+    /// model's table: a token already added on its id is left as it is; one
+    /// added under another id keeps the pipeline's id (the two files
+    /// disagree: the file wins, as it does for `transformers`, whose adds
+    /// reuse an existing id) and is noted; a token the table holds as a plain
+    /// piece goes through the add and keeps the table's id, which makes it
+    /// an added token (matched whole, dropped by a skip-special decode) as
+    /// the configuration says. The pipeline assigns new ids in order past
+    /// the highest it holds (or from the table's size), so where a token
+    /// would land is known before the add; one that would land elsewhere
+    /// than declared is what `misplaced` says: refused where the
+    /// configuration is the only source of the ids, left out with a
+    /// warning on the tokenizer.json path, where the file's tokens stand
+    /// and the configuration's extras ride along where they fit (a
+    /// checkpoint that declares `</think>` on an id the table holds for
+    /// another piece loads as it always did, that token as text). A table
+    /// with holes can hold a piece on the next free id itself: on the
+    /// tokenizer.json path a token that would land there is left out the
+    /// same way, with a warning that names the piece. On the
+    /// tokenizer.json path a token the configuration declares
+    /// `special: false` and the file lacks stays text, as it was before
+    /// this path read the block. It takes no id, and the pipeline fills
+    /// ids in order, so once such a token is skipped on the next free id
+    /// every special token declared past it is left out too, each with a
+    /// warning that names the text token. Returns how many tokens were
+    /// added.
+    fn add_config_tokens<M: Model>(
+        tokenizer: &mut TokenizerOf<M>,
+        config_tokens: &[(u32, AddedToken)],
+        misplaced: MisplacedToken,
+    ) -> Result<usize> {
+        let table = u32::try_from(tokenizer.get_vocab_size(false))
+            .map_err(|_| Error::msg("the model's table exceeds the u32 id range"))?;
+        let added = tokenizer.get_added_vocabulary();
+        let mut next_id = added
+            .get_added_tokens_decoder()
+            .keys()
+            .max()
+            .map_or(table, |max| if *max >= table { max + 1 } else { table });
+        let mut missing: Vec<(u32, AddedToken)> = Vec::new();
+        // The contents queued for the add so far, on the ids they will take: the
+        // pipeline's add reads its own map token by token, so a content declared
+        // twice is held on the first id by the time the second is added.
+        let mut queued: HashMap<&str, u32> = HashMap::new();
+        // The text token the tokenizer.json path skipped on the next free id.
+        // That id stays empty, so no new token declared past it can be placed.
+        let mut text_on_next_id: Option<&str> = None;
+        for (id, token) in config_tokens {
+            match added.get_vocab().get(&token.content) {
+                Some(held) if held == id => {}
+                Some(held) => {
+                    warn!(
+                        token = %token.content,
+                        config_id = id,
+                        pipeline_id = held,
+                        "tokenizer_config.json and the pipeline disagree on an added token's id; the pipeline's id stands"
+                    );
+                }
+                None => {
+                    // A piece the table holds keeps the table's id, a content queued
+                    // earlier keeps the id it was queued under, a new token takes
+                    // the next one.
+                    let table_id = tokenizer.token_to_id(&token.content);
+                    let queued_id = queued.get(token.content.as_str()).copied();
+                    let is_new = table_id.is_none() && queued_id.is_none();
+                    let lands_on = queued_id.or(table_id).unwrap_or(next_id);
+                    if !token.special && matches!(misplaced, MisplacedToken::IsLeftOut) {
+                        // Stays text; one the add would have put on the next
+                        // free id leaves that id empty.
+                        if is_new && lands_on == *id {
+                            text_on_next_id = Some(token.content.as_str());
+                        }
+                        continue;
+                    }
+                    if lands_on != *id {
+                        match misplaced {
+                            MisplacedToken::RefusesTheLoad => {
+                                return Err(Error::msg(format!(
+                                    "Added token '{}' expected ID {id}, got Some({lands_on}); non-contiguous explicit added-token IDs are unsupported",
+                                    token.content
+                                )));
+                            }
+                            MisplacedToken::IsLeftOut => {
+                                match text_on_next_id.filter(|_| is_new) {
+                                    Some(text_token) => warn!(
+                                        token = %token.content,
+                                        config_id = id,
+                                        would_land_on = lands_on,
+                                        text_token = %text_token,
+                                        "tokenizer_config.json declares a special token past a `special: false` token that tokenizer.json lacks; the text token is not added, so its id stays empty and the special token is left out, as tokenizer.json alone reads it"
+                                    ),
+                                    None => warn!(
+                                        token = %token.content,
+                                        config_id = id,
+                                        would_land_on = lands_on,
+                                        "tokenizer_config.json declares an added token on an id the pipeline cannot place; the token is left out, as tokenizer.json alone reads it"
+                                    ),
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    // A table with holes can hold another piece on the next free
+                    // id: a token added there would take that piece's decode.
+                    if is_new && matches!(misplaced, MisplacedToken::IsLeftOut) {
+                        if let Some(piece) = tokenizer.get_model().id_to_token(lands_on) {
+                            warn!(
+                                token = %token.content,
+                                config_id = id,
+                                table_piece = %piece,
+                                "tokenizer_config.json declares a special token on an id the model's table holds for another piece; the token is left out, as tokenizer.json alone reads it"
+                            );
+                            continue;
+                        }
+                    }
+                    if is_new {
+                        next_id += 1;
+                        text_on_next_id = None;
+                    }
+                    queued.insert(token.content.as_str(), lands_on);
+                    missing.push((*id, token.clone()));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
         tokenizer
-            .add_tokens(added_tokens.iter().map(|(_, token)| token.clone()))
+            .add_tokens(missing.iter().map(|(_, token)| token.clone()))
             .map_err(|error| Error::msg(format!("Failed to add configured tokens: {error}")))?;
-        for (expected_id, token) in &added_tokens {
+        for (expected_id, token) in &missing {
             let actual_id = tokenizer.token_to_id(&token.content);
             if actual_id != Some(*expected_id) {
                 return Err(Error::msg(format!(
@@ -1051,8 +1250,11 @@ impl HuggingFaceTokenizer {
                 )));
             }
         }
-
-        Ok(tokenizer)
+        info!(
+            added = missing.len(),
+            "added the tokens tokenizer_config.json declares that the pipeline did not hold"
+        );
+        Ok(missing.len())
     }
 
     /// Settles the added tokens matched after normalization whose normalized
@@ -1154,6 +1356,19 @@ impl HuggingFaceTokenizer {
         // The class the configuration names decides the pipeline of a
         // Llama-class checkpoint (the rule is on `llama_class_pipeline`).
         Self::llama_class_pipeline(&mut tokenizer, tokenizer_path.parent(), &config_result);
+        // The configuration's special tokens the file lacks join the pipeline
+        // before the ties settle and the encode path is chosen (the rule is
+        // on `add_config_tokens`).
+        Self::add_config_tokens(
+            &mut tokenizer,
+            &config_result.added_tokens,
+            MisplacedToken::IsLeftOut,
+        )
+        .map_err(|error| {
+            Error::msg(format!(
+                "Failed to load tokenizer: the configuration's added tokens did not apply: {error}"
+            ))
+        })?;
         // Two added tokens matched after normalization can share one
         // normalized spelling, and which of them `tokenizers` matches changes
         // from process to process. Settled before the encode path is chosen
@@ -1861,6 +2076,15 @@ impl HuggingFaceTokenizer {
                 unk_token: ConfigToken::read(&config, "unk_token"),
                 pad_token: ConfigToken::read(&config, "pad_token"),
             };
+            // tokenizer.json holds the model's added tokens, so an entry of
+            // the configuration that does not read is left out and the rest
+            // of the block applies: the file loads as it did before this path
+            // read the block. Which of the entries that read are added is on
+            // `add_config_tokens`.
+            let (added_tokens, unread) = Self::config_added_tokens(&config, &config_path);
+            for unread in &unread {
+                warn!("{unread}; the entry is left out");
+            }
 
             Some(TokenizerConfigResult {
                 chat_template: templates.default,
@@ -1872,6 +2096,7 @@ impl HuggingFaceTokenizer {
                 legacy,
                 add_prefix_space,
                 config_tokens,
+                added_tokens,
             })
         })()
         .unwrap_or_default()
@@ -1880,16 +2105,18 @@ impl HuggingFaceTokenizer {
     /// The Jinja renderer, with this tokenizer's special tokens unless the
     /// caller passed its own. The flag says whether the prompt continues the
     /// final message (see `ChatTemplateState::apply_with_continuation`).
+    /// Messages the caller handed over stay its own down to the template
+    /// (see `ChatTemplateState::apply_messages`).
     fn apply_jinja(
         &self,
-        messages: &[serde_json::Value],
+        messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         // A marked template (see `structural_controls`) writes its control
         // tokens between marks, the special tokens it reads included, and
         // reads every request string (messages, tools, documents, template
         // kwargs) with its marks removed, so no request can forge one.
-        let inputs = marks::TemplateInputs::new(
+        let (messages, inputs) = marks::TemplateInputs::new(
             messages,
             &params,
             self.special_tokens_marked
@@ -1897,15 +2124,60 @@ impl HuggingFaceTokenizer {
                 .filter(|_| self.chat_template.marked()),
             &self.special_tokens,
         );
-        let (messages, params) = inputs.split(params);
+        let params = inputs.split(params);
         // A template that writes nothing for the request's tools gets them
         // as a system message block (the V3.1 template, see `deepseek_v31`).
         let with_block = self
             .tools_block
-            .then(|| deepseek_v31::messages_with_tools_block(messages, params.tools))
+            .then(|| deepseek_v31::messages_with_tools_block(&messages, params.tools))
             .flatten();
-        let messages = with_block.as_deref().unwrap_or(messages);
-        self.chat_template.apply_with_continuation(messages, params)
+        let messages = with_block.map_or(messages, Cow::Owned);
+        self.chat_template.apply_messages(messages, params)
+    }
+
+    /// The Jinja renderer of a plain checkpoint and the GLM renderer encode
+    /// from their text. A renderer with an encoder of its own, and the Jinja
+    /// renderer of a checkpoint with `structural_controls`, render their
+    /// control tokens marked (see `encoders::marks`) and the prompt is
+    /// encoded by segments, so that a control-token spelling typed in a
+    /// message stays text: as text all the same when the flat encode would
+    /// cut out exactly the renderer's control tokens (the ids are then the
+    /// same, and the text takes every path and cache a flat encode takes),
+    /// else as a deferred encode of the segments.
+    /// Messages the caller handed over go to the Jinja renderer as its own;
+    /// every other renderer reads them borrowed.
+    fn apply_with_encoding(
+        &self,
+        messages: Cow<'_, [serde_json::Value]>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+    ) -> Result<ChatTemplateOutput> {
+        // The Jinja and GLM renderers say whether they continued the final
+        // message or appended its text after the generation prompt; their
+        // header is the flag they rendered under (the template's
+        // `add_generation_prompt` variable is that flag: the render context
+        // keeps the field's value over a `template_kwargs` entry of that name).
+        let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+        let (mut text, continued_final_message) = match self.renderer {
+            Renderer::Jinja if !self.chat_template.marked() => {
+                self.apply_jinja(messages, params)?
+            }
+            Renderer::Glm53(template) => self.apply_glm53(&messages, params, template)?,
+            Renderer::Inkling2 => {
+                return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
+            }
+            _ => return self.apply_marked_with_encoding(&messages, params, assistant_prefix),
+        };
+        if let Some(prefix) = assistant_prefix {
+            text.push_str(prefix);
+        }
+        Ok(ChatTemplateOutput {
+            text,
+            encoding: PromptEncoding::FromText,
+            unbilled_prompt_tokens: 0,
+            continued_final_message,
+            generation_prompt: generation_prompt_unless_continued && !continued_final_message,
+        })
     }
 
     fn apply_glm53(
@@ -1921,7 +2193,7 @@ impl HuggingFaceTokenizer {
                 .iter()
                 .any(|key| kwargs.contains_key(*key))
         }) {
-            self.apply_jinja(messages, params)
+            self.apply_jinja(Cow::Borrowed(messages), params)
         } else {
             glm53::render(messages, params, template)
         }
@@ -1999,6 +2271,9 @@ struct TokenizerConfigResult {
     /// `add_prefix_space`, when the configuration sets it.
     add_prefix_space: Option<bool>,
     config_tokens: ConfigTokens,
+    /// The tokens of the `added_tokens_decoder` block, by id (see
+    /// `config_added_tokens`).
+    added_tokens: Vec<(u32, AddedToken)>,
 }
 
 /// `model_type` of the checkpoint's `config.json` in `dir`, if the file is
@@ -2834,7 +3109,9 @@ impl HuggingFaceTokenizer {
         match self.renderer {
             // The template compiled marked: whether it continued the final
             // message comes with the render.
-            Renderer::Jinja if self.chat_template.marked() => self.apply_jinja(messages, params),
+            Renderer::Jinja if self.chat_template.marked() => {
+                self.apply_jinja(Cow::Borrowed(messages), params)
+            }
             Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
                 "the Jinja, GLM and Inkling2 renderers render no marked prompt",
             )),
@@ -3053,9 +3330,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         params: ChatTemplateParams,
     ) -> Result<String> {
         match self.renderer {
-            Renderer::Jinja if !self.chat_template.marked() => {
-                self.apply_jinja(messages, params).map(|(text, _)| text)
-            }
+            Renderer::Jinja if !self.chat_template.marked() => self
+                .apply_jinja(Cow::Borrowed(messages), params)
+                .map(|(text, _)| text),
             Renderer::Glm53(template) => self
                 .apply_glm53(messages, params, template)
                 .map(|(text, _)| text),
@@ -3069,70 +3346,22 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         }
     }
 
-    /// The Jinja renderer of a plain checkpoint and the GLM renderer encode
-    /// from their text. A renderer with an encoder of its own, and the Jinja
-    /// renderer of a checkpoint with `structural_controls`, render their
-    /// control tokens marked (see `encoders::marks`) and the prompt is
-    /// encoded by segments, so that a control-token spelling typed in a
-    /// message stays text: as text all the same when the flat encode would
-    /// cut out exactly the renderer's control tokens (the ids are then the
-    /// same, and the text takes every path and cache a flat encode takes),
-    /// else as a deferred encode of the segments.
     fn apply_chat_template_with_encoding(
         &self,
         messages: &[serde_json::Value],
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        // The Jinja and GLM renderers say whether they continued the final
-        // message or appended its text after the generation prompt; their
-        // header is the flag they rendered under (the template's
-        // `add_generation_prompt` variable is that flag: the render context
-        // keeps the field's value over a `template_kwargs` entry of that name).
-        let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-        let (mut text, continued_final_message) = match self.renderer {
-            Renderer::Jinja if !self.chat_template.marked() => {
-                self.apply_jinja(messages, params)?
-            }
-            Renderer::Glm53(template) => self.apply_glm53(messages, params, template)?,
-            Renderer::Inkling2 => {
-                return self.apply_inkling2_with_encoding(messages, params, assistant_prefix)
-            }
-            _ => return self.apply_marked_with_encoding(messages, params, assistant_prefix),
-        };
-        if let Some(prefix) = assistant_prefix {
-            text.push_str(prefix);
-        }
-        Ok(ChatTemplateOutput {
-            text,
-            encoding: PromptEncoding::FromText,
-            unbilled_prompt_tokens: 0,
-            continued_final_message,
-            generation_prompt: generation_prompt_unless_continued && !continued_final_message,
-        })
+        self.apply_with_encoding(Cow::Borrowed(messages), params, assistant_prefix)
     }
 
     fn apply_chat_template_with_encoding_owned(
         &self,
-        mut messages: Vec<serde_json::Value>,
+        messages: Vec<serde_json::Value>,
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        // The shaping the Jinja render does for an OpenAI-format template
-        // (`ChatTemplateState::render_with_continuation`: every string content
-        // as a one-item text part list), done in place on the caller's
-        // vector first; the render then finds no string content to wrap and
-        // copies no message.
-        if matches!(self.renderer, Renderer::Jinja)
-            && !self.chat_template.marked()
-            && self
-                .chat_template
-                .content_format_for_tools(params.tools.is_some())
-                == ChatTemplateContentFormat::OpenAI
-        {
-            wrap_string_content_in_place(&mut messages);
-        }
-        self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
+        self.apply_with_encoding(Cow::Owned(messages), params, assistant_prefix)
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
@@ -3144,6 +3373,31 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         has_tools: bool,
     ) -> ChatTemplateContentFormat {
         self.template_answers().content_format_for_tools(has_tools)
+    }
+
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let has_tools = tools.is_some();
+        let rewrites = match self.renderer {
+            // The tools block `apply_jinja` hands one template as a system
+            // message is one more message of the merge: the answer for a
+            // request whose list holds a tool plays it at its place
+            // (`deepseek_v31::rendered_message_order`). An empty list gets
+            // no block (`deepseek_v31::messages_with_tools_block`), so the
+            // template it picks answers alone.
+            Renderer::Jinja if self.tools_block && tools.is_some_and(|count| count > 0) => {
+                return deepseek_v31::rendered_message_order(&self.chat_template, roles);
+            }
+            Renderer::Jinja => return self.chat_template.rendered_message_order(roles, has_tools),
+            Renderer::Glm53(_) => glm53::SYSTEM_REWRITES,
+            // These renderers run no such rewrite: they merge nothing.
+            Renderer::DeepseekV32
+            | Renderer::DeepseekV4
+            | Renderer::DeepseekV41(_)
+            | Renderer::Inkling2 => return None,
+        };
+        let media_in_text = self.chat_template_content_format_for_request(has_tools)
+            == ChatTemplateContentFormat::String;
+        crate::chat_template::rendered_message_order(roles, rewrites, media_in_text)
     }
 
     fn thinking_toggle(&self) -> ThinkingToggle {

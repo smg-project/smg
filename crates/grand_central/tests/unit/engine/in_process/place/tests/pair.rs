@@ -2,9 +2,11 @@
 
 mod decode_again;
 mod named;
+mod owed_nothing;
 mod ring_words;
 pub(super) mod rows;
 mod ruled;
+mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

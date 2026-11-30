@@ -329,6 +329,7 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
         consumer: true,
         connector: "connector-a".to_owned(),
         references: true,
+        contract: "contract-a".to_owned(),
     };
     let held = EncodeOffer {
         handoff: EncodeHandoff::Push,
@@ -336,6 +337,7 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
         consumer: true,
         connector: Some("connector-a".to_owned()),
         references: true,
+        contract: Some("contract-a".to_owned()),
     };
     assert_eq!(stated(&spec(), None), Ok(EncodeOffer::default()));
     assert_eq!(stated(&with(every.clone()), None), Ok(held.clone()));
@@ -390,9 +392,24 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
         read(&text(ROW_BYTES)).map_err(|refused| refused.path),
         Err("spec")
     );
+    // A registration's contract is the store's text too, read past the
+    // blanks around it, and a blank one states none.
+    let under = |contract: &str| proto::EncodeOffer {
+        handoff: proto::EncodeHandoff::PreparedInput as i32,
+        contract: contract.to_owned(),
+        ..Default::default()
+    };
+    let read = |contract: &str| stated(&with(under(contract)), None);
+    let prepared = |contract: Option<&str>| EncodeOffer {
+        handoff: EncodeHandoff::PreparedInput,
+        contract: contract.map(str::to_owned),
+        ..EncodeOffer::default()
+    };
+    assert_eq!(read("  contract b\t"), Ok(prepared(Some("contract b"))));
+    assert_eq!(read(" \t "), Ok(prepared(None)));
     // A form this build does not know is refused by its path.
     let unknown = proto::EncodeOffer {
-        handoff: 3,
+        handoff: 4,
         ..every.clone()
     };
     let Refused { path, why } = stated(&with(unknown), None).expect_err("the form is refused");
@@ -706,6 +723,112 @@ fn a_field_the_store_cannot_hold_is_refused_by_its_path() {
             why: "b"
         }
     );
+}
+
+/// A scrape's family is held to the registration's runtime as the worker
+/// host reads a runtime's name. A family in another spelling of that
+/// runtime is taken, and so is the worker crate's word for no runtime
+/// beside a registration that names none. Two runtimes are refused, and so
+/// are two spellings of a name the worker crate does not know: such a name
+/// is compared as written. A family that is the runtime to the letter is
+/// taken whatever the name, and so is a registration that states none.
+/// The family is held the same way where the registration does not scrape,
+/// at a rank of a registration that states several, and at such a rank
+/// that does not scrape.
+#[test]
+fn a_scrape_family_is_held_to_the_runtime_as_the_worker_host_reads_a_name() {
+    use smg_worker::{identity::builder::rank_url, worker::RuntimeType};
+
+    use super::super::rank_registration;
+
+    let scraping = |runtime: &str, family: &str| proto::WorkerSpec {
+        runtime: runtime.to_owned(),
+        signals: Some(proto::Signals {
+            scrape: true,
+            scrape_interval_ms: 500,
+            scrape_family: family.to_owned(),
+            ..Default::default()
+        }),
+        ..spec()
+    };
+    let name = RuntimeType::Generic.as_str();
+    let spelled = name.to_uppercase();
+    let spelled = spelled.as_str();
+    let none = RuntimeType::default().as_str();
+    let other = RuntimeType::External.as_str();
+    // The runtime, the family, and whether the door takes the two.
+    let cases = [
+        (name, spelled, true),
+        (spelled, name, true),
+        ("", none, true),
+        (name, other, false),
+        (name, none, false),
+        ("", name, false),
+        ("made-up", "MADE-UP", false),
+        (name, name, true),
+        (spelled, spelled, true),
+        (none, none, true),
+        ("made-up", "made-up", true),
+        (name, "", true),
+    ];
+    for (runtime, family, taken) in cases {
+        let made = facts(&scraping(runtime, family), None);
+        let read = made.as_ref().map(|facts| facts.engine_kind.as_str());
+        let answer = read.map_err(|refused| refused.path);
+        let expected = if taken {
+            Ok(runtime)
+        } else {
+            Err("spec.signals.scrape_family")
+        };
+        assert_eq!(answer, expected, "{runtime:?} beside {family:?}");
+    }
+    // A registration that states no runtime keeps the standing row's, and
+    // its family is held to that name.
+    let standing = WorkerFacts {
+        engine_kind: spelled.to_owned(),
+        ..facts(&spec(), None).expect("a row")
+    };
+    let kept = facts(&scraping("", name), Some(&standing)).expect("one runtime in two spellings");
+    assert_eq!(kept.engine_kind, spelled);
+    assert_eq!(kept.signals.scrape_interval_ms, 500);
+    // A registration that does not scrape, one rank of two, and a rank of
+    // two that does not scrape.
+    for (family, taken) in [(spelled, true), (other, false)] {
+        let quiet = proto::WorkerSpec {
+            signals: Some(proto::Signals {
+                scrape_family: family.to_owned(),
+                ..Default::default()
+            }),
+            ..scraping(name, "")
+        };
+        let ranks = proto::WorkerSpec {
+            dp_size: 2,
+            ..scraping(name, family)
+        };
+        let quiet_ranks = proto::WorkerSpec {
+            dp_size: 2,
+            ..quiet.clone()
+        };
+        let second = rank_url(URL, 1);
+        let rank = |stated: &proto::WorkerSpec| {
+            rank_registration(stated, (second.as_str(), 1, 2), |_| None).map(|(facts, _)| facts)
+        };
+        let reads = [
+            ("no scrape", facts(&quiet, None)),
+            ("a rank", rank(&ranks)),
+            ("a rank, no scrape", rank(&quiet_ranks)),
+        ];
+        for (which, made) in reads {
+            let read = made.as_ref().map(|facts| facts.engine_kind.as_str());
+            let answer = read.map_err(|refused| refused.path);
+            let expected = if taken {
+                Ok(name)
+            } else {
+                Err("spec.signals.scrape_family")
+            };
+            assert_eq!(answer, expected, "{family:?}, {which}");
+        }
+    }
 }
 
 #[test]

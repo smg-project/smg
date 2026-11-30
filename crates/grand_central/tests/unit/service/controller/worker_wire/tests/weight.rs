@@ -159,6 +159,7 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
             consumer: true,
             connector: None,
             references: true,
+            contract: None,
         },
         ..seeing.clone()
     };
@@ -187,6 +188,18 @@ fn the_stores_measure_is_never_under_the_wires_weight() {
         ..offering.clone()
     };
     assert_eq!(charged(&on) - charged(&offering), 300 + WorkerFacts::FRAME);
+    // A contract is charged the same way.
+    let under = WorkerFacts {
+        encode: EncodeOffer {
+            contract: Some(text(300)),
+            ..offering.encode.clone()
+        },
+        ..offering.clone()
+    };
+    assert_eq!(
+        charged(&under) - charged(&offering),
+        300 + WorkerFacts::FRAME
+    );
     // The same row again where its worker states a priority, and then a
     // drain window too, each at its widest. The store charges the wire's
     // number for each, and the measure adds each where the row states it.

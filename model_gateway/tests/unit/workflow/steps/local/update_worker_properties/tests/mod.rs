@@ -21,7 +21,6 @@ use smg_worker::{
     jobs::WorkerJobAsker,
     registry::WorkerId,
 };
-use tracing_test::traced_test;
 use wfaas::WorkflowInstanceId;
 
 use super::*;
@@ -1914,8 +1913,9 @@ async fn an_external_workers_cards_are_left_as_they_are() {
 /// peer whose override differs, not the worker itself, whose old card is
 /// still registered while the new one is checked.
 #[tokio::test]
-#[traced_test]
 async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let peer = registered(
         WorkerSpec::new("http://peer:8000"),
         labels_of(&[("served_model_name", "m"), ("tool_parser", "json")]),
@@ -1934,9 +1934,9 @@ async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
         labels_of(&[("tool_parser", "pythonic")]),
     );
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
-    assert!(logs_contain("conflicting parser overrides"));
-    assert!(logs_contain("existing_worker=\"http://peer:8000\""));
-    assert!(!logs_contain("existing_worker=\"http://w:8000\""));
+    assert!(logs.contain("conflicting parser overrides"));
+    assert!(logs.contain("existing_worker=\"http://peer:8000\""));
+    assert!(!logs.contain("existing_worker=\"http://w:8000\""));
     let updated = app_ctx
         .worker_registry
         .get_by_url("http://w:8000")
@@ -2064,8 +2064,9 @@ fn grammar_start_warnings(lines: &[&str]) -> usize {
 /// The same report again says nothing more, and neither does a report that
 /// names a start.
 #[tokio::test]
-#[traced_test]
 async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     const URL: &str = "grpc://start-lost:9000";
     const START: &str = "constrained_decoding_start";
     let named = labels_of(&[("page_size", "128"), (START, "after_reasoning")]);
@@ -2075,7 +2076,7 @@ async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming()
 
     let rebuilt = refreshed_with(&app_ctx, URL, &silent).await;
     assert!(!rebuilt.metadata().spec.labels.contains_key(START));
-    logs_assert(|lines: &[&str]| match grammar_start_warnings(lines) {
+    logs.assert(|lines: &[&str]| match grammar_start_warnings(lines) {
         1 => Ok(()),
         n => Err(format!(
             "one warning at the refresh that takes the start, not {n}"
@@ -2083,7 +2084,7 @@ async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming()
     });
 
     refreshed_with(&app_ctx, URL, &silent).await;
-    logs_assert(|lines: &[&str]| match grammar_start_warnings(lines) {
+    logs.assert(|lines: &[&str]| match grammar_start_warnings(lines) {
         1 => Ok(()),
         n => Err(format!(
             "the same report again adds no warning, yet {n} stand"
@@ -2101,7 +2102,7 @@ async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming()
             .map(String::as_str),
         Some("first_token")
     );
-    logs_assert(|lines: &[&str]| match grammar_start_warnings(lines) {
+    logs.assert(|lines: &[&str]| match grammar_start_warnings(lines) {
         1 => Ok(()),
         n => Err(format!(
             "a report that names a start adds no warning, yet {n} stand"
@@ -2114,8 +2115,9 @@ async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming()
 /// and finds no start owes the warning, once: not again when the same report
 /// comes back, nor at a later report that still names no start.
 #[tokio::test]
-#[traced_test]
 async fn a_worker_registered_unread_is_warned_at_its_first_refresh_without_a_grammar_start() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     const URL: &str = "grpc://unread:9000";
     let worker = grpc_worker_a_grammar_reaches(URL, HashMap::new(), HashMap::new());
     let app_ctx = make_app_context(std::slice::from_ref(&worker));
@@ -2123,7 +2125,7 @@ async fn a_worker_registered_unread_is_warned_at_its_first_refresh_without_a_gra
 
     let rebuilt = refreshed_with(&app_ctx, URL, &silent).await;
     assert_eq!(*rebuilt.metadata().discovered_labels, silent);
-    logs_assert(|lines: &[&str]| match grammar_start_warnings(lines) {
+    logs.assert(|lines: &[&str]| match grammar_start_warnings(lines) {
         1 => Ok(()),
         n => Err(format!(
             "one warning at the first refresh that names no start, not {n}"
@@ -2132,7 +2134,7 @@ async fn a_worker_registered_unread_is_warned_at_its_first_refresh_without_a_gra
 
     refreshed_with(&app_ctx, URL, &silent).await;
     refreshed_with(&app_ctx, URL, &labels_of(&[("page_size", "256")])).await;
-    logs_assert(|lines: &[&str]| match grammar_start_warnings(lines) {
+    logs.assert(|lines: &[&str]| match grammar_start_warnings(lines) {
         1 => Ok(()),
         n => Err(format!(
             "a later refresh of the same state adds no warning, yet {n} stand"
@@ -2144,8 +2146,9 @@ async fn a_worker_registered_unread_is_warned_at_its_first_refresh_without_a_gra
 /// its engine was read, and it stays as the newer registration holds it, its
 /// grammar start included.
 #[tokio::test]
-#[traced_test]
 async fn a_dropped_label_refresh_does_not_warn_of_a_grammar_start() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     const URL: &str = "grpc://start-kept:9000";
     const START: &str = "constrained_decoding_start";
     let named = labels_of(&[("page_size", "128"), (START, "after_reasoning")]);
@@ -2174,7 +2177,7 @@ async fn a_dropped_label_refresh_does_not_warn_of_a_grammar_start() {
         Some("after_reasoning"),
         "a stale snapshot is not written back"
     );
-    logs_assert(|lines: &[&str]| match grammar_start_warnings(lines) {
+    logs.assert(|lines: &[&str]| match grammar_start_warnings(lines) {
         0 => Ok(()),
         n => Err(format!("a dropped refresh wrote {n} warnings")),
     });

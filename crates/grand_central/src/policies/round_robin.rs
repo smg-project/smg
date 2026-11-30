@@ -259,7 +259,11 @@ impl Picker for RoundRobin {
     /// take turns by their own rotation ([`Picker::pick_among`]). The turn
     /// is not handed to the next worker of the list: a whole decision's
     /// turn is not either ([`Self::draw_first`]), so a list's requests take
-    /// their workers by one rule. No table is looked up: the caller keeps
+    /// their workers by one rule. Where no worker of the pool passes, a
+    /// caller whose whole decision draws the pool's turn steps the word
+    /// back first. A request the draw then steps the word for takes one
+    /// turn: a first attempt. A retry, which the draw leaves, takes none
+    /// ([`Self::draw_first`]). No table is looked up: the caller keeps
     /// the pool's rotation beside the pool.
     fn pick_alone(
         &self,

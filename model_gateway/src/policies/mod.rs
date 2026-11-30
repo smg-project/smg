@@ -92,6 +92,27 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// * `info` - Additional information for routing decisions
     fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize>;
 
+    /// Select a single worker as [`Self::select_worker`] does, and keep the
+    /// policy's load bound where the policy has one.
+    ///
+    /// A caller that spreads the parts of one request over several workers
+    /// asks this pick: a policy that places by a key and bounds the load of
+    /// its workers answers the next worker with room where the owner of the
+    /// key is full. A policy with no such bound answers its plain pick, which
+    /// is the default. A policy that wraps another forwards both picks.
+    ///
+    /// The consistent hashing policy differs in one more answer: for a
+    /// request with no key under a lifted overload veto its bounded pick
+    /// draws among the workers eligible ignoring overload, where its plain
+    /// pick draws among the healthy and eligible alone.
+    fn select_worker_bounded(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        self.select_worker(workers, info)
+    }
+
     /// Update policy state when a request ends.
     ///
     /// Called when the request's load guard on `_worker_url` drops, whatever

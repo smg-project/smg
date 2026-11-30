@@ -37,8 +37,8 @@ use crate::{
     service::proto::{self, released::Reason},
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        memory::seam, DecodeSide, LeaseRecord, LeaseState, LeasesStore, MemoryStore, PickRecord,
-        Position, StoreSnapshot,
+        memory::seam, DecodeSide, LeaseRecord, LeaseState, MemoryStore, PickRecord, Position,
+        StoreSnapshot,
     },
     tracking::lease::{
         Dispatch, EventKind, EventSet, Lease, LeaseId, Membership, Outcome, ReleaseReason, Said,
@@ -257,7 +257,7 @@ impl Bed {
             dispatch_deadline: self.now + Duration::from_secs(5),
             state: LeaseState::ISSUED,
         };
-        LeasesStore::issue_pair(&*self.store, record, side).expect("the key is free");
+        MemoryStore::issue_pair(&self.store, record, side).expect("the key is free");
     }
 
     /// A `Dispatched` frame of the lease `id` on `side`, to its first
@@ -633,7 +633,7 @@ fn a_word_handed_a_world_of_the_generation_before_is_told_by_the_generation_in_f
     let next = bed.spec(2, FILTERED);
     bed.store.apply(next).expect("a later generation");
     issued(&bed.store, 1, 2, bed.now);
-    let found = LeasesStore::sides(&*bed.store, A, LeaseId(1)).expect("a lease on file");
+    let found = MemoryStore::sides(&bed.store, A, LeaseId(1)).expect("a lease on file");
     told(
         &bed.store,
         &older,
@@ -796,7 +796,7 @@ fn a_telling_that_outlasts_two_applies_lets_no_stage_go_on_its_own_thread() {
     let older = store.snapshot();
     store.apply(spec(2)).expect("a later generation");
     issued(&store, 1, 2, now);
-    let found = LeasesStore::sides(&store, A, LeaseId(1)).expect("a lease on file");
+    let found = MemoryStore::sides(&store, A, LeaseId(1)).expect("a lease on file");
     let (inside, entered) = mpsc::channel();
     let (go, gone) = mpsc::channel();
     *left.gate.lock() = Some((inside, gone));
@@ -840,7 +840,7 @@ fn a_words_cost_in_its_three_states_measured() {
     const WORDS: u64 = 2_000;
     /// One dispatch of `lease` told under `world`, in nanoseconds.
     fn timed(store: &MemoryStore, world: &StoreSnapshot, lease: u64, at: Instant) -> u128 {
-        let found = LeasesStore::sides(store, A, LeaseId(lease)).expect("a lease on file");
+        let found = MemoryStore::sides(store, A, LeaseId(lease)).expect("a lease on file");
         let began = Instant::now();
         told(store, world, &found, a_dispatch(at), None, |_, _| true);
         began.elapsed().as_nanos()

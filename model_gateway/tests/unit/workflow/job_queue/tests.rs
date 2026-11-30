@@ -278,8 +278,9 @@ async fn the_startup_list_asks_as_startup() {
 }
 
 #[tokio::test]
-#[tracing_test::traced_test]
 async fn kept_removals_of_one_asker_merge_and_of_two_stay_apart() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     let context = create_test_app_context();
     let kept = DashMap::new();
     let status = Arc::new(DashMap::new());
@@ -321,7 +322,7 @@ async fn kept_removals_of_one_asker_merge_and_of_two_stay_apart() {
 
     QueueTest::run_kept(url, &context, &status, &kept, &DashSet::new()).await;
     assert!(kept.is_empty());
-    logs_assert(|lines| {
+    logs.assert(|lines| {
         let starts: Vec<_> = lines
             .iter()
             .filter(|line| line.contains(" job kept for worker=http://worker:8000 "))
@@ -544,8 +545,9 @@ fn a_job_line_masks_every_address_and_keeps_the_names() {
 /// queue whose context is gone refuses every submission; both fleets are
 /// submitted, the local workers and an external provider's endpoints.
 #[tokio::test]
-#[tracing_test::traced_test]
 async fn a_refused_start_up_submission_names_its_worker_masked() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use crate::app_context::testing::create_test_app_context;
     let context = create_test_app_context();
     let refusing = JobQueue::new(JobQueueConfig::default(), Weak::new());
@@ -572,7 +574,7 @@ async fn a_refused_start_up_submission_names_its_worker_masked() {
             &statuses,
         );
     }
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let failed: Vec<_> = lines
             .iter()
             .filter(|line| line.contains("Failed job:"))
@@ -621,8 +623,9 @@ async fn a_registering_engine() -> String {
 /// found under its own address, so the update, the label refresh and the
 /// removal of the first leave the second registered.
 #[tokio::test]
-#[tracing_test::traced_test]
 async fn a_worker_jobs_result_names_its_worker_masked() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use crate::app_context::testing::live_app_context;
     let host = a_registering_engine().await;
     let first = format!("http://alice:s3cret-a@{host}");
@@ -682,7 +685,7 @@ async fn a_worker_jobs_result_names_its_worker_masked() {
         registry.get_by_url(&second).is_some(),
         "the second worker, apart by its userinfo alone, stays registered"
     );
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let completed = lines
             .iter()
             .filter(|line| line.contains("Completed job:"))
@@ -1153,8 +1156,9 @@ async fn registrations_running(context: &AppContext) -> usize {
 /// cancel ends one and leaves the other running, and each ends under its
 /// own status.
 #[tokio::test]
-#[tracing_test::traced_test]
 async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use smg_worker::test_support::RefusedAddress;
 
     use crate::app_context::testing::live_app_context;
@@ -1217,7 +1221,7 @@ async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
         assert_eq!(status.message.as_deref(), Some(cancelled.as_str()));
     }
     assert_eq!(statuses.len(), 2, "one status an address");
-    logs_assert(|lines: &[&str]| {
+    logs.assert(|lines: &[&str]| {
         let failed = lines
             .iter()
             .filter(|line| line.contains("Failed job:"))
@@ -1946,8 +1950,9 @@ async fn an_address_reads_as_in_flight_until_its_job_ends() {
 /// status. Neither job's workflow runs in a test context, so both end
 /// failed, and the URL's last status is the kept job's.
 #[tokio::test]
-#[tracing_test::traced_test]
 async fn a_kept_job_runs_at_the_dispatcher_completion_of_its_holder() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
     use crate::app_context::testing::create_test_app_context;
     let context = create_test_app_context();
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
@@ -1985,7 +1990,7 @@ async fn a_kept_job_runs_at_the_dispatcher_completion_of_its_holder() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    logs_assert(|lines| {
+    logs.assert(|lines| {
         for message in [
             "Processing job: type=RefreshWorkerLabels",
             "Running the RemoveWorker job kept",

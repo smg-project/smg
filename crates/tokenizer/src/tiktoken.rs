@@ -33,7 +33,7 @@ use crate::{
         kimi_k25_tools::apply_kimi_k25_tools,
         kimi_k3_xtml::{
             apply_kimi_k3_xtml_with_effort_default, render_kimi_k3_xtml_prompt, KimiXtml,
-            RenderedXtml,
+            RenderedXtml, SYSTEM_REWRITES,
         },
         marks, PromptSegment, RendererProfile, TemplateAnswers,
     },
@@ -1081,15 +1081,15 @@ impl TiktokenTokenizer {
         // (messages, tools, documents, template kwargs) with its marks
         // removed, so no request can forge one; else the tokenizer's special
         // tokens stand in when the caller passed none.
-        let inputs = marks::TemplateInputs::new(
-            messages,
+        let (messages, inputs) = marks::TemplateInputs::new(
+            Cow::Borrowed(messages),
             &params,
             self.special_tokens_marked
                 .as_ref()
                 .filter(|_| self.chat_template.marked()),
             &self.special_tokens,
         );
-        let (messages, params) = inputs.split(params);
+        let params = inputs.split(params);
         // The checkpoint's own class sorts the tools' keys before anything
         // reads them: so here, from the kept sorted form of the prepared set
         // when the caller hands one (made once per set), else sorted now.
@@ -1115,13 +1115,13 @@ impl TiktokenTokenizer {
             None => params,
         };
         match self.renderer {
-            Renderer::Jinja => self.chat_template.apply_with_continuation(messages, params),
-            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, messages, params),
+            Renderer::Jinja => self.chat_template.apply_messages(messages, params),
+            Renderer::KimiK25Tools => apply_kimi_k25_tools(&self.chat_template, &messages, params),
             // This is the layer the checkpoint's own `apply_chat_template` sits
             // at, so it applies that wrapper's `thinking_effort` default. K3 does
             // not continue a final message (its prefill is the assistant prefix).
             Renderer::KimiXtml(model) => Ok((
-                apply_kimi_k3_xtml_with_effort_default(model, messages, &params)?,
+                apply_kimi_k3_xtml_with_effort_default(model, &messages, &params)?,
                 false,
             )),
         }
@@ -1942,6 +1942,21 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.template_answers().content_format_for_tools(has_tools)
     }
 
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let has_tools = tools.is_some();
+        match self.renderer {
+            Renderer::Jinja | Renderer::KimiK25Tools => {
+                self.chat_template.rendered_message_order(roles, has_tools)
+            }
+            Renderer::KimiXtml(_) => crate::chat_template::rendered_message_order(
+                roles,
+                SYSTEM_REWRITES,
+                self.chat_template_content_format_for_request(has_tools)
+                    == ChatTemplateContentFormat::String,
+            ),
+        }
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.template_answers().thinking_toggle()
     }
@@ -2260,6 +2275,32 @@ mod tests {
             tokenizer.chat_template_content_format_for_request(true),
             ChatTemplateContentFormat::OpenAI
         );
+    }
+
+    /// The order of a request's media follows that template too, and a
+    /// declared tools list picks the `tool_use` template also where it
+    /// holds no tool, as the Hugging Face tokenizer answers it. The
+    /// `default` template here has a branch for the `developer` role and
+    /// the `tool_use` one has none, so only a request that declares a list
+    /// has its developer message merged to the front.
+    #[test]
+    fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+        let dir = write_minimal_tiktoken_dir(
+            r#"{"chat_template": [
+                {"name": "default", "template": "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>{% endif %}{{ message['content'] }}{% endfor %}"},
+                {"name": "tool_use", "template": "{% for message in messages %}{{ message['content'] }}{% endfor %}"}]}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        let roles = ["user", "developer"];
+        assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+        for declared in [0, 1] {
+            assert_eq!(
+                tokenizer.rendered_message_order(&roles, Some(declared)),
+                Some(vec![1, 0])
+            );
+        }
     }
 
     #[test]

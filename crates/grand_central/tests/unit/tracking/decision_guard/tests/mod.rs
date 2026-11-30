@@ -14,10 +14,9 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, Target, Targets},
-        decision_engine::{Request, RequestMaker, WorkerLists},
+        decision_engine::{Request, RequestMaker},
         framework::{Picker, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         view::{Candidate, Constraints, RequestFacts, WorkerId},
     },
     policies::random::Random,
@@ -161,7 +160,9 @@ impl RequestMaker for Listed<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.0
     }
+}
 
+impl LendsLists for Listed<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.1
             .map_or(WorkerLists::None, |list| WorkerLists::Single(list.lent()))
@@ -207,16 +208,17 @@ fn a_handle_is_the_size_it_has_in_a_build_with_no_link() {
     const HELD: usize = 504;
     assert_eq!(size_of::<DecisionGuard<Arc<InProcess>>>(), HELD);
     assert_eq!(size_of::<DecisionGuard<&InProcess>>(), HELD);
-    // A placement is the handle and what its host reads of the answer:
-    // two worker pointers, the routing key, the profile's label, the
-    // label of a pair's decode side, one pointer to an encode request's
-    // encoders, and what its pick states of the worker taken: six
-    // bytes, in a word of their own.
-    assert_eq!(size_of::<crate::tracking::Placement<'_>>(), HELD + 96);
+    // A placement is one pointer to the handle and what its host reads
+    // of the answer: two worker pointers, the routing key, the profile's
+    // label, the label of a pair's decode side, one pointer to an encode
+    // request's encoders, and what its pick states of the worker taken:
+    // six bytes, in a word of their own. A placement goes on by value,
+    // and the handle behind the pointer is not copied with it.
+    assert_eq!(size_of::<crate::tracking::Placement<'_>>(), 8 + 96);
     // A host boxes a single request's side once, and that side is its
     // placement with three words of its own: the box stays within the
-    // 640 bytes of the allocation class it had.
-    assert!(size_of::<crate::tracking::PlacementSide>() <= 640);
+    // 128 bytes of its allocation class.
+    assert!(size_of::<crate::tracking::PlacementSide>() <= 128);
     // The lease the handle keeps states its request's text's two
     // lengths beside its token count: eight bytes more, the handle's
     // too. The second length sits in the padding the first left. The
@@ -1045,11 +1047,11 @@ mod linked {
         .await;
     }
 
-    /// No link asks a decode later: the link's request drops the word,
-    /// so its controller issues both sides, and the handle owes the
-    /// decode its dispatch or its release. A decode call on such a
-    /// handle is refused as not chosen, and nothing crosses the link
-    /// for it.
+    /// A handle asked over a link asks no decode later: the link's
+    /// request drops the word, so its controller issues both sides, and
+    /// the handle owes the decode its dispatch or its release. A decode
+    /// call on such a handle is refused as not chosen, and nothing
+    /// crosses the link for it.
     #[tokio::test(start_paused = true)]
     async fn a_linked_pair_asked_with_its_decode_later_is_held_as_issued_and_takes_no_call() {
         let now = Instant::now();

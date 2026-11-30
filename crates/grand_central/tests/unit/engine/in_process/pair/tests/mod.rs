@@ -14,10 +14,10 @@ use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, Recovery, RulePlaced},
     engine::{
         decision::{Pair, Pick, PlacedBy, Target, Targets},
-        decision_engine::{DecisionEngine, HeldDecode, RequestMaker, WorkerLists},
+        decision_engine::{Decides, DecisionEngine, HeldDecode, RequestMaker},
         demands::DemandFacts,
         framework::{Filter, Picker, TieBand},
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, LendsLists, WorkerLists},
         prompt_hashes::{HashSeeds, PromptHashes},
         records::worker_id,
         sticky_sessions::{Claim, DecodeVerdict, SessionRule, SessionVerdict},
@@ -353,12 +353,14 @@ impl RequestMaker for Asks<'_> {
         self.0
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::Pair(self.1)
-    }
-
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.2.as_ref()
+    }
+}
+
+impl LendsLists for Asks<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Pair(self.1)
     }
 }
 
@@ -617,20 +619,6 @@ fn demanding(demands: Demands) -> Constraints<'static> {
     }
 }
 
-/// The places of each list that twelve first decisions of `host` name
-/// for a request that states `cx`, each list held to `places`.
-fn places_named(
-    host: &Host,
-    cx: Constraints<'_>,
-    places: [Option<&[u32]>; 2],
-) -> (BTreeSet<usize>, BTreeSet<usize>) {
-    let picks = (0..12).map(|seed| {
-        let decision = host.decide_among(&OPEN, seed, None, cx, places);
-        host.picked(&decision)
-    });
-    picks.unzip()
-}
-
 /// What a decision that sheds is shed for, and under which stage.
 fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     match decision {
@@ -645,95 +633,6 @@ fn side_of(decision: &Decision) -> Option<PairSide> {
         Decision::Shed(shed) => shed.side,
         other => panic!("not shed: {other:?}"),
     }
-}
-
-/// A prefill is held to neither the completion's bound nor the way a
-/// constraint was decided ([`Demands::held_by`]): it runs the input,
-/// and the decode beside it holds the budget and generates the tokens.
-/// So a prefill whose window is under the completion's bound stays a
-/// candidate while a decode under it leaves, and the input's bound
-/// holds both sides.
-#[test]
-fn a_pairs_prefill_is_held_to_neither_the_completions_bound_nor_a_constraints_way() {
-    // Every worker states a window of 4,096 but the second decode,
-    // which states 16,384. The first decode alone states a way to
-    // decide a constraint.
-    let host = stating(2, 2, |side, at| FixedFacts {
-        demands: DemandFacts {
-            window: if (side, at) == (1, 1) { 16_384 } else { 4_096 },
-            decoding: if (side, at) == (1, 0) { 3 } else { 0 },
-            ..DemandFacts::default()
-        },
-        ..FixedFacts::default()
-    });
-    let both = BTreeSet::from([0, 1]);
-    let long = demanding(Demands {
-        output_window: 8_000,
-        ..Demands::default()
-    });
-    let wide = (both.clone(), BTreeSet::from([1]));
-    assert_eq!(places_named(&host, long, [None, None]), wide);
-    let decided = demanding(Demands {
-        decoding: 3,
-        ..Demands::default()
-    });
-    let alike = (both, BTreeSet::from([0]));
-    assert_eq!(places_named(&host, decided, [None, None]), alike);
-    // The input's bound is every worker's: no prefill holds it.
-    let prompt = demanding(Demands {
-        input_window: 8_000,
-        ..Demands::default()
-    });
-    let decision = host.decide_among(&OPEN, 0, None, prompt, [None, None]);
-    let narrow = (ShedReason::NoEndpoints, "context-window");
-    assert_eq!(shed_of(&decision), narrow);
-}
-
-/// A side the demand leaves nobody sheds the pair with no endpoint
-/// under the stage of the demand that took that side's last worker, as
-/// a single request's list is shed, and the shed names that side.
-/// Where each side is left nobody, the prefills' demand is the one
-/// named, and the prefills' side.
-///
-/// The classic router holds a pair's pools to the request's own rule
-/// and refuses for the prefill's role where no prefill is left, ahead
-/// of the decodes
-/// (`model_gateway/src/routers/common/placement.rs:2900-2918`, then
-/// `:2943-2970`, on main `d43c7b2a9`).
-#[test]
-fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
-    // No prefill takes images. Every decode does, and each states a
-    // window of 4,096.
-    let host = stating(2, 2, |side, _| FixedFacts {
-        vision: side == 1,
-        demands: DemandFacts {
-            window: if side == 1 { 4_096 } else { 0 },
-            ..DemandFacts::default()
-        },
-        ..FixedFacts::default()
-    });
-    let shed_under = |demands: Demands| {
-        let decision = host.decide_among(&OPEN, 0, None, demanding(demands), [None, None]);
-        (shed_of(&decision), side_of(&decision))
-    };
-    let pixels = Demands {
-        vision: true,
-        ..Demands::default()
-    };
-    let blind = ((ShedReason::NoEndpoints, "vision"), Some(PairSide::Prefill));
-    assert_eq!(shed_under(pixels), blind);
-    let long = Demands {
-        output_window: 8_000,
-        ..Demands::default()
-    };
-    let narrow = (ShedReason::NoEndpoints, "context-window");
-    assert_eq!(shed_under(long), (narrow, Some(PairSide::Decode)));
-    // Both sides are left nobody, each by another demand.
-    let each = Demands {
-        vision: true,
-        ..long
-    };
-    assert_eq!(shed_under(each), blind);
 }
 
 /// The stock presets of a pair as a document in force, round robin for
@@ -798,7 +697,7 @@ fn issue(
 }
 
 /// The whole decision the leasing entry answers a host's request.
-fn leased(host: &Host, maker: &impl RequestMaker, now: Instant) -> DecideOutcome {
+fn leased(host: &Host, maker: &impl LendsLists, now: Instant) -> DecideOutcome {
     let decided = host.engine.decide_under(GatewayId::LOCAL, maker, now);
     decided.expect("an answer").whole().expect("no place").0
 }
@@ -817,50 +716,8 @@ fn shed_for(decision: &Decision) -> (ShedReason, &'static str) {
     }
 }
 
-/// A picker that picks as [`Best`] and panics at the issue of the side
-/// it names.
-#[derive(Debug)]
-struct StopsAt(Side);
-
-impl Lifecycle for StopsAt {
-    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
-        assert!(lease.side != self.0, "this stage panics there");
-    }
-
-    fn hears(&self) -> EventSet {
-        EventSet::of([EventKind::Issued])
-    }
-}
-
-impl Picker for StopsAt {
-    fn name(&self) -> &'static str {
-        "stops-at"
-    }
-
-    fn pick(
-        &self,
-        facts: &RequestFacts<'_>,
-        rows: &[Candidate],
-        kept: &[u32],
-        scores: &[f32],
-        band: TieBand,
-        out: &mut Targets,
-    ) {
-        Best.pick(facts, rows, kept, scores, band, out);
-    }
-}
-
-/// Four prefills and four decodes under the pair document of the two
-/// presets, every pair open.
-fn of_presets(prefill: &str, decode: &str) -> (Host, PartnerClasses) {
-    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
-    document.generation = 3;
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
-    (Host::under((spec, Arc::default()), 4, 4), every(4, 4))
-}
-
-/// Those workers' reports: every worker of a side waits on a long queue
-/// but the one at the place named for its side.
+/// The reports of four prefills and four decodes: every worker of a side
+/// waits on a long queue but the one at the place named for its side.
 fn reports(prefill: usize, decode: usize) -> Vec<(String, WorkerLoadResponse)> {
     let side = |side: &'static str, idle: usize| {
         (0..4).map(move |at| {
@@ -932,398 +789,4 @@ fn prompt(host: &Host, first: u32) -> PromptHashes {
     hashes.write_to(&mut read);
     assert_eq!(read.block_hashes.len(), 4, "four hashed blocks");
     hashes
-}
-
-/// One decision of a pair for the prompt `hashes`, drawing by `seed`:
-/// the pair's first, or the decode's again behind `held`.
-fn decide_prompt(host: &Host, hashes: &PromptHashes, seed: u64, held: Option<&Target>) -> Decision {
-    decide_prompt_at(host, hashes, seed, held, Instant::now())
-}
-
-/// [`decide_prompt`] at the instant `now`.
-fn decide_prompt_at(
-    host: &Host,
-    hashes: &PromptHashes,
-    seed: u64,
-    held: Option<&Target>,
-    now: Instant,
-) -> Decision {
-    let classes = every(host.prefills.len(), host.decodes.len() as u32);
-    let Asks(mut request, lists, _) = host.asks(&classes, false);
-    request.facts = RequestFacts { seed, ..facts() };
-    hashes.write_to(&mut request.facts);
-    lists.decide(&host.engine, None, now, &mut request, held)
-}
-
-/// A side reads its own list's column and no other's: with
-/// `cache_aware` on the prefills and `round_robin` on the decodes, a
-/// prompt's prefill stays and its decodes take their turns.
-#[test]
-fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
-    let host = host_under("cache_aware", "round_robin");
-    let sent = prompt(&host, 1_000);
-    let (prefill, _) = host.picked(&decide_prompt(&host, &sent, 1, None));
-    let mut decodes = BTreeSet::new();
-    for seed in 2..10 {
-        let again = host.picked(&decide_prompt(&host, &sent, seed, None));
-        assert_eq!(again.0, prefill, "seed {seed}");
-        decodes.insert(again.1);
-    }
-    assert_eq!(decodes.len(), 4, "{decodes:?}");
-}
-
-/// How many entries each of the calling thread's two columns holds, the
-/// prefills' first, as its last decision of a pair left them.
-fn column_lengths() -> [usize; 2] {
-    BUFFERS.with(|buffers| buffers.borrow().columns.each_ref().map(Vec::len))
-}
-
-/// A side whose phase reads no affinity keeps an empty column: its fill
-/// stops at one test. The side that reads holds an entry a worker of its
-/// list. The first three decisions run on one thread: each side's column
-/// goes from read to not read once, and what the decision before left in
-/// it is emptied. A pair that its two draws decide runs no fill, and
-/// leaves both columns empty behind a decision that filled both.
-#[test]
-fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
-    for (prefill, decode, lengths) in [
-        ("cache_aware", "round_robin", [4, 0]),
-        ("round_robin", "cache_aware", [0, 4]),
-        ("cache_aware", "round_robin", [4, 0]),
-    ] {
-        let host = host_under(prefill, decode);
-        let sent = prompt(&host, 1_000);
-        host.picked(&decide_prompt(&host, &sent, 1, None));
-        assert_eq!(column_lengths(), lengths, "{prefill} and {decode}");
-    }
-    let filled = host_under("cache_aware", "cache_aware");
-    let sent = prompt(&filled, 1_000);
-    filled.picked(&decide_prompt(&filled, &sent, 1, None));
-    assert_eq!(column_lengths(), [4, 4], "both sides read");
-    let drawing = PolicySpec::pair_presets("power_of_two", "power_of_two");
-    let drawing = host_of(drawing.expect("the pair presets"), 8, 8);
-    assert!(drawing.decide(&OPEN, 5, None).pick().is_some());
-    assert_eq!(column_lengths(), [0, 0], "a pair its draws decide");
-}
-
-/// The decode asked again is handed no column of the prefills: the one
-/// its thread's decision before it filled is emptied, and the decodes'
-/// is filled anew.
-#[test]
-fn the_decode_asked_again_is_handed_no_column_of_the_prefills() {
-    let host = host_under("cache_aware", "cache_aware");
-    let sent = prompt(&host, 1_000);
-    let (prefill, _) = host.picked(&decide_prompt(&host, &sent, 1, None));
-    assert_eq!(column_lengths(), [4, 4]);
-    let held = prefill_alone(worker_id(host.prefills[prefill].as_ref()));
-    host.picked(&decide_prompt(&host, &sent, 2, Some(&held)));
-    assert_eq!(column_lengths(), [0, 4]);
-}
-
-/// A pair's two sides write one model's record, the prefill's side ahead
-/// of the decode's. Under a record held to one placement the prefill's
-/// write takes that placement, and the decode's write of the same block
-/// finds it taken and gives its worker none. So the prompt's next pair
-/// reads the prefills' column holding the prompt, and the decodes'
-/// holding none of it.
-#[test]
-fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
-    let mut document =
-        PolicySpec::pair_presets("cache_aware", "cache_aware").expect("the pair presets");
-    // Room for one placement: one block's tokens.
-    document.index.entry("*".into()).or_default().max_size = 16;
-    let host = host_of(document, 1, 1);
-    let tokens: Vec<u32> = (1_000..1_016).collect();
-    let spec = host.engine.spec();
-    let seeds = HashSeeds::PLAIN;
-    let sent = PromptHashes::under_document(&spec, Some(16), Some(&tokens), None, seeds);
-    host.picked(&decide_prompt(&host, &sent, 1, None));
-    // The prompt's next pair reads what each side's record holds of it.
-    host.picked(&decide_prompt(&host, &sent, 2, None));
-    let recorded = BUFFERS.with(|buffers| {
-        let columns = &buffers.borrow().columns;
-        columns.each_ref().map(|column| column[0].predicted_blocks)
-    });
-    assert_eq!(recorded, [1, 0]);
-}
-
-/// Asserts that under `host` a prompt's decode stays while its prefills
-/// take their turns, and that the decode asked again behind a held
-/// prefill is the prompt's too.
-fn the_decode_stays_and_the_prefills_turn(host: &Host) {
-    let sent = prompt(host, 1_000);
-    let (prefill, decode) = host.picked(&decide_prompt(host, &sent, 1, None));
-    let held = prefill_alone(worker_id(host.prefills[prefill].as_ref()));
-    let mut prefills = BTreeSet::from([prefill]);
-    for seed in 2..10 {
-        let again = host.picked(&decide_prompt(host, &sent, seed, None));
-        assert_eq!(again.1, decode, "seed {seed}");
-        prefills.insert(again.0);
-        let behind = decide_prompt(host, &sent, seed, Some(&held));
-        assert_eq!(host.picked(&behind), (prefill, decode), "seed {seed}");
-    }
-    assert_eq!(prefills.len(), 4, "{prefills:?}");
-}
-
-/// The mirror of `a_side_that_reads_no_affinity_keeps_its_own_rule`,
-/// where the decode alone reads: with `round_robin` on the prefills and
-/// `cache_aware` on the decodes, a prompt's decode stays and its prefills
-/// take their turns. The decode's pick is written and none for the
-/// prefill.
-#[test]
-fn a_decode_that_reads_alone_keeps_its_prompts_decode() {
-    the_decode_stays_and_the_prefills_turn(&host_under("round_robin", "cache_aware"));
-}
-
-/// The stock pair document over `policy` on both sides, under a
-/// sessions rule with no cap: `assignment` places a new key, and
-/// `kept` is the rule's word of a request it places.
-fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
-    let mut document = PolicySpec::pair_presets(policy, policy).expect("the pair presets");
-    let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
-    (rule.assignment, rule.rule_placed) = (assignment, kept);
-    document.bindings[0].sessions = Some(rule);
-    document.view.headers.extend(stock.view.headers);
-    document
-}
-
-/// A host of two workers a side under [`kept_document`] over round
-/// robin, its decode profile picking through a stage that keeps what
-/// it hears.
-fn kept_host(assignment: Assignment, kept: RulePlaced) -> Host {
-    let heard = Arc::new(Mutex::new(Vec::new()));
-    let words = Arc::clone(&heard);
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker("hears", move || Box::new(Hears(Arc::clone(&words))))
-        .expect("a free picker name");
-    let mut document = kept_document("round_robin", assignment, kept);
-    document.generation = 3;
-    let decode = document.profiles.get_mut("decode");
-    decode.expect("the decode profile").pick = "hears".into();
-    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
-    Host::under((spec.expect("a valid document"), heard), 2, 2)
-}
-
-/// A decode call that states a verdict of its key hands the session
-/// table its pair's lease date, with a claim and with none. The side's
-/// dispatch is told under that lease, and it is then written into the
-/// life the call read. A decode that states no verdict hands the table
-/// nothing, and neither does a lease that states no instant.
-///
-/// A gateway's sticky map pins a decode where that role's selection
-/// picks it (`model_gateway/src/policies/manual.rs:322-368`).
-#[test]
-fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
-    let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
-    let host = kept_host(Assignment::Delegate, RulePlaced::Told);
-    let own = host.engine.loaded();
-    let table = own.document.spec.engine().sessions();
-    let rule = SessionRule {
-        assignment: Assignment::Delegate,
-        inflight_cap: 0,
-        ttl_micros: Some(1_000),
-        sweep_micros: 100,
-        recovery: Recovery::Latest,
-        rule_placed: RulePlaced::Told,
-        sides: Default::default(),
-    };
-    // The call's pick: the held prefill (worker 1) with decode 102.
-    let call = |verdict: SessionVerdict| {
-        let mut prefill = Targets::new();
-        prefill.push(Target {
-            id: id(1),
-            ..Target::default()
-        });
-        let mut targets = Targets::new();
-        targets.push(Target {
-            id: id(102),
-            ..Target::default()
-        });
-        let first = *prefill.first().expect("a prefill");
-        targets.pair_under(&first, verdict, prefill.placing());
-        Decision::Pick(Pick {
-            targets,
-            ..Pick::default()
-        })
-    };
-    // The call decides at 5,000. Its pair's lease is of 10, or states no
-    // instant. Another request began the key's life at 4,000 and was
-    // served on decode 102. The call follows that pin, and its send
-    // lands on decode 101.
-    let rows = [
-        (pinned, 10, [id(101), id(102)]),
-        (SessionVerdict::Respill, 10, [id(101), id(102)]),
-        (SessionVerdict::None, 10, [id(102), id(0)]),
-        (pinned, 0, [id(102), id(0)]),
-    ];
-    for (hash, (verdict, lease, pins)) in (70..).zip(rows) {
-        let facts = RequestFacts {
-            now_micros: 5_000,
-            session_key: Identity { hash, plain: None },
-            ..facts()
-        };
-        let key = decode_session(&facts);
-        table.lookup(key, 4_000, &rule);
-        table.dispatched(key, pinned, id(102), 4_000);
-        // A decode that states no verdict never asks for its key.
-        let asked = Cell::new(false);
-        let made = || {
-            asked.set(true);
-            key
-        };
-        let none = || (Session::NONE, WorkerId(0));
-        date_decode_claim(own, &call(verdict), made, 5_000, none, lease);
-        let stated = verdict != SessionVerdict::None;
-        assert_eq!(asked.get(), stated, "{verdict:?} under {lease}");
-        table.dispatched(key, pinned, id(101), 10);
-        assert_eq!(table.pins(key), Some(pins), "{verdict:?} under {lease}");
-    }
-    // The call begins a key's life at 5,000 and claims decode 102. Its
-    // send lands on decode 101 under the lease's date: the claim goes.
-    let facts = RequestFacts {
-        now_micros: 5_000,
-        ..keyed()
-    };
-    let key = decode_session(&facts);
-    let seen = table.lookup(key, 5_000, &rule);
-    let made = table.claim(key, seen, id(102), 5_000);
-    assert_eq!(made, Claim::Made(id(102)));
-    let claimed = SessionVerdict::Claimed(id(102));
-    let none = || (Session::NONE, WorkerId(0));
-    date_decode_claim(own, &call(claimed), || key, 5_000, none, 10);
-    table.dispatched(key, claimed, id(101), 10);
-    assert_eq!(table.pins(key), Some([id(101), id(0)]), "with a claim");
-}
-
-/// Each side's record of sent prefixes keeps where a prompt went by
-/// the side's own word. A key is pinned on both sides, and its next
-/// request states a prompt nobody was sent: the rule follows a pin
-/// that stands, and the stages place a side whose pin's worker is
-/// down. The prompt then comes with no key. On a side the stages
-/// placed it goes back to the worker it went to, and so it does on
-/// every side under the rule's default word. On a side the rule keeps
-/// from the profile the record took nothing: the prompt is placed
-/// anew, and of sixteen prompts some go elsewhere.
-///
-/// The pick states what its prefill holds of the prompt by the prefill
-/// side's word alone: under the word that keeps a request from the
-/// profile it states nothing where the rule placed the prefill,
-/// whatever placed the decode, and it states it where the stages placed
-/// the prefill beside a decode the rule placed.
-///
-/// A gateway's policy is asked nothing behind a pin its sticky map
-/// followed, so its record never sees that prompt
-/// (`model_gateway/src/policies/registry.rs:794-797`), and each role's
-/// policy keeps a record of its own
-/// (`model_gateway/src/routers/common/placement.rs:2827-2828`).
-#[test]
-fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
-    const PROMPTS: u32 = 16;
-    let downs = [None, Some(Side::Prefill), Some(Side::Decode)];
-    let words = [RulePlaced::Untold, RulePlaced::Told];
-    for (kept, down) in words.into_iter().flat_map(|w| downs.map(|d| (w, d))) {
-        let case = format!("{kept:?}, {down:?} down");
-        let document = kept_document("cache_aware", Assignment::Delegate, kept);
-        let host = host_of(document, 4, 4);
-        let classes = every(4, 4);
-        // The places of one decision of the prompt `hashes`, under
-        // `key` where one is given.
-        let decide = |hashes: &PromptHashes, seed: u64, key: Option<u64>| {
-            let Asks(mut request, lists, _) = host.asks(&classes, false);
-            request.facts = RequestFacts {
-                seed,
-                session_key: key.map_or(Identity::NONE, Identity::hashed),
-                ..facts()
-            };
-            hashes.write_to(&mut request.facts);
-            let now = Instant::now();
-            let decision = lists.decide(&host.engine, None, now, &mut request, None);
-            let stated = decision.pick().is_some_and(|pick| pick.overlap().of != 0);
-            (host.picked(&decision), stated)
-        };
-        // How many prompts went back to their worker, a side.
-        let mut back = [0; 2];
-        for at in 0..PROMPTS {
-            let (key, seed) = (Some(500 + u64::from(at)), u64::from(at));
-            let (pinned, _) = decide(&prompt(&host, 1_000_000 + 1_000 * at), seed, key);
-            let gone = match down {
-                Some(Side::Prefill) => Some(&host.prefills[pinned.0]),
-                Some(Side::Decode) => Some(&host.decodes[pinned.1]),
-                _ => None,
-            };
-            if let Some(worker) = gone {
-                worker.set_status(WorkerStatus::NotReady);
-            }
-            let sent = prompt(&host, 2_000_000 + 1_000 * at);
-            let (went, stated) = decide(&sent, seed, key);
-            if let Some(worker) = gone {
-                worker.set_status(WorkerStatus::Ready);
-            }
-            let stayed = (went.0 == pinned.0, went.1 == pinned.1);
-            let stands = (down != Some(Side::Prefill), down != Some(Side::Decode));
-            assert_eq!(stayed, stands, "{case}: prompt {at}");
-            // The statement is the prefill side's: the stages placed
-            // that side under the default word, or with its pin down.
-            let prefill_told = kept == RulePlaced::Told || down == Some(Side::Prefill);
-            assert_eq!(stated, prefill_told, "{case}: prompt {at}: stated");
-            let (next, _) = decide(&sent, seed + 1, None);
-            back[0] += u32::from(next.0 == went.0);
-            back[1] += u32::from(next.1 == went.1);
-        }
-        for (side, back) in [(Side::Prefill, back[0]), (Side::Decode, back[1])] {
-            if down == Some(side) || kept == RulePlaced::Told {
-                assert_eq!(back, PROMPTS, "{case}: {side:?}, recorded");
-            } else {
-                assert!(back < PROMPTS, "{case}: {side:?}, kept from the record");
-            }
-        }
-    }
-}
-
-/// The decode asked again takes the decode side's word of the pair that
-/// holds it ahead of its side's write, which asks that word. A key's pin
-/// is followed under a rule that keeps what it places from the profile.
-/// The decode is then asked again behind that pair with no key: its own
-/// stages find the one decode again, the word of the pair stands, and
-/// the decode's record takes nothing of the prompt. So the prompt's next
-/// pair reads a decodes' column that holds none of it.
-#[test]
-fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
-    let document = kept_document("cache_aware", Assignment::Delegate, RulePlaced::Untold);
-    let host = host_of(document, 4, 1);
-    let classes = every(4, 1);
-    // One decision of the prompt `hashes`, under `key` where one is
-    // given: the pair's first, or the decode's again behind `held`.
-    let decide = |hashes: &PromptHashes, key: Option<u64>, held: Option<&Target>| {
-        let Asks(mut request, lists, _) = host.asks(&classes, false);
-        request.facts = RequestFacts {
-            seed: 1,
-            session_key: key.map_or(Identity::NONE, Identity::hashed),
-            ..facts()
-        };
-        hashes.write_to(&mut request.facts);
-        lists.decide(&host.engine, None, Instant::now(), &mut request, held)
-    };
-    let untold = |decision: &Decision| decision.pick().expect("a pick").decode_untold();
-    // The key is pinned, and its next request follows the pin: the rule
-    // placed that pair, and keeps it from the profile.
-    decide(&prompt(&host, 1_000), Some(500), None);
-    let sent = prompt(&host, 2_000);
-    let followed = decide(&sent, Some(500), None);
-    assert!(untold(&followed), "the rule placed the decode");
-    let held = first_target(&followed);
-    // With no key the decode asked again is placed by its own stages,
-    // and it names the decode of the pair that holds it.
-    let again = decide(&sent, None, Some(&held));
-    assert!(untold(&again), "the word of the pair that holds it");
-    // What the decodes' column holds of the prompt by the record, read
-    // by the prompt's next pair: nothing.
-    decide(&sent, None, None);
-    let recorded: Vec<u32> = BUFFERS.with(|buffers| {
-        let column = &buffers.borrow().columns[1];
-        column.iter().map(|held| held.predicted_blocks).collect()
-    });
-    assert_eq!(recorded, [0]);
 }

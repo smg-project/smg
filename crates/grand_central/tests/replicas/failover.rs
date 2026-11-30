@@ -17,13 +17,14 @@
 //! so the case asks keys the ring places and gives each lease up as it
 //! goes.
 //!
-//! No call reads a following standby's rows from outside its process. The
-//! traffic runs until the standby reads synced and has applied, on two
+//! The traffic runs until the standby reads synced and has applied, on two
 //! readings a poll apart, a frame younger than the fleet's last
 //! registration: frames are applied in the log's order, so the fleet's rows
-//! stand behind them. The standby listens at a second loopback address,
-//! which a Linux host answers with no alias made: the binary is Linux's.
-//! The pair's replication port is one of the pairs' own numbers
+//! stand behind them. A gateway's watch at the standby then reads those
+//! rows, stands through the kill and the take, and is told the promoted
+//! standby's own registration. The standby listens at a second loopback
+//! address, which a Linux host answers with no alias made: the binary is
+//! Linux's. The pair's replication port is one of the pairs' own numbers
 //! ([`pair::ports`]): the leader's own bind takes it, where nothing holds
 //! it on the standby's address ([`pair::free`]).
 #![cfg(target_os = "linux")]
@@ -516,6 +517,38 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 
         let led = gateway.term_floor();
 
+        // A gateway that follows the standby holds the fleet there: the
+        // rows its leader registered, under the ids the leader gave them,
+        // at a place the leader wrote.
+        let channel = Channel::from_shared(format!("http://{}", standby.gateway))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the standby's gateway listener accepts");
+        let mut watch = Request::new(proto::WatchWorkersRequest::default());
+        watch
+            .metadata_mut()
+            .insert("x-smg-principal", AsciiMetadataValue::from_static(GATEWAY));
+        let mut followed = GrandCentralClient::new(channel)
+            .watch_workers(watch)
+            .await
+            .expect("a synced standby serves the watch")
+            .into_inner();
+        let mut told = async || {
+            tokio::time::timeout(ROOM, followed.message())
+                .await
+                .expect("an event inside the room")
+                .expect("the watch at the standby stands")
+                .expect("an event, not the stream's end")
+        };
+        let page = told().await;
+        let Some(Event::Snapshot(rows)) = &page.event else {
+            panic!("a snapshot first: {page:?}");
+        };
+        let held: HashSet<u64> = rows.workers.iter().map(|row| row.id).collect();
+        assert_eq!(held, workers.iter().copied().collect::<HashSet<u64>>());
+        assert!(rows.last && (1..=led).contains(&page.term), "{page:?}");
+
         // The kill, between two asks of the traffic: the leader's process
         // is gone with its lease unreleased, and the ask that follows is
         // answered by nobody.
@@ -607,6 +640,22 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             polled,
             "a promoted standby's own load monitor polls every engine"
         );
+
+        // The watch opened at the standby stood through the kill and the
+        // take: it tells the promoted standby's own registration, under
+        // the term that replica leads.
+        let (engine, stop) = mock_engine(1).await.expect("a mock engine");
+        served.push(stop);
+        let late = through_the_door(&mut door, engine)
+            .await
+            .expect("the promoted standby's door takes a worker");
+        let registered = loop {
+            let event = told().await;
+            if matches!(&event.event, Some(Event::Registered(row)) if row.id == late) {
+                break event;
+            }
+        };
+        assert_eq!(registered.term, gateway.term_floor());
 
         standby.terminate().expect("the stop's signal");
         let stopped = standby.exited().expect("the promoted standby stops");
@@ -813,6 +862,107 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
         standby.terminate().expect("the stop's signal");
         let stopped = standby.exited().expect("the standby stops");
         assert!(stopped.success(), "a clean stop: {stopped}");
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// An operator's `StepDown` at the leader of a pair. The standby follows
+/// the leader's log and has acknowledged its head, so the call's wait is
+/// met well inside its bound. The leader lets the lease go and answers once
+/// it leads no more, and the standby takes the lease under a higher term.
+/// The replica that stepped down then refuses the call: it does not lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let lease = dir.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, DOCUMENT).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, DOCUMENT).expect("the standby's file");
+        let following = self::flags(&own);
+
+        let (mut leader, port) = first_of_the_pair(&lease, &flags);
+        let gateway = session_at(&leader).await.expect("the first replica leads");
+        let led = gateway.term_floor();
+        drop(gateway);
+        let mut standby = Replica::start_on(
+            "fleet-standby",
+            (STANDBY, port),
+            Lease::File(&lease),
+            ElectionSettings::default(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+
+        // One worker registers at the leader: an event the standby applies
+        // and acknowledges.
+        let (engine, _served) = mock_engine(1).await.expect("a mock engine");
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        through_the_door(&mut door, engine)
+            .await
+            .expect("the door takes a worker");
+        let registered = Instant::now();
+        while !applied_since(&standby, registered)
+            .await
+            .expect("the standby's metrics page")
+        {
+            assert!(
+                registered.elapsed() < ROOM,
+                "the standby applies a frame behind the registration inside the room: {}",
+                standby.log()
+            );
+            tokio::time::sleep(PACE).await;
+        }
+
+        // The wait is far longer than the answer takes: a standby stands
+        // at the head.
+        let wait = Duration::from_secs(30);
+        let asked = Instant::now();
+        let down = proto::StepDownRequest {
+            successor: String::new(),
+            wait_ms: 30_000,
+        };
+        let answered = door.step_down(stating(down)).await;
+        let answered = answered.expect("the leader steps down");
+        assert_eq!(answered.into_inner(), proto::Ack::default());
+        assert!(
+            asked.elapsed() < wait / 2,
+            "the standby at the head met the wait: {:?}",
+            asked.elapsed()
+        );
+
+        // The standby takes the lease the leader let go, under a higher
+        // term, and the replica that stepped down leads no more.
+        let promoted = session_at(&standby)
+            .await
+            .expect("the standby leads inside the room");
+        assert!(promoted.term_floor() > led, "a take above term {led}");
+        let again = door
+            .step_down(stating(proto::StepDownRequest::default()))
+            .await;
+        let refused = again.expect_err("the replica that stepped down does not lead");
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+
+        drop(promoted);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("the stop's signal");
+            let stopped = replica.exited().expect("the replica stops");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
     };
     tokio::time::timeout(CASE, Box::pin(case))
         .await

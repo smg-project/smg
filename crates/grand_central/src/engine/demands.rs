@@ -43,6 +43,11 @@
 //! runtime with the wire, the references and their pipeline with the
 //! items', vision with the request's pixels. So the name follows the
 //! pass's order whether a request states a fact as a demand or as its own.
+//!
+//! No code of this file names another module of the engine:
+//! [`Demands::held_by`] is written beside `Role` in `engine/view.rs`, and
+//! [`UnmetDemand::stage`] beside the stage names it answers in
+//! `engine/decision.rs`.
 
 /// Where a request's media by reference may be processed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,10 +71,6 @@ pub enum References {
 /// nothing. Further demands add their fields: a host starts from
 /// `Demands::default()` and assigns the demands it states, since no literal
 /// of the record builds outside this crate.
-///
-/// [`Self::held_by`] is written beside [`Role`](crate::engine::Role), in
-/// `engine/view.rs`: it reads a role, and no code of this file names
-/// another module of the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Demands {
@@ -261,10 +262,6 @@ pub struct DemandFacts {
 /// request, then to the workers that decide its constraint as it was
 /// decided. Further demands add their cases: a host's match keeps an arm
 /// for the rest.
-///
-/// [`Self::stage`] is written beside the stage names it answers, in
-/// `engine/decision.rs`: no code of this file names another module of
-/// the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum UnmetDemand {

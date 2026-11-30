@@ -31,6 +31,9 @@ pub(crate) const REASON_TENANT_RATE_LIMIT: &str = "tenant_rate_limit";
 pub(crate) const REASON_MESSAGE_THREAD: &str = "message_thread";
 pub(crate) const REASON_NO_CONTENT_LENGTH: &str = "no_content_length";
 pub(crate) const REASON_NO_AVAILABLE_WORKER: &str = "no_available_worker";
+/// A body the JSON extractor decodes (one under `gzip` alone) is read by
+/// the extractor: it is not streamed to a worker as it came.
+pub(crate) const REASON_CONTENT_ENCODING: &str = "content_encoding";
 pub(crate) const REASON_MODEL_SELECTION: &str = "model_selection";
 pub(crate) const REASON_RETRYABLE: &str = "retryable";
 pub(crate) const REASON_RETRY_FORFEITED: &str = "retry_forfeited";

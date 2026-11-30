@@ -2,8 +2,9 @@
 //!
 //! The store shows its readers what a write left waiting at the end of the
 //! window the write fell in, and names that instant
-//! ([`MemoryStore::publish_due`]). No write pays for a publication itself:
-//! this loop keeps the instant and publishes at it ([`MemoryStore::publish`]).
+//! ([`MemoryStore::publish_due`]). A write that leaves a build waiting does
+//! not pay for its publication: this loop keeps the instant and publishes
+//! at it what is still owed ([`MemoryStore::publish`]).
 //! It runs on every replica for the serve's length, whoever wrote: a
 //! followed member reaches the published world as a leader's own does.
 //!

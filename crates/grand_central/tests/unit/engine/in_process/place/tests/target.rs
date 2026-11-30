@@ -52,21 +52,29 @@ fn naming(name: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// A request's headers that count how often the target header is read.
+/// A request's headers that count how often the target header is read,
+/// and how often any header is.
 pub(super) struct Counted<'a> {
     carried: &'a [(&'a str, &'a str)],
     pub(super) reads: Cell<u32>,
+    /// Every read of a header, whatever its name.
+    pub(super) every: Cell<u32>,
 }
 
 impl<'a> Counted<'a> {
     pub(super) fn of(carried: &'a [(&'a str, &'a str)]) -> Self {
-        let reads = Cell::new(0);
-        Self { carried, reads }
+        let (reads, every) = (Cell::new(0), Cell::new(0));
+        Self {
+            carried,
+            reads,
+            every,
+        }
     }
 }
 
 impl HeaderRead for Counted<'_> {
     fn header(&self, name: &str) -> Option<&[u8]> {
+        self.every.set(self.every.get() + 1);
         if name == TARGET {
             self.reads.set(self.reads.get() + 1);
         }
@@ -351,7 +359,7 @@ fn the_number_counts_among_the_workers_that_meet_the_requests_demands() {
 /// same list is answered so with no named worker, by its decision.
 #[test]
 fn a_list_refused_at_the_count_is_answered_a_fault() {
-    use crate::engine::list_cell::ListCell;
+    use crate::engine::in_process::lists::ListCell;
 
     let engine = hosted(preset("consistent_hashing"));
     let list = pool(3);

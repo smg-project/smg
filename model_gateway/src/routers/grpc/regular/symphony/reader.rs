@@ -114,14 +114,15 @@ pub(super) fn assignment(
 }
 
 /// The table as the request's asks make it: without its calls when the legacy path would run no
-/// tool parser (the response is not scanned for calls:
+/// tool parser and the table does not read a call with no tool declared (the response is not
+/// scanned for calls:
 /// [`scans_for_tool_calls_for`](crate::routers::grpc::spec::scans_for_tool_calls_for)), so a table that reads calls from the output's first byte (`json`,
 /// `xlam`) is content from it; without its thought when the request keeps the reasoning in the
 /// content, as the legacy path runs no reasoning parser then. A variant is a copy of the shared
 /// table; a request that asks for neither reads with the shared table itself. A `tool_choice` of
 /// `none` asks for no variant: the table keeps its calls and the reader drops them
 /// ([`Assignment::forbids_calls`]).
-pub(super) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> Arc<Format> {
+pub(crate) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> Arc<Format> {
     if !no_calls && !no_reasoning {
         return format;
     }
@@ -150,13 +151,29 @@ pub(super) fn forced(format: Arc<Format>, written: ForcedCall, no_reasoning: boo
     )
 }
 
+/// The table as a route reads a whole text by it that takes the thought out and hands the rest
+/// on to a reader of calls: without its calls, and where the table frames its messages with the
+/// frame of each as the model wrote it ([`Format::without_calls_as_written`]), so the text handed
+/// on still tells its answer from each of its calls. Kept per table as [`asked`]'s variants are.
+pub(crate) fn handing_on(format: Arc<Format>) -> Arc<Format> {
+    variant(
+        format,
+        Ask {
+            calls: Calls::NoneAsWritten,
+            no_reasoning: false,
+        },
+    )
+}
+
 /// What a request asks of the table's calls: read as the table reads them, none
-/// ([`Format::without_calls`]), or the one the JSON-schema constraint forces
+/// ([`Format::without_calls`]), none with each message's frame kept as written
+/// ([`Format::without_calls_as_written`]), or the one the JSON-schema constraint forces
 /// ([`Format::with_forced_call`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Calls {
     Read,
     None,
+    NoneAsWritten,
     Forced(ForcedCall),
 }
 
@@ -205,6 +222,7 @@ fn variant_of(mut format: Format, ask: Ask) -> Format {
     format = match ask.calls {
         Calls::Read => format,
         Calls::None => format.without_calls(),
+        Calls::NoneAsWritten => format.without_calls_as_written(),
         Calls::Forced(written) => format.with_forced_call(written),
     };
     if ask.no_reasoning {
@@ -213,7 +231,7 @@ fn variant_of(mut format: Format, ask: Ask) -> Format {
     format
 }
 
-/// The variants [`asked`] and [`forced`] made of the shared tables, by the
+/// The variants [`asked`], [`handing_on`] and [`forced`] made of the shared tables, by the
 /// table's address and the ask. A chat request without tools asks for the
 /// table without its calls, which was rebuilt from the shared table on every
 /// such request (a clone and the walks of `without_calls`: 19 allocation calls
@@ -228,8 +246,8 @@ type AskedVariants = FxHashMap<(usize, Ask), AskedVariant>;
 
 /// How many variants are kept before the map starts over: the registry's
 /// groups, the named tables and the templates' tables come to a few hundred,
-/// each with up to three asks and, for a call the JSON schema forces, four
-/// more; a gateway serving the tables of the models it runs with every ask
+/// each with up to three asks, one more of a parse route and, for a call the
+/// JSON schema forces, four more; a gateway serving the tables of the models it runs with every ask
 /// stays under this, and a stream of tables built per worker cannot grow the
 /// map without bound.
 const ASKED_VARIANTS_KEPT: usize = 1024;
@@ -270,7 +288,8 @@ pub(crate) fn assign(
 /// Symphony's assignment to a request, if a table reads the response (`read`, the table decision:
 /// preparation reads it once per request, [`reading`](super::names::reading), and request building
 /// passes it, `ProcessingState::reading`). The table goes without its calls where the legacy path
-/// would run no tool parser, without its thought where it would run no reasoning parser
+/// would run no tool parser and the table reads no call with no tool declared, without its
+/// thought where it would run no reasoning parser
 /// ([`Asks::no_calls_for`], [`Asks::no_reasoning`], [`asked`]). A call the conversation
 /// established without a tool inventory comes back as a call under either parser.
 ///
@@ -325,6 +344,10 @@ pub(crate) fn assign_for(
             return None;
         }
     };
+    // The word of the table that reads the response, read once for the rule's two uses below
+    // (`Asks::no_calls_for`, `Asks::forbids_for`); request building reads the word of the table
+    // as assigned for the response spec (its variant without calls answers `false`).
+    let table_reads = format.reads_calls_without_tools();
     let schema_alone = constraint.is_some_and(|(kind, _)| kind == "json_schema");
     let (format, forcing, is_forced) = if schema_alone {
         match asks.choice().as_deref() {
@@ -342,7 +365,11 @@ pub(crate) fn assign_for(
         }
     } else {
         (
-            asked(format, asks.no_calls_for(provider), asks.no_reasoning()),
+            asked(
+                format,
+                asks.no_calls_for(provider, table_reads),
+                asks.no_reasoning(),
+            ),
             None,
             false,
         )
@@ -382,7 +409,7 @@ pub(crate) fn assign_for(
             format,
             asks.model(),
             prompt,
-            asks.forbids_for(provider),
+            asks.forbids_for(provider, table_reads),
             asks.past_the_end(),
             forcing,
             forced_ids,

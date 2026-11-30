@@ -3,12 +3,12 @@
 //! entry.
 //!
 //! It is asked for a cell whose request is plain and carries no key, and
-//! for a cell that hands lists of its own, a pair's or an encode request's
-//! ([`asked_with_lists`]). For a plain cell the caller states the model,
-//! its list and a prompt of the size the plain request states, and says
-//! the dispatch and the end of the placement it is answered. It lends no
-//! load snapshot: the engine reads its own. The result line names the
-//! entry asked (`entry=`).
+//! for a cell that hands lists of its own ([`asked_with_lists`]): a
+//! pair's, or an encode request's whose request states no hard demand.
+//! For a plain cell the caller states the model, its list and a prompt of
+//! the size the plain request states, and says the dispatch and the end
+//! of the placement it is answered. It lends no load snapshot: the engine
+//! reads its own. The result line names the entry asked (`entry=`).
 //!
 //! Every request of a plain cell states its prompt's entry in a token tree
 //! ([`Prompt::entry`]), as a host that lends one states it for each
@@ -30,7 +30,7 @@ use smg_grand_central::{
     tracking::{Outcome, Placement, Side, TransportClass},
 };
 
-use super::{conversations, pair, ruled, worded, Host, Run, MODEL, RING};
+use super::{conversations, handed, pair, ruled, worded, Host, Run, MODEL, RING};
 
 /// The prompt a request by the one call states: 1,024 token ids, the size
 /// the plain request states.
@@ -47,11 +47,14 @@ impl PromptEntry for Whole {
 }
 
 /// The entry `value` names: `decide_at`, the engine's entry, `place`,
-/// `place` with a rule ([`ruled::names`]), or `place` with a prompt of text
-/// ([`worded::ENTRY`]).
+/// `place` with a rule ([`ruled::names`]), `place` with a prompt of text
+/// ([`worded::ENTRY`]), or `place` by a host that lets a request's sides go
+/// on another thread ([`handed::ENTRY`]).
 pub(super) fn named(value: &str) -> String {
-    let known =
-        matches!(value, "decide_at" | "place" | worded::ENTRY | pair::NAMED) || ruled::names(value);
+    let known = matches!(
+        value,
+        "decide_at" | "place" | worded::ENTRY | pair::NAMED | handed::ENTRY
+    ) || ruled::names(value);
     assert!(known, "no entry {value}");
     value.to_owned()
 }
@@ -64,7 +67,8 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// model, a list and a prompt's size: a cell whose request carries a key is
 /// not asked through it, and the run stops on one.
 pub(super) fn asked(run: &Run, host: &Host) -> bool {
-    if !(matches!(&*run.entry, "place" | worded::ENTRY) || ruled::names(&run.entry)) {
+    let asks = matches!(&*run.entry, "place" | worded::ENTRY | handed::ENTRY);
+    if !(asks || ruled::names(&run.entry)) {
         return false;
     }
     let keyed = (host.request)(0).facts.session_key != Identity::NONE;
@@ -91,7 +95,15 @@ pub(super) fn lent(host: &Host) -> Option<&'static dyn LentRing> {
 /// is not moved. The call answers a worker and no place of the list, so
 /// the place this says is the first. With `rule` the request states a
 /// route's rule ([`ruled::admits`]), and it lends `ring` ([`lent`]).
-pub(super) fn one(host: &Host, rule: bool, ring: Option<&'static dyn LentRing>) -> Option<u32> {
+///
+/// Under `HANDED` the placement that owes them is moved instead, as a host
+/// that keeps a side with its send moves it, and let go on another thread
+/// ([`handed::over`]). Every other run's turn is compiled without it.
+pub(super) fn one<const HANDED: bool>(
+    host: &Host,
+    rule: bool,
+    ring: Option<&'static dyn LentRing>,
+) -> Option<u32> {
     // The route's rule is read before the request starts. The request then
     // starts in a block of its own, with nothing between its start and its
     // assignments, so that it can be written once.
@@ -105,6 +117,13 @@ pub(super) fn one(host: &Host, rule: bool, ring: Option<&'static dyn LentRing>) 
         request
     };
     let mut answer = host.engine.place(&request);
+    if HANDED {
+        let placement = answer.ok()?;
+        if placement.owes_events() {
+            return handed::over(placement);
+        }
+        return Some(0);
+    }
     let placement = answer.as_mut().ok()?;
     if placement.owes_events() {
         said(placement);
@@ -162,6 +181,7 @@ pub(super) fn word() -> &'static str {
     if ASKED.load(Ordering::Relaxed) {
         ruled::word()
             .or_else(worded::word)
+            .or_else(handed::word)
             .or_else(pair::word)
             .unwrap_or(" entry=place")
     } else {
@@ -170,15 +190,19 @@ pub(super) fn word() -> &'static str {
 }
 
 /// Whether `run` asks the one call of a cell that hands lists of its own,
-/// which its own file runs: a pair's, or an encode request's. Either takes
-/// a route's rule, which its file then states ([`ruled::stated`]). A pair's
-/// cell names a worker too (`names`): an encode request's names none, and
-/// the run stops on that entry. The result line's word says the entry
-/// asked.
+/// which its own file runs: a pair's, or an encode request's whose request
+/// states no hard demand (its file stops the run on one that states one).
+/// Either takes a route's rule, which its file then states
+/// ([`ruled::stated`]). A pair's cell names a worker too (`names`), and
+/// hands its sides to another thread ([`handed::ENTRY`]): an encode
+/// request's does neither, and the run stops on either entry. The result
+/// line's word says the entry asked.
 pub(super) fn asked_with_lists(run: &Run, names: bool) -> bool {
     let named = run.entry == pair::NAMED;
     assert!(names || !named, "such a cell names no worker");
-    let asked = ruled::names(&run.entry) || named || run.entry == "place";
+    let handed = run.entry == handed::ENTRY;
+    assert!(names || !handed, "such a cell hands no side on");
+    let asked = ruled::names(&run.entry) || named || handed || run.entry == "place";
     ASKED.store(asked, Ordering::Relaxed);
     asked
 }

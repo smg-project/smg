@@ -197,6 +197,38 @@ fn each_side_of_a_pair_follows_its_keys_pin_by_its_own_session() {
     assert_eq!(claims, (claimed, DecodeVerdict::CLAIMED));
 }
 
+/// A side of a pair whose key a full session table gave no room is placed
+/// as a new key's side is and says no verdict: the pick for the prefill
+/// side, the first target's pair for the decode side. Each side asks the
+/// table by its own session, so a pair can find room for one side alone.
+/// A side that says no verdict is written no pin by its dispatch.
+#[test]
+fn a_side_of_a_pair_a_full_table_gave_no_room_says_no_verdict() {
+    let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
+    let mut scratch = Scratch::new();
+    // The least loaded prefill is the second, the least loaded decode
+    // the third.
+    let sides = two_sides(&[5, 0, 5], &[5, 5, 0]);
+    let pinned = |facts: &RequestFacts<'_>| {
+        side_sessions(facts).map(|session| engine.sessions.pins(session).map(|pins| pins[0]))
+    };
+    // One room is left. The first pair's prefill side takes it and is
+    // claimed, and its decode side finds the table full.
+    engine.sessions().one_room_left();
+    let first = pair_request(Some(7));
+    let (places, verdicts) = pair_placed(&engine, &first, &sides, &mut scratch);
+    assert_eq!(places, (1, 2));
+    let claimed = SessionVerdict::Claimed(sides[0][1].id);
+    assert_eq!(verdicts, (claimed, DecodeVerdict::NONE));
+    assert_eq!(pinned(&first), [Some(sides[0][1].id), None]);
+    // The next key's pair finds it full on both sides.
+    let next = pair_request(Some(8));
+    let (places, verdicts) = pair_placed(&engine, &next, &sides, &mut scratch);
+    assert_eq!(places, (1, 2));
+    assert_eq!(verdicts, (SessionVerdict::None, DecodeVerdict::NONE));
+    assert_eq!(pinned(&next), [None, None]);
+}
+
 /// A side whose picker leaves the placement to the rule is placed by
 /// the rule's assignment, a request with a key and one with none
 /// alike: under `min_load` each side takes its fewest in flight. The
@@ -1164,6 +1196,71 @@ fn a_decode_side_under_a_rule_leaves_the_prefills_buffer_to_the_prefill() {
     }
 }
 
+/// Which shadows of a pair's binding give a decision: each side's at the
+/// pair's decision, the prefill's first, then the decode's by the entry
+/// of a decode decided again.
+type ShadowsDeciding = ([bool; 2], bool);
+
+/// [`ShadowsDeciding`] for a request under `key`, and what the shadows'
+/// runs ask the lender: each ask as the place of its run in that order
+/// and the profile it names. The pair is decided over two prefills and
+/// two decodes that pair all with all. The last entry is asked itself,
+/// behind the first target's prefill: no live decode is decided again.
+/// The lender lends nothing.
+fn shadows_asked(engine: &Engine, key: Option<u64>) -> (ShadowsDeciding, Vec<(usize, u16)>) {
+    let [prefills, decodes] = two_sides(&[0, 5], &[0, 5]);
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let (run, asked) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+    let lends: &dyn Fn(u16) -> Option<(&'static dyn LentRing, &'static [u64])> = &|profile| {
+        asked.borrow_mut().push((run.get(), profile));
+        None
+    };
+    let facts = pair_request(key);
+    let mut scratch = Scratch::new();
+    let live = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = live.pick().expect("a pair");
+    let held = pick.targets.first().expect("the pair's first target").id;
+    let sides = PairSide::BOTH.map(|side| {
+        run.set(side.index());
+        let shadow = engine.shadow_side(
+            0,
+            side,
+            &facts,
+            &pool,
+            pools,
+            &cx,
+            &cx,
+            pick,
+            &mut scratch,
+            lends,
+        );
+        shadow.is_some()
+    });
+    run.set(2);
+    let later = engine.shadow_decode_later(
+        0,
+        &facts,
+        &pool,
+        pools,
+        held,
+        None,
+        &cx,
+        &mut scratch,
+        lends,
+    );
+    ((sides, later.is_some()), asked.take())
+}
+
+/// [`ShadowsDeciding`] alone, of [`shadows_asked`].
+fn deciding(engine: &Engine, key: Option<u64>) -> ShadowsDeciding {
+    shadows_asked(engine, key).0
+}
+
 /// Beside a side its binding's sessions rule placed, the engine runs
 /// no shadow of that side, at the pair's decision and at a decode
 /// decided again: a shadow's run is put to no sessions rule and to no
@@ -1177,49 +1274,6 @@ fn a_decode_side_under_a_rule_leaves_the_prefills_buffer_to_the_prefill() {
 /// run speaks.
 #[test]
 fn a_side_its_sessions_rule_placed_is_run_no_shadow() {
-    let [prefills, decodes] = two_sides(&[0, 5], &[0, 5]);
-    let pools = PairPools {
-        prefills: &prefills,
-        decodes: &decodes,
-        ..PairPools::default()
-    };
-    let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    // Which runs speak: each side's at the pair's decision, then the
-    // later decode's.
-    let ran = |engine: &Engine, key: Option<u64>| {
-        let facts = pair_request(key);
-        let mut scratch = Scratch::new();
-        let live = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
-        let pick = live.pick().expect("a pair");
-        let held = pick.targets.first().expect("the pair's first target").id;
-        let sides = PairSide::BOTH.map(|side| {
-            let shadow = engine.shadow_side(
-                0,
-                side,
-                &facts,
-                &pool,
-                pools,
-                &cx,
-                &cx,
-                pick,
-                &mut scratch,
-                &|_| None,
-            );
-            shadow.is_some()
-        });
-        let later = engine.shadow_decode_later(
-            0,
-            &facts,
-            &pool,
-            pools,
-            held,
-            None,
-            &cx,
-            &mut scratch,
-            &|_| None,
-        );
-        (sides, later.is_some())
-    };
     let rule = SessionRule {
         inflight_cap: 0,
         ..SESSIONS
@@ -1232,8 +1286,8 @@ fn a_side_its_sessions_rule_placed_is_run_no_shadow() {
     };
     let profiles = (0..3).map(|_| least_requests_profile()).collect();
     let engine = Engine::new(profiles, vec![ruled], 1, Needs::default());
-    assert_eq!(ran(&engine, Some(7)), ([false; 2], false));
-    assert_eq!(ran(&engine, None), ([true; 2], true));
+    assert_eq!(deciding(&engine, Some(7)), ([false; 2], false));
+    assert_eq!(deciding(&engine, None), ([true; 2], true));
     // A rule that names one side leaves the other to its profile: that
     // side's shadow speaks beside a keyed request, the decode's at a
     // decode decided again too.
@@ -1249,8 +1303,8 @@ fn a_side_its_sessions_rule_placed_is_run_no_shadow() {
         };
         let profiles = (0..3).map(|_| least_requests_profile()).collect();
         let engine = Engine::new(profiles, vec![one_side], 1, Needs::default());
-        assert_eq!(ran(&engine, Some(7)), speak, "{sides:?}");
-        assert_eq!(ran(&engine, None), ([true; 2], true), "{sides:?}");
+        assert_eq!(deciding(&engine, Some(7)), speak, "{sides:?}");
+        assert_eq!(deciding(&engine, None), ([true; 2], true), "{sides:?}");
     }
     let assigned = Binding {
         decode_profile: Some(3),
@@ -1262,7 +1316,84 @@ fn a_side_its_sessions_rule_placed_is_run_no_shadow() {
     profiles.extend((0..3).map(|_| least_requests_profile()));
     let engine = Engine::new(profiles, vec![assigned], 1, Needs::default());
     assert!(engine.shadows_side(0, PairSide::Prefill), "named and free");
-    assert_eq!(ran(&engine, None), ([false, true], true));
+    assert_eq!(deciding(&engine, None), ([false, true], true));
+}
+
+/// A filter that declares the ring need and keeps every row.
+#[derive(Debug)]
+struct AsksTheRing;
+
+impl Filter for AsksTheRing {
+    fn name(&self) -> &'static str {
+        "asks-the-ring"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            ring: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// A shadow one of whose filters declares the ring need stands aside,
+/// as a shadow with no such filter does, where a keyed request's side is
+/// its binding's sessions rule's. That is asked ahead of the shadow's
+/// place on a ring: no ring is asked for there. So it is at the pair's
+/// decision and at the entry of a decode decided again, under a rule
+/// that hands a new key to the profile and under one that places it by a
+/// count. The live sides here hold a picker of their own and read no
+/// ring. Beside them the shadow of a side the rule does not name gives a
+/// decision, and for a request with no key both sides' do. Each such run
+/// asks the lender once, under its own profile.
+#[test]
+fn a_shadow_whose_filter_asks_the_ring_stands_aside_on_a_keyed_side_of_its_rule() {
+    let asking = || {
+        let mut profile = least_requests_profile();
+        profile.filters.push(Box::new(AsksTheRing));
+        profile
+    };
+    for assignment in [Assignment::Delegate, Assignment::MinLoad] {
+        // For a keyed request under each rule: which shadows give a
+        // decision, and each ask of the lender as its run's place and the
+        // profile it names. The prefill's shadow is profile 1, and the
+        // decode's is 2.
+        let keyed = [
+            (SessionSides::Any, ([false; 2], false), vec![]),
+            (
+                SessionSides::Prefill,
+                ([false, true], true),
+                vec![(1, 2), (2, 2)],
+            ),
+            (SessionSides::Decode, ([true, false], false), vec![(0, 1)]),
+        ];
+        for (sides, decide, asks) in keyed {
+            let rule = SessionRule {
+                sides,
+                assignment,
+                inflight_cap: 0,
+                ..SESSIONS
+            };
+            let binding = Binding {
+                shadow: Some(1),
+                decode_shadow: Some(2),
+                sessions: Some(rule),
+                ..pair_binding()
+            };
+            let profiles = vec![least_requests_profile(), asking(), asking()];
+            let engine = Engine::new(profiles, vec![binding], 1, Needs::default());
+            let marked = [0, 1, 2].map(|profile: usize| engine.marks[profile].ring_filter());
+            assert_eq!(marked, [false, true, true], "the shadows' filter alone");
+            let case = format!("{sides:?}, {assignment:?}");
+            assert_eq!(shadows_asked(&engine, Some(7)), (decide, asks), "{case}");
+            let every = (([true; 2], true), vec![(0, 1), (1, 2), (2, 2)]);
+            assert_eq!(shadows_asked(&engine, None), every, "{case}");
+        }
+    }
 }
 
 /// A later decode of a key follows the key's decode pin: the call
@@ -1448,6 +1579,12 @@ fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
 /// sessions rule with no cap that names `sides`. Where `times` states
 /// them, the rule has its two times: its idle time, then its sweep.
 fn sided_engine(sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
+    sided_engine_under(Plan::PdPair, sides, times)
+}
+
+/// [`sided_engine`] under `plan`: the pair plan, or the plan of three
+/// sides, whose encode side runs the one profile too.
+fn sided_engine_under(plan: Plan, sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
     let rule = SessionRule {
         sides,
         inflight_cap: 0,
@@ -1456,6 +1593,7 @@ fn sided_engine(sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
         ..SESSIONS
     };
     let binding = Binding {
+        plan,
         sessions: Some(rule),
         ..pair_binding()
     };
@@ -1608,6 +1746,49 @@ fn a_rule_writes_no_pin_on_a_side_of_a_pair_it_does_not_name() {
     }
 }
 
+/// Under the plan of three sides a rule names the one side of the pair it
+/// covers too, and the plan's pair is decided as a pair's is. The side the
+/// rule names keeps its key's worker. The other goes where the loads
+/// point, at the pair's decision and where its decode is asked again, and
+/// the table holds no pin of it.
+#[test]
+fn a_rule_names_the_side_of_the_pair_it_covers_under_the_plan_of_three_sides() {
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    for (sides, left) in ONE_SIDE {
+        let engine = sided_engine_under(Plan::Epd { encode: 0 }, sides, None);
+        let mut scratch = Scratch::new();
+        let keyed = pair_request(Some(7));
+        // The least loaded worker of each side is its second.
+        let first = two_sides(&[5, 0, 5], &[5, 0, 5]);
+        let (places, _) = pair_placed(&engine, &keyed, &first, &mut scratch);
+        assert_eq!(places, (1, 1), "{sides:?}");
+        // The loads point at the third worker of each side.
+        let moved = two_sides(&[9, 9, 0], &[9, 9, 0]);
+        let (places, _) = pair_placed(&engine, &keyed, &moved, &mut scratch);
+        let mut expected = [1; 2];
+        expected[left] = 2;
+        assert_eq!([places.0, places.1], expected, "{sides:?}");
+        let sessions = side_sessions(&keyed);
+        let pin = |side: usize| engine.sessions.pins(sessions[side]).map(|pins| pins[0]);
+        assert_eq!(pin(left), None, "{sides:?}");
+        assert_eq!(pin(1 - left), Some(first[1 - left][1].id), "{sides:?}");
+        assert_eq!(engine.sessions.len(), 1, "{sides:?}");
+        // The decode asked again behind the pair's prefill.
+        let [prefills, decodes] = &moved;
+        let pools = PairPools {
+            prefills,
+            decodes,
+            ..PairPools::default()
+        };
+        let prefill = prefills[expected[0] as usize].id;
+        let again = engine.decide_decode(&keyed, &pool, pools, prefill, None, &cx, &mut scratch);
+        let again = again.pick().and_then(|pick| pick.targets.first().copied());
+        let again = again.and_then(|target| target.pair);
+        let again = again.map(|pair| pair.decode_position);
+        assert_eq!(again, Some(expected[1]), "{sides:?}");
+    }
+}
+
 /// The rule's word of a side holds in each of the two runs a host's
 /// first partners make of the prefill side. Where the one prefill with
 /// a first partner open is healthy, the first run makes the pair of it
@@ -1658,6 +1839,67 @@ fn a_side_the_rule_does_not_name_is_its_profiles_in_both_prefill_runs() {
             let answer = pair_placed_in(&engine, &keyed, pools, &mut Scratch::new());
             assert_eq!(answer, ((place, place), verdicts), "{sides:?}, {healthy}");
         }
+    }
+}
+
+/// A picker that leaves the placement to the rule, on the one side the
+/// rule names, beside a side left to its profile: what the routing
+/// settings write for a pair with one `manual` side. The named side is
+/// the rule's, a request with a key and one with none alike. Under
+/// `min_load` it takes its fewest in flight, and a key stays on its
+/// worker past the loads. The other side goes where its profile says for
+/// both, and states no verdict.
+///
+/// The gateway's own routing places each side of a pair by that side's
+/// policy (`set_side_policy` in `model_gateway/src/policies/registry.rs`).
+/// Its manual policy places a request with no key by its assignment
+/// (`select_worker_impl` in `model_gateway/src/policies/manual.rs`).
+#[test]
+fn a_manual_side_the_rule_names_stands_beside_a_side_left_to_its_profile() {
+    for (sides, left) in ONE_SIDE {
+        let mut profiles = vec![manual_profile(), manual_profile()];
+        profiles[left] = least_requests_profile();
+        let rule = SessionRule {
+            sides,
+            assignment: Assignment::MinLoad,
+            inflight_cap: 0,
+            ..SESSIONS
+        };
+        let binding = Binding {
+            decode_profile: Some(1),
+            sessions: Some(rule),
+            ..pair_binding()
+        };
+        let engine = Engine::new(profiles, vec![binding], 1, Needs::default());
+        let mut scratch = Scratch::new();
+        // The fewest in flight are the second prefill and the third
+        // decode. The side the rule names claims its worker.
+        let first = two_sides(&[3, 1, 2], &[2, 3, 1]);
+        let keyed = pair_request(Some(7));
+        let (places, verdicts) = pair_placed(&engine, &keyed, &first, &mut scratch);
+        assert_eq!(places, (1, 2), "{sides:?}");
+        let claims = [
+            (SessionVerdict::None, DecodeVerdict::CLAIMED),
+            (SessionVerdict::Claimed(first[0][1].id), DecodeVerdict::NONE),
+        ];
+        assert_eq!(verdicts, claims[left], "{sides:?}");
+        // The loads now point to the first worker of each side. The
+        // named side keeps the key's worker, and the other follows them.
+        let moved = two_sides(&[0, 5, 2], &[1, 3, 9]);
+        let (places, verdicts) = pair_placed(&engine, &keyed, &moved, &mut scratch);
+        assert_eq!(places, [(0, 2), (1, 0)][left], "{sides:?}");
+        let pins = [
+            (SessionVerdict::None, DecodeVerdict::PINNED),
+            (SessionVerdict::Pinned, DecodeVerdict::NONE),
+        ];
+        assert_eq!(verdicts, pins[left], "{sides:?}");
+        // A request with no key follows the loads on both sides, on the
+        // named side by the rule's assignment, and pins nothing.
+        let plain = pair_request(None);
+        let (places, verdicts) = pair_placed(&engine, &plain, &moved, &mut scratch);
+        assert_eq!(places, (0, 0), "{sides:?}");
+        let none = (SessionVerdict::None, DecodeVerdict::NONE);
+        assert_eq!(verdicts, none, "{sides:?}");
     }
 }
 
@@ -1742,4 +1984,63 @@ fn a_decode_side_left_out_under_a_picker_that_waits_for_the_rule_stops_a_debug_b
         ..pair_binding()
     };
     let _ = Engine::new(vec![manual_profile()], vec![binding], 1, Needs::default());
+}
+
+/// The build that holds no such stop: with debug assertions off the
+/// engine is built with that binding, and the side its rule leaves out
+/// is the rule's all the same, since its picker has no stages to place
+/// it by. Under each rule that names one side, a key's first pair
+/// claims on both sides the worker with the fewest requests in flight:
+/// `min_load` says so, and under such a picker `delegate` reads the same
+/// count. The table then holds a pin for each side, and the key's next
+/// pair follows both pins past the loads. A request with no key follows
+/// the loads and pins nothing.
+///
+/// A debug build stops at the first engine this case builds, as the two
+/// cases above do. No hosted job builds the cases with debug assertions
+/// off: that side runs by hand, under
+/// `--config profile.dev.package.smg-grand-central.debug-assertions=false`.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "on a side the rule's sides leave out")
+)]
+fn a_side_left_out_under_a_picker_that_waits_for_the_rule_is_the_rules_with_no_debug_stop() {
+    for assignment in [Assignment::Delegate, Assignment::MinLoad] {
+        for (sides, _) in ONE_SIDE {
+            let rule = SessionRule {
+                sides,
+                assignment,
+                inflight_cap: 0,
+                ..SESSIONS
+            };
+            let binding = Binding {
+                sessions: Some(rule),
+                ..pair_binding()
+            };
+            let engine = Engine::new(vec![manual_profile()], vec![binding], 1, Needs::default());
+            let mut scratch = Scratch::new();
+            let case = format!("{sides:?}, {assignment:?}");
+            // The fewest in flight: the second prefill and the third decode.
+            let first = two_sides(&[3, 1, 2], &[2, 3, 1]);
+            let keyed = pair_request(Some(7));
+            let (places, verdicts) = pair_placed(&engine, &keyed, &first, &mut scratch);
+            assert_eq!(places, (1, 2), "{case}");
+            let claimed = SessionVerdict::Claimed(first[0][1].id);
+            assert_eq!(verdicts, (claimed, DecodeVerdict::CLAIMED), "{case}");
+            let pins = side_sessions(&keyed).map(|session| engine.sessions.pins(session));
+            let held = [first[0][1].id, first[1][2].id].map(|id| Some([id, WorkerId(0)]));
+            assert_eq!(pins, held, "{case}: a pin for each side");
+            let moved = two_sides(&[0, 5, 2], &[1, 3, 9]);
+            let (places, verdicts) = pair_placed(&engine, &keyed, &moved, &mut scratch);
+            assert_eq!(places, (1, 2), "{case}");
+            let pinned = (SessionVerdict::Pinned, DecodeVerdict::PINNED);
+            assert_eq!(verdicts, pinned, "{case}: both pins followed");
+            let plain = pair_request(None);
+            let (places, verdicts) = pair_placed(&engine, &plain, &moved, &mut scratch);
+            assert_eq!(places, (0, 0), "{case}");
+            assert_eq!(verdicts, (SessionVerdict::None, DecodeVerdict::NONE));
+            assert_eq!(engine.sessions.len(), 2, "{case}: the key's two entries");
+        }
+    }
 }

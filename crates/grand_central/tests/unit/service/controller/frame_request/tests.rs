@@ -18,10 +18,9 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, ShedReason, MAX_TARGETS, SUBSET_HINT},
-        decision_engine::{Decided, Plain, Request, RequestMaker, WorkerLists},
-        in_process::InProcess,
-        list_cell::PublishedList,
-        pair_classes::PartnerClasses,
+        decision_engine::{Decided, Plain, Request, RequestMaker},
+        framework::pair_classes::PartnerClasses,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         view::{
             fingerprint, Constraints, FixedFacts, HashKind, Header, Identity, MediaCounts,
             ModelFingerprint, Phase, RequestFacts, SessionCountedUnder, WireModes, WorkerId,
@@ -136,7 +135,9 @@ impl RequestMaker for Stated<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.request
     }
+}
 
+impl LendsLists for Stated<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::Single(self.members.lent())
     }
@@ -161,14 +162,16 @@ impl RequestMaker for SaysPlain<'_> {
             prompt_tokens: 0,
         })
     }
+}
 
+impl LendsLists for SaysPlain<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.0.workers()
     }
 }
 
 /// The engine's answer to `maker` at `now`.
-fn decided(engine: &InProcess, maker: &impl RequestMaker, now: Instant) -> Decided {
+fn decided(engine: &InProcess, maker: &impl LendsLists, now: Instant) -> Decided {
     engine.decide_at(maker, || now).expect("an answer")
 }
 
@@ -745,7 +748,10 @@ fn a_count_past_its_records_width_is_made_at_its_widest_and_a_header_past_256_na
 /// (`MAX_TARGETS`; a rotation's whole pick, `policies/round_robin.rs`): a
 /// gateway's dispatch names a target of the answer by its index. So the
 /// maker never says its request plain. Said plain, the same frame is
-/// answered the one place a caller in process takes.
+/// answered the one place a caller in process takes. A keyed frame under
+/// the ring's preset names four too: its ring's first worker alone is
+/// what the engine's own placing call is named, and no frame's maker is
+/// that call.
 #[test]
 fn a_frames_decision_names_its_alternates() {
     let engine = engine("round_robin");
@@ -767,6 +773,18 @@ fn a_frames_decision_names_its_alternates() {
 
     let alone = places(&decided(&engine, &SaysPlain(maker), now));
     assert_eq!(alone.len(), 1, "{alone:?}");
+
+    let ring = self::engine("consistent_hashing");
+    let keyed = frame_of(7, |frame| {
+        let facts = frame.facts.as_mut().expect("the frame has facts");
+        let form = Some(Form::Plain("talk-1".to_owned()));
+        facts.session_key = Some(proto::Identity { form });
+    });
+    let mut buffers = Lists::default();
+    let lists = buffers.of(&keyed);
+    let maker = FrameRequest::new(&keyed, &lists, LEFT, WorkerLists::Single(members.lent()));
+    let named = places(&decided(&ring, &maker, now));
+    assert_eq!(named.len(), MAX_TARGETS, "a keyed frame: {named:?}");
 }
 
 /// A request told the load snapshot its decision reads is decided by that

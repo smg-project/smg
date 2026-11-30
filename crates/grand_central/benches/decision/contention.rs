@@ -42,9 +42,9 @@ use smg_grand_central::{
 /// excludes three rows drawn from a mixed seed, so most decisions see a set
 /// the table has forgotten: the claim path, with its one shared count.
 /// `least_load_rising` dates its bookings at one clock every thread advances,
-/// so a rank row's lanes interleave by instant and a send past the row's
-/// bound reads every lane's front for the oldest (the tied rows drain one
-/// lane): the price of retiring in order.
+/// so a rank row's lanes interleave by instant and a settle of a row past
+/// its bound takes the oldest from lane after lane (the tied rows drain
+/// one lane): the price of folding in order.
 const PRESETS: [&str; 6] = [
     "least_load",
     "least_load_rising",

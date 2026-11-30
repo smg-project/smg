@@ -161,8 +161,8 @@ fn a_removal_takes_only_the_row_its_asker_saw() {
 }
 
 #[test]
-fn a_refresh_writes_its_workers_labels_and_no_other_fact() {
-    check_refresh(hosted_door).expect("the makers and their rows");
+fn a_found_workers_context_window_holds_at_the_hosted_door() {
+    check_window(hosted_door).expect("a moved window, an add again, the bound");
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn the_two_doors_answer_one_row_alike() {
 /// The controller's door reads a built worker's facts alone. Its log
 /// carries no pairing descriptor and its room test refuses a row that
 /// states one. So a worker that reports a transport and a version is
-/// registered and refreshed here, and its row states no descriptor.
+/// registered here, and its row states no descriptor.
 #[test]
 fn a_worker_that_reports_pairing_facts_is_laid_with_no_descriptor() {
     const HTTP: &str = "http://10.0.0.6:8000";
@@ -358,169 +358,4 @@ fn a_worker_that_reports_pairing_facts_is_laid_with_no_descriptor() {
     assert!(wrote.is_ok(), "{wrote:?}");
     let row = store.by_key(HTTP).expect("the registered row");
     assert_eq!(row.facts.pairing, None);
-
-    let wrote = door.refreshed(standing(&row), &built("2"), &first);
-    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(row.id)));
-    let refreshed = store.by_key(HTTP).expect("the refreshed row");
-    assert_eq!(refreshed.facts.pairing, None);
-    let version = refreshed.facts.labels.get("version");
-    assert_eq!(version.map(String::as_str), Some("2"));
-}
-
-/// A registration may state the default's own window in so many words:
-/// its row keeps the number, and the object built from the row waits it.
-/// A refresh reads that object back as its row states it, so it moves the
-/// row's labels, as it does for a row that states another window or none.
-#[test]
-fn a_row_that_states_the_default_window_takes_a_label_refresh() {
-    use smg_worker::worker::HealthCheckConfig;
-
-    let default = u32::try_from(HealthCheckConfig::default().drain_settle_secs)
-        .expect("the default window in a row's width");
-    let (store, door) = door();
-    let door = Arc::new(door);
-    let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
-    for (host, window) in [(1, None), (2, Some(default + 40)), (3, Some(default))] {
-        let url = format!("grpc://10.0.1.{host}:8000");
-        let stated = proto::WorkerSpec {
-            drain_settle_secs: window,
-            ..unchecked(&url)
-        };
-        door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
-            .expect("one row");
-        let row = store.by_key(&url).expect("the registered row");
-        assert_eq!(row.facts.drain_settle_secs, window);
-        // What a refresh rebuilt: the row's object under another label.
-        let first = crate::worker_host::object(&row);
-        let relabelled = WorkerRow {
-            facts: WorkerFacts {
-                labels: [("tier".to_owned(), "silver".to_owned())].into(),
-                ..row.facts.clone()
-            },
-            ..row.clone()
-        };
-        let built = crate::worker_host::object(&relabelled);
-        let wrote = hosted.refreshed(standing(&row), &built, &first);
-        assert_eq!(
-            wrote,
-            Ok(MembershipWriteOutcome::InPlace(row.id)),
-            "a row that states {window:?}"
-        );
-        let refreshed = store.by_key(&url).expect("the refreshed row");
-        assert_eq!(refreshed.facts.drain_settle_secs, window);
-        let tier = refreshed.facts.labels.get("tier");
-        assert_eq!(tier.map(String::as_str), Some("silver"));
-    }
-}
-
-/// A registration may state a health policy with a part of a second, and a
-/// runtime the worker crate does not know or writes otherwise. The row
-/// keeps each as stated, and its object holds a narrower form: the object
-/// does not read back as the row. A refresh holds its worker against the
-/// row's own object, so the labels move and the row keeps its own word of
-/// every other fact.
-#[test]
-fn a_row_that_states_what_its_object_holds_narrower_takes_a_label_refresh() {
-    use smg_worker::worker::{HealthCheckConfig, RuntimeType};
-
-    let default = u32::try_from(HealthCheckConfig::default().drain_settle_secs)
-        .expect("the default window in a row's width");
-    let (store, door) = door();
-    let door = Arc::new(door);
-    let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
-    let policy = |timeout_ms: u32, check_interval_ms: u32| {
-        Some(proto::HealthPolicy {
-            disabled: true,
-            timeout_ms,
-            check_interval_ms,
-            ..Default::default()
-        })
-    };
-    let last = "grpc://10.0.2.6:8000";
-    // Each registration, and the runtime its row's object holds.
-    let rows: [(proto::WorkerSpec, RuntimeType); 6] = [
-        (
-            proto::WorkerSpec {
-                health_policy: policy(1_500, 0),
-                ..spec("grpc://10.0.2.1:8000")
-            },
-            RuntimeType::Unspecified,
-        ),
-        (
-            proto::WorkerSpec {
-                health_policy: policy(0, 2_500),
-                ..spec("grpc://10.0.2.2:8000")
-            },
-            RuntimeType::Unspecified,
-        ),
-        (
-            proto::WorkerSpec {
-                runtime: "custom-engine".to_owned(),
-                ..unchecked("grpc://10.0.2.3:8000")
-            },
-            RuntimeType::Unspecified,
-        ),
-        (
-            proto::WorkerSpec {
-                runtime: "VLLM".to_owned(),
-                ..unchecked("grpc://10.0.2.4:8000")
-            },
-            RuntimeType::Vllm,
-        ),
-        // The worker crate's own word for no runtime.
-        (
-            proto::WorkerSpec {
-                runtime: "unspecified".to_owned(),
-                ..unchecked("grpc://10.0.2.5:8000")
-            },
-            RuntimeType::Unspecified,
-        ),
-        // Each such fact at once, beside a window at the default's number.
-        (
-            proto::WorkerSpec {
-                runtime: "TensorRT-LLM".to_owned(),
-                health_policy: policy(1_500, 2_500),
-                drain_settle_secs: Some(default),
-                ..spec(last)
-            },
-            RuntimeType::Trtllm,
-        ),
-    ];
-    for (stated, runtime) in rows {
-        let url = stated.url.clone();
-        let named = stated.runtime.clone();
-        door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
-            .expect("one row");
-        let row = store.by_key(&url).expect("the registered row");
-        assert_eq!(row.facts.engine_kind, named, "{url}");
-        // The row's object holds the runtime the worker crate reads the
-        // name as, and does not read back as the row.
-        let first = crate::worker_host::object(&row);
-        assert_eq!(first.metadata().spec.runtime_type, runtime, "{url}");
-        let read = crate::worker_host::facts(first.as_ref(), Some(&row.facts));
-        assert_ne!(read, row.facts, "{url}");
-        // What a refresh rebuilt: the row's object under another label.
-        let relabelled = WorkerRow {
-            facts: WorkerFacts {
-                labels: [("tier".to_owned(), "silver".to_owned())].into(),
-                ..row.facts.clone()
-            },
-            ..row.clone()
-        };
-        let built = crate::worker_host::object(&relabelled);
-        let wrote = hosted.refreshed(standing(&row), &built, &first);
-        assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(row.id)), "{url}");
-        let refreshed = store.by_key(&url).expect("the refreshed row");
-        assert_eq!(refreshed.facts, relabelled.facts, "{url}");
-    }
-    let kept = store.by_key(last).expect("the last row").facts;
-    assert_eq!(
-        (
-            kept.engine_kind.as_str(),
-            kept.health.timeout_ms,
-            kept.health.check_interval_ms,
-            kept.drain_settle_secs
-        ),
-        ("TensorRT-LLM", 1_500, 2_500, Some(default))
-    );
 }

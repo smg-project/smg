@@ -264,7 +264,8 @@ What the table says beyond the DSML ones:
 
 - **A forced call's tag is the block around the calls the table reads.** `Format::grammar` writes
   the block's ways in (`<｜tool▁calls▁begin｜>` from the turn's own state, or `</think>` first from
-  the thought) around one or more calls, each `<｜tool▁call▁begin｜>`, the tool's name,
+  the thought; the first alone behind a lead that writes that close itself, `docs/grammar.md`)
+  around one or more calls, each `<｜tool▁call▁begin｜>`, the tool's name,
   `<｜tool▁sep｜>`, the arguments the tool's schema accepts and `<｜tool▁call▁end｜>`, with nothing
   between the calls, and the block's close: the same rows the table reads a call by, written from
   the named-arguments syntax as the tagged syntaxes' calls are (`docs/grammar.md`). On an engine
@@ -397,7 +398,8 @@ What this table says beyond the DSML one:
   or required call opens with the thought, or the bare `</mm:think>` of an empty one, or nothing,
   then the separator the template writes before `<tool_call>`, optional, then the block; the
   block without the separator, which the grammar forced until now, stays valid. With the thought
-  left open by the prompt, free text that may close it comes first instead (`docs/grammar.md`).
+  left open by the prompt, free text comes first instead, the thought's close behind it, once or
+  not at all, where the request owes the call (`docs/grammar.md`).
   A JSON answer's tag (`response_format`) is led the same way. That shape serves the adaptive
   default, whose generation prompt has no marker. Under `thinking_mode: disabled` the
   generation prompt ends with `</mm:think>`: the template closed the thought in the model's
@@ -524,7 +526,8 @@ What the table says beyond the others:
   `<|content_thinking|>...{...}` in the content, each counted as a marker out of place. A
   `<|message_model|>` inside a body still has no row and is still counted so. The variant for a
   request that keeps the reasoning in the content keeps the four markers dropped
-  (`Format::without_reasoning` leaves the message frame's terminals unshown).
+  (`Format::without_reasoning` leaves the message frame's terminals unshown; no variant but
+  `Format::without_calls_as_written` shows them).
 - **A forced call's tag is the gateway's.** `Format::grammar` writes the tag the gateway's old
   Inkling parser hand-writes: the call marker triggers it inside whatever message the model is
   writing, the first one included, then `{"name":"NAME","args":`, the schema, `}` and
@@ -541,7 +544,9 @@ What the table says beyond the others:
   whitespace is the template's), and keeps every marker dropped: the header is the state the turn
   starts in and returns to, so its four markers frame the thought and the answer as much as a
   call, and are not a call's own; the variant without the thought made of it, for a request that
-  keeps the reasoning in the content, drops them too, as that variant does with tools. The
+  keeps the reasoning in the content, drops them too, as that variant does with tools
+  (`Format::without_calls_as_written`, for a reader that hands the rest of the text on to a
+  reader of calls, shows those that open no thought). The
   thought and the answer read as with tools; a call the model writes anyway comes back as content
   between the dropped framing (`search<|content_invoke_tool_json|>{...}`), as the legacy path
   leaves it. Before this, the variant showed `<|end_message|><|message_model|><|content_text|>`
@@ -1155,6 +1160,10 @@ What the table says:
   message to `user` with the schema as its body, ended by the turn's stop. The thought is the
   model's to write before them, as gpt-oss's analysis channel is: the template renders a thought
   only when the message has one, so the tags do not require it.
+- **A request that keeps the reasoning in the content gets the bodies alone.** The table says its
+  turn is a run of addressed messages (`Format::addressed_messages`), so the variant keeps every
+  header and message end dropped (`Format::without_reasoning`): the thought, an update and the
+  answer come back in the order the model wrote them, and a plain answer comes back bare.
 
 What the table leaves open: the Spark checkpoint's own recorded set, once bellwether has it (the
 table replays Muse Glimmer 30B's set, whose template writes the same turn of messages, bitwise);
@@ -1180,10 +1189,49 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   pipeline reads them; every thought of a turn is kept, in order.
 - **The stop closes the last call.** `<|call|>` and `<|return|>` are stop tokens the stop decoder
   hides; a `<|start|>` inside a call's body ends the call where it stands.
+- **The tag keeps the exits of a call out of its JSON** (`Format::keeps_exits_out_of_json`): the
+  reader ends a call at `<|call|>`, `<|end|>` and `<|start|>` wherever the JSON of its arguments
+  stands, so the JSON node of the tag lists the three as `excludes`, and a backend that honours
+  the list writes no string or key that spells one. The Lark spelling has no rule for such a
+  list: it writes the node without it and says so in its notes. A turn written with no tag still
+  ends the call at such a spelling, as the reader of `kimi_k2` does (its section records that
+  cut, and its tag excludes nothing).
+- **The tag of a forced call writes what the gateway's Harmony pipeline holds that call to**
+  (`Format::with_layout`): the commentary message to the tool,
+  `<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>` and the arguments as one
+  JSON value, closed by the turn's stop; a thought before it closes with `<|end|>` and the next
+  message's `<|start|>assistant` follows. The thought is the model's to write: the tags do not
+  require it. Where a request requires a call and names no function, the tag ends after its first
+  call, where the pipeline's does not; the turn's stop ends the turn there either way.
+- **The same layout moves two more tags of the table.** A request that owes no call gets a tag
+  too, where the table gave none: a trigger on `to=functions.` that holds the rest of the header
+  to `NAME<|constrain|>json<|message|>` and the arguments to the tool's schema, one call a turn.
+  The pipeline sends no tag for such a request, so this tag is the table's own, and it is narrower
+  than the reader: it shuts out a header with a space before `<|constrain|>`, one that names the
+  recipient before the channel, and one with no constraint mark, each of which the table reads as
+  a call; and its trigger is plain text, so a thought that holds those letters is held to a header
+  the table then reads as part of the thought. A JSON answer's tag behind an open thought writes
+  `<|start|>assistant` after the thought's close, before `<|channel|>final<|message|>`.
+- **No prompt reads as a closed thought.** `<|end|>` ends every message of the conversation, a
+  user's too, so every generation prompt ends `<|end|><|start|>assistant`: the close and the text
+  the layout writes after it. The table says so, and `Format::thought_closed` answers `false` for
+  every prompt of it, as before the layout: behind a thought the model wrote, a grammar that
+  starts there is given `<|start|>assistant` and then the forced call.
+- **A call is read whatever the request declares.** The model writes a call with no tool declared
+  too. The table says so (`Format::reads_calls_without_tools`), and a caller that reads a
+  response for calls only where the request declares a tool reads it beside the declaration: it
+  keeps the table's calls there, where every other table goes without them
+  (`Format::without_calls`).
 
-What it leaves open: the registry does not list the table, since it has no layout yet and so
-writes no structural tag for a forced call or a JSON answer; the gateway's Harmony pipeline serves
-the family until both are there.
+What it leaves open: the forced header is the pipeline's spelling, with no space before
+`<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
+as every recorded case of this crate has it); the table reads both, and whether the tags take the
+written spelling is decided when the table takes the pipeline's place, with the tag of a request
+that owes no call. A JSON answer has no layout of its own. The registry lists the table under no
+repository name: its name selects it, and so does a model card whose architecture, model type or
+id its row names (`formats::table_for_card`). Under `--parser symphony` the gateway reads the
+family with it on the Messages route and on the chat requests its Harmony pipeline does not take;
+that pipeline still serves the chat and Responses requests it takes.
 
 ## Kimi K2 (`kimi_k2`)
 

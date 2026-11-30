@@ -268,6 +268,77 @@ fn a_reset_writes_its_series_last_with_the_records_let_go() {
     assert_eq!(read(&recorder.ahead), 0, "the row is reset");
 }
 
+/// A reset reads its feed's record ahead of the reset itself. So a last
+/// removal that takes the record while the reset stands still at its
+/// row's lane costs the reset no series: it is written under the feed's
+/// worker, behind the reset. The case holds the lane as a batch's body
+/// does. The record's own count of holders is the probe: the reset holds
+/// one more from its read on. The case looks for that holder, and then
+/// for the removal's take of the record, for ten seconds each.
+#[test]
+fn a_reset_reads_its_record_ahead_of_the_reset() {
+    let series = Series::new();
+    let f = Fixture::single(Some(BLOCK_SIZE));
+    let (_host, sink) = opened(&f);
+    let row = f.row;
+    assert_eq!(
+        sink.admit(row, 0, facts(1), &wide(1, 32)),
+        BatchOutcome::Applied
+    );
+    let record = sink.feeds.lock().get(&row).cloned();
+    let record = record.expect("the feed's record");
+    let holders = Arc::strong_count(&record);
+    let (entered, at_body) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let bound = || std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let tables = &f.tables;
+    let (read, taken) = std::thread::scope(|scope| {
+        // The word that lets the body go is this scope's own: where the
+        // case unwinds it is dropped, and the body goes on.
+        let release = release;
+        scope.spawn(move || {
+            let outcome = tables.admit_through(row, 0, facts(2), &mut |_| {
+                entered.send(()).expect("the case waits for the body");
+                // Let go by the case's word, or where the case unwinds.
+                let _ = held.recv();
+            });
+            assert_eq!(outcome, BatchOutcome::Applied);
+        });
+        at_body.recv().expect("the body holds the lane");
+        let reset = scope.spawn(|| {
+            metrics::with_local_recorder(&series.recorder, || {
+                sink.resync(row, None, ResyncReason::DataLoss);
+            });
+        });
+        let (mut read, deadline) = (false, bound());
+        while !read && std::time::Instant::now() < deadline {
+            read = Arc::strong_count(&record) > holders;
+            std::thread::yield_now();
+        }
+        // The row's last removal: its hold takes the record, and its
+        // clear waits for the lane as the reset does.
+        let removal = scope.spawn(|| sink.removed(row));
+        // The probe asks for the records' lock and does not wait for it:
+        // a reset that held it at the lane would stop the case there.
+        let (mut taken, deadline) = (false, bound());
+        while !taken && std::time::Instant::now() < deadline {
+            let feeds = sink.feeds.try_lock();
+            taken = feeds.is_some_and(|feeds| feeds.is_empty());
+            std::thread::yield_now();
+        }
+        // The body is let go before any failure is said, so a case that
+        // fails ends: no thread of it waits on the lane.
+        release.send(()).expect("the body waits");
+        reset.join().expect("the reset ends");
+        removal.join().expect("the removal ends");
+        (read, taken)
+    });
+    assert!(read, "the reset held its record while it stood at the lane");
+    assert!(taken, "the removal took the record within the bound");
+    let lost = &["reason=\"data_loss\""];
+    assert_eq!(series.read("smg_kv_event_resyncs_total", lost), Some(1.0));
+}
+
 /// A store whose parent the row does not hold is placed as a chain
 /// of its own and counted for the worker: the rules' own count
 /// reaches a series.

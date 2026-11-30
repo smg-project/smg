@@ -86,8 +86,8 @@
 //! ([`GrpcPluginSpec::observes`]), none by default. A row that lists none is
 //! told nothing and has no `Observe` stream. A row that lists any has its
 //! plugin's scorer and picker say they need the lifecycle's calls
-//! ([`crate::stages::Lifecycle::needs_lifecycle`]), so a host that makes none
-//! refuses them. One `Observe` stream per such plugin, opened once a
+//! ([`crate::stages::Lifecycle::needs_lifecycle`]).
+//! One `Observe` stream per such plugin, opened once a
 //! `Decide` stream has settled, carries the events it hears (among issued,
 //! dispatched, completed, released, membership, signals) in order, each
 //! numbered by the I/O thread where it enters the stream, so the numbers
@@ -115,8 +115,9 @@
 //! a minute says one line an age. The process's panic hook writes its own
 //! line to stderr at every panicked turn. Each profile
 //! that binds the plugin holds one [`PluginBinding`] set, taken from its engine
-//! build's [`Binder`]: one adapter of a build forwards, so an event reaches
-//! the plugin once per engine. An `Observe` stream's hello names the
+//! build's [`Binder`]: of the scorers and pickers made through one binder
+//! the first forwards, so an event reaches the plugin once at most through
+//! them. An `Observe` stream's hello names the
 //! version the plugin's `Decide` streams last fixed: none opens before one
 //! has settled (the events wait in the queue), a call that ends is opened
 //! again under that version, and once a settle fixes another the call is

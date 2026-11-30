@@ -26,7 +26,7 @@ fn held_pair_at(
         target_index: index,
         since_decision_micros: 0,
     };
-    assert!(LeasesStore::dispatched(
+    assert!(MemoryStore::dispatched(
         store, GATEWAY, prefill.id, sent, now
     ));
     (decision, prefill)
@@ -263,7 +263,7 @@ fn a_decode_call_whose_decode_side_may_refuse_by_reports_applies_what_waits_at_t
             .expect("above the unbound start");
         let p = side_member(&store, &objects, "p0", Role::Prefill, None);
         side_member(&store, &objects, "d0", Role::Decode, None);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, p);
         // The first file's decision, its place lent.
         let _acting = DecisionSlot::new(0).enter();
@@ -295,7 +295,7 @@ fn a_decode_call_starts_from_the_decode_of_the_target_its_prefills_dispatch_took
     for name in ["d0", "d1", "d2"] {
         side_member(&store, &objects, name, Role::Decode, None);
     }
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     for (n, index) in [(1, 0), (2, 1)] {
         let (first, prefill) = held_pair_at(&store, &objects, (n, index), now);
@@ -315,7 +315,7 @@ fn a_decode_call_starts_from_the_decode_of_the_target_its_prefills_dispatch_took
         let lease = (side.id, side.side, side.booked);
         assert_eq!(lease, (prefill.id, Side::Decode, took));
         // The side keeps the call's own pick, for a dispatch by its index.
-        let on_file = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let on_file = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         let targets = &again.pick().expect("a pick").targets;
         assert!(targets.len() > 1, "a target behind the first: {again:?}");
         for (at, target) in (0u8..).zip(targets.iter()) {
@@ -377,7 +377,7 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
         .expect("above the unbound start");
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let (_, prefill) = held_pair_at(&store, &objects, (1, 0), now);
     assert_eq!(*told.lock(), [prefill], "the prefill side's issue alone");
@@ -391,14 +391,14 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
         [load("p0"), load("d0")]
     };
     let side_on_file = || {
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         sides.decode.map(|side| (side.state, side.target))
     };
     let chosen = Some((LeaseState::Chosen, d));
     assert_eq!((side_on_file(), booked()), (chosen, [1, 0]));
     // The dispatch deadline of the lease on file.
     let deadline = || {
-        let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
         sides.record.dispatch_deadline
     };
     let pairs = deadline();
@@ -464,6 +464,59 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
     assert_eq!(deadline(), pairs, "the deadline the call found");
 }
 
+/// A decode call's pick made under a world that lists its decode is
+/// issued as any member's is, where the decode's row left behind the
+/// decision's read: the slot is the one that world names, and its cell is
+/// booked. The store's slower lookup, which names none by then, is not
+/// asked.
+#[test]
+fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_rows_leave() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let d = side_member(&store, &objects, "d0", Role::Decode, None);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let (_, prefill) = held_pair_at(&store, &objects, (1, 0), now);
+    let frame = at_call(2, prefill.id, WireModes::NONE, None);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let held = store.held_pair(GATEWAY, prefill.id);
+    let held = held.expect("the lease takes a decode side");
+    let (issued, slot) = store.deciding(|world| {
+        let decided = decide_decode(
+            &store,
+            world,
+            &objects,
+            &taken,
+            held,
+            &mut frames,
+            &loads,
+            &own,
+        );
+        let (decision, booked) = decided.expect("the engine decides");
+        assert_eq!(pairs_of(&decision), [(p, d)], "its one pair");
+        // The row leaves around the holder while the decision holds its
+        // world.
+        let row = store.row(d).expect("the row");
+        store.remove(d, row.revision).expect("removed");
+        assert_eq!(store.filed_slot(d), None, "the store names it");
+        let slot = world.booked_of(d).expect("the decision's world");
+        assert_eq!(store.booked_at(slot), 0, "a chosen side books a cell");
+        let issued = issue_decode(&store, world, &taken, prefill.id, &decision, booked);
+        (issued, slot)
+    });
+    let (side, _) = issued.expect("the store issues it").expect("a pick");
+    assert_eq!((side.side, side.booked), (Side::Decode, d));
+    // A side issued with no slot would book no cell.
+    assert_eq!(store.booked_at(slot), 1);
+}
+
 /// A stage that panics at the issue a decode call tells it is held and
 /// counted, as under a report: the side stands issued on file and the call
 /// still gets its lease. The panic's payload panics again at its own drop,
@@ -482,7 +535,7 @@ fn a_stage_that_panics_at_a_decode_calls_issue_is_held_and_the_side_stands_issue
         .expect("above the unbound start");
     side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let (_, prefill) = held_pair_at(&store, &objects, (1, 0), now);
     assert_eq!(store.lifecycle_faults(), 0);
@@ -497,7 +550,7 @@ fn a_stage_that_panics_at_a_decode_calls_issue_is_held_and_the_side_stands_issue
     let (side, issue) = called(2, FAULTY_TOKENS);
     assert_eq!((side.side, side.booked), (Side::Decode, d));
     assert_eq!(store.lifecycle_faults(), 1);
-    let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+    let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
     let on_file = sides.decode.map(|side| (side.state, side.target));
     assert_eq!(on_file, Some((LeaseState::ISSUED, d)));
     // The next call's issue is told and returns: the streak ends.
@@ -532,7 +585,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
         .expect("above the unbound start");
     let p = side_member(&store, &objects, "p0", Role::Prefill, None);
     let d = side_member(&store, &objects, "d0", Role::Decode, None);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     // The word to the engine of a frame applied to a lease, as a replica
     // gives it at the start of its deciders, and a session's hand at the
     // files: no decider is at work here, so the hand applies each frame.
@@ -561,7 +614,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
         [load("p0"), load("d0")]
     };
     let side_on_file = |lease: LeaseId| {
-        let sides = LeasesStore::sides(&*store, GATEWAY, lease).expect("on file");
+        let sides = MemoryStore::sides(&store, GATEWAY, lease).expect("on file");
         sides.decode.map(|side| (side.state, side.target))
     };
     let chosen = Some((LeaseState::Chosen, d));

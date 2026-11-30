@@ -3,9 +3,9 @@
 //! A cell named `pair_...` is run here ([`runs`]), by the bench's own
 //! measuring. Its host hands the engine two lists of `--workers` workers
 //! each, the prefills and the decodes, every pair open, and a caller asks
-//! the one entry a host asks for a request ([`InProcess::decide_at`]). A
-//! pair's decision is leased: its guard is told both dispatches and each
-//! side's end. A request that states the later decode has it decided again
+//! the one entry a host asks for a request ([`InProcess::decide_at`]).
+//! Where a pair's decision is leased, its guard is told both dispatches and
+//! each side's end. A request that states the later decode has it decided again
 //! behind the prefill's dispatch (`pair_round_robin_later`). The cell
 //! `pair_round_robin_three_sided` places the same pair under a document of
 //! three sides, whose encode side places nothing of a pair.
@@ -28,10 +28,15 @@
 //! ([`InProcess::place`]): the model, the two lists and a prompt of the
 //! plain request's size, with both dispatches and each side's end said of
 //! the placement. Such a request states no later decode, and its run
-//! takes every `--refused` but `limit`. `--entry place_ruled` and
+//! takes every `--refused`. Under `limit` each request is answered the
+//! wait for a prefill's room, and a turn counts that wait: where the run
+//! states a rule, the rule is asked of both lists before the call waits,
+//! and one decision more says the wait. `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
-//! its worker ([`NAMED`]). `--entry place_alone` states a rule that takes
+//! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
+//! keeps each side with its send and lets it go on another thread (the
+//! bench's `handed` file). `--entry place_alone` states a rule that takes
 //! every prefill behind the first and no decode, over a cell whose every
 //! such prefill is over its thresholds under a binding that sheds a list
 //! wholly over them: each request is shed, and a turn counts the shed.
@@ -76,9 +81,9 @@ use std::{
 use smg_grand_central::{
     document::{AppliedSpec, Assignment, PolicySpec},
     engine::{
-        prefills_full, Decided, Decision, DecodeVerdict, Demands, Identity, InProcess, LiftedVeto,
-        PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Plain, PublishedList,
-        Request, RequestMaker, ShedReason, Unplaced, WorkerLists,
+        prefills_full, Decided, Decision, DecodeVerdict, Demands, Identity, InProcess, LendsLists,
+        LiftedVeto, PairAdmission, PairLists, PartnerClasses, Phase, PlaceRequest, Plain,
+        PublishedList, Request, RequestMaker, ShedReason, Unplaced, WorkerLists,
     },
     store::GatewayId,
     tracking::{DecisionGuard, Outcome, Side, TransportClass},
@@ -92,8 +97,8 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    encode, measure, place, plain, preset, published, reports, ruled, signals, Cell, Host, Run,
-    Shadowed, Stated, MODEL,
+    encode, handed, measure, place, plain, preset, published, reports, ruled, signals, Cell, Host,
+    Run, Shadowed, Stated, MODEL,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -359,7 +364,9 @@ impl RequestMaker for StatedPair<'_> {
     fn plain(&self) -> Option<Plain> {
         self.stated.plain()
     }
+}
 
+impl LendsLists for StatedPair<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.decodes.lists(self.stated.host)
     }
@@ -398,7 +405,11 @@ impl Decodes {
     /// ([`ruled::admits`]), and with `named` the worker it names
     /// ([`NAMED`]). The call answers workers and no place of a list, so the
     /// place this says is the first.
-    fn called(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
+    ///
+    /// Under `HANDED` the placement that owes them is moved instead, into
+    /// its two sides, and let go on another thread ([`handed::over`]).
+    /// Every other run's turn is compiled without it.
+    fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
         request.admits = ruled::admits(rule);
@@ -412,6 +423,11 @@ impl Decodes {
         // to them, and with no endpoint where no such decision is made.
         if self.alone {
             return matches!(answer, Err(Unplaced::Shed { .. })).then_some(0);
+        }
+        // A run whose every prefill holds its limit counts the turns
+        // answered the wait for a prefill's room.
+        if self.refused == Refused::Limit {
+            return matches!(answer, Err(Unplaced::PrefillsFull)).then_some(0);
         }
         // A run whose every decode is over its thresholds counts the turns
         // shed as saturated, and one whose every decode is out of service
@@ -427,6 +443,13 @@ impl Decodes {
                 _ => None,
             };
             return (reason == Some(counted)).then_some(0);
+        }
+        if HANDED {
+            let placement = answer.ok()?;
+            if placement.owes_events() {
+                return handed::over(placement);
+            }
+            return Some(0);
         }
         let placement = answer.as_mut().ok()?;
         if placement.owes_events() {
@@ -655,11 +678,6 @@ pub(super) fn runs(run: &Run) -> bool {
     let converted = || host.conversions() + engine.conversions(decode_side.list.lent());
     // The one call a host makes for a request, where the run asks it.
     if place::asked_with_lists(run, true) {
-        let answered = run.refused != Refused::Limit;
-        assert!(
-            answered,
-            "the one call's pair is open, or shed by its decodes"
-        );
         // The one call answers workers and no trace: nothing there says
         // which pairs the default made.
         assert!(
@@ -670,8 +688,14 @@ pub(super) fn runs(run: &Run) -> bool {
         let named = run.entry == NAMED;
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
+        if handed::stated(run) {
+            measure(run, &host, upkeep, publish, converted, |_| {
+                decode_side.called::<true>(&host, rule, named)
+            });
+            return true;
+        }
         measure(run, &host, upkeep, publish, converted, |_| {
-            decode_side.called(&host, rule, named)
+            decode_side.called::<false>(&host, rule, named)
         });
         return true;
     }

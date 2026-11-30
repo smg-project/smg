@@ -5,12 +5,18 @@
 //! which workers hold a leading part of the prompt, and which workers are
 //! warming ([`AffinityRows`]). In a gateway's own process the answers live
 //! in the gateway's index of its workers' cache events ([`CacheIndex`]) and
-//! on the worker objects. [`decide`] names a request's rows from them, hands
-//! them to the decision and, where the decision picked, writes the engine's
-//! record of the prefixes it sent. A pair decision reads a column a side in
-//! the rows' place ([`AffinityFacts`]): the engine's own pair decision fills
-//! one from the same data and writes the record behind the pair's pick
-//! (`decide_by_columns`).
+//! on the worker objects. [`decide`] names a request's rows from them and
+//! hands them to the decision. Under a hash index it can name them from
+//! the engine's record of the prefixes it sent too, and write that record
+//! where the decision picked, unless a placement map its host lends
+//! decides the request (below). Under a tree index a tree the host lends
+//! stands in the record's place: a decision that is named its rows reads
+//! no record there and writes none (`Table::named_by_record`). A pair
+//! decision reads a column a side in the rows' place ([`AffinityFacts`]):
+//! the engine's own pair decision fills one from the same data and can
+//! write the record behind the pair's pick, under either kind of index
+//! (`decide_by_columns`). So can a single decision whose profile
+//! is named no row and is handed its column whole.
 //!
 //! Behind a single decision the pick states what its first target holds of
 //! the request ([`Overlap`]): the worker's entry of the rows the decision was
@@ -32,13 +38,26 @@
 //! text is decided the same way inside the host's string tree
 //! ([`CacheIndexes::string_tree`], [`TextKey`]), whether or not the model
 //! has an index: an index speaks of token blocks.
+//! A request whose profile reads its holders in a tree alone
+//! (`Table::tree_alone`) can be decided inside a lent token tree's match
+//! beside an index that holds a block too.
+//!
+//! Under a hash index a single request is decided inside the placement map
+//! its host lends ([`CacheIndexes::placement_map`]), by the index crate's
+//! own read and write of a head ([`live_holders_in`], [`record_in`]). As a
+//! rule it is named the live holders of its deepest head that has one the
+//! decision's pass keeps, and the worker it goes to is written at every
+//! boundary the request reaches. Such a request reads no index of cache
+//! events, no tree and no record.
 //!
 //! What is kept, and what guards it:
 //!
 //! - **Once a list of workers** ([`PoolAffinity`]): each worker's number in
 //!   the model's index, what the index held for it and when it was
 //!   admitted, and the list's warming rows by the profile's own ruling
-//!   ([`WarmUpRule`]), none while the model's index holds no block. It is
+//!   ([`WarmUpRule`]), none while the model's index holds no block and
+//!   none under a tree index for a reader of its holders in a tree
+//!   alone. It is
 //!   a ruling read from the index and the worker
 //!   objects, never a copy of a worker's health or load. One decision reads
 //!   it again once its second is up, once the index handed one of its
@@ -50,23 +69,33 @@
 //!   hashed by its text or decided by a profile that reads sent prefixes
 //!   alone ([`PrefixPredictor`]), behind one reader-writer
 //!   lock. A naming takes it as a reader, and only where the record speaks
-//!   for a worker of the list on its request. A pick writes behind the
+//!   for a worker of the list on its request. Under a tree index a naming
+//!   reads none of it and writes none (`Table::named_by_record`): a
+//!   column's fill can read it there, and the pick behind that fill can
+//!   write it. A pick's write is made behind the
 //!   blocks its naming found its worker to hold, sixteen blocks a turn, each
 //!   turn by a try: a turn that meets a held lock ends the write there, so a
-//!   pick waits for nobody. Its thread keeps the rest, reads it at its own
-//!   namings and writes it on behind its next picks. The map of the records
+//!   pick waits for nobody. Its thread keeps the rest. It can read it
+//!   beside the record at a later read of its own, and it writes it on only
+//!   where it comes to a record's write again, whether or not the pick
+//!   there adds a block (`Waiting`). The map of the records
 //!   is behind a mutex that only the read of a list's table, a change of
 //!   membership and the timer's sweep take.
 //! - **Once a thread**: the buffers a naming writes into, and the writes
 //!   of a record that met a held lock, eight at most. A decision allocates
 //!   nothing once they have grown, but what a tree's own match and write
-//!   allocate, and the list of a prompt that is hashed on a road that reads
-//!   it.
+//!   allocate, what the record's own write and sweep allocate, what a
+//!   placement map's write keeps for a holder its head did not hold, what
+//!   the host allocates to name the request's entry, the list of a prompt
+//!   that is hashed, and the buffers of a decision asked for from inside
+//!   another on its thread.
 //!
 //! No decision holds a lock across its stages: the naming ends before the
 //! decision runs, and the record is written after it answered. A decision
 //! inside a tree's match runs between the tree's read and its write, which
-//! hold no lock across it.
+//! hold no lock across it. So does one inside a placement map: a head's
+//! guard is held while its holders are named, and let go ahead of the
+//! pass's test of them and of the decision.
 //!
 //! [`WarmUpRule`]: crate::engine::WarmUpRule
 
@@ -78,13 +107,13 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwapOption;
 use kv_index::{
-    chain_prefix_hash, ChainIndex, ContentHash, GroupViews, SequenceHash, TenantId, TokenTree,
-    Tree as StringTree,
+    chain_prefix_hash, hash_token_head, live_holders_in, record_in, ChainIndex, ContentHash,
+    GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -93,13 +122,14 @@ use smg_worker::identity::basic::Worker;
 use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
+        affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
         decision_engine::{TextKey, TokenKey},
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
-            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, Feed,
-            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
+            blocks_within, fingerprint, AffinityFacts, AffinityHolder, AffinityRows, HashKind,
+            Phase, RequestFacts, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -385,7 +415,18 @@ pub trait CacheIndexes: Send + Sync {
     /// table, up to a second later. An index that holds a block decides a
     /// single request of token ids alone where a prefix stage of its
     /// profile reads cache events: no record of sent prefixes is read or
-    /// written for it.
+    /// written for it. Under a hash index a table that takes the host's
+    /// placement map ([`Self::placement_map`]) asks for no index. Under a
+    /// tree index it names no holder to a decision that is named its rows
+    /// under a profile that reads its holders in a tree alone: a scorer of
+    /// the profile reads sent prefixes, and no stage of it reads a
+    /// request's holders from the cache events. This question is asked all
+    /// the same where a table is read for such a decision over a list that
+    /// holds a worker, and an index that holds a block answers its
+    /// workers' numbers and their sizes there. The lookup of a request's
+    /// holders alone is not made for such a decision
+    /// ([`CacheIndex::deepest_into`]). That profile's token tree is asked
+    /// for beside the index ([`Self::token_tree`]).
     fn index(&self, model: &str) -> Option<Arc<dyn CacheIndex>>;
 
     /// The size of one cache block of `model` in tokens, as its workers'
@@ -399,10 +440,15 @@ pub trait CacheIndexes: Send + Sync {
     /// tree's match, which writes the request for the worker picked. The
     /// engine calls the match alone: the host bounds the tree and takes a
     /// worker that left out of it. A host never makes a tree for the engine
-    /// alone where it has one. `None`, the default, where the host keeps
-    /// none: the request is named its rows from the record of hashed
-    /// prefixes. This question lends the one tree a tokenized request
-    /// reads, and [`Self::string_tree`] the one a request of text reads.
+    /// alone where it has one. It is asked for under a tree index alone:
+    /// where the model has no index that holds a block, and beside one for
+    /// a profile that reads its holders in a tree alone ([`Self::index`]).
+    /// A list's table asks at its read, at a side's phase too, though a
+    /// pair's decision reads a column and walks no tree.
+    /// `None`, the default, where the host keeps none: no request is then
+    /// decided inside a token tree. This question lends the one tree a
+    /// tokenized request reads, and [`Self::string_tree`] the one a request
+    /// of text reads.
     fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
         let _ = (model, phase);
         None
@@ -414,12 +460,65 @@ pub trait CacheIndexes: Send + Sync {
     /// by its address. A request hashed by its text whose host names its
     /// entry ([`TextKey`]) is decided inside this tree's match, as a
     /// tokenized one is inside the token tree's, and the host keeps the
-    /// tree the same way. It is asked for whatever [`Self::index`] answers:
-    /// an index of cache events speaks of token blocks, and says nothing of
-    /// a request of text. `None`, the default, where the host keeps none:
-    /// the request is named its rows from the record of hashed windows of
-    /// its text, which speaks for every worker of its list.
+    /// tree the same way. Under a tree index it is asked for whatever
+    /// [`Self::index`] answers: an index of cache events speaks of token
+    /// blocks, and says nothing of a request of text. `None`, the default,
+    /// where the host keeps none: no request is then decided inside a
+    /// string tree.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
+        let _ = (model, phase);
+        None
+    }
+
+    /// The host's own placement map of the workers that serve `model` at
+    /// `phase`: for each head of a prompt at a boundary, the workers it was
+    /// sent to within the time to live, named by their addresses. It is the
+    /// map the host's policy reads and writes under a hash index. Where the
+    /// document's index of the model is of that kind ([`IndexKind::Hash`]),
+    /// a request whose host names its entry ([`TokenKey`]) is decided
+    /// inside this map: as a rule it is named the live holders of its
+    /// deepest head that has one the decision's pass keeps, and the worker
+    /// it goes to is written at every boundary the request reaches. Two
+    /// things bend the rule. A head with more rows of the list than the
+    /// profile's cap is named a draw of them. And where the pass alone can
+    /// say which rows stay, a head stands as named. The entry is asked for
+    /// at a page of one token: the map is keyed by the ids themselves,
+    /// behind the two ids of a partition's marker where the request has
+    /// one ([`hash_token_head`]). A request whose host names no entry, and
+    /// an entry whose marker is neither two ids nor none, is named nobody
+    /// and writes nothing: a host that lends the map names the entry. The
+    /// engine reads and writes the map alone: the host makes it, sweeps it
+    /// and takes a worker that left out of it.
+    ///
+    /// The engine asks for the map once a table of the place, where the
+    /// place's profile reads who a prompt was sent to and is named rows
+    /// under a cap. It asks at the single phase alone ([`Phase::Single`]):
+    /// a side of a pair, and a request asked alone at the prefill, the
+    /// decode or the encode phase, are asked for no map and are decided as
+    /// under a host that lends none. Where the host lends it, the engine
+    /// asks for no index of cache events of the model ([`Self::index`]) and
+    /// keeps no record of its own for the place. `None`, the default,
+    /// where the host keeps none: the engine then keeps its own record of
+    /// sent prefixes, keyed at the document's boundaries.
+    ///
+    /// So under a host that lends it, the map serves the single phase and
+    /// the engine's record every other phase, and neither reads what the
+    /// other holds. A prompt sent at the single phase and again alone at
+    /// another, over the same workers, can then go to another worker.
+    /// Under a host that lends no map, the phases that read a record of
+    /// the model read one.
+    ///
+    /// A head's holders are named under the guard of the head's key: each
+    /// named row's worker is asked for its address there, as inside a lent
+    /// tree's match. A worker whose address reads the map there waits on
+    /// that guard without end: a host's worker must not. The pass's test
+    /// of a holder and the write run with the guard let go.
+    ///
+    /// A decision reads and writes the map at its own instant. Of two that
+    /// end out of order, the one that writes last leaves its instant as a
+    /// holder's last touch, though it is the earlier one: the classic
+    /// policy's write does the same.
+    fn placement_map(&self, model: &str, phase: Phase) -> Option<Arc<PlacementMap>> {
         let _ = (model, phase);
         None
     }
@@ -614,18 +713,6 @@ impl Affinity {
         let records = self.records.lock();
         let left_out = |record: &Arc<PrefixRecord>| record.left_out.load(Ordering::Relaxed);
         self.left_out.load(Ordering::Relaxed) + records.values().map(left_out).sum::<u64>()
-    }
-
-    /// The workers each record holds a place for, by its model, for the
-    /// cases of a host's membership.
-    #[cfg(test)]
-    pub(crate) fn held(&self) -> Vec<(Box<str>, Vec<WorkerId>)> {
-        let records = self.records.lock();
-        let held = |record: &Arc<PrefixRecord>| record.predictor.read().held().collect();
-        records
-            .iter()
-            .map(|(model, record)| (model.clone(), held(record)))
-            .collect()
     }
 
     /// The record of `model`, made at its first asking with its keys at
@@ -896,7 +983,8 @@ impl PrefixRecord {
     /// It takes the lock sixteen blocks a turn, each turn by a try, and
     /// waits for no thread. A turn that meets a held lock ends the write
     /// there and returns how many leading blocks stand: the thread keeps
-    /// the rest and writes on behind its next picks ([`Waiting`]). `None`
+    /// the rest, and writes on only where it comes to a record's write
+    /// again ([`Waiting`]). `None`
     /// where nothing is left to write: the request stands whole, or a
     /// worker left since the naming, and the record gives no place to a
     /// worker told gone. A turn that meets the lock held asks for such a
@@ -967,6 +1055,16 @@ impl Drop for Reading<'_> {
     }
 }
 
+/// The placement map a host lends a list under a hash index
+/// ([`CacheIndexes::placement_map`]), with what the document says of it.
+struct Placed {
+    map: Arc<PlacementMap>,
+    /// The document's boundaries, in tokens, ascending.
+    boundaries: Box<[usize]>,
+    /// How long a holder lives in the map: the model's `ttl_s`.
+    ttl: Duration,
+}
+
 /// One list of workers as the affinity stages' rows are named from it, for
 /// the decisions of one model and phase: read in one pass over the list and
 /// standing for a second, or until the index hands one of its numbers on
@@ -988,19 +1086,28 @@ struct Table {
     /// The place's own profile reads affinity
     /// ([`Engine::profile_reads_affinity`]): a pick states its worker's
     /// entry. Where the binding's shadow alone reads it, the rows are the
-    /// shadow's and the live pick states nothing.
+    /// shadow's and the live pick states nothing. Where the host lends the
+    /// place a placement map ([`Self::placed`]) the word is no: a single
+    /// request the table decides inside the map states no share, a
+    /// holder's pick and a miss alike, as the classic policy observes no
+    /// match ratio under a hash index.
     ///
     /// [`Engine::profile_reads_affinity`]: crate::engine::Engine::profile_reads_affinity
     states: bool,
     /// One entry a worker of the list, in the list's order: its age at the
     /// read, the blocks the index held for it and what they gained since
     /// its admission, and nothing held. A decision that takes a column
-    /// copies it, brings the ages to its own instant and writes its
-    /// request's holders over it. A decision reads these here, and not from
-    /// the index and the worker objects, because that costs a lookup a
-    /// worker where this costs one copy of the list. Empty where the stages
+    /// reads a copy its thread keeps ([`Column`]): the ages brought to its
+    /// own instant and its request's holders written over it. A decision
+    /// reads these here, and not from the index and the worker objects,
+    /// because that costs a lookup a worker where this costs a thread one
+    /// copy of the list while the table stands. Empty where the stages
     /// read no affinity.
     column: Box<[AffinityFacts]>,
+    /// The table's own number among every table this process read, never
+    /// zero and never given twice: a thread's copy of the column says by it
+    /// which table it stands for ([`Column::stand`]).
+    serial: u64,
     /// The model's index of cache events, where its host handed one. It is
     /// kept while it holds no block too: its word is asked again where a
     /// decision takes the table ([`Self::stands_by_index`]).
@@ -1029,18 +1136,26 @@ struct Table {
     numbers: Box<[u32]>,
     /// A bit a row: the index speaks for the row on a request hashed by
     /// token blocks. The row holds a number in the index and a block or more
-    /// there. The record of sent prefixes speaks for every other row, and
-    /// for every row on a request hashed by its text or read by a profile
-    /// that reads sent prefixes alone ([`Self::recorded`]). That is the
-    /// answer for a pair's side, and for a single request where the table
-    /// holds no index that holds a block: where the index decides a single
-    /// request alone, the record speaks for no row ([`Self::index_alone`]).
+    /// there. By the record's rule ([`Self::recorded`]) the record of sent
+    /// prefixes speaks for every other row, and for every row on a request
+    /// hashed by its text or read by a profile that reads sent prefixes
+    /// alone. That is the rule's answer for a pair's side, and for a single
+    /// request where the table holds no index that holds a block: where
+    /// the index decides a single request alone, the record speaks for no
+    /// row ([`Self::index_alone`]). The rule is asked for a decision that
+    /// reads a column, and for one that is named its rows where the record
+    /// names it, which is under a hash index alone
+    /// ([`Self::named_by_record`]). Under a tree index no record is read or
+    /// written for a decision that is named its rows.
     heard: Box<[u64]>,
     /// Whether the index speaks for any row, and whether the record does on
     /// a request hashed by token blocks that a profile reading cache events
-    /// decides. The second is asked for a pair's side, and for a single
-    /// request where the table holds no index that holds a block
-    /// ([`Self::index_alone`]).
+    /// decides. The second is the rule's answer ([`Self::recorded`]) for a
+    /// pair's side, and for a single request where the table holds no index
+    /// that holds a block ([`Self::index_alone`]). A column's fill asks it,
+    /// and a naming where the record names it, under a hash index alone
+    /// ([`Self::named_by_record`]): a naming under a tree index asks the
+    /// rule nothing.
     heard_any: bool,
     unheard_any: bool,
     /// The model's record of sent prefixes, where the profile reads one.
@@ -1048,8 +1163,9 @@ struct Table {
     /// The reader of a single decision over the place reads sent prefixes
     /// alone: no prefix stage of it reads cache events
     /// ([`Engine::pool_record_for`]). The record speaks to it for every row
-    /// ([`Self::recorded`]), and its holders are named ahead of the
-    /// index's. A single decision reads by this word. A pair's side reads
+    /// ([`Self::recorded`]), and where a naming reads the record its
+    /// holders are named ahead of the index's ([`Self::named_by_record`]).
+    /// A single decision reads by this word. A pair's side reads
     /// by its own profile's ([`Self::side_alone`]), whatever this word is.
     /// For a single decision's reader that reads cache events too, the index
     /// decides a request of token ids alone ([`Self::index_alone`]).
@@ -1065,18 +1181,49 @@ struct Table {
     ///
     /// [`Engine::side_reads_sent_alone`]: crate::engine::Engine::side_reads_sent_alone
     side_alone: bool,
+    /// Under a tree index, the reader of a single decision over the place
+    /// reads its request's holders in a tree alone: a scorer of it reads
+    /// sent prefixes, and no stage of it reads a request's holders from
+    /// the cache events ([`Engine::reads_tree_alone_for`]). Where it is
+    /// named its rows the index names it nothing ([`Self::looks_up`]), and
+    /// its token tree is asked for beside an index too ([`Self::sent`]).
+    /// Its table rules no warming row ([`Self::warming`]): a tree's
+    /// holders carry no block of the index's, which a warm-up stage tells
+    /// a miss by. `false` under a hash index, whose host is asked for no
+    /// tree, and for a profile that is handed its column whole.
+    ///
+    /// [`Engine::reads_tree_alone_for`]: crate::engine::Engine::reads_tree_alone_for
+    tree_alone: bool,
+    /// The answers of the naming's two tests of the table: whether a
+    /// decision that is named its rows may ask the model's index for a
+    /// request's holders ([`Self::looks_up`]), and whether its naming asks
+    /// for the prompt's block hashes ([`Self::names_by_hashes`]). Neither
+    /// test knows a request, and no word it reads moves once the table is
+    /// read. So a read of the table that goes on past its first return
+    /// makes each test once, at its end, the lookup's first: the test of
+    /// the hashes reads that answer where the naming reads no record
+    /// ([`Self::named_by_record`]), which is under a tree index, and for a
+    /// pool that keeps none. A read that returns there makes neither
+    /// test, and both answers stand `false`: its list holds no worker, or
+    /// the place's stages read no affinity ([`Self::reads`]). A naming
+    /// over such a table looks no index up and asks for no hashes.
+    lookup: bool,
+    hashes: bool,
     /// The view's boundaries, in tokens and ascending, where the model's
     /// index is of the kind hash: the record of sent prefixes then holds a
     /// request of token ids by one key a boundary it reaches and a request
     /// hashed by its text by none ([`Self::fold_keys`]), as the classic
     /// policy keys its placement map. `None` under a tree index, whose
-    /// record holds a request by every block.
+    /// record holds a request by every block, and where the host lends
+    /// the place its placement map ([`Self::placed`]): no record is kept.
     boundaries: Option<Box<[u32]>>,
-    /// The host's token tree for the place, where it lends one, the
-    /// profile reads a record and the model has no index of cache events
-    /// that holds a block ([`Self::holds`]): a request whose host names its
-    /// entry is decided inside the tree's match. The handle is the host's
-    /// own tree, kept while the table stands.
+    /// The host's token tree for the place, where it lends one and the
+    /// profile reads a record. It is asked for where the model has no
+    /// index of cache events that holds a block ([`Self::holds`]), and
+    /// beside one for a reader of its holders in a tree alone
+    /// ([`Self::tree_alone`]). A request whose host names its entry is
+    /// decided inside the tree's match. The handle is the host's own tree,
+    /// kept while the table stands.
     sent: Option<Arc<TokenTree>>,
     /// The host's string tree for the place, where it lends one and the
     /// profile reads a record: a request hashed by its text whose host
@@ -1084,13 +1231,22 @@ struct Table {
     /// with an index of cache events too. The host's own tree, as
     /// [`Self::sent`] is.
     sent_text: Option<Arc<StringTree>>,
+    /// The host's placement map for the place under a hash index
+    /// ([`IndexKind::Hash`]), where it lends one: the one answer to whether
+    /// it does, asked at the table's read. The table then reads no index
+    /// of cache events, no tree and no record: a request whose host names
+    /// its entry is decided inside the map's read
+    /// ([`Self::decide_in_map`]). Where the host lends none, the record of
+    /// sent prefixes stands, keyed at [`Self::boundaries`]. The host's own
+    /// map, kept while the table stands.
+    placed: Option<Placed>,
     /// The document's block size, in tokens: what a tree's match is
     /// counted by for a request its host counted with none
     /// ([`Self::blocks_of`]).
     block: u32,
     /// The list's workers by the fingerprint of their address, each with
-    /// its row: where a worker a tree names stands. Empty where the host
-    /// lends the list no tree.
+    /// its row: where a worker a tree or a placement map names stands.
+    /// Empty where the host lends the list neither.
     by_address: Box<[(u64, u32)]>,
     /// The list's workers by id, each with its row: where a worker of the
     /// record stands. Empty where the list keeps no record.
@@ -1114,9 +1270,23 @@ fn millis(micros: u64) -> u32 {
     u32::try_from(micros / 1_000).unwrap_or(u32::MAX)
 }
 
+/// How many tables this process has read: the next table's number is one
+/// more ([`Table::serial`]).
+static TABLES_READ: AtomicU64 = AtomicU64::new(0);
+
 /// A count as a row's 32 bits, saturating.
 fn count(blocks: usize) -> u32 {
     u32::try_from(blocks).unwrap_or(u32::MAX)
+}
+
+/// A list's workers by the fingerprint of their address, each with its row,
+/// ascending: where a worker stands that a tree or a placement map names by
+/// its address ([`Table::rows_at`]).
+fn rows_by_address(workers: &[Arc<dyn Worker>]) -> Box<[(u64, u32)]> {
+    let print = |worker: &Arc<dyn Worker>| fingerprint(worker.url().as_bytes());
+    let mut by_address: Vec<(u64, u32)> = workers.iter().map(print).zip(0u32..).collect();
+    by_address.sort_unstable();
+    by_address.into()
 }
 
 /// Sets the bit of `at`.
@@ -1133,7 +1303,9 @@ impl Table {
     /// index holds for it, what its index gained since its admission and
     /// its admission instant. Then the profile's ruling of who warms, over
     /// those columns, asked while the index holds a block: under an index
-    /// that holds none the table names no warming row.
+    /// that holds none the table names no warming row. Nor does the table
+    /// of a reader of its holders in a tree alone ([`Self::tree_alone`]),
+    /// whatever the index holds.
     fn read(asked: &Asked<'_>) -> Self {
         let Asked {
             affinity,
@@ -1158,6 +1330,7 @@ impl Table {
             reads,
             states: engine.profile_reads_affinity(model, phase),
             column: Box::default(),
+            serial: TABLES_READ.fetch_add(1, Ordering::Relaxed) + 1,
             index: None,
             holds: false,
             decides: false,
@@ -1171,9 +1344,13 @@ impl Table {
             record: None,
             alone: false,
             side_alone: false,
+            tree_alone: false,
+            lookup: false,
+            hashes: false,
             boundaries: None,
             sent: None,
             sent_text: None,
+            placed: None,
             block: spec.block_size(),
             by_address: Box::default(),
             by_id: Box::default(),
@@ -1189,9 +1366,46 @@ impl Table {
         // The index is its workers' model's, by the id they registered
         // under: a request may name the model by another.
         let registered = first.model_id();
-        let index = affinity
-            .indexes
-            .get()
+        // The record is the model's the request names, and so are its
+        // settings and the trees and the placement map lent for it, by the
+        // id of the first worker's card that answers to the name, an id
+        // ahead of an alias as the registry reads a name: a list of a model
+        // holds workers of different first models. A name no card answers
+        // to is the caller's own word, and reads the first model's record.
+        let mut named = None;
+        first.any_model(&mut |card| {
+            let id = card.id == model;
+            if id || (named.is_none() && card.matches(model)) {
+                named = Some(card.id.clone());
+            }
+            id
+        });
+        let named = named.as_deref().unwrap_or(registered);
+        let settings = spec.index_for(named);
+        let hash = settings.kind == IndexKind::Hash;
+        let record = engine.pool_record_for(model, phase);
+        let lent = affinity.indexes.get();
+        // Under a hash index the host is asked for its placement map of
+        // the place, here and nowhere else, where the profile reads who a
+        // prompt was sent to and its rows are named under a cap. It is
+        // asked at the single phase alone. A list's table at a side's
+        // phase is the one a pair's side fills its column from, whichever
+        // binding a request asked alone there resolves to, and a column
+        // decides inside no map: a map taken there would leave the side no
+        // record. At the single phase the record's reader is the request's
+        // own profile. Where the host lends one the table takes the map
+        // and nothing else: no index of cache events is asked for. Where
+        // it lends none the record of sent prefixes stands, as under a
+        // host that keeps no map.
+        let single = phase == Phase::Single;
+        let placed = lent
+            .filter(|_| hash && single && record.is_some() && cap != 0)
+            .and_then(|indexes| indexes.placement_map(named, phase));
+        // And the table of a lent map states no pick's share: the classic
+        // policy observes no match ratio under a hash index.
+        table.states &= placed.is_none();
+        let index = lent
+            .filter(|_| placed.is_none())
             .and_then(|indexes| indexes.index(registered));
         // The word first, ahead of the count and the numbers: a first block
         // or a last one's leaving under this pass leaves the table a word
@@ -1253,50 +1467,25 @@ impl Table {
         table.within = within.into();
         table.numbers = numbers.into();
         table.heard = heard.into();
-        // A warming row catches up to what the index holds: under an index
-        // that holds no block a single request is named none, as the classic
-        // policy calls its warm-up slice on its road of cache events alone.
-        // A pair's side reads the list's column, which its stage rules by
-        // age and size.
-        if let Some(rule) = engine.pool_rule_for(model, phase).filter(|_| table.holds) {
-            let (mut level, mut warming) = (Vec::new(), Vec::new());
-            table.ruled = rule.list_warming_rows_grown(
-                &sizes,
-                &growth,
-                &admitted,
-                now,
-                &mut level,
-                &mut warming,
-            );
-            let ends = warming.iter().map(|&(_, until)| until);
-            table.first_end = ends.min().unwrap_or(u64::MAX);
-            table.warming = warming.into();
+        if let Some(map) = placed {
+            // The map and its lifetime are the named model's, and the
+            // boundaries are the document's.
+            let tokens = |&boundary: &u32| usize::try_from(boundary).unwrap_or(usize::MAX);
+            table.placed = Some(Placed {
+                map,
+                boundaries: spec.boundaries().iter().map(tokens).collect(),
+                ttl: Duration::from_secs(u64::from(settings.ttl_s)),
+            });
+            table.by_address = rows_by_address(workers);
         }
-        let record = engine.pool_record_for(model, phase);
-        // The record is the model's the request names, and so are its
-        // settings and the trees lent for it, by the id of the first
-        // worker's card that answers to the name, an id ahead of an alias
-        // as the registry reads a name: a list of a model holds workers of
-        // different first models. A name no card answers to is the
-        // caller's own word, and reads the first model's record.
-        let mut named = None;
-        first.any_model(&mut |card| {
-            let id = card.id == model;
-            if id || (named.is_none() && card.matches(model)) {
-                named = Some(card.id.clone());
-            }
-            id
-        });
-        let named = named.as_deref().unwrap_or(registered);
-        let settings = spec.index_for(named);
         // A hash index keeps what it placed and reads no tree: the record
         // is keyed by the request's head at the view's boundaries alone,
         // and its host is asked for no tree. Whom the record speaks for is
         // the reader's own word, as under a tree: where the model's index
         // of cache events holds a block it decides a single request of a
         // reader that reads cache events alone (`Table::index_alone`).
-        let hash = settings.kind == IndexKind::Hash;
-        if let Some(alone) = record {
+        // A table that took a lent map keeps no record.
+        if let Some(alone) = record.filter(|_| table.placed.is_none()) {
             let size = affinity.block_size(registered);
             let size = size.unwrap_or_else(|| spec.block_size()).max(1);
             let behind = named != registered;
@@ -1313,8 +1502,10 @@ impl Table {
             table.side_alone = engine.side_reads_sent_alone(model, phase);
             table.boundaries = boundaries;
             if cap != 0 && !hash {
-                let lent = affinity.indexes.get();
-                if !table.holds {
+                // A reader of its holders in a tree alone is named nothing
+                // by the index: its tree is asked for beside an index too.
+                table.tree_alone = engine.reads_tree_alone_for(model, phase);
+                if !table.holds || table.tree_alone {
                     table.sent = lent.and_then(|indexes| indexes.token_tree(named, phase));
                 }
                 // A request of text reads no index: its tree is asked for
@@ -1322,16 +1513,43 @@ impl Table {
                 table.sent_text = lent.and_then(|indexes| indexes.string_tree(named, phase));
             }
             if table.sent.is_some() || table.sent_text.is_some() {
-                let print = |worker: &Arc<dyn Worker>| fingerprint(worker.url().as_bytes());
-                let mut by_address: Vec<(u64, u32)> =
-                    workers.iter().map(print).zip(0u32..).collect();
-                by_address.sort_unstable();
-                table.by_address = by_address.into();
+                table.by_address = rows_by_address(workers);
             }
             let mut by_id: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
             by_id.sort_unstable_by_key(|&(id, _)| id);
             table.by_id = by_id.into();
         }
+        // A warming row catches up to what the index holds: under an index
+        // that holds no block a single request is named none, as the classic
+        // policy calls its warm-up slice on its road of cache events alone.
+        // A reader of its holders in a tree alone is named no warming row
+        // either: the index names it nothing, and a tree's holders carry no
+        // block of the index's, so a warm-up stage would read its every
+        // request as a miss. No miss of it is then sliced, no hit diverted,
+        // and no warming row joins its picker's draw. A pair's side reads
+        // the list's column, which its stage rules by age and size.
+        let warms = table.holds && !table.tree_alone;
+        if let Some(rule) = engine.pool_rule_for(model, phase).filter(|_| warms) {
+            let (mut level, mut warming) = (Vec::new(), Vec::new());
+            table.ruled = rule.list_warming_rows_grown(
+                &sizes,
+                &growth,
+                &admitted,
+                now,
+                &mut level,
+                &mut warming,
+            );
+            let ends = warming.iter().map(|&(_, until)| until);
+            table.first_end = ends.min().unwrap_or(u64::MAX);
+            table.warming = warming.into();
+        }
+        // The naming's two tests, each made here once, the lookup's first:
+        // the test of the hashes reads its answer where the naming reads no
+        // record, under a tree index and for a pool that keeps none.
+        // Every other word they read is set by now. No naming makes
+        // either test: one that asks reads the answer kept here.
+        table.lookup = table.looks_up();
+        table.hashes = table.names_by_hashes();
         table
     }
 
@@ -1371,7 +1589,10 @@ impl Table {
     /// `kind`, to a reader that reads sent prefixes alone (`alone`) or to
     /// one that reads cache events too: the one rule every read and every
     /// write of the record asks. `row` asks it of one worker of the list,
-    /// and `None` asks whether the record speaks for any.
+    /// and `None` asks whether the record speaks for any. Its askers are a
+    /// column's fill, a pair's side's or a single decision's that is
+    /// handed its column whole, and a naming where the record names it
+    /// ([`Self::named_by_record`]).
     ///
     /// An index of cache events speaks of token blocks. On a request hashed
     /// by token blocks it speaks for each worker it holds a block for, and
@@ -1452,10 +1673,12 @@ impl Table {
     /// of any match that holds something, and the decision reads how much
     /// from the match's own two numbers ([`AffinityRows::tree`]). A request
     /// held to `places` is named the rows among them, and the cap counts no
-    /// other.
-    fn name_sent(
+    /// other. A placement map's read names its rows the same way: `sent`
+    /// is then the addresses of a head's live holders, each holding the
+    /// blocks of that head ([`Self::decide_in_map`]).
+    fn name_sent<'a>(
         &self,
-        sent: &[TenantId],
+        sent: impl IntoIterator<Item = &'a str>,
         blocks: u32,
         workers: &[Arc<dyn Worker>],
         facts: &RequestFacts<'_>,
@@ -1516,23 +1739,89 @@ impl Table {
         own
     }
 
+    /// Whether a decision that is named its rows reads the record of sent
+    /// prefixes, and writes it behind its pick: under a hash index alone,
+    /// and there where the table took no placement map of its host
+    /// ([`Self::placed`]) and its pool keeps a record. A hash index asks
+    /// its host for no tree ([`Self::boundaries`]): the record is then
+    /// that kind's own table, read and written as [`Self::recorded`]
+    /// rules. Under a tree index a
+    /// tree the host lends stands in the record's place, or the model's
+    /// index. The record then speaks for no worker of such a decision, and
+    /// no prefix is written behind its pick but by a tree's own store: a
+    /// request that no tree decides and no index names is named no holder.
+    /// A decision that reads a column can read the record under either
+    /// kind: a pair's side, and a single decision handed its column whole.
+    ///
+    /// Whether the record names a decision is asked here and nowhere
+    /// else. [`Self::read`] asks the kind itself, for what it asks of its
+    /// host: no tree under a hash index, and under a tree index the word
+    /// of a reader of a tree alone ([`Self::tree_alone`]). By that word
+    /// the kind reaches the index's lookup too ([`Self::looks_up`]).
+    fn named_by_record(&self) -> bool {
+        self.boundaries.is_some()
+    }
+
+    /// Whether a decision that is named its rows may ask the model's index
+    /// for a request's holders: the index holds a block for a worker of
+    /// the list, and the decision's reader does not read its holders in a
+    /// tree alone ([`Self::tree_alone`]). The table's one test of the
+    /// lookup, for the naming that makes it and for the hashes it reads
+    /// ([`Self::names_by_hashes`]). It knows no request: the naming makes
+    /// the lookup for a request hashed by token blocks alone. So it is
+    /// made where the table is read, once in a read that goes on past its
+    /// first return, and at no naming. Its answer ([`Self::lookup`]) is
+    /// read there by the test of the hashes, where the naming reads no
+    /// record (under a tree index, and for a pool that keeps none), and
+    /// at a decision by a naming whose table has an index, whose request
+    /// is hashed by token blocks and whose rows have room.
+    fn looks_up(&self) -> bool {
+        self.heard_any && !self.tree_alone
+    }
+
+    /// Whether a naming asks for the prompt's block hashes: for the record
+    /// its table keeps under a hash index ([`Self::named_by_record`]), or
+    /// for the index's lookup ([`Self::looks_up`]). Each is a test of the
+    /// table, and neither knows the request. So the list is asked for
+    /// under such a record where it then speaks for no row of the
+    /// request, and beside an index for a request hashed by its text,
+    /// which the lookup does not read. Where neither test holds the list
+    /// is not asked for: a request whose making left its hashes to the
+    /// naming is then never hashed for its decision. A request hashed at
+    /// its making stays so. This test is made where the table is read too,
+    /// once in such a read and behind the lookup's: it reads that test's
+    /// answer ([`Self::lookup`]) where the naming reads no record. A
+    /// decision that is named its rows and that no lent tree or placement
+    /// map decides reads its answer ([`Self::hashes`]).
+    fn names_by_hashes(&self) -> bool {
+        self.named_by_record() || self.lookup
+    }
+
     /// Names a request's rows into `buffers`: its deepest holders and the
     /// list's warming rows, each list at most the cap, ascending by row.
     ///
     /// The index names the holders among the rows it speaks for, in one
-    /// lookup under the cap. The record of sent prefixes names them among
-    /// the others, after the index's and in the room they leave. Where no
-    /// prefix stage of the profile reads cache events, the record names
-    /// its holders first, among every row, and the index is asked in the
-    /// room they leave. A row both name there stands once, with both
-    /// counts. It took two of the cap's places before the two were made
-    /// one, so under a cap that binds the naming can stand short, by
-    /// entries of the index's own. So no row is named twice. The index is
-    /// asked for a request hashed by token blocks alone, the record for a
-    /// request of either kind: a request hashed by its text is named its
-    /// holders by the record among every row ([`Self::recorded`]). A single
-    /// request the model's index decides alone is named the index's
-    /// holders and no other ([`Self::index_alone`]).
+    /// lookup under the cap. Under a hash index the record of sent prefixes
+    /// names them among the others, after the index's and in the room they
+    /// leave ([`Self::named_by_record`]). Where no prefix stage of the
+    /// profile reads cache events, the record names its holders first,
+    /// among every row, and the index is asked in the room they leave. A
+    /// row both name there stands once, with both counts. It took two of
+    /// the cap's places before the two were made one, so under a cap that
+    /// binds the naming can stand short, by entries of the index's own. So
+    /// no row is named twice. The index is asked for a request hashed by
+    /// token blocks alone. The record names nobody for a request hashed by
+    /// its text: a hash index keys token ids alone ([`Self::fold_keys`]).
+    /// A single request the model's index decides alone is named the
+    /// index's holders and no other ([`Self::index_alone`]).
+    ///
+    /// Under a tree index the record names nobody here. What such a
+    /// decision was sent is read in the tree its host lends
+    /// ([`Self::decide_in_tree`]), and a request that no tree decides and
+    /// no index names is named no holder. Nor is the index asked there for
+    /// a reader of its holders in a tree alone ([`Self::looks_up`]). Such
+    /// a reader's table rules no warming row ([`Self::read`]), so a
+    /// warm-up stage of its profile says nothing of the request.
     ///
     /// The warming rows are the table's whose naming has not ended at the
     /// request's instant: whole within the cap, a draw of the cap past it.
@@ -1567,11 +1856,13 @@ impl Table {
         let cap = self.cap;
         let mut draw = Draw::new(facts.seed ^ HOLDERS_STREAM);
         let hashed = !facts.block_hashes.is_empty();
-        // The record is read where it speaks for a row of the list.
-        let record = self
-            .record
-            .as_deref()
-            .filter(|_| hashed && self.recorded(facts.hash_kind, self.alone, None));
+        // The record is read where it speaks for a row of the list. A
+        // decision that is named its rows reads it under a hash index
+        // alone: under a tree index it names nobody here. That test stands
+        // first, so under a tree index nothing more is asked of the record.
+        let record = self.record.as_deref().filter(|_| {
+            self.named_by_record() && hashed && self.recorded(facts.hash_kind, self.alone, None)
+        });
         let mut read = None;
         if self.alone {
             read = record.map(|record| {
@@ -1587,7 +1878,7 @@ impl Table {
         // of its text asks the record alone.
         let tokens = hashed && facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
-        if let Some(index) = index.filter(|_| tokens && room > 0 && self.heard_any) {
+        if let Some(index) = index.filter(|_| tokens && room > 0 && self.lookup) {
             index.deepest_into(
                 facts.block_hashes,
                 facts.block_size,
@@ -1902,9 +2193,13 @@ impl Table {
         warming.sort_unstable();
     }
 
-    /// Fills `column`, one entry a worker of the list in the list's order:
-    /// what the table read of each worker, its age brought to the request's
-    /// instant, and over it what the request's holders hold.
+    /// Fills `column`, one entry a worker of the list of `rows` workers in
+    /// the list's order: what the table read of each worker, its age
+    /// brought to the request's instant, and over it what the request's
+    /// holders hold. The thread's copy of the table's column stands from
+    /// its last decision where that decision took this table
+    /// ([`Column::stand`]): the list is copied once a thread while the
+    /// table stands, and not once a decision.
     ///
     /// The index says what the rows it speaks for hold, every holder with
     /// its own depth, in one lookup. The record of sent prefixes says it
@@ -1926,7 +2221,8 @@ impl Table {
         facts: &RequestFacts<'_>,
         alone: bool,
         buffers: &mut Buffers,
-        column: &mut Vec<AffinityFacts>,
+        column: &mut Column,
+        rows: usize,
     ) -> Option<PrefixRead> {
         let Buffers {
             kept,
@@ -1935,14 +2231,8 @@ impl Table {
             waiting,
             ..
         } = buffers;
-        column.clear();
-        column.extend_from_slice(&self.column);
         let later = millis(facts.now_micros.saturating_sub(self.read_at));
-        if later > 0 {
-            for entry in column.iter_mut() {
-                entry.admitted_age_ms = entry.admitted_age_ms.saturating_add(later);
-            }
-        }
+        column.stand(self.serial, &self.column, rows, later);
         if facts.block_hashes.is_empty() {
             return None;
         }
@@ -1954,7 +2244,7 @@ impl Table {
                 facts.block_hashes,
                 facts.block_size,
                 &self.within,
-                column.len(),
+                self.column.len(),
                 &mut |_| 0,
                 kept,
             );
@@ -1965,7 +2255,7 @@ impl Table {
             }
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
-                if let Some(entry) = column.get_mut(row as usize) {
+                if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
                 }
             }
@@ -1978,7 +2268,7 @@ impl Table {
             let Some(row) = self.spoken_row(id, facts.hash_kind, alone) else {
                 continue;
             };
-            if let Some(entry) = column.get_mut(row as usize) {
+            if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
             }
         }
@@ -1996,6 +2286,119 @@ fn is_set(mask: &[u64], at: usize) -> bool {
 /// every row is, for a request that states none.
 fn among(places: Option<&[u32]>, row: u32) -> bool {
     places.is_none_or(|places| places.binary_search(&row).is_ok())
+}
+
+/// One list's column as a thread keeps it from one decision to the next:
+/// the copy of a table's column a decision reads ([`Table::fill`]). The
+/// copy stands while the thread's next decision takes the same table: that
+/// decision puts back the rows the last request's holders were written
+/// into and moves every age by the time since, where it once copied the
+/// list again. A decision that takes another table, a list of another
+/// length or an earlier instant copies the table's column whole.
+///
+/// The entries a decision reads are the ones a copy made at its own
+/// instant holds: a row put back is the table's own entry at the age the
+/// copy stood at, and an age moved twice has moved by the sum, the adds
+/// saturating as one add does.
+#[derive(Debug, Default)]
+pub(super) struct Column {
+    /// One entry a row of the list the last fill was asked for.
+    entries: Vec<AffinityFacts>,
+    /// The table the entries stand for ([`Table::serial`]): zero for none.
+    of: u64,
+    /// How many of the table's entries stand at the head of `entries`: the
+    /// rows behind them hold nothing, as a list longer than its table's
+    /// column reads.
+    read: usize,
+    /// The milliseconds past the table's read the entries' ages stand at.
+    later: u32,
+    /// The rows the last fill wrote what its request's holders hold into.
+    wrote: Vec<u32>,
+    /// Whether the thread's last decision read the column: a side whose
+    /// phase reads no affinity shows no row ([`Self::rest`]).
+    shown: bool,
+}
+
+impl Column {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            of: 0,
+            read: 0,
+            later: 0,
+            wrote: Vec::new(),
+            shown: false,
+        }
+    }
+
+    /// The rows the thread's last decision read here: none where its side
+    /// read no affinity.
+    pub(super) fn rows(&self) -> &[AffinityFacts] {
+        if self.shown {
+            &self.entries
+        } else {
+            &[]
+        }
+    }
+
+    /// Shows no row to a decision whose side reads no affinity. The copy
+    /// stands on: nothing is cleared.
+    pub(super) fn rest(&mut self) {
+        self.shown = false;
+    }
+
+    /// Brings the entries to the column of the table numbered `serial`,
+    /// `table`, for a list of `rows` workers, each age `later`
+    /// milliseconds past the table's read, and nothing of a request
+    /// written. A row past the table's column holds nothing, just
+    /// admitted, and an entry past the list is dropped.
+    fn stand(&mut self, serial: u64, table: &[AffinityFacts], rows: usize, later: u32) {
+        self.shown = true;
+        let stands = self.of == serial && self.entries.len() == rows && self.later <= later;
+        if stands {
+            // The rows the last request's holders were written into, put
+            // back as the copy held them: the table's entry, at the age
+            // the copy stands at.
+            let aged = self.later;
+            for &row in &self.wrote {
+                let at = row as usize;
+                if let (Some(entry), Some(read)) = (self.entries.get_mut(at), table.get(at)) {
+                    *entry = AffinityFacts {
+                        admitted_age_ms: read.admitted_age_ms.saturating_add(aged),
+                        ..*read
+                    };
+                }
+            }
+            Self::age(&mut self.entries[..self.read], later - aged);
+        } else {
+            self.entries.clear();
+            self.entries.extend_from_slice(table);
+            Self::age(&mut self.entries, later);
+            self.entries.resize(rows, AffinityFacts::default());
+            self.of = serial;
+            self.read = table.len().min(rows);
+        }
+        self.later = later;
+        self.wrote.clear();
+    }
+
+    /// Moves every age of `entries` on by `by` milliseconds, saturating.
+    fn age(entries: &mut [AffinityFacts], by: u32) {
+        if by > 0 {
+            for entry in entries {
+                entry.admitted_age_ms = entry.admitted_age_ms.saturating_add(by);
+            }
+        }
+    }
+
+    /// The entry of `row` for a write of what a request's holder holds,
+    /// noted so that the thread's next decision puts the row back; none
+    /// for a row the table's column does not hold or the list has lost.
+    fn write(&mut self, row: u32) -> Option<&mut AffinityFacts> {
+        let entry = self.entries[..self.read].get_mut(row as usize)?;
+        self.wrote.push(row);
+        Some(entry)
+    }
 }
 
 /// A naming's buffers, the calling thread's own across decisions.
@@ -2017,7 +2420,7 @@ struct Buffers {
     within: Vec<u64>,
     /// The column a single decision is handed where its profile is named
     /// no row.
-    column: Vec<AffinityFacts>,
+    column: Column,
     waiting: Waiting,
 }
 
@@ -2032,7 +2435,7 @@ impl Buffers {
             picked: Vec::new(),
             live: Vec::new(),
             within: Vec::new(),
-            column: Vec::new(),
+            column: Column::new(),
             waiting: Waiting::new(),
         }
     }
@@ -2062,11 +2465,15 @@ impl WaitingWrite {
 
 /// The writes of the calling thread that met a held lock
 /// ([`PrefixRecord::write`]). No decision waits for a record's lock: a write
-/// that met it held is kept here and written on behind the thread's next
-/// picks, the oldest first. Until it stands the thread's own namings read it
-/// beside the record ([`Table::read_written`]), so the next turn of a
-/// conversation the thread decides is named the worker of the turn before.
-/// Another thread reads it once it stands.
+/// that met it held is kept here. What is kept here is written on only
+/// where its thread comes to a record's write again: behind that write,
+/// unless it is kept too ([`write_behind`]), and behind a repeat, which
+/// makes none ([`PrefixRecord::repeats`]). Under a tree index a decision
+/// that is named its rows comes to none ([`Table::named_by_record`]).
+/// Until a kept write stands the thread's own reads of the record can
+/// read it beside the record ([`Table::read_written`]), so the next turn
+/// of a conversation that reads the record on the thread can hold the
+/// worker of the turn before. Another thread reads it once it stands.
 ///
 /// A thread keeps the newest eight, each as long as its request's blocks. A
 /// write that eight newer ones push out, or that is kept as its thread's
@@ -2265,14 +2672,19 @@ struct Asked<'a> {
 ///
 /// It names the request's rows from the host's own data, hands them to
 /// `decide` in the request's facts ([`RequestFacts::named`]) and returns
-/// what `decide` answers. Where that is a pick and the record of sent
-/// prefixes speaks for the target the request goes to, the first one its
-/// caller sends to (`sends_to`), the request's prefix is written for it:
-/// the record says where a prefix was sent. The record speaks for a worker
-/// the index holds no block for, and for every worker of the list where
-/// the request is hashed by its text: an index of cache events speaks of
-/// token blocks. So it does, for every worker, where the place's profile
-/// reads sent prefixes alone.
+/// what `decide` answers. Of those rows the holders are a lent tree's
+/// match, the holders a lent placement map names, or the holders the
+/// model's index of cache events names for a request hashed by token
+/// blocks. Under a hash index, where no lent placement map decides the
+/// request, the engine's record of sent prefixes can name holders too
+/// (`Table::named_by_record`), and a pick can be written there: for the
+/// target the request goes to, the first one its caller sends to
+/// (`sends_to`), where the record speaks for it. The record says where a
+/// prefix was sent, and whom it speaks for is its rule's answer
+/// (`Table::recorded`). Under a tree index the record speaks for no
+/// worker of a decision that is named its rows, and no prefix is written
+/// behind its pick but by a tree's own store: a request that no tree
+/// decides and no index names is named no holder.
 ///
 /// `workers` is the list the decision is made over and `pool` what the
 /// engine keeps beside that list. `ids` holds the workers' ids by their
@@ -2296,10 +2708,12 @@ struct Asked<'a> {
 ///
 /// `token_key` names the request's entry in the host's token tree of sent
 /// prefixes ([`TokenKey`]), given the tree's page in tokens. It is called
-/// at most once, and only where the host lends the place such a tree
-/// ([`CacheIndexes::token_tree`]): its profile reads a record of sent
-/// prefixes and is named rows, and the model has no index of cache events.
-/// A request it names an entry for is decided inside the tree's match.
+/// at most once. Under a tree index it is called only where the host lends
+/// the place such a tree ([`CacheIndexes::token_tree`]): its profile reads
+/// a record of sent prefixes and is named rows, and the model has no index
+/// of cache events that holds a block or the profile reads its holders in
+/// a tree alone. A request it names an entry for is decided inside the
+/// tree's match.
 /// `text_key` names the entry of a request hashed by its text in the host's
 /// string tree ([`TextKey`]). It is called at most once, of such a request
 /// that was named no token entry, and only where the host lends the place
@@ -2307,11 +2721,17 @@ struct Asked<'a> {
 /// index holds. A request it names an entry for is decided inside that
 /// tree's match. `decide` is called once either way.
 ///
+/// Where the host lends the place a placement map under a hash index
+/// ([`CacheIndexes::placement_map`]), `token_key` is called once, at a page
+/// of one token, and no tree is asked for: a request it names an entry for
+/// is decided inside that map.
+///
 /// `sends_to` says whether the request's caller sends it to a target of the
 /// pick ([`RequestMaker::sends_to`]). A decision made inside the tree's
-/// match, and one the record is written behind, asks it of the pick's
-/// targets, best first: the tree stores the request's pages, and the record
-/// its prefix, for the first one it takes. No other decision asks it.
+/// match or a lent placement map, and one the record is written behind,
+/// asks it of the pick's targets, best first: the tree stores the request's
+/// pages, the map its heads and the record its prefix, for the first one it
+/// takes. No other decision asks it.
 ///
 /// A pick states what its first target holds of the request ([`Overlap`]),
 /// from the rows its decision was given: the rows named here, from the
@@ -2331,11 +2751,22 @@ struct Asked<'a> {
 /// the match's share. Past the cap the holders named are a draw, so a
 /// holder the draw left out states a miss too.
 ///
+/// A request decided inside a placement map its host lends states no
+/// share, whoever it goes to: the classic policy observes no match ratio
+/// under a hash index. This entry hands that road no test of a holder: a
+/// head whose holders `decide` then drops is not passed for a shallower
+/// one.
+///
 /// The rows live in the calling thread's buffers until this returns:
 /// `decide` reads them and keeps nothing of them. Nothing is allocated once
 /// the buffers have grown, but where a table is read (once a list, then by
-/// one decision a second and by one behind a number the index handed on)
-/// and by a tree's own match and write.
+/// one decision a second and by one behind a number the index handed on),
+/// by a tree's own match and write, by the record's own write and sweep,
+/// by a placement map's write of a holder its head did not hold (the
+/// holder's address, and the head's list where the head is new), by what
+/// the host's own `token_key` and `text_key` allocate for the entry they
+/// name, and by a decision asked for from inside another on its thread,
+/// which takes buffers of its own.
 ///
 /// [`Engine::needs_for_phase`]: crate::engine::Engine::needs_for_phase
 /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
@@ -2357,8 +2788,24 @@ pub fn decide<'p>(
     decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
 ) -> Decision {
     let hashed = || None;
+    // No test of the pass's is handed here: a naming stands as made.
+    let kept = |_: &RequestFacts<'_>, _: &[AffinityHolder]| None;
+    // This call is handed no instant: a request that reaches a boundary of
+    // a lent placement map reads the process clock, once.
     decide_hashed(
-        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends_to, hashed,
+        affinity,
+        pool,
+        spec,
+        workers,
+        ids,
+        facts,
+        places,
+        token_key,
+        text_key,
+        sends_to,
+        hashed,
+        &kept,
+        Instant::now,
         decide,
     )
 }
@@ -2369,12 +2816,30 @@ pub fn decide<'p>(
 /// on the roads that read the list, by an index of cache events and by the
 /// record of sent prefixes, once, and those roads decide by a copy of the
 /// facts that holds it. A request decided inside a lent tree's match reads
-/// none of the list, and asks nothing.
+/// none of the list, and asks nothing. Nor does a request that is named
+/// its rows under a tree index where its table looks no index up
+/// (`Table::names_by_hashes`).
+///
+/// `kept` is the test the decision's own pass asks of a row, for the holders
+/// a lent placement map names ([`Table::decide_in_map`]): asked of the
+/// holders named, it answers whether the pass keeps one of them. It
+/// answers `None` where the pass alone can say which rows stay, and the
+/// naming then stands as made: for a profile whose filters are asked of
+/// no row ahead of the pass ([`Engine::keeps_for`]), and for holders that
+/// soft filters alone refuse where no other worker the request may take
+/// passes every filter, since a soft filter then steps aside in the pass.
+/// No other road asks it.
+///
+/// `now` answers the decision's own instant. It is asked once, by a request
+/// that reaches a boundary of a placement map its host lends
+/// ([`Table::decide_in_map`]), and by no other: the map's holders live and
+/// are written by that instant.
 ///
 /// [`Made::hashed_whole`]: super::place::Made::hashed_whole
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
 #[expect(
     clippy::too_many_arguments,
-    reason = "what `decide` takes, and the prompt's hashes where the request's making left them out"
+    reason = "what `decide` takes, the prompt's hashes where the request's making left them out, the pass's test of a holder, and the decision's instant"
 )]
 pub(super) fn decide_hashed<'p, 'h>(
     affinity: &Affinity,
@@ -2388,6 +2853,8 @@ pub(super) fn decide_hashed<'p, 'h>(
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<bool>,
+    now: impl FnOnce() -> Instant,
     mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
 ) -> Decision {
     // No binding of the phase reads affinity: one test, and no table.
@@ -2425,7 +2892,7 @@ pub(super) fn decide_hashed<'p, 'h>(
         pool.with_table(&asked, |table| {
             let keys = (token_key, text_key);
             table.decide(
-                workers, facts, places, buffers, keys, sends_to, hashed, decide,
+                workers, facts, places, buffers, keys, sends_to, hashed, kept, now, decide,
             )
         })
     })
@@ -2450,6 +2917,7 @@ pub(super) fn decide_behind<'p, 'h>(
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    now: impl FnOnce() -> Instant,
     leaves: u64,
     made: Decision,
 ) -> Decision {
@@ -2468,6 +2936,9 @@ pub(super) fn decide_behind<'p, 'h>(
         text_key,
         |target| affinity.leaves() == leaves && sends_to(target),
         hashed,
+        // The answer is made: no holder is tested for it.
+        &|_, _| None,
+        now,
         |_| made,
     )
 }
@@ -2509,7 +2980,7 @@ fn column(
     ids: &[WorkerId],
     phase: Phase,
     facts: &RequestFacts<'_>,
-    column: &mut Vec<AffinityFacts>,
+    column: &mut Column,
 ) -> Option<PrefixRead> {
     debug_assert_eq!(workers.len(), ids.len(), "one id a worker of the list");
     let asked = Asked {
@@ -2521,15 +2992,14 @@ fn column(
         phase,
         now: facts.now_micros,
     };
-    let read = with_buffers(|buffers| {
-        pool.with_table(&asked, |table| {
-            table.fill(facts, table.side_alone, buffers, column)
-        })
-    });
     // The table of a place whose stages read no affinity holds an empty
-    // column: every worker reads as holding nothing, just admitted.
-    column.resize(workers.len(), AffinityFacts::default());
-    read
+    // column: the fill is asked for an entry a worker of the list, and
+    // every worker reads as holding nothing, just admitted.
+    with_buffers(|buffers| {
+        pool.with_table(&asked, |table| {
+            table.fill(facts, table.side_alone, buffers, column, workers.len())
+        })
+    })
 }
 
 /// One list of a pair, as its side's column is read from it: what is kept
@@ -2557,8 +3027,8 @@ pub(super) struct SideList<'a> {
 /// Each side whose phase reads affinity is handed its own list's column,
 /// read at the side's phase and by the side's own profile's word of the
 /// record ([`column()`]), which the list's table read. A side whose phase
-/// reads none pays one test and keeps an empty column. `decide` is the
-/// decision over the two columns.
+/// reads none pays one test and is shown an empty column ([`Column::rest`]).
+/// `decide` is the decision over the two columns.
 ///
 /// `turn` is what the caller turns in the decision where it stands, by
 /// the prefills' column and ahead of each side's word and write: a pair
@@ -2592,19 +3062,20 @@ pub(super) fn decide_by_columns<'a>(
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
-    columns: &mut [Vec<AffinityFacts>; 2],
+    columns: &mut [Column; 2],
     sends_to: impl Fn(&Target) -> bool,
     decide: impl FnOnce(&[AffinityFacts], &[AffinityFacts]) -> Decision,
     turn: impl FnOnce(&mut Decision, &[AffinityFacts]),
 ) -> Decision {
     let reads = |phase| spec.engine().needs_for_phase(phase).affinity;
-    let fill = |list: SideList<'_>, phase, column_of: &mut Vec<AffinityFacts>| {
+    let fill = |list: SideList<'_>, phase, column_of: &mut Column| {
         let SideList { pool, workers, ids } = list;
         column(affinity, pool, spec, workers, ids, phase, facts, column_of)
     };
     let [prefill_column, decode_column] = columns;
-    prefill_column.clear();
-    decode_column.clear();
+    // A side that reads no affinity shows no row: its copy stands on.
+    prefill_column.rest();
+    decode_column.rest();
     let prefill_read = match &prefill {
         Some(list) if reads(Phase::Prefill) => fill(list(), Phase::Prefill, prefill_column),
         _ => None,
@@ -2614,6 +3085,7 @@ pub(super) fn decide_by_columns<'a>(
     } else {
         None
     };
+    let (prefill_column, decode_column) = (prefill_column.rows(), decode_column.rows());
     let mut decision = decide(prefill_column, decode_column);
     turn(&mut decision, prefill_column);
     let told = |side| lease_events::stages_hear(&decision, side);
@@ -2693,9 +3165,10 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
 ///
 /// The rule's word is read through that one function by the words of a
 /// lease, the record's two writes here, the store of a prompt in a lent
-/// tree ([`sent_address`]), the hand-over of a pin the keyed entry followed
-/// to this lookup, a pair's two writes behind its pick, and the statement
-/// of what a pick's first target holds ([`state`]). A pair's two writes ask
+/// tree or placement map ([`sent_address`]), the hand-over of a pin the
+/// keyed entry followed to this lookup, a pair's two writes behind its
+/// pick, and the statement of what a pick's first target holds
+/// ([`state`]). A pair's two writes ask
 /// it a side at a time, each of its own side ([`decide_by_columns`]), and
 /// then name the target the request goes to ([`sent_to`]). A pair's first
 /// pick states what its prefill holds by the pick's own word, which is the
@@ -2805,10 +3278,10 @@ impl PoolAffinity {
 /// The target a single decision's request goes to: the first target of a
 /// pick the profile is told of ([`told_target`]) that the request's caller
 /// sends to (`sends_to`), asked best first. It is the worker a tree's
-/// match and the record's two writes keep the request's prefix for. `None`
-/// where the decision picked nobody, the binding's sessions rule keeps the
-/// request from the profile, or the caller sends to none of the pick's
-/// targets: nothing is stored.
+/// match, a placement map's write and the record's two writes keep the
+/// request's prefix for. `None` where the decision picked nobody, the
+/// binding's sessions rule keeps the request from the profile, or the
+/// caller sends to none of the pick's targets: nothing is stored.
 pub(super) fn sent_target(
     decision: &Decision,
     sends_to: impl Fn(&Target) -> bool,
@@ -2858,13 +3331,20 @@ fn bytes_behind(text: &str, marker: usize, matched: usize) -> usize {
 
 impl Table {
     /// One decision by this table: the naming, the decision, and the
-    /// record's write behind a pick. A request whose host names its entry
+    /// record's write behind a pick where the naming read the record
+    /// ([`Self::named_by_record`]). A request whose host names its entry
     /// in a tree it lends is decided inside that tree's match
     /// ([`Self::decide_in_tree`]): by its token ids in the token tree, and
-    /// a request hashed by its text in the string tree.
+    /// a request hashed by its text in the string tree. Where its host
+    /// lends the place a placement map under a hash index, it is decided
+    /// inside that map ([`Self::decide_in_map`]), at the instant `now`
+    /// answers: the decision's own, asked on that road alone, once, where
+    /// the request reaches a boundary.
+    /// That road alone holds the holders it names to the pass's own test,
+    /// `kept`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, and the decision"
+        reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, the pass's test of a holder, the decision's instant, and the decision"
     )]
     fn decide<'p, 'h>(
         &self,
@@ -2878,6 +3358,8 @@ impl Table {
         ),
         sends_to: impl Fn(&Target) -> bool,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<bool>,
+        now: impl FnOnce() -> Instant,
         mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
         if !self.reads {
@@ -2888,6 +3370,16 @@ impl Table {
             let whole = hashed().map(|hashes| hashes.over(facts));
             let facts = whole.as_ref().unwrap_or(facts);
             return self.decide_by_column(facts, buffers, sends_to, decide);
+        }
+        if let Some(placed) = self.placed.as_ref() {
+            // The host lends the place a map: the entry is asked for once,
+            // at a page of one token, since the map is keyed by the ids
+            // themselves. No list of hashes is asked for.
+            let lent = token_key(1).map(|key| (placed, key));
+            let facts = &*facts;
+            return self.decide_in_map(
+                lent, kept, now, sends_to, workers, facts, places, buffers, decide,
+            );
         }
         // The entry is asked for where the host lends the place a tree,
         // once, by the tree's own page.
@@ -2935,8 +3427,11 @@ impl Table {
             };
             return self.decide_in_tree(walk, sends_to, workers, facts, places, buffers, decide);
         }
-        // The naming reads the prompt's hashes: the list is asked for.
-        let whole = hashed().map(|hashes| hashes.over(facts));
+        // The naming reads the prompt's hashes for the record and for the
+        // index's lookup: the list is asked for by the table's answer for
+        // the two, which its read left.
+        let whole = self.hashes.then(hashed).flatten();
+        let whole = whole.map(|hashes| hashes.over(facts));
         let facts = whole.as_ref().unwrap_or(facts);
         let read = self.name(facts, places, buffers);
         let named = self.named_rows(buffers);
@@ -3059,7 +3554,8 @@ impl Table {
             // A match of nothing names nobody.
             let found = tree.is_some_and(|tree| tree.matched > 0);
             let holders = if found { holders } else { &[] };
-            self.name_sent(holders, blocks, workers, facts, places, buffers);
+            let sent = holders.iter().map(|tenant| &**tenant);
+            self.name_sent(sent, blocks, workers, facts, places, buffers);
             let named = AffinityRows {
                 tree,
                 ..self.named_rows(buffers)
@@ -3084,6 +3580,138 @@ impl Table {
         decided.unwrap_or_else(|| decide_over(&[], None, 0))
     }
 
+    /// One decision of a request inside the placement map its host lends
+    /// for its place under a hash index, as the classic policy decides
+    /// under that index. `lent` is the map with the request's entry in it:
+    /// its token ids, behind a partition's marker of two ids where it has
+    /// one. The request reaches the boundaries that are at most its ids in
+    /// number, the marker not counted. It is named the live holders of its
+    /// deepest head that names a row of the list, each holding that head's
+    /// blocks, and the decision is made over them. The rows carry the
+    /// head's size and the request's, in tokens ([`AffinityRows::tree`]),
+    /// as a tree's match does: no count is rounded to a block. The head is
+    /// priced by its whole count ([`TreeMatch::counted`]), as the classic
+    /// policy prices a holder by its boundary's tokens.
+    ///
+    /// A head's holders are held to the test the decision's own pass asks
+    /// of a row (`kept`, [`Engine::keeps_for`]), ahead of the decision: a
+    /// head none of whose holders the pass keeps is passed for the next,
+    /// as the classic policy passes a head whose holders are not among its
+    /// available workers. Where the test answers none the head stands as
+    /// named, and the pass drops its rows itself. It answers none where
+    /// the pass alone can say which rows stay. One such head is that
+    /// whose holders soft filters alone refuse while no other worker the
+    /// request may take passes every filter: the pass lets a soft filter
+    /// step aside there. So a retry that tried every worker is named a
+    /// holder the hard filters keep. The classic policy, where KV pressure
+    /// does not shed its read, reads its map among every worker its route
+    /// admits once a retry tried them all.
+    ///
+    /// The test does not run the pass, and one head it leaves standing
+    /// the pass can empty. With two soft filters in play and no worker
+    /// that passes both, the first can drop the named holder before the
+    /// second steps aside. The request is then decided with nobody
+    /// named, where a reading that ran the pass would try the next head.
+    ///
+    /// The worker the request goes to, the first target of the pick its
+    /// caller sends to (`sends_to`), is then written at every boundary the
+    /// request reaches: behind a pick of a holder, behind a pick of any
+    /// other worker, and where nobody was named. The read and the write
+    /// are at `now`, the decision's instant, asked once and only for a
+    /// request that reaches a boundary. The read runs ahead of the
+    /// decision, whatever the decision then does with the holders: one
+    /// that sets them aside for KV pressure, and an answer a pin made
+    /// ahead of the lookup, still read each head down to the one that
+    /// stands, where the classic policy under KV pressure reads none.
+    ///
+    /// A request whose host names no entry, one whose marker is neither
+    /// two ids nor none, and one that reaches no boundary is named nobody
+    /// and writes nothing. No index of cache events, no tree and no record
+    /// of hashed prefixes is read or written.
+    ///
+    /// No pick made here states what its worker holds
+    /// ([`Overlap::NONE`](crate::engine::Overlap::NONE)), behind a holder,
+    /// behind any other worker and where nobody was named: the table of a
+    /// lent map states nothing ([`Self::states`]), as the classic policy
+    /// observes no match ratio under a hash index.
+    ///
+    /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the map with the request's entry in it, the pass's test of a holder, the decision's instant, the target the caller takes, the list, the request's facts and its places, the buffers, and the decision"
+    )]
+    fn decide_in_map(
+        &self,
+        lent: Option<(&Placed, TokenKey<'_>)>,
+        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<bool>,
+        now: impl FnOnce() -> Instant,
+        sends_to: impl Fn(&Target) -> bool,
+        workers: &[Arc<dyn Worker>],
+        facts: &RequestFacts<'_>,
+        places: Option<&[u32]>,
+        buffers: &mut Buffers,
+        mut decide: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+    ) -> Decision {
+        // What the request reaches of the map: its ids behind the marker,
+        // and the boundaries at most their number.
+        let reached = lent.as_ref().and_then(|(placed, key)| {
+            let ids = key.tokens.get(key.marker..)?;
+            let marker = match *key.tokens.get(..key.marker)? {
+                [] => None,
+                [first, second] => Some([first, second]),
+                // No marker the map is keyed by.
+                _ => return None,
+            };
+            let reached = placed.boundaries.partition_point(|&end| end <= ids.len());
+            let reached = placed.boundaries.get(..reached)?;
+            (!reached.is_empty()).then_some((*placed, marker, ids, reached))
+        });
+        let reached = reached.map(|reached| (reached, now()));
+        // The deepest head first. A head none of whose live holders is a
+        // row of the list is passed for the next, and so is one none of
+        // whose holders the decision's own pass keeps.
+        let mut head = None;
+        if let Some(((placed, marker, ids, reached), now)) = reached {
+            for &end in reached.iter().rev() {
+                let key = (end, hash_token_head(marker, &ids[..end]));
+                let blocks = self.blocks_of(end, facts);
+                let named = live_holders_in(&placed.map, key, now, placed.ttl, |holders| {
+                    let sent = holders.iter().map(|holder| holder.worker_url.as_str());
+                    self.name_sent(sent, blocks, workers, facts, places, buffers);
+                    !buffers.holders.is_empty()
+                });
+                // The test is asked once the key's guard is let go: it
+                // reads the workers' records, and nothing of the map.
+                if named == Some(true) && kept(facts, &buffers.holders) != Some(false) {
+                    head = Some(end);
+                    break;
+                }
+            }
+        }
+        if head.is_none() {
+            self.name_sent(std::iter::empty(), 0, workers, facts, places, buffers);
+        }
+        let tree = reached
+            .map(|((_, _, ids, _), _)| TreeMatch::head(count(head.unwrap_or(0)), count(ids.len())));
+        let named = AffinityRows {
+            tree,
+            ..self.named_rows(buffers)
+        };
+        let mut decision = decide(&mut RequestFacts {
+            named: Some(named),
+            ..*facts
+        });
+        // By the table's own word ([`Self::states`]): a single request it
+        // decides inside a lent map states no share.
+        self.state_named(&mut decision, named, facts);
+        if let Some(((placed, marker, ids, reached), now)) = reached {
+            if let Some(address) = sent_address(workers, &decision, &sends_to) {
+                record_in(&placed.map, marker, ids, reached, address, now, placed.ttl);
+            }
+        }
+        decision
+    }
+
     /// One decision of a profile that reads the column whole: the fill, the
     /// decision over the column, and the record's write behind a pick.
     fn decide_by_column(
@@ -3096,13 +3724,18 @@ impl Table {
         // The column leaves the buffers while the fill writes the others.
         // A single decision reads by the word its table read.
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, self.alone, buffers, &mut column);
+        let read = self.fill(facts, self.alone, buffers, &mut column, self.column.len());
         let mut decision = decide(&mut RequestFacts {
-            affinity: &column,
+            affinity: column.rows(),
             ..*facts
         });
         if self.states {
-            state(&mut decision, Feed::Column(&column), facts, self.block);
+            state(
+                &mut decision,
+                Feed::Column(column.rows()),
+                facts,
+                self.block,
+            );
         }
         buffers.column = column;
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
@@ -3113,7 +3746,7 @@ impl Table {
         let Some(target) = sent.filter(|to| self.recorded(kind, alone, Some(to.position))) else {
             return decision;
         };
-        let sent = buffers.column.get(target.position as usize);
+        let sent = buffers.column.rows().get(target.position as usize);
         let held = sent.is_some_and(|sent| read.found(sent));
         if record.repeats(read.read, held) {
             buffers.waiting.write_on(read.read.tick);

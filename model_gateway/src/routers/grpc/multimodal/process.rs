@@ -361,21 +361,38 @@ pub(crate) async fn process_multimodal_plan(
 /// checkpoint ships; the placement under the engine's frame budget. A rate
 /// the request states (`request_fps`) goes ahead of the rate the engine's
 /// start states (`start_fps`), and that ahead of the config's: it is the
-/// default of the plan's clips, and a part's own rate still wins.
+/// default of the plan's clips, and a part's own rate still wins. A count of
+/// frames the request states (`request_frames`) lowers the budget in force
+/// (the engine start's `frame_budget`, else the family's own) of
+/// [`FrameSampling::UpTo`] and never raises it: a count at or above that
+/// budget changes nothing. [`FrameSampling::UpToThenRate`] keeps its budget:
+/// a lower one stops the rate from sampling a clip the loader kept whole,
+/// which can give more frames.
 fn video_sampling(
     spec: &dyn ModelProcessorSpec,
     model_config: &MultimodalModelConfig,
     frame_budget: Option<usize>,
     start_fps: Option<f64>,
     request_fps: Option<f64>,
+    request_frames: Option<usize>,
 ) -> (Option<f64>, FrameSampling) {
     let config = preprocessor_config_for(model_config, Modality::Video);
+    let sampling = spec
+        .video_frame_sampling_with(config)
+        .with_frame_budget(frame_budget);
+    let lowered = match (&sampling, request_frames) {
+        (FrameSampling::UpTo { max_frames }, Some(count)) => (1..*max_frames).contains(&count),
+        _ => false,
+    };
     (
         request_fps
             .or(start_fps)
             .or_else(|| spec.default_video_sample_fps_with(config)),
-        spec.video_frame_sampling_with(config)
-            .with_frame_budget(frame_budget),
+        if lowered {
+            sampling.with_frame_budget(request_frames)
+        } else {
+            sampling
+        },
     )
 }
 
@@ -388,7 +405,20 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         ctx.components.video_frame_budget,
         ctx.components.video_start_fps,
         plan.request_video_fps(),
+        plan.request_video_frames(),
     );
+    // The family whose processor resizes its source media reads one selector
+    // of the model's config, once: set, the selected resize contract stands;
+    // unset, the aligned rule under a long-side cap, where the request's own
+    // size words bind its parts.
+    let resizes = ctx.spec.resizes_source_images();
+    let selected_resize = resizes
+        && ctx
+            .model_config
+            .preprocessor_config
+            .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
+            .unwrap_or(false);
+    let aligned_sizes = resizes && !selected_resize;
     let mut tracker = AsyncMultiModalTracker::new(ctx.components.media_connector.clone())
         .with_drain_on_error(ctx.components.drain_fetches_on_error)
         .with_fetch_observer(
@@ -398,24 +428,10 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         .with_default_video_sample_fps(sample_fps)
         .with_video_frame_sampling(frame_sampling)
         .with_image_transparency(ctx.transparency)
-        .with_minimax_sglang_resize(
-            ctx.spec.resizes_source_images()
-                && ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        )
-        .with_minimax_image_resize(
-            ctx.spec.resizes_source_images()
-                && !ctx
-                    .model_config
-                    .preprocessor_config
-                    .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY)
-                    .unwrap_or(false),
-        );
+        .with_minimax_sglang_resize(selected_resize)
+        .with_minimax_image_resize(aligned_sizes);
 
-    for part in plan.into_parts() {
+    for part in plan.into_parts(aligned_sizes) {
         tracker
             .push_part(part)
             .context("Failed to push content part")?;

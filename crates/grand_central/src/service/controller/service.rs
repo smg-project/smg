@@ -8,7 +8,9 @@
 //! three registration calls, the watch of the worker rows
 //! ([`watch_workers`]) and the operators' snapshot of those rows and of
 //! the spec's status ([`snapshot`]), and Explain reads its deciders' recent
-//! samples. A controller given a spec source serves
+//! samples. A standby serves that watch too, while it is synced with its
+//! leader's log. The leader serves `StepDown` too: the planned hand-over
+//! of its lease. A controller given a spec source serves
 //! `GetPolicySpec` on the control scope, and `ApplyPolicySpec` and
 //! `RollbackPolicySpec` beside it where it leads. Every other call is
 //! refused:
@@ -20,6 +22,10 @@
 //! call's one line here, behind [`Service::admit`], acts for the principal
 //! it hands back and for no other peer, and adds what it reads to
 //! [`Shared`], which [`Shared::new`] alone builds.
+//!
+//! The leader serves `WatchRegime` on the control scope too
+//! ([`watch_regime`]): the overload word of each model and zone, for an
+//! autoscaler.
 //!
 //! A spec source that is a file takes no write, since no call writes a
 //! file: `ApplyPolicySpec` answers a dry run's verdict with nothing applied
@@ -34,7 +40,7 @@
 use std::{
     future::Future,
     io, mem,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime},
 };
@@ -48,12 +54,16 @@ use tonic::{
     service::{interceptor::InterceptedService, Routes},
     Code, Request, Response, Status, Streaming,
 };
+use tracing::info;
 
 use super::{
     config::Scope,
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    election::{self, ElectionObservation, Leader, Leadership, LeasePlace, NotLed, Running},
+    election::{
+        self, ElectionNotifier, ElectionObservation, Leader, Leadership, LeasePlace, NotLed,
+        Running,
+    },
     floor::Floors,
     gateways::{Gateways, Presence, Refused, SessionPlace},
     generations::{
@@ -65,7 +75,8 @@ use super::{
     replication::{Batches, Replication},
     session,
     snapshot::{self, SnapshotQuery},
-    standby::{Follower, Lag},
+    standby::{Follower, Lag, Lapse},
+    watch_regime::{self, Regimes, Seats},
     watch_workers::{self, Feed, Readers, Source, Start, Watching},
     wire, PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
@@ -84,7 +95,7 @@ use crate::{
         replication::NotLeading,
     },
     stages::registry::StageRegistry,
-    store::{GatewayId, Hand, LeasesStore, MemoryStore},
+    store::{GatewayId, Hand, MemoryStore},
     tracking::lease::ReleaseReason,
     worker_host::{Members, Objects},
 };
@@ -105,8 +116,22 @@ const NO_TERM_LED: &str =
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
 
-/// A watch's refusal by a replica that does not lead.
-const FOLLOWS_NO_LOG: &str = "this replica does not lead and follows no leader's log";
+/// A watch's refusal by a replica that does not lead and is not synced
+/// with a leader's log: a standby behind its leader, and a replica that
+/// follows none.
+const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
+
+/// The operators' snapshot's refusal by a replica that does not lead.
+const STANDBY_SNAPSHOT: &str =
+    "this replica does not lead: a standby's snapshot is not served by this build";
+
+/// A regime stream's refusal by a replica that does not lead.
+const STANDBY_REGIME: &str =
+    "this replica does not lead: a standby's regime stream is not served by this build";
+
+/// The longest a `StepDown` waits for a standby to hold the log's head: a
+/// `wait_ms` above it is refused by the field's name.
+const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
 
 /// The path the transport routes the `Decide` call by.
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
@@ -206,11 +231,21 @@ pub(crate) struct Shared {
     /// A gateway's term floor above this replica's term, on its way to the
     /// election.
     pub(crate) floors: Floors,
+    /// The load monitor's channel, as a deciding thread holds it: a tick
+    /// of a regime stream reads the snapshot that stands on it.
+    pub(crate) loads: LoadReceiver,
+    /// Who holds a `WatchRegime` stream open, and the shortest interval a
+    /// stream is given.
+    pub(crate) regimes: Seats,
     /// How far behind its leader this replica is while it follows one: the
-    /// standby loop writes it. It holds the bound a standby reads synced
-    /// under, the first of the three counts of design 5.4: the bind makes
-    /// it once, where the configuration is known.
-    pub(crate) lag: Arc<Lag>,
+    /// standby writes it, through the one writer the bind made with it, and
+    /// this state reads it. It holds the bound a standby reads synced under
+    /// ([`synced_within`](super::standby::synced_within)): the bind makes it
+    /// once, where the configuration is known.
+    lag: Arc<Lag>,
+    /// The election's door, from the election's start on
+    /// ([`Self::elect`]): where a `StepDown` says the planned hand-over.
+    election: OnceLock<ElectionNotifier>,
 }
 
 impl Shared {
@@ -268,15 +303,23 @@ impl Shared {
             kept,
             "the store held a word to the engine before its replica's"
         );
+        // The reader of who leads is built ahead of the deciders: what each
+        // of them reads holds a copy of it.
+        let lead = Leadership::new(
+            controller_id.clone(),
+            address,
+            elector,
+            standing,
+            Arc::clone(&feed.log),
+        );
         let deciders = DecisionSlots::start(
             deciders,
             decision_slots::QUEUE_DEPTH,
             &Reads {
                 store: Arc::clone(&store),
                 objects: Arc::clone(&objects),
-                loads,
-                fence: elector.fence(),
-                standing: standing.clone(),
+                loads: loads.clone(),
+                lead: lead.clone(),
                 clock: Arc::new(Instant::now),
                 counts: Arc::default(),
             },
@@ -292,13 +335,7 @@ impl Shared {
             place.is_shared().then(|| elector.fence()),
         ));
         Ok(Self {
-            lead: Leadership::new(
-                controller_id.clone(),
-                address,
-                elector,
-                standing,
-                Arc::clone(&feed.log),
-            ),
+            lead,
             controller_id,
             generations: Arc::clone(&generations),
             objects: Arc::clone(&objects),
@@ -334,14 +371,27 @@ impl Shared {
             feed,
             role,
             floors: Floors::default(),
+            loads,
+            regimes: Seats::new(session::PRESENT_MAX),
+            election: OnceLock::new(),
         })
+    }
+
+    /// This state where the load monitor polls every `every`: a regime
+    /// stream's frames leave no faster ([`watch_regime::least`]). The bind
+    /// says it once, ahead of the first listener.
+    #[must_use]
+    pub(crate) fn polling(mut self, every: Duration) -> Self {
+        self.regimes.least = watch_regime::least(every);
+        self
     }
 
     /// Starts the election thread over `elector` for this state: the term
     /// goes to its store at every take, each step's sight of the lease to
-    /// `standing`, and the election's door to the two that say a word
-    /// through it: the floors, a term a gateway saw, and the deciders, the
-    /// planned hand-over at a term's mark.
+    /// `standing`, and the election's door to the three that say a word
+    /// through it: the floors, a term a gateway saw, the deciders, the
+    /// planned hand-over at a term's mark, and a `StepDown`, the planned
+    /// hand-over an operator asks for ([`Self::hand_over`]).
     ///
     /// # Errors
     ///
@@ -360,9 +410,23 @@ impl Shared {
         let election = election::start(elector, Arc::clone(&self.store), standing)?;
         let door = election.door();
         self.floors.open(door.clone());
+        // Set once, when the election runs: a second start changes nothing.
+        let _ = self.election.set(door.clone());
         self.deciders
             .leave_through(move |term| door.hand_over(term));
         Ok(election)
+    }
+
+    /// Says the planned hand-over of the lease held under `term` to the
+    /// election ([`ElectionNotifier::hand_over`]): its holder closes the
+    /// fence, releases the lease and takes none for one lease duration. A
+    /// replica that no longer holds the lease under that term keeps on as
+    /// it is. Before the election runs nobody leads, and the word is said
+    /// to no one.
+    pub(crate) fn hand_over(&self, term: u64) {
+        if let Some(door) = self.election.get() {
+            door.hand_over(term);
+        }
     }
 
     /// The term this replica leads under at `now`, or `None`: one read of
@@ -388,6 +452,23 @@ impl Shared {
     /// ([`Leadership::leader_elsewhere`]).
     pub(crate) fn leader_elsewhere(&self) -> Leader {
         self.lead.leader_elsewhere()
+    }
+
+    /// What the standby's lag reads at `now`, by one read of it
+    /// ([`Lag::read`]): the age of the last frame at the head, and when the
+    /// sync lapses with no further such frame. `None` where the lag holds
+    /// no frame. The `Leader` call says a follower's `synced` and its lag
+    /// by this read, and leaves it out of its answer for a replica that
+    /// leads.
+    pub(crate) fn sync(&self, now: Instant) -> Option<(Duration, Lapse)> {
+        self.lag.read(now)
+    }
+
+    /// Whether this replica is synced with the leader it follows at `now`,
+    /// by that read of its lag ([`Self::sync`]): what a standby serves a
+    /// watch of the rows under, and its `Leader` answer says `synced` by.
+    pub(crate) fn synced(&self, now: Instant) -> bool {
+        self.sync(now).is_some_and(|(_, lapse)| lapse.synced())
     }
 
     /// The term this replica leads under at `now`, once its store leads it
@@ -431,7 +512,7 @@ impl Shared {
         )
     }
 
-    /// The term of this state's store ([`LeasesStore::term`]).
+    /// The term of this state's store ([`MemoryStore::term`]).
     pub(crate) fn store_term(&self) -> u64 {
         self.store.term()
     }
@@ -450,16 +531,17 @@ impl Shared {
     }
 
     /// Opens a watch of the worker rows for `by`, admitted under `term`,
-    /// from `start` and for `models`. The stream reads this state's store,
-    /// worker objects, feed and fence, and takes its place among the feed's
-    /// readers ([`watch_workers::open`]).
+    /// from `start` and for `models`: the term this replica leads, or none
+    /// on a standby that is synced with its leader's log. The stream reads
+    /// this state's store, worker objects, feed and fence, and takes its
+    /// place among the feed's readers ([`watch_workers::open`]).
     ///
     /// # Errors
     ///
     /// The readers' refusal of a watch past one of their ceilings.
     pub(crate) fn watch(
         &self,
-        term: u64,
+        term: Option<u64>,
         by: &Principal,
         start: Start,
         models: &[String],
@@ -677,11 +759,6 @@ impl Call {
     }
 }
 
-/// The response stream of a streaming call no step serves yet. It is never
-/// built: the call is refused before a stream exists, and the step that
-/// serves the call names its own stream.
-type Unserved<T> = Streaming<T>;
-
 /// `google.rpc.Status`: what every gRPC client decodes a status's details
 /// as. It says the code and the message again and holds each detail as an
 /// [`Any`].
@@ -723,6 +800,21 @@ pub(crate) fn not_leader(code: Code, message: impl Into<String>, leader_address:
         }],
     };
     Status::with_details(code, message, details.encode_to_vec().into())
+}
+
+/// The status of a call that needs a led store and found none
+/// ([`Shared::led`]). A replica that does not lead refuses under `code`
+/// with `message`: the details are the `google.rpc.Status` that says both
+/// again and holds the `NotLeader` ([`not_leader`]). A replica whose store
+/// does not lead the term its fence shows answers `UNAVAILABLE`, by which
+/// of the three it is.
+fn not_led(refused: NotLed, code: Code, message: &'static str) -> Status {
+    match refused {
+        NotLed::Store(NotLeading::NotYet) => Status::unavailable(NOT_IN_TERM),
+        NotLed::Store(NotLeading::Follows(_)) => Status::unavailable(NO_TERM_LED),
+        NotLed::Store(NotLeading::Past(_)) => Status::unavailable(TAKE_OVER),
+        NotLed::Elsewhere { holder } => not_leader(code, message, holder),
+    }
 }
 
 /// One listener's instance of the service.
@@ -785,16 +877,6 @@ impl Service {
         principal::principal(request)
     }
 
-    /// The answer to a call no step serves yet, behind the listener's
-    /// admission.
-    fn unserved<T, R>(&self, call: Call, request: &Request<T>) -> Result<R, Status> {
-        self.admit(call, request)?;
-        Err(Status::unimplemented(format!(
-            "{} is not served by this build",
-            call.name()
-        )))
-    }
-
     /// The answer to a spec call on a controller that was given no spec
     /// source, behind the listener's admission: this build serves the call,
     /// and this controller's start named no source for it.
@@ -821,36 +903,45 @@ impl Service {
     /// told to retry.
     /// So a call that reads this guard is not served under a term the store
     /// does not lead: a membership write, a spec write, its dry run and a
-    /// rollback, a standby's stream and its snapshot here, a watch's open
-    /// and the operators' snapshot through [`Service::watched`]. A session
-    /// and a `Decide` read the fence alone.
+    /// rollback, a standby's stream and its snapshot here, the operators'
+    /// snapshot through [`Service::watched`], a regime stream's open and a
+    /// watch's open on a replica that leads through [`Service::followed`].
+    /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
         self.led(now, Code::FailedPrecondition, "this replica does not lead")
     }
 
-    /// The term a read of the rows is served under at `now`: a watch's
-    /// open, and the operators' snapshot. A standby serves one once it
-    /// follows the leader's log; none does in this build, so a replica that
-    /// does not lead is a standby not yet synced: `UNAVAILABLE`, with the
-    /// `NotLeader` a write's refusal carries, in the same form.
+    /// The term the operators' snapshot is served under at `now`. A standby
+    /// serves none in this build, so a replica that does not lead refuses
+    /// it as a standby not yet synced: `UNAVAILABLE`, with the `NotLeader`
+    /// a write's refusal carries, in the same form.
     fn watched(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::Unavailable, FOLLOWS_NO_LOG)
+        self.led(now, Code::Unavailable, STANDBY_SNAPSHOT)
+    }
+
+    /// What a watch of the rows opens under at `now`: the term this replica
+    /// leads, once its store leads it, or none on a standby that is synced
+    /// with its leader's log ([`Shared::synced`]). A standby that is not
+    /// synced refuses the open under the code it refuses the operators'
+    /// snapshot under ([`Service::watched`]), and names the leader it knows.
+    fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
+        match self.shared.led(now) {
+            Ok(term) => Ok(Some(term)),
+            Err(NotLed::Elsewhere { .. }) if self.shared.synced(now) => Ok(None),
+            Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
+        }
     }
 
     /// The term this replica leads under at `now`, once its store leads it
     /// ([`Shared::led`]): one read of the log
     /// ([`Log::leads`](crate::service::replication::Log::leads)), whose
     /// refusal says whether it is a moment or the whole lead. A replica
-    /// that does not lead refuses under `code` with `message`: the details
-    /// are the `google.rpc.Status` that says both again and holds the
-    /// `NotLeader`.
+    /// that does not lead refuses under `code` with `message`
+    /// ([`not_led`]).
     fn led(&self, now: Instant, code: Code, message: &'static str) -> Result<u64, Status> {
-        self.shared.led(now).map_err(|refused| match refused {
-            NotLed::Store(NotLeading::NotYet) => Status::unavailable(NOT_IN_TERM),
-            NotLed::Store(NotLeading::Follows(_)) => Status::unavailable(NO_TERM_LED),
-            NotLed::Store(NotLeading::Past(_)) => Status::unavailable(TAKE_OVER),
-            NotLed::Elsewhere { holder } => not_leader(code, message, holder),
-        })
+        self.shared
+            .led(now)
+            .map_err(|refused| not_led(refused, code, message))
     }
 
     /// The `Leader` call's answer at `now`: [`Shared::leader`] under the
@@ -869,7 +960,7 @@ impl Service {
         // `synced` is the same read of that lag, and reads it alone: the
         // live ranks and the generation narrow the same bit with their
         // steps.
-        let read = shared.lag.read(now).filter(|_| !is_leader);
+        let read = shared.sync(now).filter(|_| !is_leader);
         proto::LeaderInfo {
             controller_id,
             address,
@@ -1003,7 +1094,7 @@ impl GrandCentral for Service {
     type SessionStream = session::Frames;
     type DecideStream = decide::Answers;
     type WatchWorkersStream = Watching;
-    type WatchRegimeStream = Unserved<proto::Regime>;
+    type WatchRegimeStream = Regimes;
     type ReplicateStream = Batches;
 
     async fn session(
@@ -1029,7 +1120,7 @@ impl GrandCentral for Service {
         request: Request<proto::WatchWorkersRequest>,
     ) -> Result<Response<Self::WatchWorkersStream>, Status> {
         let by = self.admit(Call::WatchWorkers, &request)?;
-        let term = self.watched(Instant::now())?;
+        let term = self.followed(Instant::now())?;
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
@@ -1071,8 +1162,8 @@ impl GrandCentral for Service {
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
     /// slices this build serves, redacted, under the term this replica
-    /// leads. A replica that does not lead refuses it as it refuses a
-    /// watch's open. The request's own rules come behind the lead, each
+    /// leads. A replica that does not lead refuses it, synced with its
+    /// leader or not. The request's own rules come behind the lead, each
     /// field refused by its name, the spec slice of a controller with no
     /// spec source among them, and a refused request takes no turn. One
     /// snapshot is taken at a time, off the runtime's workers
@@ -1216,6 +1307,13 @@ impl GrandCentral for Service {
     /// holder. Under a spec store a generation on file is answered by its
     /// number, from its file ([`Generations::read`]). A controller that was
     /// given no spec source serves no spec call.
+    ///
+    /// The answer lists the gateways that answered a pushed document: one
+    /// row for each present gateway whose standing session said a
+    /// `SpecAck`, with the generation that answer names, which need not be
+    /// the generation answered ([`Gateways::answers`]). A gateway that
+    /// answered nothing has no row. A standby holds no session, so its
+    /// answer lists none.
     async fn get_policy_spec(
         &self,
         request: Request<proto::GetPolicySpecRequest>,
@@ -1225,11 +1323,13 @@ impl GrandCentral for Service {
             return self.sourceless(Call::GetPolicySpec, &request);
         }
         self.admit(Call::GetPolicySpec, &request)?;
-        generations
-            .read(request.get_ref().generation)
-            .await
-            .map(Response::new)
-            .map_err(unanswered)
+        let wanted = request.get_ref().generation;
+        let mut document = generations.read(wanted).await.map_err(unanswered)?;
+        // The rows are copied under the presence table's lock, which no
+        // session holds across a wait.
+        let answers = self.shared.gateways.answers();
+        document.acks = answers.into_iter().map(wire::ack_row).collect();
+        Ok(Response::new(document))
     }
 
     /// `RollbackPolicySpec` by a controller with a spec source: the scope,
@@ -1282,18 +1382,75 @@ impl GrandCentral for Service {
         Ok(Response::new(self.leader_info(Instant::now())))
     }
 
+    /// `StepDown`: the planned hand-over of the lease this replica holds,
+    /// its checks in one order: the scope, the lead, the fields. A replica
+    /// that does not lead refuses by the leader's name. A named successor
+    /// is not served by this build: the election hands the lease to no
+    /// named replica. A `wait_ms` above [`STEP_DOWN_WAIT`] is refused by
+    /// its field.
+    ///
+    /// The call waits `wait_ms` at the longest for one standby to hold the
+    /// log's head as the wait's start read it
+    /// ([`Replication::synced_standby`]). The wait ends with the lead: a
+    /// replica that stops inside it holds no listener's close to the
+    /// bound. Then the call says the hand-over to the election, whatever
+    /// the wait found ([`Shared::hand_over`]). A caller that leaves inside
+    /// the wait has said nothing.
+    ///
+    /// It answers once this replica leads that term no more, by the fence,
+    /// read at each telling of the role's word. The caller's deadline
+    /// bounds that: a call that runs out leaves the word said, and its
+    /// caller reads `Leader`. A replica whose serve ends first answers
+    /// `ABORTED`: it cannot say that the lease was let go. A second call
+    /// under the same term says the word again, which changes nothing, and
+    /// is answered as the first.
     async fn step_down(
         &self,
         request: Request<proto::StepDownRequest>,
     ) -> Result<Response<proto::Ack>, Status> {
-        self.unserved(Call::StepDown, &request)
+        let by = self.admit(Call::StepDown, &request)?.subject.clone();
+        let term = self.leading(Instant::now())?;
+        let asked = request.into_inner();
+        if !asked.successor.is_empty() {
+            return Err(Status::unimplemented(
+                "StepDown to a named successor is not served by this build",
+            ));
+        }
+        let wait = Duration::from_millis(u64::from(asked.wait_ms));
+        if wait > STEP_DOWN_WAIT {
+            return Err(Status::invalid_argument(format!(
+                "wait_ms: a StepDown waits {} ms at most for a synced standby",
+                STEP_DOWN_WAIT.as_millis()
+            )));
+        }
+        let mut role = self.shared.role.clone();
+        let synced = self.shared.replication.synced_standby(term, wait).await;
+        info!(
+            call = Call::StepDown.name(),
+            %by,
+            term,
+            wait_ms = asked.wait_ms,
+            synced,
+            "a planned hand-over is said to the election"
+        );
+        self.shared.hand_over(term);
+        loop {
+            if self.shared.leading(Instant::now()) != Some(term) {
+                return Ok(Response::new(proto::Ack::default()));
+            }
+            if role.changed().await.is_err() {
+                return Err(Status::aborted("this replica is stopping"));
+            }
+        }
     }
 
     async fn watch_regime(
         &self,
         request: Request<proto::RegimeRequest>,
     ) -> Result<Response<Self::WatchRegimeStream>, Status> {
-        self.unserved(Call::WatchRegime, &request)
+        let by = self.admit(Call::WatchRegime, &request)?;
+        let term = self.led(Instant::now(), Code::Unavailable, STANDBY_REGIME)?;
+        watch_regime::open(&self.shared, term, by, request.get_ref()).map(Response::new)
     }
 
     async fn replicate(

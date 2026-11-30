@@ -66,7 +66,7 @@ def _response_type(legacy):
     if not any(f.name == "constrained_decoding" for f in response.field):
         response.field.add(
             name="constrained_decoding",
-            number=32,
+            number=33,
             label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
             type=descriptor_pb2.FieldDescriptorProto.TYPE_STRING,
         )

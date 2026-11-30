@@ -289,29 +289,44 @@ fn a_send_of_no_stated_size_leaves_the_count_with_its_release() {
 }
 
 #[test]
-fn a_retired_send_of_no_stated_size_leaves_that_count_too() {
+fn a_folded_send_of_no_stated_size_leaves_that_count_with_its_fold() {
     let (engine, sent) = built(None);
-    let a = row(181, 5);
+    let mut a = row(181, 5);
     for _ in 0..300 {
         send(&engine, &a, START, 0);
     }
     for _ in 300..8201 {
         send(&engine, &a, START + 1, 13);
     }
-    // The nine oldest sends went, each of no stated size.
+    // Every send counts past the bound of 8,192, the ones of no stated
+    // size among them.
+    let every = CreditedDispatches {
+        requests: 8201,
+        tokens: 7901 * 13,
+        unsized_requests: 300,
+        estimated_tokens: 0,
+    };
+    assert_eq!(sent.read(&clock(0), &a), every);
+    // The row's ten oldest stand in a fold from its first read with a
+    // sample, each of no stated size. A report short of them takes none.
+    a.load = Some(LoadRow::default());
+    a.load_sampled_at_micros = sent_at(START) - 1;
+    assert_eq!(sent.read(&clock(0), &a), every);
+    // A report sampled at their instant takes the fold and the rest of
+    // that instant: every send of no stated size.
+    a.load_sampled_at_micros = sent_at(START);
     assert_eq!(
         sent.read(&clock(0), &a),
         CreditedDispatches {
-            requests: 8192,
+            requests: 7901,
             tokens: 7901 * 13,
-            unsized_requests: 291,
-            estimated_tokens: 0,
+            ..CreditedDispatches::default()
         }
     );
 }
 
 #[test]
-fn a_busy_rows_tally_lets_its_oldest_go_past_the_bound() {
+fn a_busy_row_counts_every_send_past_the_bound_and_hands_its_newest_one_by_one() {
     let (engine, sent) = built(None);
     let a = row(111, 3);
     for _ in 0..8037 {
@@ -328,14 +343,21 @@ fn a_busy_rows_tally_lets_its_oldest_go_past_the_bound() {
     for _ in 8037..8201 {
         send(&engine, &a, START + 1, 19);
     }
-    assert_eq!(
-        sent.read(&clock(0), &a),
-        CreditedDispatches {
-            requests: 8192,
-            tokens: 8028 * 13 + 164 * 19,
-            ..CreditedDispatches::default()
-        }
-    );
+    let every = CreditedDispatches {
+        requests: 8201,
+        tokens: 8037 * 13 + 164 * 19,
+        ..CreditedDispatches::default()
+    };
+    assert_eq!(sent.read(&clock(0), &a), every);
+    // A stage that reads the sends one by one is handed the ones the
+    // row's lanes hold. The read folds the row's oldest first, as a
+    // release does: the ten oldest stand in a fold, which keeps no
+    // instant and no size of each, and the read hands the other 8,191.
+    let handed = instants(&sent, &clock(0), &a);
+    assert_eq!(handed.len(), 8191);
+    let newest = handed.iter().filter(|&&(_, tokens)| tokens == 19);
+    assert_eq!(newest.count(), 164);
+    assert_eq!(sent.read(&clock(0), &a), every, "the read takes none");
 }
 
 #[test]
@@ -481,10 +503,11 @@ fn a_later_count_under_the_standing_settings_shares_the_standing_entries() {
 }
 
 /// A copy holds each send at its instant and its size, a send of text alone
-/// with its estimate, whichever lane of the standing row held it: the later
-/// count reads what the standing count reads. It then lets go what its own
-/// shorter limit ends, and the standing count, under no limit, holds every
-/// send still.
+/// with its estimate, in the lane of the standing row that held it: the
+/// later count reads what the standing count reads, and hands the sends
+/// lane by lane as that one does. It then lets go what its own shorter
+/// limit ends, and the standing count, under no limit, holds every send
+/// still.
 #[test]
 fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit() {
     let (standing, stood) = built(None);
@@ -510,12 +533,14 @@ fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit(
         estimated_tokens: 101,
     };
     assert_eq!(later.read(&facts, &a), whole);
-    let oldest_first = [
+    // The first lane's two, then the second lane's one.
+    let lane_by_lane = [
         (sent_at(START), TOKENS),
-        (sent_at(START + 9), 0),
         (sent_at(START + 5_000), 0),
+        (sent_at(START + 9), 0),
     ];
-    assert_eq!(instants(&later, &facts, &a), oldest_first);
+    assert_eq!(instants(&stood, &facts, &a), lane_by_lane);
+    assert_eq!(instants(&later, &facts, &a), lane_by_lane);
     // One millisecond behind the last send and six behind the others: the
     // limit of two ends those.
     let now = clock(sent_at(START + 5_000) + 1_000);
@@ -637,12 +662,12 @@ fn sent_at(issued_micros: u64) -> u64 {
     issued_micros + u64::from(DELAY)
 }
 
-/// The sends a stage reads one by one are the sends the two numbers count,
-/// to the send, across a release: each with its own instant and its stated
-/// tokens, none for a send of no stated size. A report ends the sends it
-/// reaches for both reads, and the read of the instants lets them go
-/// itself. Each rank of a worker hands its own sends, and a row the count
-/// holds nothing of hands nothing.
+/// Of a row under its bound, the sends a stage reads one by one are the
+/// sends the two numbers count, to the send, across a release: each with
+/// its own instant and its stated tokens, none for a send of no stated
+/// size. A report ends the sends it reaches for both reads, and the read
+/// of the instants lets them go itself. Each rank of a worker hands its
+/// own sends, and a row the count holds nothing of hands nothing.
 #[test]
 fn the_instants_read_are_the_sends_the_two_numbers_count_across_a_release() {
     let (engine, sent) = built(None);

@@ -128,8 +128,8 @@ async fn lora_epd_media_refuses_an_unsupported_handoff_instead_of_running_vllm()
                 result.unwrap_or_else(|_| panic!("the pool has a compatible vLLM EPD set"));
             assert_eq!(runtime, RuntimeType::Vllm);
         } else {
-            // SGLang currently has no gateway encode handoff. LoRA must
-            // fail here, never fall back to the vLLM base-model set.
+            // These SGLang workers state no prepared-input capability. LoRA
+            // must fail here, never fall back to the vLLM base-model set.
             assert!(
                 result.is_err(),
                 "LoRA EPD must refuse the unsupported handoff"

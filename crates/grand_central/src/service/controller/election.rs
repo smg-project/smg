@@ -73,7 +73,7 @@ use crate::{
         },
         replication::{Log, NotLeading},
     },
-    store::{LeasesStore, MemoryStore},
+    store::MemoryStore,
 };
 
 /// How many times a planned stop writes the release before it leaves the
@@ -311,12 +311,17 @@ pub(crate) enum NotLed {
     Store(NotLeading),
 }
 
-/// The reader of who leads that the service's calls ask through their
-/// shared state. It holds the controller's fence, the identity the replica
-/// elects under, the election's last sight of the lease and the log its
-/// store journals to, each a private field, with the id and the address it
-/// names itself by. No method of it takes a term from its caller: the
-/// leader is derived from its own reads.
+/// The reader of who leads: the service's calls ask the one their shared
+/// state holds, and what every decider reads holds a copy. It holds the
+/// controller's fence, the identity the replica elects under, the
+/// election's last sight of the lease and the log its store journals to,
+/// each a private field, with the id and the address it names itself by.
+/// No `pub(crate)` method of it takes a term or a sight from its caller:
+/// the leader is derived from the reader's own reads. A copy shares the
+/// fence, the log and the channel of the election's sights, and holds its
+/// own receiver of that channel and its own copies of the id, the address
+/// and the identity, which no method writes after the build.
+#[derive(Clone)]
 pub(crate) struct Leadership {
     /// This controller's id.
     controller_id: String,
@@ -368,6 +373,22 @@ impl Leadership {
         self.fence.term()
     }
 
+    /// The highest term this replica knows: the larger of the term the
+    /// election's last sight states ([`ElectionObservation::term`]) and the
+    /// term of the last lease this replica held ([`Fence::term`]). The
+    /// sight's borrow ends before the fence's term is read.
+    pub(crate) fn known_term(&self) -> u64 {
+        let seen = self.standing.borrow().term;
+        self.highest(seen)
+    }
+
+    /// The larger of `seen`, the term a sight of the election states, and
+    /// the term of the last lease this replica held ([`Fence::term`]): one
+    /// read of the fence.
+    fn highest(&self, seen: u64) -> u64 {
+        seen.max(self.fence.term())
+    }
+
     /// Who leads, by the fence's verdict at `now` ([`Self::leading`]). A
     /// replica whose fence is open names itself under the fence's term. Any
     /// other answers as [`Self::leader_elsewhere`] does, which reads the
@@ -398,11 +419,10 @@ impl Leadership {
     /// held ([`Fence::term`]).
     pub(crate) fn leader_elsewhere(&self) -> Leader {
         let standing = self.standing.borrow();
-        let fenced = self.fence.term();
-        let term = standing.term.max(fenced);
+        let term = self.highest(standing.term);
         let (controller_id, address) = if standing.holder.is_empty()
             || standing.holder == self.identity
-            || fenced > standing.term
+            || term > standing.term
         {
             (String::new(), String::new())
         } else {

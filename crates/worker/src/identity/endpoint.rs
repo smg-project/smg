@@ -615,6 +615,17 @@ pub fn grpc_base_url(url: &str) -> String {
     }
 }
 
+/// The registration address of a gRPC worker whose address is written as a
+/// dial URI. A gRPC channel is dialled by an HTTP-scheme URI, while a
+/// registration names a gRPC worker by the `grpc://` scheme: a leading
+/// `http://` becomes `grpc://`. Any other address is given back as written;
+/// unlike [`grpc_base_url`], an `https://` scheme, a bare `host:port`, an
+/// upper-case scheme and a closing slash all stay.
+pub fn grpc_registration_url(url: &str) -> String {
+    url.strip_prefix("http://")
+        .map_or_else(|| url.to_owned(), |address| format!("grpc://{address}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,6 +1170,29 @@ mod tests {
             ("p:1", "grpc://p:1"),
         ] {
             assert_eq!(grpc_base_url(url), base, "{url}");
+        }
+    }
+
+    /// The registration address names a plain `http://` dial URI `grpc://`
+    /// and gives every other address back as written, a closing slash too.
+    #[test]
+    fn the_registration_address_renames_a_plain_http_scheme_alone() {
+        for (url, address) in [
+            ("http://p:1", "grpc://p:1"),
+            ("http://p:1/", "grpc://p:1/"),
+            ("http://p:1@2", "grpc://p:1@2"),
+            ("http://u:w@p:1", "grpc://u:w@p:1"),
+            ("http://http://p:1", "grpc://http://p:1"),
+            ("http://", "grpc://"),
+            ("grpc://p:1", "grpc://p:1"),
+            ("grpcs://p:1", "grpcs://p:1"),
+            ("https://p:1", "https://p:1"),
+            ("HTTP://p:1", "HTTP://p:1"),
+            (" http://p:1", " http://p:1"),
+            ("p:1", "p:1"),
+            ("", ""),
+        ] {
+            assert_eq!(grpc_registration_url(url), address, "{url}");
         }
     }
 }

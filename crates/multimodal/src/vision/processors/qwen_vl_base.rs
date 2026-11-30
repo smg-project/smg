@@ -478,9 +478,13 @@ impl QwenVLProcessorBase {
 
     /// Allow non-zero video dimensions below the patch-alignment factor.
     ///
-    /// Some model families upscale these inputs to the minimum aligned size,
-    /// while Qwen processors reject them. This opt-in preserves the Qwen
-    /// default and lets wrappers select the model-specific behavior.
+    /// Some model families raise each side of such a clip to the minimum
+    /// aligned size, and this opt-in lets their wrappers select that
+    /// behavior. Without it [`smart_resize_video`](Self::smart_resize_video)
+    /// scales the clip up first where the budget is the clip's volume, as
+    /// the reference of that road does, and sizes each frame from its own
+    /// dimensions where the budget is per frame, as that road's reference
+    /// does.
     pub(crate) fn allow_video_dimensions_below_factor(mut self) -> Self {
         self.allow_video_dimensions_below_factor = true;
         self
@@ -753,9 +757,20 @@ impl QwenVLProcessorBase {
 
     /// Smart resize for Qwen3-style video processors.
     ///
-    /// `TotalVolume` applies the pixel budget to the padded sampled video
-    /// volume (`T * H * W`), while `PerFrame` applies it to each frame's
-    /// spatial area (`H * W`).
+    /// `TotalVolume` applies the pixel budget to the sampled video volume
+    /// (`T * H * W`, with `T` rounded half to even to the temporal patch as
+    /// the reference rounds it), while `PerFrame` applies it to each
+    /// frame's spatial area (`H * W`).
+    ///
+    /// A clip with a side below the factor is scaled up first in
+    /// `TotalVolume`, both sides by the larger of `factor / height` and
+    /// `factor / width`, truncated, as the reference scales it, and every
+    /// later test reads the scaled size. `PerFrame` rounds each side as it
+    /// stands, as its reference does: a side at or under half the factor
+    /// rounds to zero, the frame reads under the least area and is sized
+    /// from its own dimensions. A processor that opted in through
+    /// [`allow_video_dimensions_below_factor`](Self::allow_video_dimensions_below_factor)
+    /// raises each rounded side to the factor in both modes.
     pub(crate) fn smart_resize_video(
         &self,
         num_frames: usize,
@@ -778,12 +793,29 @@ impl QwenVLProcessorBase {
             });
         }
 
-        if !self.allow_video_dimensions_below_factor && (height < factor || width < factor) {
-            return Err(TransformError::InvalidShape {
-                expected: format!("height and width >= factor ({factor})"),
-                actual: vec![height, width],
-            });
-        }
+        let given = [height, width];
+        let (height, width) = if !self.allow_video_dimensions_below_factor
+            && (height < factor || width < factor)
+        {
+            match self.config.video_resize_mode {
+                // The reference scales both sides by the larger of the two
+                // ratios and truncates, in this order of operations, so the
+                // ratio bound, the rounding and the budget below read the
+                // size it reads.
+                QwenVideoResizeMode::TotalVolume => {
+                    let scale = (factor as f64 / height as f64).max(factor as f64 / width as f64);
+                    (
+                        (height as f64 * scale) as usize,
+                        (width as f64 * scale) as usize,
+                    )
+                }
+                // The per-frame reference tests the ratio alone and rounds
+                // each side as it stands.
+                QwenVideoResizeMode::PerFrame => (height, width),
+            }
+        } else {
+            (height, width)
+        };
 
         let max_dim = height.max(width) as f64;
         let min_dim = height.min(width) as f64;
@@ -791,22 +823,37 @@ impl QwenVLProcessorBase {
         if aspect_ratio > 200.0 {
             return Err(TransformError::InvalidShape {
                 expected: "aspect ratio < 200:1".to_string(),
-                actual: vec![height, width],
+                actual: given.to_vec(),
             });
         }
 
         let mut h_bar = round_half_to_even(height as f64 / factor as f64) as usize * factor;
         let mut w_bar = round_half_to_even(width as f64 / factor as f64) as usize * factor;
-        h_bar = h_bar.max(factor);
-        w_bar = w_bar.max(factor);
+        // The per-frame reference does not raise a rounded side to the
+        // factor: a side at or under half the factor rounds to zero, the
+        // frame reads under the least area and the arm below sizes it from
+        // its own dimensions.
+        let keeps_zero = !self.allow_video_dimensions_below_factor
+            && self.config.video_resize_mode == QwenVideoResizeMode::PerFrame;
+        if !keeps_zero {
+            h_bar = h_bar.max(factor);
+            w_bar = w_bar.max(factor);
+        }
 
         let (budget_scale, resized_pixels) = match self.config.video_resize_mode {
             QwenVideoResizeMode::TotalVolume => {
-                let padded_frames = num_frames.div_ceil(self.config.temporal_patch_size)
-                    * self.config.temporal_patch_size;
+                // The reference tests the volume with the frame count
+                // rounded half to even to the temporal patch (five frames
+                // count as four), not padded up as the grid is. A clip
+                // shorter than one temporal patch, which the reference
+                // refuses, counts as one patch.
+                let temporal = self.config.temporal_patch_size;
+                let counted_frames =
+                    (round_half_to_even(num_frames as f64 / temporal as f64) as usize * temporal)
+                        .max(temporal);
                 (
                     num_frames as f64,
-                    padded_frames as f64 * h_bar as f64 * w_bar as f64,
+                    counted_frames as f64 * h_bar as f64 * w_bar as f64,
                 )
             }
             QwenVideoResizeMode::PerFrame => (1.0, h_bar as f64 * w_bar as f64),
@@ -823,6 +870,12 @@ impl QwenVLProcessorBase {
             h_bar = ((height as f64 * beta / factor as f64).ceil() as usize) * factor;
             w_bar = ((width as f64 * beta / factor as f64).ceil() as usize) * factor;
         }
+
+        // A side that rounded to nothing is lifted to one factor, as the
+        // image road lifts it: with a per-frame least area of zero the arm
+        // above never fires. Every other side stands at the factor or above.
+        h_bar = h_bar.max(factor);
+        w_bar = w_bar.max(factor);
 
         Ok((h_bar, w_bar))
     }
@@ -2505,13 +2558,78 @@ mod tests {
     fn test_video_dimension_guards() {
         let qwen = QwenVLProcessorBase::new(create_test_config());
         let permissive = qwen.clone().allow_video_dimensions_below_factor();
-        for (height, width) in [(20, 100), (100, 20), (1, 1), (27, 28), (28, 27)] {
-            assert!(matches!(
-                qwen.smart_resize_video(2, height, width),
-                Err(TransformError::InvalidShape { .. })
-            ));
+        let per_frame = QwenVLProcessorBase::new(QwenVLConfig {
+            video_resize_mode: QwenVideoResizeMode::PerFrame,
+            ..create_test_config()
+        });
+        // A side under the factor: the total-volume road scales the clip up
+        // first and takes the size the reference's own `smart_resize` gives
+        // for it, the per-frame road takes the size its reference's own
+        // per-frame function gives for the frame as it stands, and the
+        // opt-in sizes it from its own dimensions.
+        for (height, width, scaled, framed) in [
+            (20, 100, (168, 728), (224, 1008)),
+            (100, 20, (728, 168), (1008, 224)),
+            (1, 1, (336, 336), (448, 448)),
+            (27, 28, (336, 336), (448, 476)),
+            (28, 27, (336, 336), (476, 448)),
+        ] {
+            assert_eq!(
+                qwen.smart_resize_video(2, height, width).unwrap(),
+                scaled,
+                "{width} x {height}"
+            );
+            assert_eq!(
+                per_frame.smart_resize_video(2, height, width).unwrap(),
+                framed,
+                "{width} x {height} a frame"
+            );
             assert!(permissive.smart_resize_video(2, height, width).is_ok());
         }
+        // The zero corner of the per-frame road, under bounds small enough
+        // to show it (3,136 to 12,845,056 pixels a frame): a side under half
+        // the factor, or at half of it, rounds to zero, so the frame reads
+        // under the least area and is sized from its own dimensions, where a
+        // side raised to the factor first would leave it as wide as it came.
+        // With no least area the zero side is lifted to one factor.
+        let small_bounds = |video_min_pixels| {
+            QwenVLProcessorBase::new(QwenVLConfig {
+                video_resize_mode: QwenVideoResizeMode::PerFrame,
+                video_min_pixels,
+                video_max_pixels: 12_845_056,
+                ..create_test_config()
+            })
+        };
+        for (height, width, framed) in [
+            (13, 2600, (28, 812)),
+            (14, 2800, (28, 812)),
+            (12, 20, (56, 84)),
+            (1, 1, (56, 56)),
+        ] {
+            assert_eq!(
+                small_bounds(3136)
+                    .smart_resize_video(2, height, width)
+                    .unwrap(),
+                framed,
+                "{width} x {height} a frame"
+            );
+        }
+        assert_eq!(
+            small_bounds(0).smart_resize_video(2, 13, 2600).unwrap(),
+            (28, 2604)
+        );
+        assert!(matches!(
+            per_frame.smart_resize_video(2, 2, 401),
+            Err(TransformError::InvalidShape { expected, actual })
+                if expected.contains("aspect ratio") && actual == [2, 401]
+        ));
+        // A side ratio past the bound stays refused on the scaled size, and
+        // the refusal names the size the caller gave.
+        assert!(matches!(
+            qwen.smart_resize_video(2, 2, 401),
+            Err(TransformError::InvalidShape { expected, actual })
+                if expected.contains("aspect ratio") && actual == [2, 401]
+        ));
         for processor in [&qwen, &permissive] {
             for (height, width) in [(0, 100), (100, 0), (0, 0)] {
                 assert!(matches!(

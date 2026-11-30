@@ -177,9 +177,9 @@ fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
 }
 
 /// A start's document that its take's pass refuses is counted and let
-/// go, and the mark of a document awaited stays: no decision is made.
-/// The watch reads the file behind the take and lands its document, and
-/// the mark goes.
+/// go, and the unbound start stands: no decision is made. The watch
+/// reads the file behind the take and lands its document, and the
+/// unbound start goes.
 #[test]
 fn a_starts_document_refused_at_its_take_is_landed_by_the_next_look() {
     thread_local! {
@@ -206,18 +206,18 @@ fn a_starts_document_refused_at_its_take_is_landed_by_the_next_look() {
     let fence = Some(elector.fence());
     let door = Generations::validating(Arc::clone(&store), catalog, faulting_once, fence);
     let door = Arc::new(door);
-    let awaits = || store.snapshot().spec().awaits_document();
+    let unbound = || store.snapshot().spec().digest().is_none();
     let mut file = SpecFile::start(path, Arc::clone(&door)).expect("a file that runs");
-    assert!(awaits(), "the start's document waits");
+    assert!(unbound(), "the start's document waits");
     let stepped = Arc::clone(&door);
     elector.at_take(move || stepped.at_take());
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(door.generation(), 0, "refused at the take");
     assert_eq!(door.apply_counts().rejected, 1);
-    assert!(awaits(), "the mark stays");
+    assert!(unbound(), "the unbound start stands");
     assert!(door.bound(), "the door keeps its source");
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(1)));
-    assert!(!awaits(), "the mark went with the unbound start");
+    assert!(!unbound(), "the unbound start went at the publication");
 }
 
 /// A look that resumes behind a lost lead applies nothing: it is the

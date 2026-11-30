@@ -853,7 +853,8 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_manual_policy_cache_entries",
-        "Number of routing entries in manual policy cache"
+        "Number of routing entries in manual policy cache. Under Grand Central: the keys its \
+         session table holds, each recorded for a request under a sessions rule, placed or not"
     );
     describe_counter!(
         "smg_manual_policy_branch_total",
@@ -1211,6 +1212,24 @@ pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     for (kind, held) in POLICY_FAULT_KINDS.into_iter().zip(held) {
         counter!(POLICY_FAULTS_TOTAL, "kind" => kind).absolute(held);
     }
+}
+
+/// Show the size of `engine`'s session table under the gauge of the
+/// classic manual policy's cache, read at the scrape and on no request's
+/// path. It is the table's own count of the keys it holds. The table
+/// records a key where a sessions rule reads it to decide a request,
+/// placed or not, while it has room. A table that recorded none counts
+/// zero, and keys an earlier policy document's rule recorded stay to
+/// their end.
+///
+/// A gateway that started an engine makes no classic manual policy
+/// (`PolicyRegistry::for_engine`), so this is the gauge's one writer
+/// there. The gauge is set to the count as read, with no record of the
+/// scrapes before. Of two scrapes at once the later write stands, so
+/// one of them can show the count the other read.
+pub(super) fn record_policy_session_keys(engine: &InProcess) {
+    let keys = engine.spec().engine().sessions().len();
+    gauge!("smg_manual_policy_cache_entries").set(keys as f64);
 }
 
 fn record_tokenizer_cache_activity_snapshot(stats: CacheActivityStats) {

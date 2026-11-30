@@ -17,7 +17,7 @@ use crate::routers::{
     common::snapshot::RoutingPool,
     error,
     grpc::{
-        context::RequestContext,
+        context::{EncodeOutputs, RequestContext},
         multimodal::{self, MediaContext, MediaPlan, MultimodalIntermediate},
         utils,
     },
@@ -78,6 +78,17 @@ pub(crate) async fn prepare_rendered_prompt(
         })?;
     }
 
+    if matches!(
+        ctx.state.encode_outputs,
+        Some(EncodeOutputs::PreparedInput(_))
+    ) {
+        return Ok(RenderedPrompt {
+            token_ids,
+            multimodal_intermediate: None,
+            multimodal_refs: media.map(|media| media.plan),
+        });
+    }
+
     // Step 4: Full multimodal processing (fetch + preprocess + expand tokens + hash),
     // or keep the media references for a worker that processes them itself.
     let mut multimodal_intermediate = None;
@@ -91,12 +102,13 @@ pub(crate) async fn prepare_rendered_prompt(
     }) = media
     {
         let model_id = ctx.input.model_id.as_str();
-        let processing = multimodal::resolve_mm_processing(
+        let processing = multimodal::resolve_mm_processing_for(
             &mm_components,
             &ctx.components.worker_registry,
             model_id,
             &media_plan,
             &placeholders,
+            ctx.input.request_type.pins_sglang(),
         )
         .map_err(multimodal::MmRefsError::into_response)?;
         if processing == multimodal::MmProcessing::Worker {
@@ -106,9 +118,10 @@ pub(crate) async fn prepare_rendered_prompt(
                 "Forwarding media references for worker-side processing"
             );
             // Which of the workers that process references may take the
-            // plan (see `resolve_mm_processing` and `PipelinePin`).
+            // plan (see `resolve_mm_processing_for` and `PipelinePin`).
             ctx.state.media_refs_pipeline =
                 multimodal::media_refs_pipeline_pin(&media_plan, &placeholders);
+            ctx.state.media_refs_hints = multimodal::plan_has_hints(&media_plan);
             if media_plan.modalities() == [Modality::Image] {
                 ctx.state.image_anchor = placeholders
                     .get(Modality::Image)

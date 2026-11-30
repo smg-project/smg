@@ -80,7 +80,15 @@ impl ViewLists {
     /// engine family or a zone. Label selectors alone leave none outside.
     #[must_use]
     pub(crate) fn names_a_family_or_zone(&self) -> bool {
-        !self.zones.is_empty() || !self.engines.is_empty()
+        !self.zones.is_empty() || self.names_a_family()
+    }
+
+    /// Whether these lists name an engine family. A list of families that
+    /// holds no entry leaves no worker outside it, whatever the worker
+    /// names: a caller that reads a worker's family at a cost asks first.
+    #[must_use]
+    pub(crate) fn names_a_family(&self) -> bool {
+        !self.engines.is_empty()
     }
 
     /// A worker's three fields under these lists, from the engine family,

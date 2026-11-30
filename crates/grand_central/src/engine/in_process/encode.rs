@@ -37,14 +37,17 @@ use super::{
     pair::{
         issued, listed, not_decided, said_apart, stamp, tried_engines, Buffers, PairLists, BUFFERS,
     },
-    signals, single, InProcess, Loaded, PoolMembers,
+    signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
+// The maker's trait is named only by doc links of this module.
+#[cfg(doc)]
+use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
     decision::{shed, Decision, PairSide, ShedReason, Target, DECODE_LATER, WIRES},
-    decision_engine::{DecideOutcome, DecisionRefused, Request, RequestMaker, WorkerLists},
+    decision_engine::{DecideOutcome, DecisionRefused, Request},
     demands::{Demands, UnmetDemand},
     framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
-    list_cell::LentList,
+    in_process::lists::LentList,
     records::{HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
 };
@@ -173,7 +176,7 @@ impl EncodeLists<'_> {
     /// [`Demands::held_by`]). A request with no item takes no encoder: its
     /// pair's sides are held as a pair's own, and no encoder is judged.
     ///
-    /// Each side of the pair is judged ahead of the engine's pass, as a
+    /// Each side of the pair is held ahead of the engine's pass, as a
     /// pair's own request is a side at a time: it is held to the places
     /// whose worker meets its part of the demand, among the places its
     /// host states for it, and a side left nobody sheds the request with
@@ -291,9 +294,9 @@ impl EncodeLists<'_> {
     /// under the hard demand it states: the prefills', the decodes', the
     /// encoders'. Each side of the pair is held to the places whose worker
     /// meets what the side is held to, among the places its host states
-    /// ([`PairLists::sides_meeting`]): `kept` takes the places, the
-    /// prefills' first. The two sides state no demand: theirs is judged
-    /// here.
+    /// ([`PairLists::sides_meeting`]): `kept` takes the places of each side
+    /// that is judged, the prefills' first. The two sides state no demand:
+    /// theirs is judged here.
     ///
     /// `items` says the request carries items. An encoder then takes its
     /// media: the encoders are held to the runtime and the media's demands
@@ -389,9 +392,9 @@ impl EncodeLists<'_> {
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         let pair = &self.pair;
-        // A hard demand is judged below for the pair's two sides, and
-        // kept by the pass for the encoders. What these lists do not
-        // decide beside it is the pair's to answer: a subset hint, and
+        // A hard demand is judged below for each side of the pair that it
+        // holds, and kept by the pass for the encoders. What these lists do
+        // not decide beside it is the pair's to answer: a subset hint, and
         // places or a mask of the request's own.
         let demanded = !request.constraints.demands.is_none();
         if not_decided(&request.constraints).is_some() {
@@ -483,10 +486,20 @@ impl EncodeLists<'_> {
             let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
-            // A hard demand the request states is judged here for the
-            // pair's two sides, and the engine's pass is handed the places
-            // that meet it. The encoders' part is the pass's to keep. A
-            // request that states none pays one test.
+            // An encoder's limit of running requests, as its registration
+            // states it: the worker object's own, read in place where the
+            // pass holds an encoder of a prepared input to it, and for no
+            // other request.
+            let limit = |at: usize| {
+                let stated = encode_workers
+                    .get(at)
+                    .and_then(|worker| worker.max_running_requests());
+                stated.map_or(u32::MAX, u32::from)
+            };
+            // A hard demand the request states is judged here for each side
+            // of the pair that it holds, and the engine's pass is handed the
+            // places that meet it. The encoders' part is the pass's to keep.
+            // A request that states none pays one test.
             let met;
             let mut unmet = None;
             let [prefill_cx, decode_cx, encode_cx] = if demanded {
@@ -559,6 +572,7 @@ impl EncodeLists<'_> {
                     // What each encoder states for a demand, as its list
                     // keeps it: read where the encode side states one.
                     demands: records.demand_facts(),
+                    limit: Some(&limit),
                     ..EncodePool::default()
                 };
                 let mut placed = placed.borrow_mut();
@@ -663,7 +677,7 @@ impl InProcess {
     /// panicked. `placed` is left empty where no decision is made.
     pub fn decide_encode_at(
         &self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
@@ -699,7 +713,7 @@ impl Loaded<'_, '_> {
     )]
     pub(crate) fn decide_encode_without_lease(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         now: Instant,
@@ -719,7 +733,7 @@ impl Loaded<'_, '_> {
     /// decision, as the call that places a request does.
     pub(super) fn decide_encode_at(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
@@ -752,7 +766,7 @@ impl Loaded<'_, '_> {
     /// its own. `placed` is left empty where no decision is made.
     fn over_three<R>(
         self,
-        maker: &impl RequestMaker,
+        maker: &impl LendsLists,
         placed: &mut EncodePlaced,
         decide: impl FnOnce(
             &EncodeLists<'_>,
@@ -919,5 +933,6 @@ pub(super) fn decided(
         sends_to_encoder,
         counted,
     );
-    issued(own, request, decision, None, now)
+    // An encode request's pair always takes its lease.
+    issued(own, request, decision, None, now, true)
 }

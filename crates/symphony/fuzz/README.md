@@ -163,9 +163,9 @@ would release them. An input shorter than twelve bytes is an output read whole w
 its table's own output and every mutation of it stays a case, and a dictionary per target: every
 terminal of its table (of every table for `any_table`), the declared names and the atoms of the
 call syntaxes, which lets libFuzzer compose markers it would otherwise have to discover byte by
-byte. A dictionary word is at most 64 bytes, libFuzzer's limit; `prepare` refuses a longer entry
-rather than let the driver skip it without a word. The harness's tests decode the seeds as written
-and read the dictionaries back.
+byte. A dictionary word is at most 64 bytes, libFuzzer's limit; `prepare` cuts a longer entry into
+words on character boundaries, each a line of its own, rather than let the driver skip it without
+a word. The harness's tests decode the seeds as written and read the dictionaries back.
 
 The slices come from bellwether's recorded sets, not from this repository (`../tests/common/slices.rs`,
 shared with the crate's bench): for each table that stands for a call syntax, the hand-written
