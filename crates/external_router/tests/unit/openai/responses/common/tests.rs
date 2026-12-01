@@ -199,3 +199,50 @@ fn draining_a_chunk_of_ten_blocks_allocates_nothing() {
         "allocation calls while draining a chunk of ten blocks"
     );
 }
+
+#[test]
+fn a_block_that_arrives_in_many_chunks_is_searched_once() {
+    // (the bytes of one block, the bytes of a chunk)
+    for (block, chunk) in [
+        (1_048_576usize, 1_048_576usize),
+        (65_536, 16_384),
+        (1_048_576, 16_384),
+        (8_388_608, 16_384),
+        (1_048_576, 1_024),
+        (1_048_576, 256),
+        (16_384, 1),
+        (65_536, 1),
+    ] {
+        let text = format!("data: {}\n\n", "a".repeat(block - 8));
+        let mut reader = ChunkProcessor::new();
+        let mut blocks = 0;
+        for piece in text.as_bytes().chunks(chunk) {
+            reader.push_chunk(piece);
+            while reader.next_block().is_some() {
+                blocks += 1;
+            }
+        }
+        assert_eq!(blocks, 1, "block {block}, chunk {chunk}");
+        // Each byte once, and one byte again a chunk: the blank line may
+        // lie across two chunks.
+        let chunks = block.div_ceil(chunk);
+        assert!(
+            reader.searched_bytes <= block + chunks,
+            "one block of {block} bytes in {chunks} chunks: {} bytes searched",
+            reader.searched_bytes
+        );
+    }
+}
+
+#[test]
+fn a_blank_line_cut_across_two_chunks_still_ends_its_block() {
+    let mut reader = ChunkProcessor::new();
+    reader.push_chunk(b"data: a\n");
+    assert!(reader.next_block().is_none());
+    reader.push_chunk(b"\ndata: b\n");
+    assert_eq!(reader.next_block(), Some("data: a"));
+    assert!(reader.next_block().is_none());
+    reader.push_chunk(b"\n");
+    assert_eq!(reader.next_block(), Some("data: b"));
+    assert!(reader.next_block().is_none());
+}

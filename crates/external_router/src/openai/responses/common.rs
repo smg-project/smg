@@ -41,6 +41,13 @@ pub(super) struct ChunkProcessor {
     /// Where the next block starts in `pending`: the blocks before it were
     /// handed out already and are dropped at the next chunk.
     read: usize,
+    /// How far the search for the end of the next block has gone: no blank
+    /// line starts between `read` and this offset, so a block that arrives
+    /// in many chunks is searched once and not once per chunk.
+    searched: usize,
+    /// Bytes handed to the search for the end of a block: read by the tests alone.
+    #[cfg(test)]
+    searched_bytes: usize,
 }
 
 impl ChunkProcessor {
@@ -50,6 +57,9 @@ impl ChunkProcessor {
             carry: Vec::new(),
             pending_cr: false,
             read: 0,
+            searched: 0,
+            #[cfg(test)]
+            searched_bytes: 0,
         }
     }
 
@@ -58,6 +68,7 @@ impl ChunkProcessor {
     fn compact(&mut self) {
         if self.read > 0 {
             self.pending.drain(..self.read);
+            self.searched = self.searched.saturating_sub(self.read);
             self.read = 0;
         }
     }
@@ -142,11 +153,22 @@ impl ChunkProcessor {
     /// next call; the block is dropped from the buffer at the next chunk.
     pub fn next_block(&mut self) -> Option<&str> {
         loop {
-            let rest = &self.pending[self.read..];
-            let pos = memchr::memmem::find(rest.as_bytes(), b"\n\n")?;
+            let from = self.searched.max(self.read);
+            #[cfg(test)]
+            {
+                self.searched_bytes += self.pending.len() - from;
+            }
+            let Some(pos) = memchr::memmem::find(&self.pending.as_bytes()[from..], b"\n\n") else {
+                // The blank line may lie across this chunk and the next: its
+                // first byte is searched again.
+                self.searched = self.pending.len().saturating_sub(1).max(from);
+                return None;
+            };
             let start = self.read;
-            self.read = start + pos + 2;
-            let block = &self.pending[start..start + pos];
+            let end = from + pos;
+            self.read = end + 2;
+            self.searched = self.read;
+            let block = &self.pending[start..end];
             if !block.trim().is_empty() {
                 return Some(block);
             }
@@ -162,6 +184,7 @@ impl ChunkProcessor {
     pub fn take_remaining(&mut self) -> String {
         self.flush_held();
         self.compact();
+        self.searched = 0;
         std::mem::take(&mut self.pending)
     }
 }
