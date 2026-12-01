@@ -235,9 +235,10 @@ The existing mixed AMD runner uses an independent preclaim service: it takes
 an exclusive host lease before its Listener starts, and the job-start hook verifies
 that same lease. Preserve its registrations, labels, services and recovery logic.
 Before enabling sharing, every exclusive admission path must reject retained
-shared claims while holding the host lock. The inspected MI300 preclaim package
-needs the [infra compatibility patch](https://github.com/andyluo7/vllm-router-ci/pull/11)
-and renewed exact-source qualification; merging this workflow does not provide it.
+shared claims while holding the host lock. Deploy the infra-managed
+[preclaim implementation](https://github.com/andyluo7/vllm-router-ci/pull/11)
+and qualify its exact source before enabling sharing; merging this workflow
+does not update the host service.
 A workflow-step check is too late to protect admission because its container
 already exists. Keep `SMG_AMD_SHARED_GPUS` off until that host-side work is qualified.
 
