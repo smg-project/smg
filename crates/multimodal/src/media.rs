@@ -6117,6 +6117,9 @@ impl JpegFrame {
 /// extended XMP segment, which that parse refuses when short and keeps to
 /// reassemble, is left to it. Every other segment is stepped over there as
 /// here. A frame header it takes is written to `frame`.
+///
+/// The rules were read from `zune-jpeg` 0.5.15, the decoder the `image` crate
+/// builds for a JPEG: read them again when that version moves.
 fn jpeg_segment_parses(marker: u8, body: &[u8], frame: &mut Option<JpegFrame>) -> bool {
     match marker {
         // Baseline, extended and progressive: the frames that parse reads.

@@ -372,9 +372,12 @@ fn row_path() -> &'static str {
 const PINS: &[Pin] = &[
     Pin {
         class: "jpeg-large",
+        // With TurboJPEG loaded this stage makes no large buffer: the one it
+        // made belonged to the decoder the header read built, and the header
+        // walk builds none.
         decode_large: Frames {
             fallback: 1,
-            turbo: 1,
+            turbo: 0,
         },
         copy: (1, 1),
         preprocess_calls: Calls {
