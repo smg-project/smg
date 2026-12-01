@@ -699,13 +699,14 @@ impl<'a> Asks<'a> {
         }
     }
 
-    /// [`Self::json_answer`] where the turn has a text answer to format: no choice forces a call
-    /// to one of `tools` ([`Self::forced_call`]). The one request [`constraint_for`] builds a
-    /// JSON answer's tag for ([`AnswerTag`]), and so the one whose prompt is asked whether it
-    /// opened the answer
+    /// [`Self::json_answer`] where the turn has a text answer to format and the model starts it:
+    /// no choice forces a call to one of `tools` ([`Self::forced_call`]), and the prompt does not
+    /// continue the assistant's message ([`Self::continues`]), whose tag stays with the worker's
+    /// start and whose thought stays with the thinking switch. The one request whose prompt is
+    /// asked whether it opened the answer
     /// ([`PromptThought::answer_opened`](super::names::PromptThought::answer_opened)).
     pub(crate) fn answers_in_json(self, tools: &[Tool]) -> bool {
-        self.json_answer() && self.forced_call(tools).is_none()
+        self.json_answer() && self.forced_call(tools).is_none() && !self.continues()
     }
 }
 
@@ -1243,9 +1244,10 @@ impl TagForStart for AnswerTag {
 
     /// A prompt that opened the answer: no thought's close comes for a reasoning parser to hand
     /// over at, so the grammar starts at once on every engine. A prompt that continues the
-    /// assistant's message stays with the worker's start, as its tag does.
+    /// assistant's message is not asked whether it opened the answer
+    /// ([`Asks::answers_in_json`]): it stays with the worker's start, as its tag does.
     fn starts_at_once(&self) -> bool {
-        self.answer_opened && !self.continues
+        self.answer_opened
     }
 }
 

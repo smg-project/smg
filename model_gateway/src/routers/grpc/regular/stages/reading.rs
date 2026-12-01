@@ -1813,26 +1813,38 @@ mod tests {
     }
 
     /// Whether the prompt opened the answer is asked for a JSON answer alone, the one request
-    /// whose tag and thought read it. A request with no JSON answer, and one whose choice forces
-    /// a call in the JSON answer's place, are not asked on the very prompt that is inside the
-    /// answer: their replay says `false` and the thinking switch decides their thought, as
+    /// whose tag and thought read it. A request with no JSON answer, one whose choice forces a
+    /// call in the JSON answer's place, and one whose prompt continues the assistant's message
+    /// (its tag stays with the worker's start) are not asked on the very prompt that is inside
+    /// the answer: their replay says `false` and the thinking switch decides their thought, as
     /// before.
     #[test]
     fn only_a_json_answer_is_asked_whether_the_prompt_opened_the_answer() {
         const INSIDE: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
+        const PART: &str = "{\"city\":";
         let format = json!({"type": "json_schema",
             "json_schema": {"name": "city", "schema": {"type": "object"}}});
         let tokenizer = hiding(&[]);
         let mut wrong = Vec::new();
-        for (ask, json_format, forced, asked) in [
-            ("no constraint", false, false, false),
-            ("a JSON answer", true, false, true),
-            ("a forced call beside a JSON format", true, true, false),
+        for (ask, json_format, forced, continued, asked) in [
+            ("no constraint", false, false, false, false),
+            ("a JSON answer", true, false, false, true),
+            ("a forced call, a JSON format", true, true, false, false),
+            ("a continued JSON answer", true, false, true, false),
         ] {
             let mut body =
                 json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]});
+            let mut prompt = INSIDE.to_string();
             if json_format {
                 body["response_format"] = format.clone();
+            }
+            // The message the prompt continues ends inside the answer, behind its part.
+            if continued {
+                body["messages"] = json!([{"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": PART}]);
+                body["continue_final_message"] = json!(true);
+                body["add_generation_prompt"] = json!(false);
+                prompt.push_str(PART);
             }
             if forced {
                 body["tool_choice"] = json!({"type": "function", "function": {"name": "lookup"}});
@@ -1852,16 +1864,17 @@ mod tests {
                 ctx.state.parser = Some(ParserChoice::Symphony);
                 ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
                 let asks = Asks::Chat(&chat);
-                let prepared =
-                    prepare(&ctx, asks, &tools, None, INSIDE, switch, &tokenizer, "test")
-                        .map_err(|response| response.status())
-                        .expect("nothing refused");
+                let prepared = prepare(
+                    &ctx, asks, &tools, None, &prompt, switch, &tokenizer, "test",
+                )
+                .map_err(|response| response.status())
+                .expect("nothing refused");
                 let opened = prepared
                     .prompt_thought
                     .is_some_and(|thought| thought.answer_opened);
                 ctx.state.parser_names = Some(prepared.names);
                 ctx.state.prompt_thought = Some(prepared.prompt_thought);
-                let reasoning = reasoning_decision(&ctx, SERVED, INSIDE, |_| switch).0;
+                let reasoning = reasoning_decision(&ctx, SERVED, &prompt, |_| switch).0;
                 // Asked: past the thought whatever the switch. Not asked: the switch decides.
                 if opened != asked || reasoning != (!asked && switch) {
                     wrong.push(format!(

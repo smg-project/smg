@@ -152,6 +152,14 @@ and newlines the schema's grammar otherwise admits without end. LFM2.5's table a
 bound them to thirty-two, which leaves four-space indentation seven levels deep; the calls'
 values are never bounded.
 
+`Format::answer_opened` says the prompt opened the answer itself: the table writes the answer in a
+region of its own and the prompt's replay ends inside it, as where a template writes the region's
+opener for a request with thinking switched off. The model then writes neither a thought nor the
+way in, so the answer's grammar is `Format::opened_answer_grammar`: the schema, then the answer's
+close and the end of the turn as `Format::answer_grammar` ends it, with no rows into the state and
+no thought, from the first token whatever the engine's start. A table whose answer is the turn's
+own state has no such region: no prompt opens it and it has no such grammar.
+
 Where the thought is a message of its own before an answer that is another (Inkling's: the
 thought's close ends every message alike, and the next message's opener says what it is), and the
 prompt opens no thought, the tag admits the thought first, closed and the next message opened, with
