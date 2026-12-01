@@ -77,8 +77,8 @@ use crate::{
 
 /// What the owner of the lent trees asks of its host ([`LentTrees`]): the
 /// host's own two passes, what it keeps of a tree or a map a retirement let
-/// go, the key it keeps a model under, and its words for what the owner
-/// says.
+/// go, the key it keeps the unnamed model under, and its words for what
+/// the owner says.
 ///
 /// A pass runs on its store's timer, a thread of the store's own, and a
 /// purge calls the sweep on a blocking thread of the runtime. The key is
@@ -113,13 +113,15 @@ pub trait TreeHost: Send + Sync + 'static {
     /// the host sets what it keeps of that map's size to nothing here.
     fn map_let_go(&self, model: &str);
 
-    /// The key `model` is kept under in a store: the name the host's
-    /// classic policy keeps the model under, which names the empty id.
-    /// The owner asks at every ask for a tree or a map, and takes one
-    /// answer for one id for its whole life: an id answered two ways
-    /// stands in two trees. A retirement reads the key of the empty id,
-    /// and reads a model kept under that key as the empty id's too.
-    fn model_key<'a>(&self, model: &'a str) -> &'a str;
+    /// The key the model of the empty id is kept under in a store: the
+    /// name the host's classic policy keeps the unnamed model under. Every
+    /// other id is kept under itself, and the host is not asked: a
+    /// retirement reads a model's `index` entry by the key it is kept
+    /// under. The owner asks at every ask for a tree or a map of the empty
+    /// id, and takes one answer for its whole life: a key answered two ways
+    /// stands in two trees. A retirement reads a model kept under this key
+    /// as the empty id's too.
+    fn unnamed_key(&self) -> &str;
 
     /// What the owner did, or could not do: the host says `word` in its
     /// own words, at the level it chooses. A later word may come that a
@@ -141,7 +143,8 @@ pub enum LentTree {
 
 /// What the owner of the lent trees says to its host ([`TreeHost::says`]).
 /// Each word names what happened, with its numbers and its names, and the
-/// host words it.
+/// host words it. A later word may come, and a word that carries numbers
+/// may carry one more: a host's arm for such a word ends in `..`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TreeWord<'a> {
@@ -152,6 +155,7 @@ pub enum TreeWord<'a> {
     /// A store of placement maps stands at the longest cadence, at which
     /// no sweep starts: no timer drops a key whose holders are past their
     /// lifetime. Said once a store, where its first map is lent.
+    #[non_exhaustive]
     NoSweep {
         /// The `index` entries of the hash kind that state the store's
         /// lifetime and cadence, by their keys in the owner's document.
@@ -164,6 +168,7 @@ pub enum TreeWord<'a> {
     /// A store of trees of a size under the largest stands at the longest
     /// cadence, at which no size pass starts: its trees are held to no
     /// size. Said once a store, where its first token tree is lent.
+    #[non_exhaustive]
     NoSizePass {
         /// The `index` entries of the tree kind that state the store's
         /// size and cadence, by their keys in the owner's document.
@@ -179,6 +184,7 @@ pub enum TreeWord<'a> {
     PurgePanicked,
     /// Events of the registry went unheard: the trees are emptied, and the
     /// placement maps lose every holder touched before the purge.
+    #[non_exhaustive]
     Unheard {
         /// How many events went unheard.
         events: u64,
@@ -531,11 +537,23 @@ impl<H: TreeHost> LentTrees<H> {
     /// Whether the model a store keeps under `key` takes that store still:
     /// whether `stays` holds of its `index` entry in the document in force
     /// ([`Self::entry_of`]). The unnamed model's key is the empty name's
-    /// too ([`TreeHost::model_key`]), and either name's entry keeps it.
+    /// too ([`TreeHost::unnamed_key`]), and either name's entry keeps it.
     fn takes(&self, key: &str, stays: impl Fn(&IndexSpec) -> bool) -> bool {
-        let unnamed = (key == self.host.model_key("")).then_some("");
+        let unnamed = (key == self.host.unnamed_key()).then_some("");
         let mut names = [Some(key), unnamed].into_iter().flatten();
         names.any(|model| stays(&self.entry_of(model)))
+    }
+
+    /// The key `model` is kept under in a store: the id itself, and for
+    /// the empty id the key the host names ([`TreeHost::unnamed_key`]).
+    /// The host names that one key and no other, so a retirement reads a
+    /// model's `index` entry by the key it finds ([`Self::takes`]).
+    fn key_of<'a>(&'a self, model: &'a str) -> &'a str {
+        if model.is_empty() {
+            self.host.unnamed_key()
+        } else {
+            model
+        }
     }
 
     /// Whether a token tree's page is `block_size` tokens: the block size
@@ -621,7 +639,7 @@ impl<H: TreeHost> LentTrees<H> {
             stores.push(TimedPlacements::new(&self.host, ttl_s, sweep_s));
             stores.len() - 1
         });
-        let map = stores[at].maps.get_or_new(self.host.model_key(model));
+        let map = stores[at].maps.get_or_new(self.key_of(model));
         // A store made here with no sweep owes its word.
         let unswept = found.is_none() && stores[at]._sweep.is_none();
         // The word is said with the lock let go, and its names are read
@@ -670,7 +688,7 @@ impl<H: TreeHost> LentTrees<H> {
         // go: a decision that builds a model's table asks for its tree
         // under it.
         drop(store);
-        let tree = trees.token_tree_or_new(self.host.model_key(model));
+        let tree = trees.token_tree_or_new(self.key_of(model));
         if unheld {
             // Entries of one size and one cadence share the store, and a
             // tree is asked for under the tree kind alone: an entry of the
@@ -703,7 +721,7 @@ impl<H: TreeHost> LentTrees<H> {
     /// builds a model's table, whatever the model's index holds.
     fn string_tree_of(&self, model: &str) -> Arc<StringTree> {
         let trees = Arc::clone(&self.store_of(model).trees);
-        trees.string_tree_or_new(self.host.model_key(model))
+        trees.string_tree_or_new(self.key_of(model))
     }
 
     /// The store of the trees of `model`'s size and cadence, made at the

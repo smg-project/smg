@@ -564,12 +564,11 @@ The registry's list of no workers, which a request for a model no worker serves 
 and is not published again. The gateway lends it with a cell of the request's own, so no value is
 kept beside it: the value made for such a request falls with the request.
 
-The trees the engine is lent, a token tree and a string tree for each model, have one owner. Its
-code stands in this crate (`engine/in_process/lent_trees.rs`). The gateway makes it, holds it and
-lends through it, and the engine holds nothing of it. It is made where a document put in force
-first reads sent prefixes: at the start, or behind a worker's label. Where the start's document
-read them already, the owner stands, and a model that a later label makes `cache_aware` is handed
-its trees by it. Where that label's document is the first to read them, the owner is made there.
+The trees the engine is lent, a token tree and a string tree for each model, have one owner. It
+is made where a document put in force first reads sent prefixes: at the start, or behind a
+worker's label. Where the start's document read them already, the owner stands, and a model that
+a later label makes `cache_aware` is handed its trees by it. Where that label's document is the
+first to read them, the owner is made there.
 
 Either way the model is decided inside its lent trees, as classic builds that model's trees at
 its registration. The engine reads them where it next builds the model's table. The gateway takes
@@ -1221,10 +1220,9 @@ A decision of the engine publishes no insert to other gateways.
 events they push fill the index and nothing else. Records B and C are the deciding process's own
 account of the prompts it sent, written by its policy at each decision. No worker pushes them and
 no worker's stream carries them. In classic the gateway's policy keeps them. With the engine in
-the gateway the gateway keeps them, in the crate's owner of lent trees, and lends them to the
-engine. On main it lends both trees, to a single request, under a document that reads the
-prefixes sent to each worker (section 9.2). A single request with token ids is decided inside
-its token tree, by classic's own key. That
+the gateway the gateway keeps them and lends them to the engine. On main it lends both trees,
+to a single request, under a document that reads the prefixes sent to each worker (section
+9.2). A single request with token ids is decided inside its token tree, by classic's own key. That
 holds where its model has no index of cache events, or one that holds no block, and its profile
 reads sent prefixes and names the holders' rows. A request the gateway holds as text alone is
 decided inside its string tree, by classic's own key, under such a profile and whatever the

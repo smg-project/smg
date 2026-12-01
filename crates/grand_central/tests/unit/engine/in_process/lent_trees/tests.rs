@@ -65,12 +65,8 @@ impl TreeHost for Host {
         self.let_go.lock().push((model.to_owned(), None));
     }
 
-    fn model_key<'a>(&self, model: &'a str) -> &'a str {
-        if model.is_empty() {
-            UNKNOWN_MODEL_ID
-        } else {
-            model
-        }
+    fn unnamed_key(&self) -> &str {
+        UNKNOWN_MODEL_ID
     }
 
     fn says(&self, word: TreeWord<'_>) {
