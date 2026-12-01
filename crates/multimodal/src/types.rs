@@ -1298,15 +1298,18 @@ mod tests {
     /// Run `call` while `holds` tasks that wait for a word are counted busy
     /// on a pool of `threads`: `call` starts once every hold a thread can
     /// take has begun, and the holds are released before this returns, so a
-    /// failed assertion behind it leaves none.
+    /// failed assertion behind it leaves none. A hold that does not begin,
+    /// or that gives up before `call` has returned, fails the case: `call`
+    /// then did not run on the pool it was promised.
     fn while_the_pool_holds<R>(threads: usize, holds: usize, call: impl FnOnce() -> R) -> R {
-        use std::{
-            sync::{mpsc, Mutex},
-            time::Duration,
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Mutex,
         };
         let (release, held) = mpsc::channel::<()>();
         let held = Mutex::new(held);
         let (started, running) = mpsc::channel::<()>();
+        let gave_up = AtomicBool::new(false);
         std::thread::scope(|holder| {
             holder.spawn(|| {
                 execution::scope(|spawner| {
@@ -1315,10 +1318,10 @@ mod tests {
                             let _ = started.send(());
                             // Bounded: a pool that could not be built runs
                             // its tasks here, where no release reaches them.
-                            let _ = held
-                                .lock()
-                                .expect("receiver")
-                                .recv_timeout(Duration::from_secs(10));
+                            let word = held.lock().expect("receiver").recv_timeout(HOLD);
+                            if matches!(word, Err(mpsc::RecvTimeoutError::Timeout)) {
+                                gave_up.store(true, Ordering::Relaxed);
+                            }
                         });
                     }
                 });
@@ -1326,13 +1329,19 @@ mod tests {
             // The pool's own thread runs a hold only once all are spawned,
             // so these words say that every hold is counted as well.
             for _ in 0..holds.min(threads) {
-                let _ = running.recv_timeout(Duration::from_secs(10));
+                let begun = running.recv_timeout(GIVE_UP);
+                assert!(begun.is_ok(), "a hold did not begin on the pool");
             }
             let result = call();
+            let held_throughout = !gave_up.load(Ordering::Relaxed);
             for _ in 0..holds {
                 let _ = release.send(());
             }
             drop(release);
+            assert!(
+                held_throughout,
+                "a hold gave up while the call ran: the pool was not held throughout"
+            );
             result
         })
     }
@@ -1341,6 +1350,12 @@ mod tests {
     /// a bound that only ends a hang, wide enough for a loaded machine, and
     /// never what a case asserts.
     const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// How long a hold of `while_the_pool_holds` waits for its word before
+    /// it gives up: well beyond the `GIVE_UP` a case retries for, so that a
+    /// hold ends by its word. One that gives up while its call still runs
+    /// fails the case.
+    const HOLD: std::time::Duration = GIVE_UP.saturating_mul(4);
 
     #[test]
     fn decode_all_keeps_its_photos_on_its_caller_behind_a_long_queue() {
