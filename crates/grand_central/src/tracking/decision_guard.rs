@@ -101,6 +101,7 @@ use crate::{
         demands::Demands,
         framework::{EncodeItems, EncodePlaced},
         view::Phase,
+        GivenUp,
     },
     service::{
         client::{reads_demands, wire, DecisionUnavailable, Error, Link},
@@ -1259,7 +1260,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             asked.decode_of = Some(lease.0);
             DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
         };
-        let taken = self.decode_answered(answer, Instant::now(), |_| true)?;
+        let taken = self.decode_answered(answer, Instant::now(), &mut None, |_| true)?;
         Ok(taken.then_some(self.target))
     }
 
@@ -1464,6 +1465,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// released by the same name, the side stands given up, and the panic
     /// goes on to the caller.
     ///
+    /// **Why, for the host.** Where a pick is given back in the call's
+    /// turn, why is written to `gave_up`, the slot its caller lends:
+    /// [`GivenUp::PastDeadline`] past the deadline, and
+    /// [`GivenUp::NoTargetHeld`] where none of its targets is admitted.
+    /// It is written at those two give-backs and at no other place. A
+    /// call out of turn writes none, though what its answer issued is
+    /// given back, and neither does an answer kept or an answer lost.
+    ///
     /// # Errors
     ///
     /// The name the call is refused by where it is out of turn now. What
@@ -1473,6 +1482,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &mut self,
         answer: DecodeAnswer,
         now: Instant,
+        gave_up: &mut Option<GivenUp>,
         mut sendable: impl FnMut(&Target) -> bool,
     ) -> Result<bool, DecodeRefused> {
         self.set_out(false);
@@ -1504,6 +1514,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // none. The side stands given up, and its release says why.
         if leased.due <= now {
             give_back(self, lease, ReleaseReason::Abandoned);
+            *gave_up = Some(GivenUp::PastDeadline);
             return Ok(false);
         }
         let prefill = self.target.id;
@@ -1517,6 +1528,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let taken = first.and_then(|index| Some((u8::try_from(index).ok()?, *targets.get(index)?)));
         let Some((index, target)) = taken else {
             give_back(self, lease, ReleaseReason::CommitFailed);
+            *gave_up = Some(GivenUp::NoTargetHeld);
             return match walked {
                 Ok(_) => Ok(false),
                 Err(panic) => resume_unwind(panic),

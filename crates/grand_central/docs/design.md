@@ -4820,7 +4820,9 @@ such a request. The gateway reads why no answer came, ahead of the second half
 (`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. Why an
 answer that picked was given up is said beside the second half's answer, to a host that asks
 (`Asked::place_saying`): its deadline passed, or no target of it held. The gateway calls the
-second half without the word. One call of the engine takes a request with the answer its host
+second half without the word. A decode call's second half says the same two words for a pick
+it gave up (`Placement::decode_placed_saying`, and the same on a pair's decode side), and none
+for a call it refuses by name. One call of the engine takes a request with the answer its host
 holds, or with none (`InProcess::place_by`): it places by the answer as the second half does, and
 by the engine itself where there is none. Every build of the engine in process declares it, so a
 host writes its placing path once. A request

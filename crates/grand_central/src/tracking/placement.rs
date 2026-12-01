@@ -63,7 +63,7 @@ use super::{
 };
 #[cfg(feature = "follower")]
 use crate::{
-    engine::{decision::CONTROLLER, DecodeAsked},
+    engine::{decision::CONTROLLER, DecodeAsked, GivenUp},
     service::client::{wire, Link},
     worker_host::Objects,
 };
@@ -842,6 +842,10 @@ impl Placement<'_> {
     ///   the side up too, though its frame may not have left: the link
     ///   cannot say which.
     ///
+    /// [`Self::decode_placed_saying`] is this call with a word beside its
+    /// answer for a pick given up: none of its decodes held, or its
+    /// deadline passed ([`GivenUp`]).
+    ///
     /// **The order** is [`Self::decode_again`]'s, for the two halves
     /// together: both stand between the prefill's send and its end. Where
     /// no decode was taken, the send of the first decision's decode is
@@ -872,7 +876,44 @@ impl Placement<'_> {
         asked: DecodeAsked<'_, G>,
         request: &PlaceRequest<'_>,
     ) -> Result<(), Unplaced> {
-        asked.placed(self, request).map(|_| ())
+        asked.placed(self, request, &mut None).map(|_| ())
+    }
+
+    /// [`Self::decode_placed`], and beside its answer why the call gave a
+    /// pick up: for a host that counts or logs it.
+    ///
+    /// The word is of an answer that picked and whose decode this half
+    /// did not take. It is [`GivenUp::PastDeadline`] where the answer
+    /// was past its side's dispatch deadline at this half, and
+    /// [`GivenUp::NoTargetHeld`] where none of its decodes held. In
+    /// both the side the call issued is given up, released by name,
+    /// and the first decision's decode is sent.
+    ///
+    /// `None` for every other answer:
+    ///
+    /// - a decode taken;
+    /// - a frame that did not leave;
+    /// - the controller's own refusal of the call;
+    /// - a decision that placed nobody, which is its shed or its queue;
+    /// - an answer that was lost, as where its session ended under the
+    ///   call;
+    /// - a call refused by name: one out of turn at either half, or an
+    ///   answer of another placement's call. What such an answer
+    ///   issued is given back all the same, and the refusal names why;
+    /// - a placement the host's own engine made, whose second half is
+    ///   the engine's own call.
+    ///
+    /// The word is written where a pick is given back in the call's turn
+    /// and nowhere else. Nothing is kept in the placement.
+    #[cfg(feature = "follower")]
+    pub fn decode_placed_saying<G: Generation>(
+        &mut self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+    ) -> (Result<(), Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = asked.placed(self, request, &mut gave_up).map(|_| ());
+        (placed, gave_up)
     }
 
     /// One side of the request went out: its dispatch, said once
