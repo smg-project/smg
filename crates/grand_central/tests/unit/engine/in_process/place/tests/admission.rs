@@ -1622,6 +1622,59 @@ fn a_rule_asked_on_in_order_spends_the_requests_budget() {
     assert!(Arc::ptr_eq(&placement.worker, &list[1]));
 }
 
+/// A request whose rule is asked on of its list is placed with no request
+/// made, as one whose pick the rule takes is: its placement names no
+/// routing value. Under `passthrough` with a routing key by the request's
+/// own id on its binding, a request with no rule and one whose rule
+/// refuses the first of four workers are each placed with no value named,
+/// the second of them on the second worker. The same preset keeping a
+/// sample decides the refused pick again, and that decision's placement
+/// names the request's id.
+#[test]
+fn a_rule_asked_on_in_order_names_no_routing_value() {
+    fn keyed_by_id(sampled: bool) -> &'static InProcess {
+        let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
+        document.generation = 1;
+        let rid = KeySourceSpec {
+            rid: true,
+            ..KeySourceSpec::default()
+        };
+        document.bindings[0].routing_key = Some(RoutingKeySpec {
+            sources: vec![rid],
+            strip_lineage: false,
+        });
+        if sampled {
+            document.explain.sample = 1;
+        }
+        hosted(engine_of(&document))
+    }
+    for sampled in [false, true] {
+        let engine = keyed_by_id(sampled);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let first = worker_id(list[0].as_ref());
+        let admits = |worker: &dyn Worker| worker_id(worker) != first;
+        let named = |admits: Option<WorkerRule<'_>>| {
+            let request = PlaceRequest {
+                request_id: Some("request-1"),
+                admits,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let placement = engine.place(&request).expect("a placement");
+            let at = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+            let place = list.iter().position(at).expect("a worker of the list");
+            (place, placement.routing_key.map(str::to_owned))
+        };
+        if sampled {
+            let id = Some("request-1".to_owned());
+            assert_eq!(named(Some(&admits)), (1, id), "decided again");
+        } else {
+            assert_eq!(named(None), (0, None), "no rule");
+            assert_eq!(named(Some(&admits)), (1, None), "asked on");
+        }
+    }
+}
+
 /// The time a hold ahead of the first decision takes is the request's:
 /// its budget is counted from ahead of the hold. Under a picker that
 /// takes turns, a rule that takes two milliseconds a worker spends a

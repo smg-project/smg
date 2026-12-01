@@ -530,6 +530,9 @@ pub struct PlaceRequest<'a> {
     /// asked on of the list in that order, of a worker ready or not, and
     /// the first worker it takes that is eligible is the request's. It
     /// is asked of no worker behind that one, and of each worker once.
+    /// A document that keeps a sample of its decisions or takes a word on
+    /// a lease, a host's own picker and a call that holds places already
+    /// decide again, as above.
     /// A first call may ask the
     /// rule of any worker
     /// of its lists, picked or not. A pick it is asked of is ready. A
