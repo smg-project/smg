@@ -3645,7 +3645,7 @@ Every classic route ends in one of four functions:
 | Function | Used by |
 |---|---|
 | `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route |
-| `placement::select_single_of` | the gRPC regular stage; transcription |
+| `placement::select_single_of` | the gRPC regular stage; transcription, behind the same read of who decides it |
 | `placement::select_pair` | the HTTP and gRPC prefill-decode routes |
 | the encode stage's own selection | the gRPC encode-prefill-decode stage |
 
@@ -4680,17 +4680,19 @@ document. Under the option a gateway follows the controller's list into its own 
 runs no discovery, no health checker and no load monitor. The option needs `--grand-central on`,
 and is refused beside worker URLs, a discovery provider or a mesh.
 
-The regular HTTP router asks the controller for a single request's worker, for a typed request
-and for one it streams through. The gateway waits 5 ms for the answer: one constant, and no
+The regular HTTP router asks the controller for a single request's worker: for a typed request,
+for one it streams through and for a multipart transcription. The gateway waits 5 ms for the
+answer: one constant, and no
 option. It takes the first of the answer's targets it can send to, and the request's dispatch and
 its end then go to the controller on `Session`, as the reports of the answer's lease. Where no
 session stands, where no answer comes in time, or where none of the targets holds, the gateway's
 own engine decides the request over the followed list, under the document in force on that
 engine (the last one its controller pushed, else its start's). Decided so under a session that
 stands, the request tells the controller its end as above, and no dispatch. With no session it
-tells nothing. No other request is asked yet: a pair, an encode request, every request on the
-gRPC routes, a multipart transcription and the pair router's token count are decided by the
-gateway's own engine.
+tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
+transcription's route reads that list itself, and judges its refusal from the same read. No
+other request is asked yet: a pair, an encode request, every request on the gRPC routes and the
+pair router's token count are decided by the gateway's own engine.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
