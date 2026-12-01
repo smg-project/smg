@@ -143,9 +143,11 @@ fn engine_row(engine_id: Option<&str>) -> Replica {
     replica
 }
 
-/// The KV transfer engine id the table's row of A states.
+/// The KV transfer engine id A's row states: the one its object was
+/// built with. The store keeps no row of a member its holder wrote,
+/// and the row the holder reads back states the id in force.
 fn engine_id_stated(replica: &Replica) -> Option<String> {
-    replica.row(A).facts.labels.get("kv_engine_id").cloned()
+    replica.at(A).metadata().spec.kv_engine_id.clone()
 }
 
 /// The tell behind a probe of A's object that passed at `probed`: the

@@ -336,7 +336,7 @@ fn a_registration_that_built_its_worker_leaves_its_row_ready() {
     let maker = found("pods/a");
     let epoch = store.epoch();
     let wrote = door.found_built(&maker, Precondition::Any, &built(URL, "model-a"), None);
-    let row = store.by_key(URL).expect("the registered row");
+    let row = door.read_under(URL).expect("the registered row");
     assert_eq!(wrote, Ok(MembershipWriteOutcome::Registered(row.id)));
     assert!(row.facts.health.probes, "its checks are on");
     assert_eq!(
@@ -351,7 +351,7 @@ fn a_registration_that_built_its_worker_leaves_its_row_ready() {
         ..found_facts()
     };
     door.found_one(&maker, other, &facts).expect("registered");
-    let stated = store.by_key(other).map(|row| row.status);
+    let stated = door.read_under(other).map(|row| row.status);
     assert_eq!(stated, Some(WorkerStatus::Pending));
 }
 
@@ -371,7 +371,7 @@ fn a_built_registration_readies_the_row_it_registers_and_no_row_it_left() {
     let facts = stated(first.as_ref(), None, None);
     door.found_one(&maker, URL, &|_| facts.clone())
         .expect("registered");
-    let pending = store.by_key(URL).expect("the stated row");
+    let pending = door.read_under(URL).expect("the stated row");
     assert_eq!(pending.status, WorkerStatus::Pending);
 
     let epoch = store.epoch();
@@ -380,7 +380,7 @@ fn a_built_registration_readies_the_row_it_registers_and_no_row_it_left() {
         Ok(MembershipWriteOutcome::Unmoved(pending.id))
     );
     assert_eq!(
-        (store.by_key(URL).as_ref(), store.epoch()),
+        (door.read_under(URL).as_ref(), store.epoch()),
         (Some(&pending), epoch)
     );
 
@@ -393,14 +393,14 @@ fn a_built_registration_readies_the_row_it_registers_and_no_row_it_left() {
         door.found_built(&maker, Precondition::Any, &labelled, None),
         Ok(MembershipWriteOutcome::InPlace(pending.id))
     );
-    let in_place = store.by_key(URL).map(|row| row.status);
+    let in_place = door.read_under(URL).map(|row| row.status);
     assert_eq!(
         (in_place, store.epoch()),
         (Some(WorkerStatus::Pending), epoch + 1)
     );
 
     let wrote = door.found_built(&maker, Precondition::Any, &built(URL, "model-b"), None);
-    let next = store.by_key(URL).expect("the next life");
+    let next = door.read_under(URL).expect("the next life");
     let another = MembershipWriteOutcome::Another {
         old: pending.id,
         new: next.id,
@@ -416,7 +416,7 @@ fn a_built_registration_readies_the_row_it_registers_and_no_row_it_left() {
 /// pending.
 #[test]
 fn a_built_worker_of_the_host_local_wire_waits_for_its_handshake() {
-    let (store, door) = hosted_door();
+    let (_, door) = hosted_door();
     let maker = found("pods/a");
     let local = |model: &str| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(URL)
@@ -430,9 +430,9 @@ fn a_built_worker_of_the_host_local_wire_waits_for_its_handshake() {
     };
     door.found_one(&maker, URL, &|_| facts.clone())
         .expect("registered");
-    let first = store.by_key(URL).expect("the stated row");
+    let first = door.read_under(URL).expect("the stated row");
     let wrote = door.found_built(&maker, Precondition::Any, &local("model-b"), None);
-    let next = store.by_key(URL).expect("the next life");
+    let next = door.read_under(URL).expect("the next life");
     let another = MembershipWriteOutcome::Another {
         old: first.id,
         new: next.id,
@@ -463,7 +463,7 @@ fn a_built_registration_whose_lead_left_behind_its_write_leaves_the_row_pending(
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&calls), operator(), under(TERM));
     let worker = built(URL, "model-a");
     let wrote = hosted.found_built(&found("pods/a"), Precondition::Any, &worker, None);
-    let row = store.by_key(URL).expect("the registered row");
+    let row = hosted.read_under(URL).expect("the registered row");
     assert_eq!(wrote, Ok(MembershipWriteOutcome::Registered(row.id)));
     let held = calls.row(row.id).map(|row| row.status);
     assert_eq!(

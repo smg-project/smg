@@ -368,21 +368,40 @@ pub(crate) fn facts(incarnation: u64, tier: &str) -> WorkerFacts {
     }
 }
 
-/// Have `objects` lay each row `store` holds that no object of its was
-/// built from: a row written around the holder. The holder's pass over
-/// a cut's rows runs over the store's, in the holder's turn.
+/// Have `objects` lay each row `store` kept that no object of its was
+/// built from: a row written around the holder, by a door that keeps
+/// what it lays. The holder's pass over a cut's rows runs over those
+/// rows and, for a member the holder wrote itself, over the row the
+/// holder states: the store keeps none of it. In the holder's turn.
 pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
+    // The holder's own rows first: its cut takes the turn.
+    let (_, stated) = objects.all_rows(store);
+    let (_, mut rows) = store.all_rows();
+    let kept: Vec<WorkerId> = rows.iter().map(|row| row.id).collect();
+    let stated = stated.into_iter();
+    rows.extend(stated.filter(|row| !kept.contains(&row.id)));
     let _turn = objects.turn.lock();
-    let (_, rows) = store.all_rows();
     objects.reconcile(&rows, objects.dropped_by(&rows));
+}
+
+/// Have `store` keep each row its holder wrote, as a store written with
+/// no holder keeps its rows: the holder's own cut is laid whole by the
+/// door that keeps what it lays, a watch's snapshot
+/// ([`MemoryStore::watch_from`]). A case calls it ahead of its writes
+/// around the holder where it reads those writes back off the store. The
+/// cases' road decides a write over the row the store kept, and the
+/// store keeps none of a member its holder wrote.
+pub(crate) fn keep_rows<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
+    let cut = objects.checkpoint(store);
+    assert!(store.watch_from(cut), "the store takes its holder's cut");
 }
 
 /// The cases' road to a store's table writes what the holder's write
 /// calls write. One registration, its refresh in place, a patch, a
 /// connect signal, the key's next life and a removal go through a
 /// holder. The same six go through the cases' road of a second store.
-/// The two tables hold the same rows, and the two journals were told
-/// the same.
+/// The holder states the rows the road's table holds, and the two
+/// journals were told the same.
 #[test]
 fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     let replica = Replica::new();
@@ -411,8 +430,9 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
         told.iter().map(word).collect::<Vec<_>>()
     };
     let same = || {
-        let rows = |store: &MemoryStore| store.all_rows().1.iter().map(plain).collect::<Vec<_>>();
-        assert_eq!(rows(held), rows(&alone), "the two tables");
+        let rows = |rows: Vec<WorkerRow>| rows.iter().map(plain).collect::<Vec<_>>();
+        let (by_holder, by_road) = (objects.all_rows(held).1, alone.all_rows().1);
+        assert_eq!(rows(by_holder), rows(by_road), "the holder's rows");
         assert_eq!(words(&replica.told), words(&told), "the two journals");
     };
     let maker = Registrant::Control;
@@ -425,7 +445,7 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     }
     // A patch at the row's revision.
     let id = identity(A, 1);
-    let revision = held.row(id).expect("the row").revision;
+    let revision = objects.read_row(id).expect("the row").revision;
     let patch = WorkerPatch {
         priority: Some(7),
         ..WorkerPatch::default()
@@ -434,7 +454,7 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     assert_eq!(by_holder, alone.patch(id, patch, revision));
     same();
     // A status: the holder's connect signal, and the road's ready.
-    let revision = held.row(id).expect("the row").revision;
+    let revision = objects.read_row(id).expect("the row").revision;
     objects.connect_row(held, id, revision);
     let by_road = alone.set_status(id, WorkerStatus::Ready, revision);
     assert!(by_road.is_some(), "the status moved");
@@ -444,7 +464,10 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     assert_eq!(by_holder, Some(alone.upsert_by(facts(2, "iron"), maker)));
     same();
     let next = identity(A, 2);
-    let revision = held.row(next).expect("the next life's row").revision;
+    let revision = objects
+        .read_row(next)
+        .expect("the next life's row")
+        .revision;
     assert_eq!(
         objects.remove(held, next, revision),
         alone.remove(next, revision)
@@ -574,16 +597,15 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
             revision: 2,
             ..row
         });
+    // The same reading is the row before of the next life: the store
+    // keeps no row of a member its holder wrote.
+    let mut standing = stale.clone();
     let relabelled = MembershipChange::Relabelled { id };
     let mut before = replica.objects.read_row_under(A);
     assert!(store.follow_objects(relabelled, stale, Some(1), before.as_mut(), None));
-    let status = |url: &str| store.by_key(url).map(|row| row.status);
-    assert_eq!(status(A), Some(WorkerStatus::Ready));
+    let status = |id: WorkerId| store.told().status(id);
+    assert_eq!(status(id), Some(WorkerStatus::Ready));
     // The next life, decided over that same reading.
-    let mut standing = store.by_key(A).map(|row| WorkerRow {
-        status: WorkerStatus::Pending,
-        ..row
-    });
     let now = Instant::now();
     let (change, next) = WorkerRow::laid_over(
         facts(2, "gold"),
@@ -593,7 +615,8 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
     );
     assert_eq!(next.status, WorkerStatus::Pending, "as the holder read it");
     assert!(store.follow_objects(change, Some(next), Some(2), standing.as_mut(), None));
-    assert_eq!(status(A), Some(WorkerStatus::Pending));
+    assert_eq!(status(id), None, "the old life left");
+    assert_eq!(status(change.id()), Some(WorkerStatus::Pending));
     let (_, laid, left) = replica.last();
     assert_eq!(laid.map(|row| row.status), Some(WorkerStatus::Pending));
     assert_eq!(left.map(|row| row.status), Some(WorkerStatus::Ready));
@@ -635,12 +658,10 @@ fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
 /// object's models behind its build, as a gateway's refresh does. A
 /// read of the row states the models the object serves now. The row
 /// before a write states the models the row stated, and differs from
-/// the read in nothing else: the removal and the key's next life behind
-/// the refresh hand the store the row its table holds. The journal is
-/// told that row, and a debug build's hold of the handed row to the
-/// table's stands.
+/// the read in nothing else. The removal and the key's next life behind
+/// the refresh hand the store that row, and the journal is told it.
 #[test]
-fn a_write_behind_a_refresh_hands_the_row_its_table_holds() {
+fn a_write_behind_a_refresh_hands_the_row_as_it_was_stated() {
     for next_life in [false, true] {
         let replica = Replica::new();
         let (store, objects) = (&replica.store, &replica.objects);
@@ -659,14 +680,13 @@ fn a_write_behind_a_refresh_hands_the_row_its_table_holds() {
             ..read
         };
         assert_eq!(apart, before, "the models alone tell the two apart");
-        let stood = store.by_key(A);
         if next_life {
             replica.upsert(facts(2, "gold")).expect("the next life");
         } else {
             objects.remove(store, id, 1).expect("removed");
         }
         let (_, _, left) = replica.last();
-        assert_eq!(left, stood, "the journal is told the table's row");
+        assert_eq!(left, Some(before), "the journal is told the row as stated");
     }
 }
 
@@ -787,11 +807,10 @@ fn a_patch_behind_a_refresh_tells_the_stages_the_model_its_worker_left() {
     assert_eq!(*left.lock(), ["n"], "the model the refresh took off");
 }
 
-/// A host with no journal tells no entry, and the row its holder hands
-/// is held to the table's there too. A gateway's refresh of a worker's
-/// models sets a fact of its object behind the build, and the row before
-/// states the models its row stated: the key's next life and the removal
-/// behind a refresh are taken, in a debug build too.
+/// A host with no journal tells no entry. A gateway's refresh of a
+/// worker's models sets a fact of its object behind the build, and the
+/// row before states the models its row stated: the key's next life and
+/// the removal behind a refresh are taken.
 #[test]
 fn a_host_that_tells_no_entry_takes_a_write_behind_a_refresh() {
     let replica = Replica::untold();
@@ -807,7 +826,7 @@ fn a_host_that_tells_no_entry_takes_a_write_behind_a_refresh() {
     refresh(&replica);
     let removed = MembershipChange::Removed { id: second };
     assert_eq!(objects.remove(store, second, 1), Some(removed));
-    assert_eq!((replica.object(A), store.by_key(A)), (None, None));
+    assert_eq!((replica.object(A), store.holds(second)), (None, false));
 }
 
 /// A status is told with the models its object serves and with no row:
@@ -858,41 +877,9 @@ fn a_status_tells_the_journal_the_very_list_its_holder_handed() {
     assert!(Arc::ptr_eq(models, &handed), "the handed list itself");
 }
 
-/// While the table stands, a debug build holds the models a holder
-/// hands with a status to the ones the table's row serves. Here another
-/// writer set the object's models behind its build, as a gateway's
-/// refresh does: the status that hands the object's models stops.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(
-    expected = "the models a holder read off its object are the ones the table's row serves"
-)]
-fn a_status_that_hands_models_the_table_does_not_hold_stops_a_debug_build() {
-    let replica = Replica::new();
-    let id = replica.upsert(facts(1, "gold")).expect("registered").id();
-    refresh(&replica);
-    replica.objects.connect_row(&replica.store, id, 1);
-}
-
-/// The debug hold reads past the first model: a status that hands a part
-/// of the models the table's row serves stops too.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(
-    expected = "the models a holder read off its object are the ones the table's row serves"
-)]
-fn a_status_that_hands_a_part_of_the_tables_models_stops_a_debug_build() {
-    let replica = Replica::new();
-    let id = replica.upsert(facts(1, "gold")).expect("registered").id();
-    let part: Arc<[String]> = ["m".to_owned()].into();
-    let (ready, word) = (WorkerStatus::Ready, LeadWord::FREE);
-    replica.store.status_told(id, ready, 1, word, Some(part));
-}
-
 /// A host with no journal tells no entry: its holder hands its store no
-/// models with a status, and none is held to the table's row. A status
-/// behind a refresh of the worker's models is taken, in a debug build
-/// too.
+/// models with a status. A status behind a refresh of the worker's
+/// models is taken.
 #[test]
 fn a_host_that_tells_no_entry_takes_a_status_behind_a_refresh() {
     let replica = Replica::untold();
@@ -900,16 +887,16 @@ fn a_host_that_tells_no_entry_takes_a_status_behind_a_refresh() {
     let id = replica.upsert(facts(1, "gold")).expect("registered").id();
     refresh(&replica);
     objects.connect_row(store, id, 1);
-    let status = store.by_key(A).map(|row| row.status);
+    let status = store.told().status(id);
     assert_eq!(status, Some(WorkerStatus::Ready));
 }
 
 /// A health loop reads a worker's KV engine id again and sets it on the
 /// object ahead of the row's write. Inside that window the row a holder
-/// reads back states the new id among its labels, and the table's row
-/// the old one. A removal, a key's next life and a cut that drops the
-/// row are taken there, in a debug build too: its holds of a handed row
-/// leave the labels out.
+/// reads back states the new id among its labels, which no write has
+/// told. A removal, a key's next life and a cut that drops the row are
+/// taken there: the store holds a handed row to its id, its key and its
+/// revision alone.
 #[test]
 fn a_write_behind_a_moved_engine_id_is_taken() {
     for write in ["a removal", "a next life", "a cut"] {
@@ -920,8 +907,7 @@ fn a_write_behind_a_moved_engine_id_is_taken() {
         let worker = objects.registry().get(&object).expect("the worker");
         assert!(worker.refresh_kv_engine_id(Some("engine-2".to_string())));
         let before = objects.row_before(id).expect("the row before");
-        let table = store.by_key(A).expect("the table's row");
-        assert_ne!(before.facts.labels, table.facts.labels, "{write}");
+        assert_ne!(before.facts.labels, facts(1, "gold").labels, "{write}");
         match write {
             "a removal" => assert!(objects.remove(store, id, 1).is_some(), "{write}"),
             "a next life" => assert!(replica.upsert(facts(2, "gold")).is_some(), "{write}"),
@@ -931,8 +917,7 @@ fn a_write_behind_a_moved_engine_id_is_taken() {
                 assert!(objects.restore_from(store, cut), "{write}");
             }
         }
-        let stands = store.by_key(A).is_some_and(|row| row.id == id);
-        assert!(!stands, "{write}: the row left");
+        assert!(!store.holds(id), "{write}: the row left");
     }
 }
 
@@ -1025,7 +1010,7 @@ fn an_engine_id_read_behind_a_writes_lay_reaches_the_object_laid() {
         let (object, probed) = (replica.object(A).expect("its id"), laid.revision());
         let told = objects.tell_engine_id(store, &object, probed, SoleLead::TERM);
         assert!(told.is_some_and(|built| built != probed), "{write}: told");
-        let row = store.by_key(A).expect("the row");
+        let row = replica.last().1.expect("the row the tell left");
         let stated = row.facts.labels.get("kv_engine_id");
         assert_eq!(stated, read.as_ref(), "{write}: as the engine reported");
     }
@@ -1143,8 +1128,8 @@ fn a_row_written_around_the_holder_has_no_object_until_a_cut_is_laid_whole() {
 #[test]
 fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
     type Write = fn(&Replica, WorkerRow) -> Option<MembershipChange>;
-    /// Another writer, outside the holder's turn: a write of the
-    /// store's own, which takes no turn of the holder.
+    /// Another writer, outside the holder's turn: a write handed to
+    /// the store with the row before, which takes no turn of the holder.
     type Other = fn(&MemoryStore, &WorkerRow);
     /// A registration of `next` decided over the row `read`.
     fn lay(replica: &Replica, next: WorkerFacts, read: &WorkerRow) -> Option<MembershipChange> {
@@ -1183,12 +1168,12 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
                 labels: Some(BTreeMap::from([("tier".to_owned(), "late".to_owned())])),
                 ..WorkerPatch::default()
             };
-            let moved = store.patch(read.id, late, read.revision);
+            let moved = store.patch_handed(read.clone(), late);
             assert!(moved.is_some(), "the late write");
         }),
-        ("the key's next life", |store, _| {
-            let next = store.upsert_by(facts(3, "late"), Registrant::Control);
-            assert!(matches!(next, MembershipChange::Replaced { .. }));
+        ("the key's next life", |store, read| {
+            let next = store.upsert_handed(facts(3, "late"), read.clone());
+            assert!(matches!(next, Some(MembershipChange::Replaced { .. })));
         }),
     ];
     for (what, write) in writes {
@@ -1203,16 +1188,17 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
             let read = read.expect("the row read");
             other(store, &read);
             let told = replica.told.0.lock().len();
-            let left = store.by_key(A).expect("the row that writer left");
+            // What that writer left: the store's epoch and its members.
+            let left = (store.epoch(), store.members());
             let wrote = write(&replica, read.clone());
             drop(turn);
             let tells = replica.told.0.lock().len();
-            let table = store.by_key(A);
+            let table = (store.epoch(), store.members());
             let object = replica.object(A);
             let laid = object.as_ref().and_then(|object| objects.row_of(object));
             assert_eq!(wrote, None, "{what}, {how}: refused");
             assert_eq!(tells, told, "{what}, {how}: nothing told");
-            assert_eq!(table.as_ref(), Some(&left), "{what}, {how}: the table");
+            assert_eq!(table, left, "{what}, {how}: the table");
             // The old row stands as it stood, under the id it stood
             // under: a refused removal's too.
             assert_eq!(laid, Some(read), "{what}, {how}: the registry");

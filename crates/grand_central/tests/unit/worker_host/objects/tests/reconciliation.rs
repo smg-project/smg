@@ -190,6 +190,7 @@ fn a_status_at_a_new_row_revision_waits_for_the_new_object() {
     replica.write(facts(A, 1));
     let row = replica.row(A);
     let before = replica.at(A);
+    replica.keep_rows();
     let moved = store.set_status(row.id, WorkerStatus::Ready, row.revision);
     assert!(moved.is_some(), "the status moved");
     replica.patch_around(A, labels("gold"));
@@ -318,14 +319,19 @@ fn a_cut_laid_whole_lays_a_row_again_where_models_were_set_on_its_object() {
     assert!(registry.refresh_models(&set, vec![card("m"), card("late")]));
     replica.told();
 
-    let cut = replica.store.checkpoint();
+    // The cut of a leader whose objects state each row's models as the
+    // row stated them: no writer of its registry set any.
+    let leader = Replica::new();
+    leader.write(facts(A, 1));
+    leader.write(facts(B, 1));
+    let cut = leader.objects.checkpoint(&leader.store);
     assert!(replica.objects.restore_from(&replica.store, cut));
 
     // A's object is another under its id, and states the row's models.
     assert_eq!(replica.id(A), a);
     assert!(!Arc::ptr_eq(&set, &replica.at(A)), "A is laid again");
     let row = replica.objects.row_of(&a).expect("A's row");
-    assert_eq!(row.facts, replica.row(A).facts);
+    assert_eq!(row.facts, facts(A, 1));
     // B's row reads back as stated: the very object.
     assert!(Arc::ptr_eq(&kept, &replica.at(B)), "B is kept");
     assert_eq!(replica.told(), [("replaced", a)]);
@@ -450,6 +456,7 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     let stood = replica.at(E);
     replica.told();
 
+    replica.keep_rows();
     replica.remove_around(A);
     replica.patch_around(B, labels("gold"));
     let next = replica.store.upsert(facts(C, 2)).id();
@@ -720,6 +727,7 @@ fn a_rows_connector_stands_on_each_object_laid_of_it() {
     };
     replica.patch(A, relabelled("bronze"));
     assert_eq!(held("bronze").as_deref(), Some("NixlConnector"));
+    replica.keep_rows();
     replica.patch_around(A, relabelled("copper"));
     replica.lay_standing();
     assert_eq!(held("copper").as_deref(), Some("NixlConnector"));

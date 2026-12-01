@@ -152,7 +152,10 @@ async fn a_registrations_row_is_ready_when_its_job_answers() {
         .submit_and_wait(found(&url), WAIT)
         .await
         .expect("the registration");
-    let row = store.by_key(&url).expect("the worker's row");
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("the worker's row");
     assert!(row.facts.health.probes, "its checks are on");
     assert_eq!(row.status, WorkerStatus::Ready);
     let object = jobs.registry.get_by_url(&url).expect("the row's object");

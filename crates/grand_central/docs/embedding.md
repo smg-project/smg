@@ -354,8 +354,12 @@ The lists below take the rows in that order.
 
 - An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
+- The store keeps each row that call lays, and reads it back at the row's next change.
 - That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
-- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then reads no row of its own table for that write. A host that writes a row this way writes every later change of that row this way too.
+- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then keeps no row of that member: its revision and its status alone. A host that writes a row this way writes every later change of that row this way too.
+- A member written that way takes no change through `MemoryStore::follow`: the store kept no row to read back, and the change is not written. A status of it by that call is written where the store tells no journal, and not where it tells one.
+- A snapshot that drops such a member (`MemoryStore::restore_from`, `MemoryStore::watch_from`) files nothing of it, and its key's session pins leave at once. The rows a snapshot lays are kept, until `follow_handed` writes over them.
+- A snapshot can hold such a member's key again under a new id, as for a worker that restarted. The key's session pins leave then too: the store kept no row to tell the worker by.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.

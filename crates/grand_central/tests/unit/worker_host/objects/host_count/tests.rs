@@ -288,7 +288,7 @@ fn a_row_that_leaves_keeps_its_sessions_on_its_object_until_they_end() {
     replica.file_of(2, a, TWO);
     assert_eq!(keyed(&object), (1, 1, 2));
     let row = replica.objects.read_row_under(A).expect("a row");
-    assert!(replica.store.remove(row.id, row.revision).is_some());
+    assert!(replica.store.remove_handed(row).is_some());
     assert_eq!(keyed(&object), (1, 1, 2), "the store's write steps none");
     replica.end(1);
     assert_eq!(keyed(&object), (0, 1, 1));

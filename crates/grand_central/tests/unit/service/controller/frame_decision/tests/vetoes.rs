@@ -86,9 +86,11 @@ fn a_decision_inside_a_write_that_takes_a_model_off_holds_the_vetoed_worker_back
     store.gateway_veto(GATEWAY, vetoed, Some(now + Duration::from_secs(60)));
     // The store's half of the write alone: the registry keeps the object
     // that serves the model until the holder's put.
-    let mut facts = objects.read_row(vetoed).expect("the row").facts;
+    let before = objects.read_row(vetoed).expect("the row");
+    let mut facts = before.facts.clone();
     facts.models = vec![ADDED.to_owned()];
-    assert_eq!(store.upsert(facts).id(), vetoed);
+    let written = store.upsert_handed(facts, before);
+    assert_eq!(written.map(|change| change.id()), Some(vetoed));
     let named = answered(&store, &store.snapshot(), &objects, MODEL, now);
     assert_eq!(named, BTreeSet::from([singles[1], singles[2]]));
 }

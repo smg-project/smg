@@ -331,10 +331,8 @@ async fn an_outcome_behind_its_terms_end_is_not_written() {
         .told_row(&replica.store, row)
         .expect("the row");
     let stands = |replica: &Replica| {
-        replica
-            .store
-            .row(row)
-            .is_some_and(|row| (row.status, row.revision) == (stood.status, stood.revision))
+        let told = replica.store.told_status(row, stood.revision);
+        told == Some(stood.status)
     };
 
     word.send_replace(None);

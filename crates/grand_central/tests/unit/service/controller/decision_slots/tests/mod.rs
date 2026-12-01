@@ -982,7 +982,7 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
     let row = bed.reads.objects.read_row(sent).expect("the row");
-    bed.store.remove(sent, row.revision).expect("removed");
+    bed.store.remove_handed(row).expect("removed");
     assert_eq!(
         sent_prefixes(&bed),
         Some(Vec::new()),
@@ -1387,7 +1387,7 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
 /// its object's end.
 fn row_taken_out(bed: &Bed, worker: WorkerId) {
     let row = bed.reads.objects.read_row(worker).expect("the row");
-    bed.store.remove(worker, row.revision).expect("removed");
+    bed.store.remove_handed(row).expect("removed");
     let listed = bed.store.snapshot().lists(worker);
     assert!(!listed, "the world lists it");
     assert!(!bed.store.lists(worker), "the table lists it");

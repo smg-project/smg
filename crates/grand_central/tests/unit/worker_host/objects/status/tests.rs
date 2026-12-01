@@ -263,8 +263,9 @@ fn a_refused_tell_behind_a_second_move_takes_nothing_back() {
     assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
     let first = (ObjectStatus::Pending, ObjectStatus::Ready);
     assert!(matches!(leader.probe(false), ProbeAnswer::Moved { .. }));
-    // The store's own removal: the holder's object stands a while yet.
-    leader.store.remove(leader.row, 1).expect("removed");
+    // A removal around the holder: its object stands a while yet.
+    let before = leader.objects.read_row(leader.row).expect("the row");
+    leader.store.remove_handed(before).expect("removed");
     let (store, objects) = (&leader.store, &leader.objects);
     let told = objects.tell_status(store, &leader.id, leader.revision, first, &|| true);
     assert_eq!(told, HealthWrite::NoRow);

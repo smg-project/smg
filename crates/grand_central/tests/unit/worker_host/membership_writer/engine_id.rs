@@ -186,9 +186,14 @@ fn a_registration_in_place_silent_of_the_engine_id_shares_its_objects_state() {
     );
     assert!(!object(&objects).kv_engine_id_confirmed(), "still owed");
     let read = Some("engine-2".to_owned());
-    assert!(stood.refresh_kv_engine_id(read.clone()), "where it stood");
-    let told = Some("engine-1".to_owned());
-    assert_eq!(ids(&store, &objects), (told, read), "the row, the object");
+    let epoch = store.epoch();
+    assert!(stood.refresh_kv_engine_id(read), "where it stood");
+    assert_eq!(store.epoch(), epoch, "a read writes no row");
+    assert_eq!(
+        ids(&store, &objects),
+        both("engine-2"),
+        "the row, the object"
+    );
 }
 
 /// A registration that states the label is of record: another value is

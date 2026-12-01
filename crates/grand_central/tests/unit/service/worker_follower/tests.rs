@@ -60,17 +60,18 @@ fn settings(address: SocketAddr) -> WorkerFollowerSettings {
 }
 
 /// What a keeper's owner found at its calls: the calls that found
-/// the worker objects standing, one object for each row the store
-/// holds and no other, and the calls that did not.
-#[derive(Default)]
+/// the worker objects standing, one object for each member the store
+/// holds and no other, and the calls that did not. With the holder
+/// that owner reads: it states the fleet the keeper laid.
 struct Calls {
     settled: AtomicUsize,
     missed: AtomicUsize,
+    objects: Arc<Objects<Members>>,
 }
 
 /// A holder of its own over `store`, the call of an owner that lays
 /// nothing, and what that owner found at each call: a call that finds a
-/// row without its object is a miss.
+/// member without its object is a miss.
 fn owner(
     store: &Arc<MemoryStore>,
 ) -> (
@@ -78,15 +79,19 @@ fn owner(
     impl Fn() + Send + Sync + 'static,
     Arc<Calls>,
 ) {
-    let calls = Arc::new(Calls::default());
     let registry = Arc::new(WorkerRegistry::new());
     let objects = Arc::new(Objects::<Members>::new(registry));
+    let calls = Arc::new(Calls {
+        settled: AtomicUsize::default(),
+        missed: AtomicUsize::default(),
+        objects: Arc::clone(&objects),
+    });
     let call = {
         let (calls, store, objects) = (Arc::clone(&calls), Arc::clone(store), Arc::clone(&objects));
         move || {
-            let (_, rows) = objects.all_rows(&store);
-            let stand = rows.iter().all(|row| objects.object(row.id).is_some());
-            let found = if stand && objects.len() == rows.len() {
+            let members = store.members();
+            let stand = members.iter().all(|id| objects.object(*id).is_some());
+            let found = if stand && objects.len() == members.len() {
                 &calls.settled
             } else {
                 &calls.missed
@@ -134,8 +139,10 @@ async fn register(control: &mut GrandCentralClient<Channel>, port: u16) -> proto
     row
 }
 
-fn rows(store: &MemoryStore) -> Vec<(WorkerId, String, WorkerStatus)> {
-    let (_, rows) = store.all_rows();
+/// The fleet `objects` states over `store`, which keeps no row its
+/// holder wrote: each row's id, its key and the status the log told.
+fn rows(objects: &Objects<Members>, store: &MemoryStore) -> Vec<(WorkerId, String, WorkerStatus)> {
+    let (_, rows) = objects.all_rows(store);
     let mut rows: Vec<_> = rows
         .into_iter()
         .map(|row| (row.id, row.facts.key, row.status))
@@ -441,7 +448,7 @@ async fn a_keepers_link_is_there_ahead_of_a_session_and_leaves_an_ask_to_its_hos
     let progress = keeper.first_snapshot.clone();
     time::sleep(Duration::from_millis(300)).await;
     assert!(!keeper.has_first_snapshot());
-    assert!(rows(&store).is_empty());
+    assert!(rows(&calls.objects, &store).is_empty());
     assert!(!link.stands());
     assert!(link.ended().is_none(), "a dial that fails writes no cause");
     assert_eq!(*link.welcome(), proto::Welcome::default());
@@ -488,7 +495,7 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     let link = keeper.link().clone();
     until("the first snapshot", || keeper.has_first_snapshot()).await;
     assert!(calls.settled.load(Relaxed) > 0);
-    assert!(store.row(WorkerId(first.id)).is_some());
+    assert!(store.holds(WorkerId(first.id)));
     assert!(link.stands());
 
     // A second hello under the gateway's name would end the link's session.
@@ -496,7 +503,7 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
         .await
         .unwrap();
     until("the second worker's row", || {
-        store.row(WorkerId(second.id)).is_some()
+        store.holds(WorkerId(second.id))
     })
     .await;
     assert!(link.stands(), "the session ended: {:?}", link.ended());
@@ -505,13 +512,13 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
         matches!(asked, Ok(_) | Err(DecisionUnavailable::Busy(_))),
         "the controller answered the ask {asked:?}"
     );
-    let expected = rows(&store);
+    let expected = rows(&calls.objects, &store);
     assert_eq!(expected.len(), 2);
 
     controller.stop().await;
     until("the session's end", || !link.stands()).await;
     assert!(keeper.has_first_snapshot());
-    assert_eq!(rows(&store), expected);
+    assert_eq!(rows(&calls.objects, &store), expected);
     time::timeout(Duration::from_secs(1), keeper.stop())
         .await
         .unwrap();
@@ -538,7 +545,7 @@ async fn a_follower_is_a_keeper_under_its_older_name() {
     );
     until("the first snapshot", || follower.has_first_snapshot()).await;
     assert!(calls.settled.load(Relaxed) > 0);
-    assert!(store.row(WorkerId(first.id)).is_some());
+    assert!(store.holds(WorkerId(first.id)));
 
     time::timeout(WAIT, follower.stop())
         .await

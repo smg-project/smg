@@ -1018,9 +1018,9 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     let followed = Arc::new(MemoryStore::new());
     let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
     let settings = WorkerFollowerSettings::of(address.to_string(), None, "gateway-a".to_owned());
-    let keeper = LinkKeeper::start(settings, Arc::clone(&followed), objects, || {});
+    let keeper = LinkKeeper::start(settings, Arc::clone(&followed), Arc::clone(&objects), || {});
     let ready = || {
-        let row = followed.by_key(&url);
+        let row = objects.told_row_under(&followed, &url);
         row.filter(|row| row.status == WorkerStatus::Ready)
     };
     let first = until(SERVED, ready).await;
