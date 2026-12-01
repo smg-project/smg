@@ -829,8 +829,11 @@ impl Format {
     /// The stop tokens a request under the table sends the engine as stop token ids, in the
     /// order the table gives them; empty where the table names none. Each is its text and the
     /// id the format's own encoding holds it under: a caller sends the id the tokenizer its
-    /// worker serves holds the text under and, where that tokenizer holds the text as no
-    /// single token, the id given here.
+    /// worker serves holds the text under. Where that tokenizer holds the text as no single
+    /// token, the id given here stands in only for a model that marks the table itself (by its
+    /// cards, or by its name in the registry where no parser name decides); any other model
+    /// the table reads is sent no id for that stop, since the id given here may be some other
+    /// token of its vocabulary.
     pub fn engine_stops(&self) -> &[(String, u32)] {
         &self.engine_stops
     }
