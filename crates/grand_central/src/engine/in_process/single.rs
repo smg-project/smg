@@ -32,6 +32,13 @@
 //! not eligible is made again, and draws that all do leave the request to
 //! the whole pass.
 //!
+//! A place that one pick decides under no rule is decided so under a
+//! sessions rule too, for a request that states no key of the rule, where
+//! the rule places no such request and the binding states nothing else
+//! beside its profile. The maker is asked the same one word, and the pick
+//! is the profile's own picker's: under round robin such a request and a
+//! new key's first request take the turns of one rotation, the list's.
+//!
 //! **A key's rows, between** ([`keys::decide`]). A keyed request that is
 //! made is decided by the rows its key names: under a sessions rule its
 //! key's pin, which is one worker's record, and under a ring the workers
@@ -189,10 +196,13 @@ pub(super) enum Ahead {
 /// ranks no row for a request with no key it is the same draws, for a
 /// request whose maker says it states no session's key and then no
 /// client's value ([`RequestMaker::states_client_key`]): a request that
-/// states either is made and placed by the ring, as before. The maker is
-/// asked at those two kinds of place and nowhere else, with the document.
-/// Draws that all land on workers that are not eligible answer `None`
-/// too.
+/// states either is made and placed by the ring, as before. At a place
+/// one pick decides under no rule, under a sessions rule that places no
+/// request without a key, it is the profile's picker's again, for a
+/// request whose maker says it states no key of the rule. The maker is
+/// asked at those three kinds of place and nowhere else, with the
+/// document. Draws that all land on workers that are not eligible answer
+/// `None` too.
 ///
 /// Where the rule finds no eligible worker, the turn a rotation took of the
 /// list is handed back, under a profile whose whole decision draws the
@@ -222,7 +232,7 @@ pub(super) fn alone(
 
 /// [`alone`] by what a request states, for a caller that holds no maker of
 /// it: its `model`, and `states_key`, whether it states a key of its
-/// place's. The word is asked at the two kinds of place that ask a key and
+/// place's. The word is asked at the three kinds of place that ask a key and
 /// nowhere else, with the document and with whether a client's value
 /// counts behind a session's key (a ring's place). [`alone`] answers it by
 /// its maker. The call that picks a place ahead of its own maker
@@ -250,7 +260,14 @@ pub(super) fn alone_by(
     // Each arm that keeps nobody leaves at once, as the pick's own answer
     // has it: the arms meet with a position in hand.
     let position = match asks {
-        AloneAsks::Nothing => {
+        // A rule that places no request without a key leaves such a
+        // request to the profile's own pick, and a request that states a
+        // key is the rule's: the maker says which this is. Both places end
+        // in one call of the pick.
+        AloneAsks::Nothing | AloneAsks::SessionKeyByPicker => {
+            if asks == AloneAsks::SessionKeyByPicker && states_key(spec, false) {
+                return Ahead::Made;
+            }
             let Some(position) = own.pick_ahead(profile, members, eligible) else {
                 return Ahead::Made;
             };
@@ -312,7 +329,10 @@ pub(super) fn alone_by(
 ///
 /// At a place where a request's key decides ([`AloneAsks::SessionKey`],
 /// [`AloneAsks::RingKey`]) the whole pass decides: the hold is a picker's
-/// that takes turns, and such a place's one pick is a draw.
+/// that takes turns, and such a place's one pick is a draw. So it does at
+/// a place under a rule that leaves a request with no key to its profile
+/// ([`AloneAsks::SessionKeyByPicker`]): no maker is asked here, so a held
+/// request cannot say whether it states a key.
 ///
 /// Out of line: a request that states no rule runs none of it.
 #[inline(never)]

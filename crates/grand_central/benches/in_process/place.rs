@@ -10,6 +10,11 @@
 //! of the placement it is answered. It lends no load snapshot: the engine
 //! reads its own. The result line names the entry asked (`entry=`).
 //!
+//! `--entry place_keyed` asks the one call for a plain cell whose request
+//! carries a key ([`keyed`]): the request states the key under the header
+//! a sessions rule reads, and the engine derives it, as it does for a
+//! gateway's request.
+//!
 //! Every request of a plain cell states its prompt's entry in a token tree
 //! ([`Prompt::entry`]), as a host that lends one states it for each
 //! request, and so does a pair's. A cell whose document reads no tree
@@ -26,6 +31,7 @@ use std::{
 };
 
 use smg_grand_central::{
+    document::MANUAL_SESSION_HEADER,
     engine::{Identity, PlaceRequest, PromptEntry, TokenKey, WorkerLists},
     policies::consistent_hashing::LentRing,
     tracking::{Outcome, Placement, Side, TransportClass},
@@ -47,14 +53,18 @@ impl PromptEntry for Whole {
     }
 }
 
+/// The entry of a keyed cell through the one call ([`keyed`]).
+pub(super) const KEYED: &str = "place_keyed";
+
 /// The entry `value` names: `decide_at`, the engine's entry, `place`,
 /// `place` with a rule ([`ruled::names`]), `place` with a prompt of text
-/// ([`worded::ENTRY`]), or `place` by a host that lets a request's sides go
-/// on another thread ([`handed::ENTRY`]).
+/// ([`worded::ENTRY`]), `place` by a host that lets a request's sides go
+/// on another thread ([`handed::ENTRY`]), or `place` with a routing key
+/// ([`KEYED`]).
 pub(super) fn named(value: &str) -> String {
     let known = matches!(
         value,
-        "decide_at" | "place" | worded::ENTRY | pair::NAMED | handed::ENTRY
+        "decide_at" | "place" | worded::ENTRY | pair::NAMED | handed::ENTRY | KEYED
     ) || ruled::names(value);
     assert!(known, "no entry {value}");
     value.to_owned()
@@ -64,20 +74,34 @@ pub(super) fn named(value: &str) -> String {
 /// line's word says. A run another file measures asks the engine's entry.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
+/// Whether this run's requests state a routing key through the one call
+/// ([`KEYED`]): what the result line's word says.
+static KEYED_ASKED: AtomicBool = AtomicBool::new(false);
+
 /// Whether `run` asks the one call of `host`'s cell. The call here states a
-/// model, a list and a prompt's size: a cell whose request carries a key is
-/// not asked through it, and the run stops on one.
+/// model, a list and a prompt's size, and under [`KEYED`] a routing key: a
+/// cell whose request carries a key is asked through that entry and no
+/// other, and the run stops on a cell of the other kind. So it does under
+/// [`KEYED`] on a cell that made no sessions: the keys are theirs.
 pub(super) fn asked(run: &Run, host: &Host) -> bool {
-    let asks = matches!(&*run.entry, "place" | worded::ENTRY | handed::ENTRY);
+    let states_key = run.entry == KEYED;
+    let asks = matches!(&*run.entry, "place" | worded::ENTRY | handed::ENTRY) || states_key;
     if !(asks || ruled::names(&run.entry)) {
         return false;
     }
     let keyed = (host.request)(0).facts.session_key != Identity::NONE;
     assert!(
-        host.plain.is_some() && !keyed,
-        "the place entry takes a plain cell whose request carries no key"
+        host.plain.is_some() && keyed == states_key,
+        "the place entry takes a plain cell whose request carries no key, and place_keyed one that carries one"
+    );
+    // The keys such a run states are its cell's sessions' own: a keyed
+    // cell under no sessions rule made none, and is refused by name here.
+    assert!(
+        !states_key || super::keeps_sessions(),
+        "place_keyed takes a cell under a sessions rule: its sessions name the keys"
     );
     ASKED.store(true, Ordering::Relaxed);
+    KEYED_ASKED.store(states_key, Ordering::Relaxed);
     true
 }
 
@@ -132,6 +156,30 @@ pub(super) fn one<const HANDED: bool>(
     Some(0)
 }
 
+/// One keyed request by the one call: the model, the list, a prompt of
+/// the plain request's size and `key` under the header the stock sessions
+/// rule reads its routing key from ([`MANUAL_SESSION_HEADER`]), with
+/// the dispatch and the end said of a placement that owes them. The engine
+/// reads the header and derives the key itself: nothing of the cell's own
+/// request is handed on. The call answers a worker and no place of the
+/// list, so the place this says is the first.
+pub(super) fn keyed(host: &Host, key: &str) -> Option<u32> {
+    let headers = [(MANUAL_SESSION_HEADER, key)];
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        request.headers = &headers;
+        request
+    };
+    let mut answer = host.engine.place(&request);
+    let placement = answer.as_mut().ok()?;
+    if placement.owes_events() {
+        said(placement);
+    }
+    Some(0)
+}
+
 /// Whether this run's requests go through the one call, for a cell whose
 /// callers make their own turns, and whether they state a route's rule
 /// then ([`ruled::ENTRY`]).
@@ -179,6 +227,9 @@ pub(super) fn said(placement: &mut Placement<'_>) {
 /// The word this file adds at the end of a run's result line: the entry
 /// the run's requests went through.
 pub(super) fn word() -> &'static str {
+    if KEYED_ASKED.load(Ordering::Relaxed) {
+        return " entry=place_keyed";
+    }
     if ASKED.load(Ordering::Relaxed) {
         ruled::word()
             .or_else(worded::word)

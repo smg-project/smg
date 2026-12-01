@@ -1860,6 +1860,14 @@ The pick is the `random` picker's draws (the table below): they come from the ca
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
 
+A profile that one pick decides under no rule is decided by one pick under a sessions rule too,
+for a request that states no key of the rule, where its binding names no shadow and no canary.
+The rule places no such request: it pins a key and counts a key's requests,
+and the full path runs the profile for a request with no key as under no rule. The pick is the
+profile's own picker's (the table's first four rows). Under round robin such a request and a new
+key's first request take the turns of one rotation, the list's own. A request that states a key
+takes the full path, where the rule places it.
+
 A profile whose one scorer is the hash ring keyed by a key's own text, under the picker `best`,
 is decided by one pick as well, for a request that states no key the ring places by: no routing
 key and no client's value. The ring ranks no row for such a request, and on the full path `best`
