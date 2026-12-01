@@ -4083,6 +4083,101 @@ pub fn resize_bicubic_torch_aa_rgb(
     })
 }
 
+/// The kernels a BICUBIC resize of RGB bytes builds for one source and target
+/// size, kept for the frames of a clip: every frame of that size runs the
+/// passes over the one set, where the one-off call computes the taps of
+/// each axis that changes again. The same taps through the same passes, so a
+/// frame's bytes are the one-off call's.
+pub(crate) struct ClipBicubic {
+    source: (usize, usize),
+    target: (usize, usize),
+    width: Option<FixedKernel>,
+    height: Option<FixedKernel>,
+}
+
+impl ClipBicubic {
+    /// The kernels of [`resize_bicubic_pil_rgb`] for a clip of `frames` frames.
+    pub(crate) fn pil(frames: usize, source: (u32, u32), target: (u32, u32)) -> Option<Self> {
+        Self::new(frames, source, target, KernelQuantization::Pillow)
+    }
+
+    /// The kernels of [`resize_bicubic_torch_aa_rgb`] for a clip of `frames`
+    /// frames; `None` on a target whose rows are `torch_resample`'s, which
+    /// build their own.
+    pub(crate) fn torch_aa(frames: usize, source: (u32, u32), target: (u32, u32)) -> Option<Self> {
+        if cfg!(target_arch = "x86_64") {
+            Self::new(frames, source, target, KernelQuantization::TorchUint8)
+        } else {
+            None
+        }
+    }
+
+    /// `None` for a clip of one frame, which has nothing to share and takes
+    /// the one-off call, and where that call builds no kernel: no side
+    /// changes, or one is empty.
+    fn new(
+        frames: usize,
+        source: (u32, u32),
+        target: (u32, u32),
+        quantization: KernelQuantization,
+    ) -> Option<Self> {
+        let source = (source.0 as usize, source.1 as usize);
+        let target = (target.0 as usize, target.1 as usize);
+        let empty = [source.0, source.1, target.0, target.1].contains(&0);
+        let kernel = |from: usize, to: usize| {
+            let filter = PilResizeFilter::Bicubic;
+            (from != to).then(|| FixedKernel::new(from, to, filter, quantization))
+        };
+        (frames > 1 && !empty && source != target).then(|| Self {
+            source,
+            target,
+            width: kernel(source.0, target.0),
+            height: kernel(source.1, target.1),
+        })
+    }
+
+    /// Whether a `width` x `height` frame is of the size the set was built for.
+    pub(crate) fn takes(&self, width: u32, height: u32) -> bool {
+        (width as usize, height as usize) == self.source
+    }
+
+    /// `data`, the RGB bytes of a `width` x `height` frame, resized; `None`
+    /// for a frame the set was not built for, which the one-off call takes.
+    pub(crate) fn resize(&self, width: u32, height: u32, data: &[u8]) -> Option<Vec<u8>> {
+        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
+        let expected = in_w.saturating_mul(in_h).saturating_mul(3);
+        if !self.takes(width, height) || data.len() != expected {
+            return None;
+        }
+        let (band, fresh) = (PIL_BAND_BYTES, Buffers::Fresh);
+        match (&self.width, &self.height) {
+            (Some(width), Some(height)) => Some(pil_resample_both::<3>(
+                data,
+                self.source,
+                self.target,
+                width,
+                height,
+                band,
+                fresh,
+            )),
+            (Some(width), None) => Some(pil_resample_horizontal::<3>(
+                data, in_h, in_w, out_w, width, fresh,
+            )),
+            (None, Some(height)) => {
+                Some(pil_resample_vertical::<3>(data, out_h, in_w, height, fresh))
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// [`Self::resize`]'s bytes as an image of the target size.
+    pub(crate) fn resize_image(&self, width: u32, height: u32, data: &[u8]) -> Option<RgbImage> {
+        let (out_w, out_h) = (self.target.0 as u32, self.target.1 as u32);
+        let bytes = self.resize(width, height, data)?;
+        RgbImage::from_raw(out_w, out_h, bytes)
+    }
+}
+
 /// The torchvision `uint8` LANCZOS resize (`interpolate(.., mode="lanczos",
 /// antialias=True)` on a `uint8` tensor, what torchvision 0.27 and later
 /// run for `InterpolationMode.LANCZOS` on the CPU): Pillow's Lanczos-3
@@ -8142,5 +8237,62 @@ mod tests {
             translucent.as_raw(),
             "an unchanged size is a copy of the input"
         );
+    }
+
+    /// A clip's kernels against the one-off calls, frame by frame: the same
+    /// bytes for every frame of the set's size, both axes or one, down and
+    /// up, under either quantization, and no answer for a frame or a resize
+    /// the one-off call keeps.
+    #[test]
+    fn a_clip_s_kernels_write_the_bytes_of_the_one_off_resize() {
+        let frame = |(width, height): (u32, u32), seed: usize| -> Vec<u8> {
+            (0..width as usize * height as usize * 3)
+                .map(|i| ((i * 31 + seed * 97) % 251) as u8)
+                .collect()
+        };
+        let sizes = [
+            ((97, 61), (40, 36)),
+            ((40, 36), (97, 61)),
+            ((64, 48), (30, 100)),
+            ((97, 61), (97, 36)),
+            ((97, 61), (40, 61)),
+        ];
+        for (source, target) in sizes {
+            let (w, h, out_w, out_h) = (source.0, source.1, target.0, target.1);
+            assert!(ClipBicubic::pil(1, source, target).is_none(), "one frame");
+            assert!(
+                ClipBicubic::torch_aa(1, source, target).is_none(),
+                "one frame"
+            );
+            let torch = ClipBicubic::torch_aa(2, source, target);
+            assert_eq!(torch.is_some(), cfg!(target_arch = "x86_64"));
+            let pil = ClipBicubic::pil(2, source, target).unwrap();
+            let odd = frame((w + 1, h), 0);
+            assert!(pil.resize(w + 1, h, &odd).is_none(), "another size");
+            assert!(pil.resize(w, h, &odd).is_none(), "another length");
+            for seed in 0..3 {
+                let data = frame(source, seed);
+                let one_off = resize_bicubic_pil_rgb(&data, w, h, out_w, out_h).unwrap();
+                let shared = pil.resize_image(w, h, &data).map(RgbImage::into_raw);
+                assert_eq!(shared, Some(one_off.into_raw()), "{source:?} {target:?}");
+                let one_off = resize_bicubic_torch_aa_rgb(&data, w, h, out_w, out_h).unwrap();
+                if let Some(torch) = &torch {
+                    let shared = torch.resize(w, h, &data);
+                    assert_eq!(shared, Some(one_off.into_raw()), "{source:?} {target:?}");
+                }
+            }
+        }
+        let kept = [
+            ((97, 61), (97, 61)),
+            ((97, 61), (0, 36)),
+            ((0, 61), (40, 36)),
+        ];
+        for (source, target) in kept {
+            assert!(ClipBicubic::pil(2, source, target).is_none(), "{source:?}");
+            assert!(
+                ClipBicubic::torch_aa(2, source, target).is_none(),
+                "{source:?}"
+            );
+        }
     }
 }

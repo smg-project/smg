@@ -639,14 +639,16 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
 
 /// The four-frame clip's pins: the calls per resize row path and the large buffers
 /// of its preprocess. A path's count is recorded with the other rows forced off (a
-/// host without the vector unit records the plain loops' count as it stands).
+/// host without the vector unit records the plain loops' count as it stands). On
+/// x86-64 the kernels of the resize are built once for the clip, so a frame behind
+/// the first adds a handful of calls where a kernel of its own added 2,179.
 const VIDEO_FRAMES: usize = 4;
 const VIDEO_CALLS: Calls = Calls {
     scalar: 8741,
     neon: 8737,
-    portable: 8737,
-    avx2: 8737,
-    avx512: 8737,
+    portable: 2200,
+    avx2: 2200,
+    avx512: 2200,
 };
 const VIDEO_LARGE: usize = 4;
 
