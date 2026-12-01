@@ -672,6 +672,48 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
     assert_eq!(forced.forcing.as_deref(), Some("lookup"));
 }
 
+/// A call the request owes on the DeepSeek V3.1 table, on a prompt that left the thought open,
+/// for a worker that runs the grammar from the first token: the tag's lead takes the thought and
+/// its close, and what stands behind the lead names the close nowhere, so the block opens from
+/// its opener alone and the close stands once.
+#[test]
+fn an_owed_call_behind_the_open_thought_takes_the_close_once_from_the_first_token() {
+    let deepseek = names(Some("deepseek31"), Some("deepseek_v31"));
+    for tool_choice in [
+        json!({"type": "function", "function": {"name": "lookup"}}),
+        json!("required"),
+    ] {
+        let asked = request(json!({
+            "model": "deepseek-ai/DeepSeek-V3.1",
+            "tool_choice": tool_choice,
+        }));
+        let Ok(Prepared::Constraint {
+            constraint: ToolConstraint::StructuralTag(tag),
+            ..
+        }) = super::constraint(
+            ParserChoice::Symphony,
+            &deepseek,
+            Asks::Chat(&asked),
+            &tools(),
+            true,
+            false,
+            symphony::GrammarStart::FirstToken,
+            TagVocabulary::Current,
+            &templates(),
+        )
+        else {
+            panic!("the table's tag, not the older registry's schema");
+        };
+        let format = serde_json::from_str::<Value>(&tag).expect("JSON");
+        let elements = format["format"]["elements"]
+            .as_array()
+            .expect("the lead, then the calls");
+        assert_eq!(elements[0]["end"], "</think>", "{format}");
+        let behind = Value::Array(elements[1..].to_vec()).to_string();
+        assert!(!behind.contains("</think>"), "{behind}");
+    }
+}
+
 /// Several required calls on the DeepSeek V3 table, whose layout says what its template writes
 /// between two calls: the tag takes the blocks alone, with no trigger, so no free text stands
 /// after a block, and the template's newline stands inside the block before every call after
