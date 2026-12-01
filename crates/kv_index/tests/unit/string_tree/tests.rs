@@ -2990,3 +2990,44 @@ fn an_insert_splits_an_edge_without_walking_it() {
         );
     }
 }
+
+/// The two root rows of a tenant are ensure-present: a new tenant takes both, and a tenant that
+/// holds them writes neither again, by the plain insert and by the fused match and insert.
+#[test]
+fn test_present_tenant_writes_no_root_row() {
+    let written = || crate::common::TENANT_ROW_WRITES.with(|writes| writes.get());
+    let tree = Tree::new();
+    let text = "one text long enough to stand as a path of the tree";
+    let before = written();
+
+    tree.insert_text(text, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "a new tenant takes its two root rows"
+    );
+    tree.insert_text(text, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the plain insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(text, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the fused insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(text, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "the fused insert of a new tenant takes its two rows"
+    );
+    tree.insert_text(text, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "a tenant the fused insert entered writes no row again"
+    );
+}
