@@ -6,6 +6,7 @@ mod overriding;
 mod rows;
 mod ruled;
 mod sessions;
+mod trace_rows;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

@@ -688,8 +688,7 @@ pub(super) fn decide(
     // behind a placement, where a kept sample and a stage that takes the
     // issue are the two readers of the best rows of its trace.
     let document = own.document;
-    let read = document.samples || document.takes(EventKind::Issued);
-    let unread = late.is_some() && !read;
+    let unread = late.is_some() && !document.reads_best_rows();
     // On its first ask that call reads the decision's first target and no
     // other, for a request that states no rule of its route
     // ([`Made::names_first_target_alone`], which keeps the word with the

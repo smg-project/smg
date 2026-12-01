@@ -2094,13 +2094,15 @@ impl Scratch {
     }
 
     /// States whether nobody reads the best rows of a trace made with this
-    /// scratch from here on: a single decision kept behind a placement,
-    /// which hands out no trace, under a document none of whose stages
-    /// takes its issue and that keeps no sample, and the shadow profile
-    /// decided behind it. A trace that reads its best rows of the scores
-    /// then names none ([`Trace::top_len`] is `0`) and is whole in every
-    /// other field; a decision that names its rows without that read names
-    /// them as before. The word stands until it is stated again.
+    /// scratch from here on: a single decision or a pair's first decision
+    /// kept behind a placement, which hands out no trace, under a document
+    /// none of whose stages takes its issue and that keeps no sample, and
+    /// the shadow profile decided behind it. A pair's trace is its prefill
+    /// side's, which runs on the buffers this word is stated to. A trace
+    /// that reads its best rows of the scores then names none
+    /// ([`Trace::top_len`] is `0`) and is whole in every other field; a
+    /// decision that names its rows without that read names them as
+    /// before. The word stands until it is stated again.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn unread(&mut self, unread: bool) {
@@ -3306,8 +3308,15 @@ fn vision_fits(facts: &RequestFacts<'_>, c: &Candidate) -> bool {
 /// survivors. Inlined: each of its callers is one profile's run, as it was
 /// before the halves had names, and one that hands no `first` holds no
 /// test of it.
+///
+/// `TOP` says whether a pick's trace names its best rows. A pair's decode
+/// side says no ([`run_profile_joined`]): its pick stands under the
+/// prefill side's trace, so nobody reads those rows, and no pass over the
+/// scores runs for them. Such a trace counts its survivors and is whole
+/// in every other field. A shed names its best rows whatever the word: a
+/// side's shed is the pair's own answer.
 #[inline(always)]
-fn score_survivors(
+fn score_survivors<const TOP: bool>(
     profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3326,7 +3335,12 @@ fn score_survivors(
     }
     // The trace counts every survivor of the filters; its top rows are of
     // the compared set, which leads the survivors and alone holds scores.
-    let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
+    let scores = if TOP || targets.is_empty() {
+        buf.traced()
+    } else {
+        &[]
+    };
+    let trace = trace_of(index, facts, pool, candidates, &buf.kept, scores);
     if targets.is_empty() {
         return shed(ShedReason::PolicyDeclined, profile.picker.name(), trace);
     }
@@ -3413,7 +3427,24 @@ fn run_profile(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
-    run_side(profile, index, facts, pool, set, cx, buf, None)
+    run_side::<true>(profile, index, facts, pool, set, cx, buf, None)
+}
+
+/// [`run_profile`] for the decode side of a pair's first decision. A pick
+/// of that side is joined under the prefill side's trace, which the pair
+/// keeps whole: of the decode's own it keeps the mark of a lifted veto
+/// alone ([`Engine::decide_pair`]). So the side's pick names no best row
+/// ([`score_survivors`]). Its shed is the pair's answer and names them.
+fn run_profile_joined(
+    profile: &Profile,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    run_side::<false>(profile, index, facts, pool, set, cx, buf, None)
 }
 
 /// The body of [`run_profile`], which hands no `first`. A pair's decode
@@ -3430,12 +3461,16 @@ fn run_profile(
 /// asked for its class too ([`fold_side`]). The stages run where that
 /// pass is not asked about the side, and where it keeps no row
 /// ([`filter`]).
+///
+/// `TOP` is the scoring half's word of a pick's best rows
+/// ([`score_survivors`]): a decode decided again says yes, as its trace is
+/// its answer's.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "a side's run, beside the decode the pair's first decision named"
 )]
-fn run_side(
+fn run_side<const TOP: bool>(
     profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3454,7 +3489,7 @@ fn run_side(
             return single_emptied(index, facts, pool, candidates, emptied_by, buf);
         }
     }
-    score_survivors(profile, index, facts, pool, candidates, buf, first)
+    score_survivors::<TOP>(profile, index, facts, pool, candidates, buf, first)
 }
 
 /// The filter half of a pass over a pair's side by the profile's fold:
@@ -3703,7 +3738,7 @@ fn run_side_lent<'l>(
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
-    score_survivors(profile, index, facts, pool, candidates, buf, first)
+    score_survivors::<true>(profile, index, facts, pool, candidates, buf, first)
 }
 
 /// Whether a decode decided again under `profile` keeps the decode its
@@ -3767,7 +3802,7 @@ fn run_single(
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
         return single_emptied(index, facts, pool, candidates, emptied_by, buf);
     }
-    score_survivors(profile, index, facts, pool, candidates, buf, None)
+    score_survivors::<true>(profile, index, facts, pool, candidates, buf, None)
 }
 
 /// The whole pass at the decision's own door, and the one a draw widens to
@@ -3936,7 +3971,7 @@ fn whole_pass(
             if by_rank {
                 return rank_survivors(engine, index, facts, pool, candidates, buf);
             }
-            return score_survivors(profile, index, facts, pool, candidates, buf, None);
+            return score_survivors::<true>(profile, index, facts, pool, candidates, buf, None);
         }
     }
     if by_rank {
