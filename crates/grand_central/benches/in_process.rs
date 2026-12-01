@@ -79,11 +79,20 @@
 //! hold each request to the first runtime, and state two runtimes where
 //! the run names no count: half the list then takes the request, and
 //! under `--runtimes 1` the whole list does.
+//! The cell named `round_robin_retry` states each request's second attempt
+//! and the worker its first went to, one of the list's by the turn. No such
+//! request is plain: each is made and decided among the workers it has not
+//! tried.
 //! `--engines 2` builds a second engine under the cell's document, and each
 //! turn asks it one word of that document ahead of its decision: a caller's
 //! thread then asks two engines by turns, and reads each one's document
 //! anew at each turn. A pair's cell and an encode request's take one engine,
 //! and a cell whose callers make turns of their own refuses the switch.
+//! `--lists 2` publishes the cell's workers a second time, as a list of its
+//! own, and each turn asks the engine a decision over that list ahead of its
+//! own: a caller's thread then turns between two lists, and the rows it
+//! wrote whole for one are not the other's. At the engine's own entry
+//! alone, and on no cell whose callers make turns of their own.
 //! `--holders N` has the index of a cell named `held` hold the head alone,
 //! for the list's first `N` workers, and no conversation: each turn is then
 //! named those `N` workers. `0`, the default, holds every conversation and
@@ -875,6 +884,14 @@ const CELLS: &[Cell] = &[
         request: on_runtime,
         ..Cell::PLAIN
     },
+    // The `round_robin` cell's request at its second attempt: no turn of
+    // the cell is answered by one pick.
+    Cell {
+        name: "round_robin_retry",
+        document: || preset("round_robin"),
+        request: retried,
+        ..Cell::PLAIN
+    },
     // Round robin under the sticky override's rule, with a request of a
     // session that comes back: the rule follows its key's pin. Through
     // the one call with the key under its header (`--entry place_keyed`)
@@ -1142,6 +1159,21 @@ fn on_runtime(seed: u64) -> Request<'static> {
     request
 }
 
+/// [`plain`]'s request at its second attempt: it states the attempt's
+/// number and names the worker its first attempt went to, one of the
+/// list's by the turn's seed ([`RING`] keeps the list's ids). Such a
+/// request is not plain: the engine makes it and decides it among the
+/// workers it has not tried.
+fn retried(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    request.facts.attempt = 1;
+    if let Some(ListOrder(_, ids)) = RING.get() {
+        let tried = &ids[seed as usize % ids.len()];
+        request.facts.tried = std::slice::from_ref(tried);
+    }
+    request
+}
+
 /// The routing keys a keyed cell's callers send, one a turn by its seed.
 const KEYS: u64 = 1_024;
 
@@ -1278,6 +1310,9 @@ struct Run {
     /// The place of the binding that lists that label, where it is not the
     /// cell's own.
     labels_at: Option<usize>,
+    /// How many lists of the cell's workers a caller asks by turns: one, or
+    /// two.
+    lists: u64,
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
@@ -1316,6 +1351,7 @@ fn run() -> Run {
         holders: 0,
         labels: 0,
         labels_at: None,
+        lists: 1,
         live_gates: false,
         no_room: 0,
         other_models: 0,
@@ -1352,6 +1388,7 @@ fn run() -> Run {
             "--holders" => run.holders = number() as usize,
             "--labels" => run.labels = number() as usize,
             "--labels-at" => run.labels_at = Some(number() as usize),
+            "--lists" => run.lists = number(),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
@@ -1586,6 +1623,16 @@ fn warm_stack() {
 
 fn main() {
     let run = run();
+    // `--lists 2` is a single request's cell's. A pair's cell and an encode
+    // request's are run by their own files below, which turn between no
+    // lists, and such a run would print the switch all the same.
+    let by_its_file = ["pair_", "encode_"]
+        .iter()
+        .any(|kind| run.cell.name.starts_with(kind));
+    assert!(
+        run.lists == 1 || !by_its_file,
+        "--lists 2 on a single request's cell alone"
+    );
     // A pair's cell hands two lists and an encode request's three: such a
     // run is its file's. A pair's cell alone runs refused, short of a
     // room or in two partner classes.
@@ -1725,6 +1772,7 @@ fn main() {
             run.entry != ruled::ALONE,
             "a pair's cell alone takes place_alone"
         );
+        assert!(run.lists == 1, "--lists 2 at the engine's own entry alone");
         let (rule, ring) = (ruled::stated(&run), place::lent(&host));
         if worded::stated(&run) {
             measure(&run, &host, upkeep, publish, converted, |_| {
@@ -1757,6 +1805,28 @@ fn main() {
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
             place::one::<false, false>(&host, rule, ring)
+        });
+        return;
+    }
+    // The cell's workers published a second time: a list of its own, asked
+    // ahead of each turn's own decision (`--lists 2`).
+    assert!(matches!(run.lists, 1 | 2), "one list or two");
+    assert!(
+        run.lists == 1 || run.cell.caller.is_none(),
+        "--lists 2 on a cell whose callers make turns of their own"
+    );
+    if run.lists == 2 {
+        // Chosen ahead of the run: a turn of one list holds no test of it.
+        let other = Host {
+            engine,
+            list: published(&workers),
+            request,
+            plain: request(0).plain(),
+        };
+        measure(&run, &host, upkeep, publish, converted, |seed| {
+            ask(beside);
+            black_box(other.place(seed, None));
+            host.place(seed, None)
         });
         return;
     }
@@ -1911,6 +1981,11 @@ fn measure(
         if let Some(at) = run.labels_at {
             print!(" labels_at={at}");
         }
+    }
+    // A run that turned between two lists says so: each of its turns is
+    // two decisions.
+    if run.lists > 1 {
+        print!(" lists={}", run.lists);
     }
     // The words a file of its own adds, then the cell's, and the line's end.
     print!("{}", place::word());
