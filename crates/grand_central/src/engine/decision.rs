@@ -1031,6 +1031,12 @@ pub enum ShadowKind {
 
 impl ShadowKind {
     /// Compare the outcomes and, for two picks, their first targets.
+    ///
+    /// A shadow the engine declined for the frames its request has not
+    /// left made no decision
+    /// ([`Engine::shadow`](crate::engine::Engine::shadow), the stage
+    /// `shadow-frames`): its profile was not asked, and it is
+    /// [`Self::Skipped`]. Two picks read none of the test.
     pub fn of(live: &Decision, shadow: &Decision) -> Self {
         use Decision::{Pick, Queue, Shed};
 
@@ -1042,6 +1048,7 @@ impl ShadowKind {
                     Self::OtherTarget
                 }
             }
+            (_, Shed(shed)) if shed.emptied_by == SHADOW_FRAMES => Self::Skipped,
             (Shed(_), Shed(_)) | (Queue(_), Queue(_)) => Self::Agreed,
             (Pick(_), Shed(_) | Queue(_))
             | (Shed(_), Pick(_) | Queue(_))
@@ -1196,6 +1203,11 @@ pub(crate) const AFFINITY_COLUMN: &str = "affinity-column";
 /// plugin was handed rows that carry a mask beside them.
 pub(crate) const WRITTEN_ROWS: &str = "written-rows";
 
+/// The stage a shadow's decision names where its profile shows its rows to
+/// a plugin and the request's budget does not hold the plugins' frames:
+/// the shadow profile is not asked. No live decision names it.
+pub(crate) const SHADOW_FRAMES: &str = "shadow-frames";
+
 /// The crate's word, in a shed's `emptied_by`, for a pool no stage emptied.
 pub(crate) const NO_STAGE: &str = "none";
 
@@ -1289,7 +1301,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 29] = [
+pub(crate) const KEPT: [&str; 30] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1303,6 +1315,7 @@ pub(crate) const KEPT: [&str; 29] = [
     DECODING,
     AFFINITY_COLUMN,
     WRITTEN_ROWS,
+    SHADOW_FRAMES,
     NO_STAGE,
     PARTNERS,
     PARTNERED,

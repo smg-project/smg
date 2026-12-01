@@ -38,8 +38,9 @@ use crate::{
         decision::{
             Decision, LiftedVeto, Overlap, PairSide, Pick, Shed, ShedReason, Survivors, Target,
             Targets, Trace, AFFINITY_COLUMN, BINDING, EC_COMPATIBLE, MAX_TARGETS, NO_STAGE,
-            PARTNERED, PARTNERS, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
+            PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
+        explain::shadow::SHADOW_FLOOR,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -1105,6 +1106,17 @@ pub trait DecisionScope: Send + Sync + Debug {
     fn open(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], pool: &PoolFacts<'_>);
 
     fn close(&self);
+
+    /// The longest a decision waits for one answer behind this scope, in
+    /// microseconds: a plugin's own frame. `0`, the default, where it
+    /// waits for none. A shadow profile is asked only of a request that
+    /// has the frames of its scopes left, one a stage that holds one,
+    /// beside the floor of every shadow ([`Engine::shadow`]): a shadow's
+    /// answer is only counted, and the request keeps its budget for the
+    /// answer that serves it.
+    fn frame_micros(&self) -> u32 {
+        0
+    }
 }
 
 /// A scorer with its weight in the profile's combination.
@@ -1352,6 +1364,47 @@ struct Opened<'a>(&'a Profile);
 impl Drop for Opened<'_> {
     fn drop(&mut self) {
         close_scopes(self.0);
+    }
+}
+
+thread_local! {
+    /// Whether the thread is inside a shadow profile's run that opened
+    /// scopes ([`ShadowRun`]).
+    static SHADOW_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread's mark, for as long as the value lives, that the run on it is
+/// a shadow profile's whose scopes the engine opened ([`Engine::shadow`]).
+/// The request waits behind that run and behind the close of its scopes,
+/// for an answer that is only counted. The budget a scope's open is handed
+/// bounds the scope's calls. A stage kind that does more at a close than
+/// forget the decision asks here, and keeps that inside what is left too.
+/// The mark is the thread's, as a decision is: one is opened and closed on
+/// one thread, and the mark stands from ahead of the opens until every
+/// scope is closed.
+pub(crate) struct ShadowRun {
+    /// The mark as this run found it: a run inside another leaves it set.
+    was: bool,
+}
+
+impl ShadowRun {
+    /// Marks the calling thread until the value drops.
+    fn enter() -> Self {
+        Self {
+            was: SHADOW_RUN.replace(true),
+        }
+    }
+
+    /// Whether the calling thread is inside such a run.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn on_this_thread() -> bool {
+        SHADOW_RUN.get()
+    }
+}
+
+impl Drop for ShadowRun {
+    fn drop(&mut self) {
+        SHADOW_RUN.set(self.was);
     }
 }
 
@@ -5164,9 +5217,50 @@ pub(crate) enum ShadowRows {
     /// a shadow is decided once more by it ([`Engine::shadow_side`]). A
     /// pair's sides read their pools' columns and are named no rows.
     Sides,
+    /// As [`Self::Same`], under a shadow profile that shows its rows to a
+    /// plugin. Its decision waits for the plugin's answer, so its host
+    /// states what the request has left behind the live decision
+    /// ([`Engine::shadow`]). The word is the build's, and the last of the
+    /// type: a decision under a shadow that shows no row reads no mark
+    /// for it.
+    SameShown,
+    /// As [`Self::Unnamed`], under a shadow profile that shows its rows
+    /// to a plugin ([`Self::SameShown`]).
+    UnnamedShown,
 }
 
 impl ShadowRows {
+    /// Whether the word is of a shadow profile that shows its rows to a
+    /// plugin ([`Self::SameShown`], [`Self::UnnamedShown`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn shown(self) -> bool {
+        matches!(self, Self::SameShown | Self::UnnamedShown)
+    }
+
+    /// The word of the same rows under a shadow profile that shows them to
+    /// no plugin: what a shadow that shows its rows is asked under
+    /// ([`Self::shown_where`] turned back).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn plain(self) -> Self {
+        match self {
+            Self::SameShown => Self::Same,
+            Self::UnnamedShown => Self::Unnamed,
+            word => word,
+        }
+    }
+
+    /// This word where the shadow profile shows its rows to a plugin, as
+    /// `shown` says: [`Self::SameShown`] and [`Self::UnnamedShown`] in the
+    /// place of the two words a shadow is asked under. Every other word
+    /// stands: that shadow is not asked.
+    const fn shown_where(self, shown: bool) -> Self {
+        match self {
+            Self::Same if shown => Self::SameShown,
+            Self::Unnamed if shown => Self::UnnamedShown,
+            word => word,
+        }
+    }
+
     /// How the shadow of `binding` reads its live decision's rows, by what
     /// each of the two profiles is named by and whether the shadow's reads
     /// the column at all. `beside` says whether a live profile reads the
@@ -5235,9 +5329,9 @@ impl ShadowRows {
 
 /// The shadow profile of each side of a pair's binding, the prefill's
 /// then the decode's, where the build finds it free to run beside the
-/// live one: no binding decides by it live and it shows its rows to no
-/// plugin, as a single's shadow ([`Engine::shadow_for`]). None for a
-/// binding of one profile.
+/// live one: no binding decides by it live, as a single's shadow
+/// ([`Engine::shadow_for`]), and it shows its rows to no plugin, since a
+/// side's shadow opens no scope. None for a binding of one profile.
 fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [Option<u16>; 2] {
     if !matches!(binding.plan, Plan::PdPair | Plan::Epd { .. }) {
         return [None; 2];
@@ -6144,6 +6238,13 @@ impl Marks {
         } else {
             self
         }
+    }
+
+    /// A scope to open or an assignment that places: what a shadow's entry
+    /// asks ahead of its run, in the one compare that asked for the
+    /// assignment alone ([`Engine::shadow`]).
+    const fn opens_or_assigns(self) -> bool {
+        self.0 & (Self::SCOPED | Self::KEYED_SCOPE | Self::BY_ASSIGNMENT) != 0
     }
 
     /// A stage that may refuse by a report of leases.
@@ -7160,7 +7261,13 @@ impl Engine {
                     return ShadowRows::Sides;
                 }
                 let beside = || live_reader_beside(&bindings, at, &named_by);
-                ShadowRows::of(binding, &named_by, &profile_needs, beside)
+                let word = ShadowRows::of(binding, &named_by, &profile_needs, beside);
+                // A shadow profile that shows its rows to a plugin is
+                // asked under a word of its own: its host reads the word
+                // it reads for every shadow, and no mark beside it.
+                let shadow = binding.single_shadow().map(usize::from);
+                let shown = shadow.and_then(|shadow| marks.get(shadow));
+                word.shown_where(shown.is_some_and(|marks| marks.scoped()))
             });
             shadow_rows = rows.collect();
         }
@@ -7186,12 +7293,13 @@ impl Engine {
                     .map_or(Assignment::Delegate, |rule| rule.assignment);
                 if shadows {
                     // Bindings built in code must keep the same isolation
-                    // as bindings built from a document.
+                    // as bindings built from a document. A single's shadow
+                    // may show its rows to a plugin: its scope is opened
+                    // for its run ([`Self::shadow`]).
                     let placing = binding.single_shadow().and_then(|i| {
                         let i = usize::from(i);
                         let marks = marks.get(i)?;
-                        (!live[i] && !marks.scoped())
-                            .then(|| placed_by(declared, marks.by_assignment()))
+                        (!live[i]).then(|| placed_by(declared, marks.by_assignment()))
                     });
                     shadow_placing.push(placing);
                 }
@@ -7874,7 +7982,7 @@ impl Engine {
     /// profile's needs: a request of the binding reads what the profile it
     /// names reads.
     pub fn needs_for(&self, model: &str, phase: Phase) -> Needs {
-        self.reads_for(model, phase).0
+        self.reads_as::<false>(model, phase).0
     }
 
     /// [`Self::needs_for`], and whether the profile that decision resolves
@@ -7887,7 +7995,9 @@ impl Engine {
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
     /// pair. It carries the binding's canary profile too: a request of the
-    /// binding may be that profile's. Written rows are the safe side.
+    /// binding may be that profile's. And it carries the shadow profile of
+    /// a binding of one profile, which reads the rows its live decision
+    /// read. Written rows are the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -7900,14 +8010,29 @@ impl Engine {
     /// Under a binding that says `override: allowed` each word is true
     /// where it is true of any profile of the document.
     pub fn reads_for(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
+        self.reads_as::<true>(model, phase)
+    }
+
+    /// The body of [`Self::reads_for`]. `SHADOWED` says its second word
+    /// carries the shadow profile of a binding of one profile
+    /// ([`Self::with_shadow_scope`]). The word is a parameter of the type:
+    /// the needs alone are asked on a decision's own road
+    /// ([`Self::needs_for`]), and read no mark of a shadow there.
+    #[inline(always)]
+    fn reads_as<const SHADOWED: bool>(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
         let (own, marks) = self
             .resolve(model, phase)
             .map(|(entry, index, _)| {
                 let needs = self.profile_needs[usize::from(index)]
                     .or(self.shadow_needs(&entry.binding, phase))
                     .or(session_needs(&entry.binding, phase));
-                let reads = (needs, self.marks[usize::from(index)]);
-                let reads = self.with_canary_reads(entry.canary.as_ref(), reads);
+                let marks = self.marks[usize::from(index)];
+                let marks = if SHADOWED {
+                    self.with_shadow_scope(&entry.binding, marks)
+                } else {
+                    marks
+                };
+                let reads = self.with_canary_reads(entry.canary.as_ref(), (needs, marks));
                 if entry.override_allowed {
                     self.with_every_profile(reads)
                 } else {
@@ -8345,6 +8470,16 @@ impl Engine {
             .and_then(|index| self.profile_needs.get(usize::from(index)))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// `marks` with a scope to open where the shadow profile a `single`
+    /// `binding` names holds one ([`Marks::with_scope_of`]): the shadow
+    /// reads the rows its live decision read, so a host writes them for
+    /// the two. A side's shadow of a pair shows its rows to no plugin.
+    fn with_shadow_scope(&self, binding: &Binding, marks: Marks) -> Marks {
+        let shadow = binding.single_shadow();
+        let shadow = shadow.and_then(|index| self.marks.get(usize::from(index)));
+        shadow.map_or(marks, |own| marks.with_scope_of(*own))
     }
 
     /// The first binding that matches, as the spec orders them, and as the
@@ -9646,10 +9781,42 @@ impl Engine {
     /// the request. The shadow would start from it, and a debug build
     /// stops there.
     ///
+    /// A shadow profile that shows its rows to a plugin has its scope
+    /// opened for its run. It declines over rows that carry a mask beside
+    /// them ([`Constraints::stalled`]), as [`Self::decide`] declines its
+    /// profile: a host writes the mask into the rows it hands the two
+    /// decisions ([`Self::reads_for`]). And it is asked only of a request
+    /// that has the plugins' frames left beside a millisecond
+    /// ([`DecisionScope::frame_micros`]), by the budget of `facts`: what
+    /// the request has left when this call is made, which a host that asks
+    /// behind a live decision's own plugin states again. A request with
+    /// less is declined under the stage word `shadow-frames`, and no
+    /// plugin is asked for it.
+    ///
     /// Returns `None` where the phase resolves to no shadow. When the live
     /// and shadow profiles need different sets of named affinity rows,
     /// supply the affinity column.
     pub fn shadow(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        self.shadow_as::<false>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::shadow`]. `OPEN` is the run of a shadow profile that shows
+    /// its rows to a plugin, under its open scope ([`Self::shadow_shown`]):
+    /// the same decision, with no scope left to open.
+    ///
+    /// In line in its two callers. A shadow profile that shows its rows to
+    /// no plugin runs the code it ran, and each answer is written where
+    /// its caller reads it: an answer handed back through one more
+    /// function is copied once more.
+    #[inline(always)]
+    fn shadow_as<const OPEN: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -9708,10 +9875,20 @@ impl Engine {
         let binding = &entry.binding;
         let keyed = !facts.session_key.is_none();
         let rule = binding.sessions.as_ref().filter(|_| keyed);
-        if marks.by_assignment() && rule.is_none() {
-            return Some(
-                self.assign::<true>(profile, index, placing, facts, pool, set, cx, scratch),
-            );
+        // One compare tells a scope to open or an assignment that places:
+        // a profile that holds neither pays what it paid for the one.
+        if marks.opens_or_assigns() {
+            // A profile that shows its rows to a plugin decides out of
+            // line, and comes back here under its open scope.
+            if !OPEN && marks.scoped() {
+                return self.shadow_shown(index, facts, pool, candidates, cx, scratch);
+            }
+            // Under no scope the compare told an assignment that places.
+            if (!OPEN || marks.by_assignment()) && rule.is_none() {
+                return Some(
+                    self.assign::<true>(profile, index, placing, facts, pool, set, cx, scratch),
+                );
+            }
         }
         if marks.keyed()
             && vetoed::keeps_its_key(binding, placing, entry.vetoed, facts)
@@ -9756,6 +9933,94 @@ impl Engine {
             }
         }
         Some(run_whole_for_caller(self, index, facts, pool, set, cx, buf))
+    }
+
+    /// [`Self::shadow`] under a shadow profile that shows its rows to a
+    /// plugin: the profile's scope is opened for its run, as a live
+    /// profile's is opened for its own, and closed on every path out.
+    ///
+    /// Two requests are declined ahead of the open, and the scope is not
+    /// asked. Rows that carry a mask beside them were not written for the
+    /// plugin ([`Constraints::stalled`]), as [`Self::decide`] declines its
+    /// profile over them. And a request that has not the plugins' frames
+    /// left is left to its live answer ([`Self::left_past_frames`]): a
+    /// host counts that shadow as one it did not ask
+    /// ([`ShadowKind::of`](crate::engine::decision::ShadowKind::of)).
+    ///
+    /// The scope opens under what the request has left less the floor of
+    /// every shadow ([`SHADOW_FLOOR`]), and the profile runs under it
+    /// ([`Self::shadow_as`]). A plugin's own budget is seeded at its open
+    /// and drawn by every call of the decision, so the shadow's last
+    /// answer comes inside the budget this call was handed.
+    ///
+    /// The request waits behind the scope's close too. So the run is
+    /// marked on its thread from ahead of the open until the scope is
+    /// closed ([`ShadowRun`]): a plugin kind that would make an instance
+    /// again at a close makes it there only inside what the budget still
+    /// holds.
+    ///
+    /// Cold and out of line: a shadow profile that shows its rows to no
+    /// plugin holds none of it.
+    #[cold]
+    #[inline(never)]
+    fn shadow_shown(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        let bare = Trace {
+            seed: facts.seed,
+            generation: pool.generation,
+            ..Trace::default()
+        };
+        if !cx.stalled.is_empty() {
+            return Some(rows_not_written(bare, index));
+        }
+        let Some(left) = self.left_past_frames(index, facts) else {
+            let trace = Trace {
+                profile: index,
+                ..bare
+            };
+            return Some(shed(ShedReason::PolicyDeclined, SHADOW_FRAMES, trace));
+        };
+        let facts = &RequestFacts {
+            budget_micros: left,
+            ..*facts
+        };
+        // The mark is made first, so it drops last: it stands while the
+        // scopes close, on an unwinding path too.
+        let _run = ShadowRun::enter();
+        let _opened = self.profiles[usize::from(index)].open(facts, candidates, pool);
+        self.shadow_as::<true>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// What the request of `facts` has left for the plugins of the shadow
+    /// profile at `shadow`: its budget less a millisecond, the floor of
+    /// every shadow ([`SHADOW_FLOOR`]). `None` where that does not hold one
+    /// frame for each scope the profile opens, one a plugin stage
+    /// ([`DecisionScope::frame_micros`]): a request waits for a shadow's
+    /// plugin as it waits for a live one's, and a shadow's answer is only
+    /// counted.
+    ///
+    /// The budget is read as a stage reads it, the time left
+    /// ([`RequestFacts::budget_micros`]): zero is none left, and a host
+    /// that states none shows the widest value, which holds every frame.
+    /// It is what the request has left when its shadow is asked. A live
+    /// decision that waited on a plugin of its own spent a part of the
+    /// budget its request came with, and a host that asks behind one
+    /// states the rest (`records::with_shadow`).
+    fn left_past_frames(&self, shadow: u16, facts: &RequestFacts<'_>) -> Option<u32> {
+        let profile = self.profiles.get(usize::from(shadow))?;
+        let frames = profile
+            .scopes()
+            .map(|scope| u64::from(scope.frame_micros()));
+        let floor = u32::try_from(SHADOW_FLOOR.as_micros()).unwrap_or(u32::MAX);
+        let left = facts.budget_micros.checked_sub(floor)?;
+        (u64::from(left) >= frames.sum::<u64>()).then_some(left)
     }
 
     /// `facts` with no ring lent and no place stated, a pair's decode

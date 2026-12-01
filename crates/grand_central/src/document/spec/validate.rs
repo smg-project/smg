@@ -1012,11 +1012,18 @@ fn scoped_stage(profile: &Profile) -> Option<&'static str> {
         .or_else(|| profile.picker.scope().map(|_| profile.picker.name()))
 }
 
+/// What a pair's side shadow that holds a plugin stage is refused as. A
+/// single's shadow profile may hold one.
+const SIDE_SHADOW_WITH_A_PLUGIN: &str = "a pair's shadow profile that holds a plugin stage";
+
+/// The position of the shadow profile `name`, written at `at`: a
+/// single's, or under `side` that of a side of a pair.
 fn resolve_shadow_profile(
     name: &str,
     at: At,
     cx: &BindingContext<'_>,
     deferred: &mut Deferred,
+    side: bool,
 ) -> Result<u16, SpecError> {
     let Some(&position) = cx.profiles.get(name) else {
         return Err(SpecError::UnknownProfileAt {
@@ -1033,8 +1040,10 @@ fn resolve_shadow_profile(
             reason: "a profile unused by live decisions",
         });
     }
-    if let Some(&stage) = cx.scoped_stages.get(name) {
-        deferred.note(at.0, stage);
+    // A side of a pair is shadowed by a profile that shows its rows to no
+    // plugin: the engine opens no scope for a side's shadow yet.
+    if side && cx.scoped_stages.contains_key(name) {
+        deferred.note(at.0, SIDE_SHADOW_WITH_A_PLUGIN);
     }
     Ok(position)
 }
@@ -1053,7 +1062,7 @@ fn check_shadow(
     let shadow_at = at.sub("shadow");
     match shadow {
         ShadowSpec::Profile(name) if plan == PlanName::Single => {
-            let single = resolve_shadow_profile(name, shadow_at, cx, deferred)?;
+            let single = resolve_shadow_profile(name, shadow_at, cx, deferred, false)?;
             Ok([Some(single), None])
         }
         ShadowSpec::Profile(name) => {
@@ -1081,7 +1090,8 @@ fn check_shadow(
                         return Err(shadow_at.bad(side, name, sides));
                     }
                 };
-                let profile = resolve_shadow_profile(name, shadow_at.sub(side), cx, deferred)?;
+                let side_at = shadow_at.sub(side);
+                let profile = resolve_shadow_profile(name, side_at, cx, deferred, true)?;
                 by_side[place] = Some(profile);
             }
             Ok(by_side)
