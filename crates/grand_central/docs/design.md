@@ -4781,7 +4781,10 @@ request with items is not asked. The gateway's own engine declines it, as with n
 answer to one whose lists turned so across the wait is given up, whatever it says. No frame of an
 encode request states the number a request names its worker by: the gateway's own engine decides
 such a request. The gateway reads why no answer came, ahead of the second half
-(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. A request
+(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. Why an
+answer that picked was given up is said beside the second half's answer, to a host that asks
+(`Asked::place_saying`): its deadline passed, or no target of it held. The gateway calls the
+second half without the word. A request
 the gateway's own engine decides behind the call tells the controller each side's end, as above.
 That is a completion and no dispatch. It waits for nothing, and a controller records it as above.
 

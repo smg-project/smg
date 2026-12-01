@@ -384,8 +384,9 @@ async fn a_target_that_does_not_hold_is_passed_over() {
 /// An answer none of whose targets holds is given up as a commit that
 /// failed, and the host's engine decides the request: a row the watch has
 /// not told, a worker that is not ready and one the route's rule refuses
-/// hold for nothing. The host's own placement says the controller no
-/// dispatch, and tells it its end.
+/// hold for nothing. The call that says a word says that no target held.
+/// The host's own placement says the controller no dispatch, and tells it
+/// its end.
 #[tokio::test(start_paused = true)]
 async fn an_answer_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     let mut peer = Peer::new(1);
@@ -399,7 +400,9 @@ async fn an_answer_no_target_of_which_holds_is_given_up_and_the_host_decides() {
         admits: Some(&admits),
         ..host.request()
     };
-    let mut placement = asked.place(&again).expect("the host's own placement");
+    let (placed, gave_up) = asked.place_saying(&again);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    let mut placement = placed.expect("the host's own placement");
     assert!(host.decided_itself(&placement));
     let taken = |at: usize| Arc::ptr_eq(&placement.worker, &host.workers[at]);
     assert!(taken(2) || taken(3), "a worker the rule takes");
@@ -845,6 +848,65 @@ async fn a_controllers_shed_is_the_requests_answer() {
     assert!(silent(&mut peer), "neither answer holds a lease");
 }
 
+/// The word of an answer given up is said of an answer that picked, and
+/// of no other. A controller's shed and its queue, a controller that gave
+/// no answer, a request the call does not ask and one asked while no
+/// session stood each say none beside their answer.
+#[tokio::test(start_paused = true)]
+async fn the_word_of_an_answer_given_up_is_said_of_a_pick_alone() {
+    let mut peer = Peer::new(3);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    let unpicked = |outcome| {
+        Answer::Decision(proto::Decision {
+            outcome: Some(outcome),
+            ..proto::Decision::default()
+        })
+    };
+    let shed = proto::Shed {
+        reason: proto::ShedReason::Saturated.into(),
+        emptied_by: "capacity".to_owned(),
+        ..proto::Shed::default()
+    };
+    let refusals = [
+        unpicked(Told::Shed(shed)),
+        unpicked(Told::Queue(proto::Queue::default())),
+    ];
+    for told in refusals {
+        let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+        let (placed, gave_up) = asked.place_saying(&host.request());
+        assert!(placed.is_err(), "the refusal is the request's answer");
+        assert_eq!(gave_up, None, "a refusal");
+    }
+
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    assert!(asked.unavailable().is_some(), "its cause is read ahead");
+    let (placed, gave_up) = asked.place_saying(&host.request());
+    assert!(host.decided_itself(&placed.expect("a placement")));
+    assert_eq!(gave_up, None, "no answer was held");
+
+    let no_wait =
+        host.engine
+            .place_asked(&host.link, &host.objects, &host.request(), Duration::ZERO);
+    let (placed, gave_up) = no_wait.await.place_saying(&host.request());
+    assert!(host.decided_itself(&placed.expect("a placement")));
+    assert_eq!(gave_up, None, "no time to wait for an answer");
+
+    // The call's own rule asks no controller of a request over no list.
+    let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
+    let asked = host.ask(&no_list).await;
+    assert!(asked.unavailable().is_none(), "not asked: no cause");
+    let (_, gave_up) = asked.place_saying(&no_list);
+    assert_eq!(gave_up, None, "a request the call does not ask");
+
+    peer.end_session().await;
+    let asked = host.ask(&host.request()).await;
+    let (placed, gave_up) = asked.place_saying(&host.request());
+    assert!(host.decided_itself(&placed.expect("a placement")));
+    assert_eq!(gave_up, None, "no session stood at the ask");
+}
+
 /// Where the controller gives no answer, the host's engine decides the
 /// request: the controller says it is busy, no answer comes within the
 /// wait, the wait is zero, the request states items over one list or is
@@ -1118,7 +1180,9 @@ async fn tells_its_one_end(host: &Host, peer: &mut Peer, placement: &mut Placeme
 /// nothing under the lease it gave up. The deadline is the span the answer
 /// states, counted from the instant the ask left: a span of zero is past
 /// at once, so the case waits for nothing. Inside its deadline the same
-/// answer is placed on the worker it names.
+/// answer is placed on the worker it names. The call that says a word
+/// says the deadline's for each answer given up, and none for the one
+/// placed.
 #[tokio::test(start_paused = true)]
 async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_decides() {
     let mut peer = Peer::new(4);
@@ -1127,7 +1191,9 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     let late = spanning(pick_of(&[host.rows[1]]), 0);
     let (_, asked) = host.asked(&mut peer, &host.request(), late).await;
     assert!(asked.unavailable().is_none(), "a late answer is an answer");
-    let mut placement = asked.place(&host.request()).expect("the host's own");
+    let (placed, gave_up) = asked.place_saying(&host.request());
+    assert_eq!(gave_up, Some(GivenUp::PastDeadline));
+    let mut placement = placed.expect("the host's own");
     assert!(host.decided_itself(&placement));
     assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
     tells_its_one_end(&host, &mut peer, &mut placement).await;
@@ -1136,7 +1202,9 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     // no failed commit's.
     let late = spanning(pick_of(&[WorkerId(999)]), 0);
     let (_, asked) = host.asked(&mut peer, &host.request(), late).await;
-    let mut placement = asked.place(&host.request()).expect("the host's own");
+    let (placed, gave_up) = asked.place_saying(&host.request());
+    assert_eq!(gave_up, Some(GivenUp::PastDeadline));
+    let mut placement = placed.expect("the host's own");
     assert!(host.decided_itself(&placement));
     assert_eq!(report(&mut peer).await, released(Reason::Abandoned));
     tells_its_one_end(&host, &mut peer, &mut placement).await;
@@ -1147,7 +1215,9 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
     let stated = PairHost::request("\u{2}", pair.lists(&Open));
     let late = spanning(pairs_of(&[pair.rows(1)]), 0);
     let (_, asked) = pair.host.asked(&mut peer, &stated, late).await;
-    let mut placement = asked.place(&stated).expect("the host's own pair");
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, Some(GivenUp::PastDeadline));
+    let mut placement = placed.expect("the host's own pair");
     assert_ne!(placement.profile, "controller");
     assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
     let decode = placement.decode.clone().expect("a pair's decode");
@@ -1168,7 +1238,9 @@ async fn an_answer_held_past_its_dispatch_deadline_is_given_up_and_the_host_deci
 
     let in_time = pick_of(&[host.rows[1]]);
     let (_, asked) = host.asked(&mut peer, &host.request(), in_time).await;
-    let placement = asked.place(&host.request()).expect("a placement");
+    let (placed, gave_up) = asked.place_saying(&host.request());
+    assert_eq!(gave_up, None, "an answer placed says no word");
+    let placement = placed.expect("a placement");
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
     assert_eq!(placement.profile, "controller");
     assert!(silent(&mut peer), "its lease stands");
@@ -1752,7 +1824,9 @@ async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
         .place(&stated())
         .map(|placed| placed.profile);
     assert_ne!(own, Ok("controller"));
-    assert_eq!(asked.place(&stated()).map(|placed| placed.profile), own);
+    let (placed, gave_up) = asked.place_saying(&stated());
+    assert_eq!(placed.map(|placed| placed.profile), own);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld), "a pair's word");
     assert_eq!(
         report(&mut peer).await,
         released_whole(Reason::CommitFailed)
@@ -2115,7 +2189,9 @@ fn encoding() -> InProcess {
 /// and shorter than it. The call does not ask such a request, and states
 /// no cause. Where a column turns so across the wait, the answer is given
 /// up, whatever it says: a pick, whose lease is released once as a commit
-/// that failed, a shed and a queue. Columns that fit are placed by the
+/// that failed, a shed and a queue. The call that says a word says that
+/// no target held behind the pick, and none behind a refusal: the engine's
+/// decline is that request's answer. Columns that fit are placed by the
 /// answer, and so is a request whose items state no key, which reads
 /// neither column: the host's own engine places both.
 #[tokio::test(start_paused = true)]
@@ -2185,7 +2261,9 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
     assert!(column(&own), "{own:?}");
     let (pick, beside) = told();
     let (_, asked) = host.asked_beside(&mut peer, &fits, pick, beside).await;
-    assert_eq!(asked.place(&turned).err(), own, "behind a pick");
+    let (placed, gave_up) = asked.place_saying(&turned);
+    assert_eq!(placed.err(), own, "behind a pick");
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld), "a pick given up");
     assert_eq!(
         report(&mut peer).await,
         released_whole(Reason::CommitFailed)
@@ -2207,7 +2285,10 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
     ];
     for told in answers {
         let (_, asked) = host.asked_beside(&mut peer, &fits, told, None).await;
-        assert_eq!(asked.place(&turned).err(), own, "behind a shed or a queue");
+        let (placed, gave_up) = asked.place_saying(&turned);
+        assert_eq!(placed.err(), own, "behind a shed or a queue");
+        // The engine's own decline is such a request's answer.
+        assert_eq!(gave_up, None, "a refusal given up says no word");
     }
     assert!(silent(&mut peer), "one release: the pick's");
 
