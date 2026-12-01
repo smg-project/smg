@@ -44,7 +44,8 @@ use super::RendererProfile;
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
-        ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
+        developer_messages_as_system, ChatTemplateContentFormat, ChatTemplateParams,
+        SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
     traits::RendererCapabilities,
 };
@@ -58,7 +59,7 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     // No Jinja template; the native renderer defaults thinking ON (the
     // reference's `build_chat_segments(thinking=True)`).
     thinking_toggle: ThinkingToggle::DefaultOn,
-    thinking_key_name: ThinkingKeyName::Thinking,
+    thinking_key_name: Some(ThinkingKeyName::Thinking),
     // The levels the encoder renders as a `thinking-effort` directive;
     // `"none"` switches thinking off (the engine's own server maps the kwarg
     // the same way before rendering), so the reasoning parser is armed from
@@ -222,6 +223,14 @@ pub fn resolve_thinking(
         .unwrap_or(true)
 }
 
+/// The role rewrite [`render_xtml`] runs before it writes the prompt, for
+/// the order the prompt holds the request messages in (see
+/// [`crate::chat_template::rendered_message_order`]).
+pub(crate) const SYSTEM_REWRITES: SystemRewrites = SystemRewrites {
+    root: false,
+    developer: true,
+};
+
 fn render_xtml(
     model: KimiXtml,
     messages: &[Value],
@@ -232,7 +241,7 @@ fn render_xtml(
     // (and merges the system messages when one is not first) before the
     // vendor encoding sees the conversation, whose loop has no branch for the
     // role and would skip it; the same rule here.
-    let developer = crate::chat_template::developer_messages_as_system(messages);
+    let developer = developer_messages_as_system(messages);
     let messages = developer.as_deref().unwrap_or(messages);
     // Re-sort tool results by tool_call_id, then normalize each message
     // (deep-sort tool schemas, coerce tool-call arguments) — both side-effect

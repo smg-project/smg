@@ -3,15 +3,12 @@
 //! Metadata comes from the launcher's config (what the Python servicer reads
 //! off SGLang's `ModelConfig` and `ServerArgs`) and from the handshake.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use prost_types::Timestamp;
-use smg_grpc_client::sglang_proto as sg;
+use smg_grpc_client::{media_identity::sglang as contract, sglang_proto as sg};
 use tonic::Status;
 
 use super::{embed, generate, State};
@@ -49,6 +46,12 @@ pub(super) async fn health_check_with(
             message: state.shared.health_message(PASSED).to_string(),
         };
     }
+    if state.prepared.get().is_some_and(|runtime| !runtime.ready()) {
+        return sg::HealthCheckResponse {
+            healthy: false,
+            message: "prepared runtime unhealthy or quarantined".to_string(),
+        };
+    }
     if health_probe::disaggregated_role(&state.model.server_args_json) {
         return sg::HealthCheckResponse {
             healthy: true,
@@ -83,7 +86,7 @@ pub(super) async fn health_check_with(
 /// it before the output aborts the request on the scheduler, as a client's
 /// stream does.
 async fn probe(state: &Arc<State>) -> Result<(), Status> {
-    let request_id = format!("HEALTH_CHECK_{}", probe_nanos());
+    let request_id = health_probe::probe_request_id();
     let tokenized = Some(sg::TokenizedInput {
         input_ids: vec![0],
         original_text: String::new(),
@@ -116,14 +119,6 @@ async fn probe(state: &Arc<State>) -> Result<(), Status> {
             "the probe's stream ended without an output",
         )),
     }
-}
-
-/// The probe id's suffix: nanoseconds since the epoch (the Python servicer
-/// stamps its clock the same way).
-fn probe_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos())
 }
 
 /// `GetModelInfo`: the launcher's config, with the handshake's context length
@@ -166,6 +161,32 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let ready = state.shared.ready();
     let max_total_num_tokens = state.shared.kv_capacity_tokens();
     let mut server_args = struct_from_json(&model.server_args_json);
+    if let Some(config) = &state.managed_config {
+        let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
+        let capability = config.capabilities(managed_ready);
+        for (key, value) in [
+            (
+                "sglang_prepared",
+                serde_json::to_string(&capability).unwrap_or_default(),
+            ),
+            (
+                "sglang_prepared_key",
+                smg_grpc_client::sglang_managed::prepared_pairing_key(&capability),
+            ),
+        ] {
+            server_args.fields.insert(
+                key.into(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::StringValue(value)),
+                },
+            );
+        }
+    }
+    // The servicer writes the key itself because the launcher's package has
+    // its own version.
+    server_args
+        .fields
+        .extend([engine_zmq_adapter::cache_partition_fields_arg()]);
     if state.media.is_some() {
         for (key, value) in [
             ("mm_processor", "smg"),
@@ -181,7 +202,7 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     }
     if let Some(key) = super::media_identity::key(state) {
         server_args.fields.insert(
-            smg_grpc_client::sglang_media_identity::LABEL.to_string(),
+            contract::LABEL.to_string(),
             prost_types::Value {
                 kind: Some(prost_types::value::Kind::StringValue(key.to_string())),
             },

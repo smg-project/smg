@@ -22,21 +22,68 @@ use openai_protocol::{
     responses::{
         CustomToolCallOutputContent, CustomToolInputContentPart, IncludeField, ResponseContentPart,
         ResponseInput, ResponseInputOutputItem, ResponseOutputItem,
-        ResponseReasoningContent::ReasoningText, ResponseUsage, ResponsesRequest,
+        ResponseReasoningContent::ReasoningText, ResponseTool, ResponseUsage, ResponsesRequest,
         ResponsesResponse, ResponsesUsage, StringOrContentParts, TextConfig, TextFormat,
     },
     UNKNOWN_MODEL_ID,
 };
 use tracing::warn;
 
-use crate::routers::grpc::common::responses::{
-    history::hosted_call_result,
-    utils::{
-        custom_tool_input, custom_tool_names, cut_call, decode_reasoning_content,
-        encode_reasoning_content, extract_tools_from_response_tools, function_call_status,
-        generation_failure_error, resolve_function_identity, response_status,
+use crate::routers::{
+    common::responses_compat::{format_agent_message_text, lower_call_id_less_tool_output_parts},
+    grpc::common::responses::{
+        history::hosted_call_result,
+        streaming::OutputItemKind,
+        utils::{
+            custom_tool_input, custom_tool_names, cut_call, decode_reasoning_content,
+            encode_reasoning_content, extract_tools_from_response_tools, function_call_status,
+            generation_failure_error, resolve_function_identity, response_status,
+        },
     },
 };
+
+/// Why a Responses request does not convert to a chat request, and the code
+/// its refusal is answered under: a content part the chat pipeline has no
+/// form for, in a message or in a function output, is the chat route's own
+/// `unsupported_content_part`; every other refusal keeps
+/// `convert_request_failed`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ConversionError {
+    /// An input item kind this path does not carry.
+    #[error("Unsupported input item type")]
+    UnsupportedItem,
+    /// A content part of a message item the chat pipeline has no form for
+    /// (see `response_parts_to_message_content`).
+    #[error("Unsupported content part type {part:?} for gRPC backends: {why}")]
+    UnsupportedContentPart {
+        part: &'static str,
+        why: &'static str,
+    },
+    /// A function output with a part the text-only chat path cannot carry
+    /// (`StringOrContentParts::to_text_only`).
+    #[error("{0}")]
+    UnsupportedToolOutput(String),
+    #[error("Request must contain at least one message")]
+    NoMessages,
+    /// A tool result no call before it issued (see
+    /// `ProviderProfile::unanswerable_tool_result`).
+    #[error("No tool call found for function call output with call_id '{0}'")]
+    UnansweredToolResult(String),
+}
+
+impl ConversionError {
+    /// The error envelope's code for this refusal.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedContentPart { .. } | Self::UnsupportedToolOutput(_) => {
+                "unsupported_content_part"
+            }
+            Self::UnsupportedItem | Self::NoMessages | Self::UnansweredToolResult(_) => {
+                "convert_request_failed"
+            }
+        }
+    }
+}
 
 /// Convert a ResponsesRequest to ChatCompletionRequest for processing through the chat pipeline
 ///
@@ -52,7 +99,9 @@ use crate::routers::grpc::common::responses::{
 ///   `top_k`, `min_p`, `repetition_penalty`) → their chat twins; the three the Responses
 ///   request keeps as plain values cross only when set
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
-pub(crate) fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletionRequest, String> {
+pub(crate) fn responses_to_chat(
+    req: &ResponsesRequest,
+) -> Result<ChatCompletionRequest, ConversionError> {
     responses_to_chat_with_tools(req, None)
 }
 
@@ -64,14 +113,14 @@ pub(crate) fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletion
 pub(super) fn responses_to_chat_with_mcp_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
-) -> Result<ChatCompletionRequest, String> {
+) -> Result<ChatCompletionRequest, ConversionError> {
     responses_to_chat_with_tools(req, Some(mcp_chat_tools))
 }
 
 fn responses_to_chat_with_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
-) -> Result<ChatCompletionRequest, String> {
+) -> Result<ChatCompletionRequest, ConversionError> {
     let mut messages = Vec::new();
 
     // 1. Add system message if instructions provided
@@ -105,7 +154,7 @@ fn responses_to_chat_with_tools(
 
     // Ensure we have at least one message
     if messages.is_empty() {
-        return Err("Request must contain at least one message".to_string());
+        return Err(ConversionError::NoMessages);
     }
 
     // 3. Extract function tools from ResponseTools; the tool loop's MCP tools
@@ -129,9 +178,7 @@ fn responses_to_chat_with_tools(
     // (`history::load_history`), so a result with no call before it here is
     // the client's.
     if let Some(call_id) = ProviderProfile::for_model(&model).unanswerable_tool_result(&messages) {
-        return Err(format!(
-            "No tool call found for function call output with call_id '{call_id}'"
-        ));
+        return Err(ConversionError::UnansweredToolResult(call_id.to_string()));
     }
 
     Ok(chat_request(req, model, messages, tools, tool_choice))
@@ -145,17 +192,35 @@ fn responses_to_chat_with_tools(
 fn push_item(
     messages: &mut Vec<ChatMessage>,
     item: &ResponseInputOutputItem,
-) -> Result<(), String> {
+) -> Result<(), ConversionError> {
     match item {
+        ResponseInputOutputItem::AdditionalTools { .. }
+        | ResponseInputOutputItem::ToolSearchCall { .. }
+        | ResponseInputOutputItem::ToolSearchOutput { .. }
+        | ResponseInputOutputItem::WebSearchCall { .. } => {}
+        ResponseInputOutputItem::AgentMessage {
+            author,
+            recipient,
+            content,
+            ..
+        } => {
+            let text = format_agent_message_text(author, recipient, content).map_err(|part| {
+                ConversionError::UnsupportedContentPart {
+                    part,
+                    why: "only plaintext \"input_text\" parts are carried in an agent_message",
+                }
+            })?;
+            push_role_message(messages, "user", MessageContent::Text(text))?;
+        }
         ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
             let content = match content {
                 StringOrContentParts::String(s) => MessageContent::Text(s.clone()),
-                StringOrContentParts::Array(parts) => response_parts_to_message_content(parts),
+                StringOrContentParts::Array(parts) => response_parts_to_message_content(parts)?,
             };
-            push_role_message(messages, role, content);
+            push_role_message(messages, role, content)?;
         }
         ResponseInputOutputItem::Message { role, content, .. } => {
-            push_role_message(messages, role, response_parts_to_message_content(content));
+            push_role_message(messages, role, response_parts_to_message_content(content)?)?;
         }
         ResponseInputOutputItem::FunctionToolCall {
             call_id,
@@ -198,12 +263,30 @@ fn push_item(
             }
         }
         ResponseInputOutputItem::FunctionCallOutput {
-            call_id, output, ..
+            call_id,
+            name,
+            namespace,
+            output,
+            ..
         } => {
-            // Function call output - add as tool message
-            // Note: The function name is looked up from prev_outputs in Harmony path
-            // For Chat path, we just use the call_id
-            messages.push(tool_result(call_id, output.to_text_only()?));
+            if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
+                // Function call output - add as tool message
+                // Note: The function name is looked up from prev_outputs in Harmony path
+                // For Chat path, we just use the call_id
+                messages.push(tool_result(
+                    call_id,
+                    output
+                        .to_text_only()
+                        .map_err(ConversionError::UnsupportedToolOutput)?,
+                ));
+            } else {
+                let parts = lower_call_id_less_tool_output_parts(
+                    name.as_deref(),
+                    namespace.as_deref(),
+                    output.clone(),
+                );
+                push_role_message(messages, "user", response_parts_to_message_content(&parts)?)?;
+            }
         }
         // A hosted tool call of a stored turn replays as the
         // assistant's call and, once it ran, its result: the
@@ -285,17 +368,22 @@ fn push_item(
         | ResponseInputOutputItem::LocalShellCallOutput { .. } => {
             return unsupported(None);
         }
+        ResponseInputOutputItem::Program { .. } | ResponseInputOutputItem::ProgramOutput { .. } => {
+            return unsupported(Some(
+                "Programmatic tool calling item reached chat conversion",
+            ));
+        }
     }
     Ok(())
 }
 
 /// The refusal of an item kind this path does not carry, warned about where
 /// the kind says why.
-fn unsupported(warning: Option<&'static str>) -> Result<(), String> {
+fn unsupported(warning: Option<&'static str>) -> Result<(), ConversionError> {
     if let Some(warning) = warning {
         warn!(function = "responses_to_chat", "{warning}");
     }
-    Err("Unsupported input item type".to_string())
+    Err(ConversionError::UnsupportedItem)
 }
 
 /// A tool's result for the call it answers, as the chat history carries it.
@@ -360,11 +448,12 @@ fn chat_tools(
     mcp_chat_tools: Option<&[Tool]>,
 ) -> (Option<Arc<[Tool]>>, Option<ToolChoice>) {
     let tool_choice = req.tool_choice.as_ref().map(|tc| tc.to_chat_tool_choice());
-    let function_tools = extract_tools_from_response_tools(req.tools.as_deref());
+    // Under `none` the request's own tools are withheld, so their schemas are
+    // not copied out of the request at all.
     let function_tools = if matches!(tool_choice, Some(ToolChoice::Value(ToolChoiceValue::None))) {
         Vec::new()
     } else {
-        function_tools
+        extract_tools_from_response_tools(req.tools.as_deref())
     };
     let tools = match mcp_chat_tools {
         Some(mcp_chat_tools) => {
@@ -440,9 +529,16 @@ fn chat_request(
 }
 
 /// Convert Responses content parts to chat message content. Text, output
-/// text and refusals become text parts, `input_image` becomes an `image_url`
-/// part, and `input_file` is dropped (no chat equivalent on this path).
-fn response_parts_to_message_content(content: &[ResponseContentPart]) -> MessageContent {
+/// text and refusals become text parts and an `input_image` with a URL
+/// becomes an `image_url` part. The parts the chat pipeline has no form for
+/// are refused, never dropped: an `input_file` (chat messages carry text,
+/// image, audio and video parts and no file part, and the gateway keeps no
+/// file store to resolve one from) and an `input_image` that names only a
+/// `file_id`. A request answered as if such a part had not been sent is a
+/// wrong answer the client cannot detect.
+fn response_parts_to_message_content(
+    content: &[ResponseContentPart],
+) -> Result<MessageContent, ConversionError> {
     let mut parts = Vec::new();
     for part in content {
         match part {
@@ -461,31 +557,62 @@ fn response_parts_to_message_content(content: &[ResponseContentPart]) -> Message
             } => {
                 parts.push(ContentPart::ImageUrl {
                     image_url: ImageUrl {
-                        url: url.clone(),
+                        url: url.clone().into(),
                         detail: None,
                         max_long_side_pixel: None,
                     },
                 });
             }
-            ResponseContentPart::InputImage { .. } | ResponseContentPart::InputFile { .. } => {}
+            ResponseContentPart::InputImage {
+                image_url: None, ..
+            } => {
+                return Err(ConversionError::UnsupportedContentPart {
+                    part: "input_image",
+                    why: "it names no image_url, and a file_id is not resolvable here",
+                });
+            }
+            ResponseContentPart::InputFile { .. } => {
+                return Err(ConversionError::UnsupportedContentPart {
+                    part: "input_file",
+                    why: "the chat pipeline carries no file part",
+                });
+            }
         }
     }
-    // Plain text stays a string, as it did before parts were carried at all.
-    match parts.as_slice() {
-        [] => MessageContent::Text(String::new()),
-        [ContentPart::Text { text }] => MessageContent::Text(text.clone()),
-        _ => MessageContent::Parts(parts),
-    }
+    // Plain text stays a string, as it did before parts were carried at all;
+    // the one text part moves out of the list instead of being copied again.
+    Ok(match parts.pop() {
+        None => MessageContent::Text(String::new()),
+        Some(ContentPart::Text { text }) if parts.is_empty() => MessageContent::Text(text),
+        Some(last) => {
+            parts.push(last);
+            MessageContent::Parts(parts)
+        }
+    })
 }
 
 /// Append a role-tagged input message. A `developer` turn folds into the
 /// leading system message: OpenAI ranks it with `system`, above `user`, and
 /// appended unlabelled it reads as one more conversational turn that the
-/// latest user message is free to override.
-fn push_role_message(messages: &mut Vec<ChatMessage>, role: &str, content: MessageContent) {
+/// latest user message is free to override. The fold carries text only, so a
+/// media part in a developer item is refused here instead of being dropped on
+/// the way: media parts are taken in user messages.
+fn push_role_message(
+    messages: &mut Vec<ChatMessage>,
+    role: &str,
+    content: MessageContent,
+) -> Result<(), ConversionError> {
     if role != "developer" {
         push_chat_message(messages, role_to_chat_message(role, content));
-        return;
+        return Ok(());
+    }
+    if let MessageContent::Parts(parts) = &content {
+        if let Some(part) = parts.iter().find_map(unfoldable_part_name) {
+            return Err(ConversionError::UnsupportedContentPart {
+                part,
+                why: "a developer message folds into the system text, and media parts are taken in user messages",
+            });
+        }
     }
     let text = content.to_simple_string();
     match messages.first_mut() {
@@ -504,6 +631,22 @@ fn push_role_message(messages: &mut Vec<ChatMessage>, role: &str, content: Messa
                 ext: Default::default(),
             },
         ),
+    }
+    Ok(())
+}
+
+/// The name of a part the developer fold would drop (`ContentPart::text` has
+/// no text for it). The Responses conversion produces `image_url` parts from
+/// `input_image` and no other media part, so that is the name a client sees;
+/// the chat kinds this conversion never produces keep their own tag.
+fn unfoldable_part_name(part: &ContentPart) -> Option<&'static str> {
+    match part {
+        ContentPart::Text { .. } | ContentPart::Refusal { .. } => None,
+        ContentPart::ImageUrl { .. } => Some("input_image"),
+        ContentPart::AudioUrl { .. } => Some("audio_url"),
+        ContentPart::InputAudio { .. } => Some("input_audio"),
+        ContentPart::VideoUrl { .. } => Some("video_url"),
+        ContentPart::Unknown(_) => Some("unknown"),
     }
 }
 
@@ -671,6 +814,7 @@ fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseForm
 pub(crate) fn chat_to_responses(
     chat_resp: &ChatCompletionResponse,
     original_req: &ResponsesRequest,
+    effective_tools: Option<&[ResponseTool]>,
     response_id_override: Option<String>,
 ) -> Result<ResponsesResponse, String> {
     // Extract the first choice (responses API doesn't support n>1)
@@ -682,8 +826,8 @@ pub(crate) fn chat_to_responses(
     // The assistant message as output items. Reasoning comes first (OpenAI
     // order), so items replayed in emitted order rebuild the same turn.
     let mut output: Vec<ResponseOutputItem> = Vec::new();
-    output.extend(reasoning_output_item(choice, &chat_resp.id, original_req));
-    output.extend(message_output_item(choice, &chat_resp.id));
+    output.extend(reasoning_output_item(choice, original_req));
+    output.extend(message_output_item(choice));
     // The cut-call read comes before the calls become items: a custom tool's
     // item carries no status.
     let cut = cut_call(
@@ -695,7 +839,7 @@ pub(crate) fn chat_to_responses(
             .flatten()
             .map(|call| call.function.arguments.as_deref().unwrap_or_default()),
     );
-    push_tool_call_output_items(&mut output, choice, original_req);
+    push_tool_call_output_items(&mut output, choice, effective_tools);
 
     let (status, incomplete_details) = response_status(choice.finish_reason.as_deref(), cut);
     let usage = chat_resp.usage.as_ref().map(responses_usage);
@@ -722,14 +866,13 @@ pub(crate) fn chat_to_responses(
 /// reasoned: with the opaque encrypted copy when the request asked for it.
 fn reasoning_output_item(
     choice: &ChatChoice,
-    chat_id: &str,
     original_req: &ResponsesRequest,
 ) -> Option<ResponseOutputItem> {
     let reasoning = choice.message.reasoning_content.as_ref()?;
     if reasoning.is_empty() {
         return None;
     }
-    let id = format!("reasoning_{chat_id}");
+    let id = OutputItemKind::Reasoning.new_id();
     let content = vec![ReasoningText {
         text: reasoning.clone(),
     }];
@@ -753,13 +896,13 @@ fn reasoning_output_item(
 
 /// The assistant's text as a message item, when it said any; a generation
 /// that failed leaves the message in progress.
-fn message_output_item(choice: &ChatChoice, chat_id: &str) -> Option<ResponseOutputItem> {
+fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
     let content = choice.message.content.as_ref()?;
     if content.is_empty() {
         return None;
     }
     Some(ResponseOutputItem::Message {
-        id: format!("msg_{chat_id}"),
+        id: OutputItemKind::Message.new_id(),
         role: "assistant".to_string(),
         content: vec![ResponseContentPart::OutputText {
             text: content.clone(),
@@ -781,15 +924,15 @@ fn message_output_item(choice: &ChatChoice, chat_id: &str) -> Option<ResponseOut
 fn push_tool_call_output_items(
     output: &mut Vec<ResponseOutputItem>,
     choice: &ChatChoice,
-    original_req: &ResponsesRequest,
+    effective_tools: Option<&[ResponseTool]>,
 ) {
-    let custom_names = custom_tool_names(original_req.tools.as_deref());
     let Some(tool_calls) = &choice.message.tool_calls else {
         return;
     };
+    let custom_names = custom_tool_names(effective_tools);
     for tool_call in tool_calls {
         let (name, namespace) =
-            resolve_function_identity(original_req.tools.as_deref(), &tool_call.function.name);
+            resolve_function_identity(effective_tools, &tool_call.function.name);
         if custom_names.contains(&tool_call.function.name) {
             output.push(ResponseOutputItem::CustomToolCall {
                 call_id: tool_call.id.clone(),
@@ -797,13 +940,13 @@ fn push_tool_call_output_items(
                     tool_call.function.arguments.as_deref().unwrap_or_default(),
                 ),
                 name,
-                id: Some(tool_call.id.clone()),
+                id: Some(OutputItemKind::CustomToolCall.new_id()),
                 namespace,
             });
             continue;
         }
         output.push(ResponseOutputItem::FunctionToolCall {
-            id: Some(tool_call.id.clone()),
+            id: Some(OutputItemKind::FunctionCall.new_id()),
             call_id: tool_call.id.clone(),
             name,
             namespace,
@@ -825,1060 +968,5 @@ pub(super) fn responses_usage(usage: &Usage) -> ResponsesUsage {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::{
-        chat::ChatCompletionMessage,
-        common::{StreamOptions, StringOrArray},
-        responses::ReasoningEffort,
-    };
-
-    use super::*;
-    use crate::routers::grpc::common::responses::utils::{
-        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
-    };
-
-    #[test]
-    fn chat_to_responses_serializes_responses_api_usage() {
-        let chat_response = ChatCompletionResponse::builder("chatcmpl_test", "test-model")
-            .choices(vec![ChatChoice {
-                index: 0,
-                message: ChatCompletionMessage {
-                    role: "assistant".to_string(),
-                    content: Some("done".to_string()),
-                    refusal: None,
-                    annotations: Vec::new(),
-                    tool_calls: None,
-                    reasoning_content: None,
-                },
-                logprobs: None,
-                finish_reason: Some("stop".to_string()),
-                matched_stop: None,
-                hidden_states: None,
-            }])
-            .usage(responses_api_test_usage())
-            .build();
-
-        let response = chat_to_responses(
-            &chat_response,
-            &ResponsesRequest::default(),
-            Some("resp_test".to_string()),
-        )
-        .expect("chat response should convert");
-        let wire = serde_json::to_value(response).expect("response should serialize");
-        assert_responses_api_usage(&wire);
-    }
-
-    /// The public API returns these fields on every Response object (the
-    /// schema marks `error`, `instructions`, `top_p` and both usage detail
-    /// blocks required); a plain chat completion without reasoning or cache
-    /// hits must still produce all of them.
-    #[test]
-    fn chat_to_responses_carries_the_always_present_fields() {
-        let chat_response = ChatCompletionResponse::builder("chatcmpl_plain", "test-model")
-            .choices(vec![ChatChoice {
-                index: 0,
-                message: ChatCompletionMessage {
-                    role: "assistant".to_string(),
-                    content: Some("done".to_string()),
-                    refusal: None,
-                    annotations: Vec::new(),
-                    tool_calls: None,
-                    reasoning_content: None,
-                },
-                logprobs: None,
-                finish_reason: Some("stop".to_string()),
-                matched_stop: None,
-                hidden_states: None,
-            }])
-            .usage(Usage::from_counts(5, 3))
-            .build();
-
-        let response = chat_to_responses(
-            &chat_response,
-            &ResponsesRequest::default(),
-            Some("resp_plain".to_string()),
-        )
-        .expect("chat response should convert");
-        let wire = serde_json::to_value(response).expect("response should serialize");
-        let body = wire.as_object().expect("object");
-
-        for key in [
-            "error",
-            "instructions",
-            "incomplete_details",
-            "previous_response_id",
-            "user",
-            "safety_identifier",
-            "prompt_cache_key",
-            "prompt_cache_retention",
-            "max_tool_calls",
-        ] {
-            assert_eq!(
-                body.get(key),
-                Some(&serde_json::Value::Null),
-                "{key} must be present and null"
-            );
-        }
-        assert_eq!(body["top_p"], serde_json::json!(1.0));
-        assert_eq!(body["truncation"], "disabled");
-        assert_eq!(body["service_tier"], "default");
-        assert_eq!(body["top_logprobs"], 0);
-        assert_eq!(body["background"], false);
-        assert_eq!(body["frequency_penalty"], serde_json::json!(0.0));
-        assert_eq!(body["presence_penalty"], serde_json::json!(0.0));
-        assert_eq!(
-            body["reasoning"],
-            serde_json::json!({"effort": null, "summary": null})
-        );
-        assert_eq!(
-            body["text"],
-            serde_json::json!({"format": {"type": "text"}, "verbosity": "medium"})
-        );
-        assert!(
-            body["completed_at"].is_i64(),
-            "completed responses are stamped"
-        );
-        assert_eq!(
-            body["usage"]["input_tokens_details"],
-            serde_json::json!({"cached_tokens": 0})
-        );
-        assert_eq!(
-            body["usage"]["output_tokens_details"],
-            serde_json::json!({"reasoning_tokens": 0})
-        );
-    }
-
-    /// The assistant's reasoning is the turn's first output item, ahead of
-    /// its message, and carries the opaque encrypted copy only when the
-    /// request asked for it.
-    #[test]
-    fn a_reasoning_turn_leads_the_output_and_carries_its_encrypted_copy_only_when_asked() {
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"done",
-                "reasoning_content":"because"},"finish_reason":"stop"}]
-        }))
-        .unwrap();
-
-        let plain = serde_json::to_value(
-            chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(plain["output"][0]["type"], "reasoning");
-        assert_eq!(plain["output"][0]["id"], "reasoning_chat_test");
-        assert_eq!(plain["output"][0]["content"][0]["text"], "because");
-        assert!(
-            plain["output"][0]["encrypted_content"].is_null(),
-            "the encrypted copy comes only when asked for"
-        );
-        assert_eq!(plain["output"][1]["type"], "message");
-        assert_eq!(plain["output"][1]["content"][0]["text"], "done");
-
-        let asking = ResponsesRequest {
-            include: Some(vec![IncludeField::ReasoningEncryptedContent]),
-            ..Default::default()
-        };
-        let encrypted =
-            serde_json::to_value(chat_to_responses(&chat, &asking, None).unwrap()).unwrap();
-        assert_eq!(encrypted["output"][0]["content"][0]["text"], "because");
-        assert!(
-            encrypted["output"][0]["encrypted_content"].is_string(),
-            "the request asked for the encrypted copy"
-        );
-    }
-
-    /// A Responses request for `model`, from its input items.
-    fn items_request(model: &str, input: serde_json::Value) -> ResponsesRequest {
-        serde_json::from_value(serde_json::json!({"model": model, "input": input}))
-            .expect("a responses request")
-    }
-
-    /// The conversion's refusal of `input` for a model under the DeepSeek
-    /// contract.
-    fn refused_under_deepseek(input: serde_json::Value) -> String {
-        responses_to_chat(&items_request("deepseek-flash", input))
-            .expect_err("a tool result without its call is a malformed history")
-    }
-
-    /// The call ids of the assistant turn at `index` of a converted history.
-    fn issued_call_ids(chat: &ChatCompletionRequest, index: usize) -> Vec<&str> {
-        match &chat.messages[index] {
-            ChatMessage::Assistant {
-                tool_calls: Some(calls),
-                ..
-            } => calls.iter().map(|call| call.id.as_str()).collect(),
-            other => panic!("expected an assistant turn with calls, got {other:?}"),
-        }
-    }
-
-    /// The call id the tool message at `index` of a converted history answers.
-    fn answered_call_id(chat: &ChatCompletionRequest, index: usize) -> &str {
-        match &chat.messages[index] {
-            ChatMessage::Tool { tool_call_id, .. } => tool_call_id,
-            other => panic!("expected a tool message, got {other:?}"),
-        }
-    }
-
-    /// A tool result under a call id the previous turn did not issue is a
-    /// malformed history under the DeepSeek contract (as under OpenAI's): the
-    /// conversion refuses it in the public API's words, naming the id; the
-    /// right id converts, and a model under no such contract converts either
-    /// way.
-    #[test]
-    fn a_tool_result_under_an_unknown_call_id_does_not_convert_under_the_deepseek_contract() {
-        let with_call = |call_id: &str| {
-            serde_json::json!([
-                {"type": "message", "role": "user", "content": "Add 17 and 25."},
-                {"type": "function_call", "call_id": "call_1", "name": "add_integers",
-                 "arguments": "{\"a\":17,\"b\":25}"},
-                {"type": "function_call_output", "call_id": call_id, "output": "42"}
-            ])
-        };
-        assert_eq!(
-            refused_under_deepseek(with_call("call_doesnotexist")),
-            "No tool call found for function call output with call_id 'call_doesnotexist'"
-        );
-        assert!(responses_to_chat(&items_request("deepseek-flash", with_call("call_1"))).is_ok());
-        assert!(responses_to_chat(&items_request(
-            "local-model",
-            with_call("call_doesnotexist")
-        ))
-        .is_ok());
-    }
-
-    /// A result with no call before it answers nothing: refused in the same
-    /// words after the user's message and as the only item. The stored turns
-    /// a request continues arrive with their calls, and the loader drops a
-    /// stored result whose call did not survive the reload, so such a result
-    /// is the client's, not a reload that lost the call; a model under no
-    /// such contract converts it either way.
-    #[test]
-    fn an_orphan_tool_result_does_not_convert_under_the_deepseek_contract() {
-        let after_user = serde_json::json!([
-            {"type": "message", "role": "user", "content": "Add 17 and 25."},
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"}
-        ]);
-        let alone = serde_json::json!([
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"}
-        ]);
-        for input in [after_user, alone] {
-            assert_eq!(
-                refused_under_deepseek(input.clone()),
-                "No tool call found for function call output with call_id 'call_a'"
-            );
-            assert!(responses_to_chat(&items_request("local-model", input)).is_ok());
-        }
-    }
-
-    /// A result ahead of the call it names, or ahead of a later call and its
-    /// result, has no call before it either.
-    #[test]
-    fn a_tool_result_ahead_of_its_call_does_not_convert_under_the_deepseek_contract() {
-        let before_its_call = serde_json::json!([
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"},
-            {"type": "function_call", "call_id": "call_a", "name": "add_integers",
-             "arguments": "{\"a\":17,\"b\":25}"}
-        ]);
-        let before_a_later_call = serde_json::json!([
-            {"type": "function_call_output", "call_id": "call_a", "output": "42"},
-            {"type": "function_call", "call_id": "call_m", "name": "lookup", "arguments": "{}"},
-            {"type": "function_call_output", "call_id": "call_m", "output": "ok"}
-        ]);
-        for input in [before_its_call, before_a_later_call] {
-            assert_eq!(
-                refused_under_deepseek(input),
-                "No tool call found for function call output with call_id 'call_a'"
-            );
-        }
-    }
-
-    /// The call and the result that answers it convert to the assistant's
-    /// call and the tool message under its id.
-    #[test]
-    fn a_matching_call_and_result_convert_under_the_deepseek_contract() {
-        let chat = responses_to_chat(&items_request(
-            "deepseek-flash",
-            serde_json::json!([
-                {"type": "message", "role": "user", "content": "Add 17 and 25."},
-                {"type": "function_call", "call_id": "call_a", "name": "add_integers",
-                 "arguments": "{\"a\":17,\"b\":25}"},
-                {"type": "function_call_output", "call_id": "call_a", "output": "42"}
-            ]),
-        ))
-        .expect("a paired result converts");
-        assert_eq!(chat.messages.len(), 3);
-        assert_eq!(issued_call_ids(&chat, 1), ["call_a"]);
-        assert_eq!(answered_call_id(&chat, 2), "call_a");
-    }
-
-    /// Two calls in one turn and a result for one of them: the result answers
-    /// a call the turn issued, so it converts, both calls in the one assistant
-    /// turn (the call still without a result is the model's to answer, not
-    /// this rule's subject); a result for neither call is refused.
-    #[test]
-    fn a_result_for_one_of_two_calls_converts_under_the_deepseek_contract() {
-        let two_calls = |call_id: &str| {
-            serde_json::json!([
-                {"type": "message", "role": "user", "content": "Add 17 and 25, then 3 and 4."},
-                {"type": "function_call", "call_id": "call_a", "name": "add_integers",
-                 "arguments": "{\"a\":17,\"b\":25}"},
-                {"type": "function_call", "call_id": "call_b", "name": "add_integers",
-                 "arguments": "{\"a\":3,\"b\":4}"},
-                {"type": "function_call_output", "call_id": call_id, "output": "7"}
-            ])
-        };
-        let chat = responses_to_chat(&items_request("deepseek-flash", two_calls("call_b")))
-            .expect("a result for one of the turn's calls converts");
-        assert_eq!(chat.messages.len(), 3);
-        assert_eq!(issued_call_ids(&chat, 1), ["call_a", "call_b"]);
-        assert_eq!(answered_call_id(&chat, 2), "call_b");
-        assert_eq!(
-            refused_under_deepseek(two_calls("call_c")),
-            "No tool call found for function call output with call_id 'call_c'"
-        );
-    }
-
-    #[test]
-    fn test_text_input_conversion() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("Hello, world!".to_string()),
-            instructions: Some("You are a helpful assistant.".to_string()),
-            model: "gpt-4".to_string(),
-            temperature: Some(0.7),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.messages.len(), 2); // system + user
-        assert_eq!(chat_req.model, "gpt-4");
-        assert_eq!(chat_req.temperature, Some(0.7));
-    }
-
-    /// The stop sequences a Responses request sets are the chat request's, in
-    /// the string form and in the list form: the engine's stop list and the
-    /// gateway's own trim of a matched sequence both read them there.
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_chat_request_in_both_forms() {
-        let as_string = ResponsesRequest {
-            input: ResponseInput::Text("Count from 1 to 10.".to_string()),
-            model: "local-model".to_string(),
-            stop: Some(StringOrArray::String(",".to_string())),
-            ..Default::default()
-        };
-        let chat = responses_to_chat(&as_string).unwrap();
-        assert_eq!(
-            chat.stop,
-            Some(StringOrArray::String(",".to_string())),
-            "a stop string is the chat request's stop"
-        );
-
-        let as_list = ResponsesRequest {
-            stop: Some(StringOrArray::Array(vec![
-                ",".to_string(),
-                "10".to_string(),
-            ])),
-            ..as_string
-        };
-        let chat = responses_to_chat(&as_list).unwrap();
-        assert_eq!(
-            chat.stop,
-            Some(StringOrArray::Array(vec![
-                ",".to_string(),
-                "10".to_string()
-            ])),
-            "a stop list is the chat request's stop"
-        );
-    }
-
-    #[test]
-    fn test_reasoning_effort_flows_through() {
-        use openai_protocol::responses::ResponseReasoningParam;
-
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            reasoning: Some(ResponseReasoningParam {
-                effort: Some(ReasoningEffort::High),
-                summary: None,
-            }),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.reasoning_effort.as_deref(), Some("high"));
-    }
-
-    /// The outer OpenAI tiers reach the Chat pipeline verbatim, where `none`
-    /// already means thinking off.
-    #[test]
-    fn test_reasoning_effort_outer_tiers_flow_through() {
-        use openai_protocol::responses::ResponseReasoningParam;
-
-        for effort in [
-            ReasoningEffort::None,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ] {
-            let req = ResponsesRequest {
-                input: ResponseInput::Text("hi".to_string()),
-                reasoning: Some(ResponseReasoningParam {
-                    effort: Some(effort),
-                    summary: None,
-                }),
-                ..Default::default()
-            };
-
-            let chat_req = responses_to_chat(&req).unwrap();
-            assert_eq!(chat_req.reasoning_effort.as_deref(), Some(effort.as_str()));
-        }
-    }
-
-    #[test]
-    fn test_reasoning_effort_absent_when_reasoning_none() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.reasoning_effort, None);
-    }
-
-    /// The five sampling knobs a Responses request sets are the chat
-    /// request's. Three of them are plain values with serde defaults on the
-    /// Responses request (`top_k` -1, `min_p` 0, `repetition_penalty` 1) and
-    /// cross only when set: an unset knob stays `None`, so the model's own
-    /// defaults still fill it.
-    #[test]
-    fn a_responses_request_s_sampling_knobs_reach_the_chat_request_only_when_set() {
-        let unset = ResponsesRequest {
-            input: ResponseInput::Text("What is 2+2?".to_string()),
-            model: "local-model".to_string(),
-            ..Default::default()
-        };
-        let chat = responses_to_chat(&unset).unwrap();
-        assert_eq!(chat.frequency_penalty, None, "no frequency_penalty was set");
-        assert_eq!(chat.presence_penalty, None, "no presence_penalty was set");
-        assert_eq!(
-            chat.top_k, None,
-            "the serde default -1 is not a top_k the client set"
-        );
-        assert_eq!(
-            chat.min_p, None,
-            "the serde default 0 is not a min_p the client set"
-        );
-        assert_eq!(
-            chat.repetition_penalty, None,
-            "the serde default 1 is not a repetition_penalty the client set"
-        );
-
-        let set = ResponsesRequest {
-            frequency_penalty: Some(0.5),
-            presence_penalty: Some(0.3),
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.1,
-            ..unset
-        };
-        let chat = responses_to_chat(&set).unwrap();
-        assert_eq!(
-            chat.frequency_penalty,
-            Some(0.5),
-            "frequency_penalty crosses as set"
-        );
-        assert_eq!(
-            chat.presence_penalty,
-            Some(0.3),
-            "presence_penalty crosses as set"
-        );
-        assert_eq!(chat.top_k, Some(40), "top_k crosses as set");
-        assert_eq!(chat.min_p, Some(0.05), "min_p crosses as set");
-        assert_eq!(
-            chat.repetition_penalty,
-            Some(1.1),
-            "repetition_penalty crosses as set"
-        );
-    }
-
-    #[test]
-    fn test_items_input_conversion() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Items(vec![
-                ResponseInputOutputItem::Message {
-                    id: "msg_1".to_string(),
-                    role: "user".to_string(),
-                    content: vec![ResponseContentPart::InputText {
-                        text: "Hello!".to_string(),
-                    }],
-                    status: None,
-                    phase: None,
-                },
-                ResponseInputOutputItem::Message {
-                    id: "msg_2".to_string(),
-                    role: "assistant".to_string(),
-                    content: vec![ResponseContentPart::OutputText {
-                        text: "Hi there!".to_string(),
-                        annotations: vec![],
-                        logprobs: None,
-                    }],
-                    status: None,
-                    phase: None,
-                },
-            ]),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.messages.len(), 2); // user + assistant
-    }
-
-    #[test]
-    fn test_function_call_history_uses_call_id_for_chat_tool_messages() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Items(vec![ResponseInputOutputItem::FunctionToolCall {
-                id: Some("fc_item_id".to_string()),
-                call_id: "call_tool_id".to_string(),
-                name: "lookup".to_string(),
-                namespace: Some("weather".to_string()),
-                arguments: "{\"q\":\"rust\"}".to_string(),
-                output: Some("done".to_string()),
-                status: Some("completed".to_string()),
-            }]),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert_eq!(chat_req.messages.len(), 2);
-
-        match &chat_req.messages[0] {
-            ChatMessage::Assistant {
-                tool_calls: Some(tool_calls),
-                ..
-            } => {
-                assert_eq!(tool_calls[0].id, "call_tool_id");
-                assert_eq!(tool_calls[0].function.name, "weather.lookup");
-            }
-            other => panic!("expected assistant tool call, got {other:?}"),
-        }
-
-        match &chat_req.messages[1] {
-            ChatMessage::Tool { tool_call_id, .. } => {
-                assert_eq!(tool_call_id, "call_tool_id");
-            }
-            other => panic!("expected tool message, got {other:?}"),
-        }
-    }
-
-    /// A hosted tool call of a stored turn replays as the call and its result;
-    /// the tools listing stored next to it says nothing to the model.
-    #[test]
-    fn stored_hosted_tool_calls_replay_as_a_call_and_its_result() {
-        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "m",
-            "input": [
-                {"role": "user", "content": "search it"},
-                {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "wiki", "tools": []},
-                {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "wiki",
-                 "arguments": "{\"q\":\"rust\"}", "output": "found", "status": "completed"},
-                {"type": "message", "id": "msg_a", "role": "assistant",
-                 "content": [{"type": "output_text", "text": "Found it.", "annotations": []}]}
-            ]
-        }))
-        .unwrap();
-
-        let chat_req = responses_to_chat(&req).unwrap();
-
-        assert_eq!(chat_req.messages.len(), 4, "{:?}", chat_req.messages);
-        match &chat_req.messages[1] {
-            ChatMessage::Assistant {
-                tool_calls: Some(tool_calls),
-                ..
-            } => {
-                assert_eq!(tool_calls[0].id, "mcp_1");
-                assert_eq!(tool_calls[0].function.name, "search");
-                assert_eq!(
-                    tool_calls[0].function.arguments.as_deref(),
-                    Some("{\"q\":\"rust\"}")
-                );
-            }
-            other => panic!("expected the assistant's call, got {other:?}"),
-        }
-        match &chat_req.messages[2] {
-            ChatMessage::Tool {
-                tool_call_id,
-                content,
-            } => {
-                assert_eq!(tool_call_id, "mcp_1");
-                assert!(matches!(content, MessageContent::Text(text) if text == "found"));
-            }
-            other => panic!("expected the call's result, got {other:?}"),
-        }
-    }
-
-    /// A hosted tool call that failed stores an empty output and the failure
-    /// under `error`: it replays as the call and a result that says the call
-    /// failed, not as a successful empty result.
-    #[test]
-    fn a_failed_stored_hosted_tool_call_replays_its_error_as_the_result() {
-        for (error, expected) in [
-            (
-                serde_json::json!({"type": "mcp_tool_execution_error", "content": "wiki is down"}),
-                "The tool call failed: wiki is down",
-            ),
-            (
-                serde_json::json!({"type": "http_error", "code": 503, "message": "unavailable"}),
-                "The tool call failed (HTTP 503): unavailable",
-            ),
-            (
-                serde_json::json!("legacy text"),
-                "The tool call failed: legacy text",
-            ),
-        ] {
-            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-                "model": "m",
-                "input": [
-                    {"role": "user", "content": "search it"},
-                    {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "wiki",
-                     "arguments": "{}", "output": "", "status": "failed", "error": error}
-                ]
-            }))
-            .unwrap();
-            let chat_req = responses_to_chat(&req).unwrap();
-            assert_eq!(chat_req.messages.len(), 3, "{:?}", chat_req.messages);
-            match &chat_req.messages[2] {
-                ChatMessage::Tool {
-                    tool_call_id,
-                    content,
-                } => {
-                    assert_eq!(tool_call_id, "mcp_1");
-                    assert!(
-                        matches!(content, MessageContent::Text(text) if text == expected),
-                        "{content:?}"
-                    );
-                }
-                other => panic!("expected the failure as the result, got {other:?}"),
-            }
-        }
-        // A failed call with no error text still says it failed.
-        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "m",
-            "input": [
-                {"role": "user", "content": "search it"},
-                {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "wiki",
-                 "arguments": "{}", "status": "failed"}
-            ]
-        }))
-        .unwrap();
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert!(
-            matches!(&chat_req.messages[2], ChatMessage::Tool { content: MessageContent::Text(text), .. } if text == "The tool call failed."),
-            "{:?}",
-            chat_req.messages
-        );
-    }
-
-    /// A Responses request's `json_schema` text format keeps its description in
-    /// the Chat request the gRPC path builds from it.
-    #[test]
-    fn a_json_schema_text_format_keeps_its_description() {
-        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "m",
-            "input": "Name a city.",
-            "text": {"format": {
-                "type": "json_schema", "name": "city",
-                "description": "A city and its country.",
-                "schema": {"type": "object"}, "strict": true
-            }}
-        }))
-        .unwrap();
-        let chat_req = responses_to_chat(&req).unwrap();
-        let Some(ResponseFormat::JsonSchema { json_schema }) = &chat_req.response_format else {
-            panic!(
-                "expected a json_schema format, got {:?}",
-                chat_req.response_format
-            );
-        };
-        assert_eq!(
-            json_schema.description.as_deref(),
-            Some("A city and its country.")
-        );
-        assert_eq!(json_schema.name, "city");
-    }
-
-    #[test]
-    fn test_empty_input_error() {
-        let req = ResponsesRequest {
-            input: ResponseInput::Text(String::new()),
-            ..Default::default()
-        };
-
-        // Empty text should still create a user message, so this should succeed
-        let result = responses_to_chat(&req);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_stream_options_include_obfuscation_roundtrip() {
-        // Regression: ensure caller-provided stream_options (e.g. `include_obfuscation`)
-        // are preserved through the Responses → Chat conversion when streaming.
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: None,
-                include_obfuscation: Some(false),
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert!(chat_req.stream);
-        let opts = chat_req
-            .stream_options
-            .expect("stream_options populated when streaming");
-        // Caller-provided value is preserved verbatim.
-        assert_eq!(opts.include_obfuscation, Some(false));
-        // include_usage defaults to true when absent so downstream consumers
-        // still emit the usage block at end-of-stream.
-        assert_eq!(opts.include_usage, Some(true));
-    }
-
-    #[test]
-    fn test_stream_options_caller_include_usage_preserved() {
-        // Caller-set `include_usage` must not be clobbered by the conversion layer.
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: Some(false),
-                include_obfuscation: Some(true),
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let opts = responses_to_chat(&req).unwrap().stream_options.unwrap();
-        assert_eq!(opts.include_usage, Some(false));
-        assert_eq!(opts.include_obfuscation, Some(true));
-    }
-
-    #[test]
-    fn test_stream_options_unknown_fields_survive_grpc_chat_builder() {
-        // Regression: the gRPC path rebuilds a ChatCompletionRequest field by
-        // field, so engine-specific streaming options carried in the catch-all
-        // map must survive the conversion and reach the SSE assembler, which is
-        // what renders usage chunks in gRPC mode.
-        let mut extra = serde_json::Map::new();
-        extra.insert(
-            "step_usage_chunks".to_string(),
-            serde_json::Value::String("all".to_string()),
-        );
-
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(true),
-            stream_options: Some(StreamOptions {
-                include_usage: Some(true),
-                other: extra,
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let opts = responses_to_chat(&req).unwrap().stream_options.unwrap();
-        assert_eq!(
-            opts.other.get("step_usage_chunks").and_then(|v| v.as_str()),
-            Some("all")
-        );
-    }
-
-    #[test]
-    fn test_stream_options_non_streaming_dropped() {
-        // stream=false must produce None stream_options even if caller set it.
-        let req = ResponsesRequest {
-            input: ResponseInput::Text("hi".to_string()),
-            stream: Some(false),
-            stream_options: Some(StreamOptions {
-                include_usage: Some(true),
-                include_obfuscation: Some(false),
-                ..StreamOptions::default()
-            }),
-            ..Default::default()
-        };
-
-        let chat_req = responses_to_chat(&req).unwrap();
-        assert!(!chat_req.stream);
-        assert!(chat_req.stream_options.is_none());
-    }
-
-    #[test]
-    fn test_image_generation_call_input_rejected() {
-        // Regression: `image_generation_call` items are server-produced
-        // output (populated via the shared MCP transformer) and must not
-        // be round-tripped back into the chat conversion as input.
-        // The regular gRPC path — used by non-Harmony text LLMs that only do
-        // function calling — rejects this variant with the same contract as
-        // sibling hosted-tool items (Computer/Shell/Custom/ApplyPatch).
-        let req = ResponsesRequest {
-            input: ResponseInput::Items(vec![ResponseInputOutputItem::ImageGenerationCall {
-                id: "ig_test".to_string(),
-                action: None,
-                background: None,
-                output_format: None,
-                quality: None,
-                result: Some("base64data".to_string()),
-                revised_prompt: Some("a cat".to_string()),
-                size: None,
-                status: None,
-            }]),
-            ..Default::default()
-        };
-
-        let result = responses_to_chat(&req);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "Unsupported input item type");
-    }
-    #[test]
-    fn namespace_chat_response_roundtrips_identity() {
-        let request: ResponsesRequest = namespace_test_request();
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather.lookup","arguments":"{}"}}
-            ]},"finish_reason":"tool_calls"}]
-        })).unwrap();
-        let response = chat_to_responses(&chat, &request, None).unwrap();
-        let wire = serde_json::to_value(&response.output[0]).unwrap();
-        assert_eq!(wire["name"], "lookup");
-        assert_eq!(wire["namespace"], "weather");
-        let mut replay = request;
-        replay.input = ResponseInput::Items(vec![serde_json::from_value(wire).unwrap()]);
-        let converted = responses_to_chat(&replay).unwrap();
-        let wire = serde_json::to_value(converted).unwrap();
-        assert_eq!(
-            wire["messages"][0]["tool_calls"][0]["function"]["name"],
-            "weather.lookup"
-        );
-        assert_eq!(wire["tools"][0]["function"]["name"], "weather.lookup");
-    }
-    #[test]
-    fn generated_tool_calls_complete_the_response_without_executing_tools() {
-        let request = ResponsesRequest::default();
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}},
-                {"id":"call_time","type":"function","function":{"name":"time","arguments":"{}"}}
-            ]},"finish_reason":"tool_calls"}]
-        })).unwrap();
-        let wire = serde_json::to_value(chat_to_responses(&chat, &request, None).unwrap()).unwrap();
-        assert_eq!(wire["status"], "completed");
-        assert_eq!(wire["output"].as_array().unwrap().len(), 2);
-        for (item, call_id) in wire["output"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(["call_weather", "call_time"])
-        {
-            assert_eq!(item["status"], "completed");
-            assert_eq!(item["call_id"], call_id);
-            assert_eq!(item["arguments"], "{}");
-        }
-    }
-
-    /// A call the parser did not read whole, delivered under `tool_calls` with arguments that
-    /// are no JSON value (a tagged syntax that refused bytes inside the call writes no close for
-    /// it): the item is `incomplete`, and so is the response, with no stated reason, as a call
-    /// cut by an abort leaves it.
-    #[test]
-    fn a_generated_call_the_parser_did_not_read_whole_leaves_the_response_incomplete() {
-        let request = ResponsesRequest::default();
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_add","type":"function","function":{"name":"add_integers","arguments":""}}
-            ]},"finish_reason":"tool_calls"}]
-        })).unwrap();
-        let wire = serde_json::to_value(chat_to_responses(&chat, &request, None).unwrap()).unwrap();
-        assert_eq!(wire["status"], "incomplete", "{wire}");
-        assert_eq!(
-            wire["incomplete_details"],
-            serde_json::Value::Null,
-            "{wire}"
-        );
-        assert_eq!(wire["output"][0]["type"], "function_call", "{wire}");
-        assert_eq!(wire["output"][0]["status"], "incomplete", "{wire}");
-        assert_eq!(wire["output"][0]["arguments"], "", "{wire}");
-    }
-
-    #[test]
-    fn failed_generation_does_not_complete_partial_messages_or_tool_calls() {
-        for finish_reason in ["failed", "error"] {
-            let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-                "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"message":{"role":"assistant","content":"Partial reply","tool_calls":[
-                    {"id":"call_weather","type":"function","function":{
-                        "name":"weather","arguments":"{\"city\":"
-                    }}
-                ]},"finish_reason":finish_reason}]
-            }))
-            .unwrap();
-            let response = chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap();
-            let wire = serde_json::to_value(response).unwrap();
-            assert_eq!(wire["status"], "failed", "{finish_reason}");
-            assert_eq!(wire["output"].as_array().unwrap().len(), 2);
-            assert_eq!(wire["output"][0]["type"], "message");
-            assert_eq!(
-                wire["output"][0]["status"], "in_progress",
-                "{finish_reason}"
-            );
-            assert_eq!(wire["output"][0]["content"][0]["text"], "Partial reply");
-            let item = &wire["output"][1];
-            assert_eq!(item["status"], "in_progress", "{finish_reason}");
-            assert_eq!(item["call_id"], "call_weather");
-            assert_eq!(item["arguments"], "{\"city\":");
-        }
-    }
-
-    #[test]
-    fn length_truncated_tool_call_preserves_earlier_completed_calls() {
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}},
-                {"id":"call_time","type":"function","function":{"name":"time","arguments":"{\"tz\":"}}
-            ]},"finish_reason":"length"}]
-        })).unwrap();
-        let response = chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap();
-        let wire = serde_json::to_value(response).unwrap();
-        assert_eq!(wire["status"], "incomplete");
-        assert_eq!(wire["incomplete_details"]["reason"], "max_output_tokens");
-        assert_eq!(wire["output"].as_array().unwrap().len(), 2);
-        assert_eq!(wire["output"][0]["status"], "completed");
-        assert_eq!(wire["output"][0]["arguments"], "{}");
-        assert_eq!(wire["output"][1]["status"], "incomplete");
-        assert_eq!(wire["output"][1]["call_id"], "call_time");
-        assert_eq!(wire["output"][1]["arguments"], "{\"tz\":");
-    }
-
-    #[test]
-    fn length_finish_preserves_a_fully_parsed_tool_call() {
-        let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-            "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                {"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}}
-            ]},"finish_reason":"length"}]
-        })).unwrap();
-        let wire = serde_json::to_value(
-            chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(wire["status"], "incomplete");
-        assert_eq!(wire["output"][0]["status"], "completed");
-        assert_eq!(wire["output"][0]["arguments"], "{}");
-    }
-
-    #[test]
-    fn a_cut_call_under_a_finish_other_than_length_leaves_the_response_incomplete() {
-        for finish_reason in [
-            serde_json::json!("abort"),
-            serde_json::json!("stop"),
-            serde_json::json!(null),
-        ] {
-            let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-                "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                    {"id":"call_time","type":"function","function":{"name":"time","arguments":"{\"tz\":"}}
-                ]},"finish_reason":finish_reason}]
-            }))
-            .unwrap();
-            let wire = serde_json::to_value(
-                chat_to_responses(&chat, &ResponsesRequest::default(), None).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(wire["status"], "incomplete", "{finish_reason}");
-            assert!(wire["incomplete_details"].is_null(), "{finish_reason}");
-            assert_eq!(wire["output"][0]["status"], "incomplete", "{finish_reason}");
-            assert_eq!(
-                wire["output"][0]["arguments"], "{\"tz\":",
-                "{finish_reason}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_cut_custom_tool_call_leaves_the_response_incomplete_too() {
-        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
-            "model": "test-model", "input": "hi",
-            "tools": [{"type": "custom", "name": "emit_command"}]
-        }))
-        .unwrap();
-        for finish_reason in [
-            serde_json::json!("abort"),
-            serde_json::json!("stop"),
-            serde_json::json!(null),
-        ] {
-            let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
-                "id":"chat_test","object":"chat.completion","created":0,"model":"test-model",
-                "choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-                    {"id":"call_c","type":"function","function":{"name":"emit_command","arguments":"{\"input\": \"pw"}}
-                ]},"finish_reason":finish_reason}]
-            }))
-            .unwrap();
-            let wire =
-                serde_json::to_value(chat_to_responses(&chat, &request, None).unwrap()).unwrap();
-            assert_eq!(wire["status"], "incomplete", "{finish_reason}");
-            assert!(wire["incomplete_details"].is_null(), "{finish_reason}");
-            assert_eq!(
-                wire["output"][0]["type"], "custom_tool_call",
-                "{finish_reason}"
-            );
-            assert_eq!(wire["output"][0]["call_id"], "call_c", "{finish_reason}");
-        }
-    }
-
-    /// The MCP tool loop's conversion: the request's function tools and the
-    /// MCP tools are one list (nothing is wrapped twice), `tool_choice: none`
-    /// withholds the request's own tools and keeps the MCP tools offered, and a
-    /// request without either still carries an (empty) list, as the loop has
-    /// always sent one; the plain conversion carries none.
-    #[test]
-    fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_tools() {
-        use openai_protocol::responses::{ResponsesToolChoice, ToolChoiceOptions};
-        let mcp: Tool = serde_json::from_value(serde_json::json!({
-            "type": "function",
-            "function": {"name": "mcp_echo", "parameters": {"type": "object", "properties": {}}}
-        }))
-        .unwrap();
-        let names = |chat: &ChatCompletionRequest| {
-            chat.tools.as_deref().map(|tools| {
-                tools
-                    .iter()
-                    .map(|tool| tool.function.name.clone())
-                    .collect::<Vec<_>>()
-            })
-        };
-
-        let request = namespace_test_request();
-        let chat = responses_to_chat_with_mcp_tools(&request, std::slice::from_ref(&mcp)).unwrap();
-        assert_eq!(
-            names(&chat).unwrap(),
-            ["weather.lookup", "travel.lookup", "mcp_echo"]
-        );
-
-        let mut forbidden = namespace_test_request();
-        forbidden.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
-        let chat =
-            responses_to_chat_with_mcp_tools(&forbidden, std::slice::from_ref(&mcp)).unwrap();
-        assert_eq!(names(&chat).unwrap(), ["mcp_echo"]);
-
-        let bare: ResponsesRequest =
-            serde_json::from_value(serde_json::json!({"model": "test-model", "input": "hi"}))
-                .unwrap();
-        assert_eq!(
-            names(&responses_to_chat_with_mcp_tools(&bare, &[]).unwrap()),
-            Some(Vec::new())
-        );
-        assert_eq!(names(&responses_to_chat(&bare).unwrap()), None);
-    }
-}
+#[path = "../../../../../tests/unit/routers/grpc/regular/responses/conversions/tests.rs"]
+mod tests;

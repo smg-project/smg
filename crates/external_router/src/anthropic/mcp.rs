@@ -7,11 +7,12 @@
 use std::collections::{hash_map::Entry, HashMap};
 
 use openai_protocol::messages::{
-    ContentBlock, CreateMessageRequest, CustomTool, InputContentBlock, InputSchema, Message,
-    RedactedThinkingBlock, ServerToolUseBlock, StopReason, TextBlock, ThinkingBlock, Tool,
-    ToolChoice, ToolReferenceBlock, ToolResultBlock, ToolResultContent, ToolResultContentBlock,
-    ToolSearchToolResultBlock, ToolUseBlock, WebSearchToolResultBlock,
+    ContentBlock, CreateMessageRequest, CustomTool, InputContent, InputContentBlock, InputMessage,
+    InputSchema, Message, RedactedThinkingBlock, Role, ServerToolUseBlock, StopReason, TextBlock,
+    ThinkingBlock, Tool, ToolChoice, ToolReferenceBlock, ToolResultBlock, ToolResultContent,
+    ToolResultContentBlock, ToolSearchToolResultBlock, ToolUseBlock, WebSearchToolResultBlock,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use smg_mcp::{McpToolSession, ToolEntry, ToolExecutionInput};
 use tracing::{debug, info, warn};
@@ -30,11 +31,20 @@ pub(crate) struct IterationResult {
 }
 
 impl IterationResult {
-    /// Construct from a non-streaming `Message`.
-    pub(crate) fn from_message(message: &Message) -> Self {
-        let tool_use_blocks = extract_tool_calls(&message.content);
+    /// Construct from a non-streaming `Message`, taking its content: the
+    /// loop that reads the result owns the blocks from here and moves them
+    /// on (into the next round's prior blocks, or back into the message
+    /// for the final response), so the message is left with none. A round
+    /// copied them twice before (into the result, then again into the
+    /// prior blocks); what is still copied is the conversion into the next
+    /// request's input blocks and the tool calls `extract_tool_calls` reads
+    /// out of the blocks (their id, name and input), which the executor
+    /// copies once more into its inputs.
+    pub(crate) fn take_from(message: &mut Message) -> Self {
+        let content_blocks = std::mem::take(&mut message.content);
+        let tool_use_blocks = extract_tool_calls(&content_blocks);
         Self {
-            content_blocks: message.content.clone(),
+            content_blocks,
             tool_use_blocks,
             stop_reason: message.stop_reason.clone(),
         }
@@ -106,13 +116,17 @@ pub(crate) async fn process_iteration(
         "Executing MCP tool calls"
     );
 
-    let (mcp_calls, assistant_blocks, tool_result_blocks) = execute_mcp_tool_calls(
+    let (mcp_calls, assistant_blocks, tool_result_blocks) = match execute_mcp_tool_calls(
         &result.content_blocks,
         &result.tool_use_blocks,
         session,
         model_id,
     )
-    .await;
+    .await
+    {
+        Ok(executed) => executed,
+        Err(msg) => return ToolLoopAction::Error(msg),
+    };
 
     ToolLoopAction::Continue(ToolLoopContinuation {
         mcp_calls,
@@ -154,6 +168,7 @@ pub(crate) fn inject_mcp_tools_into_request(
     let defer_configs = collect_defer_loading_per_server(request.tools.as_ref());
 
     request.mcp_servers = None;
+    plain_tool_pairs(&mut request.messages);
 
     let mut tools: Vec<Tool> = request
         .tools
@@ -191,6 +206,115 @@ pub(crate) fn inject_mcp_tools_into_request(
     }
 }
 
+/// A replayed MCP exchange, the `mcp_tool_use` and `mcp_tool_result` blocks
+/// a client sends back from an earlier answer, as this loop sent it upstream
+/// the first time: the plain `tool_use` in the assistant turn and its
+/// `tool_result` in the user turn right after, under the ids the answer
+/// carries. The upstream runs no MCP of its own and reads the plain pair
+/// alone, and it refuses a result inside an assistant turn, as the gateway's
+/// own pairing rule does. A replayed assistant message is split at its
+/// results: the calls before them stay the assistant's, the results open a
+/// user turn, and a block of another kind after them opens the next assistant
+/// turn (the public API combines consecutive turns of one role). A call right
+/// after a result joins the turn's calls: a non-streamed answer writes
+/// parallel calls as sequential pairs, and the first pass sent them as one
+/// turn. A request without an MCP block is left as it came, without an
+/// allocation.
+fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
+    if !messages.iter().any(carries_mcp_block) {
+        return;
+    }
+    let mut plain = Vec::with_capacity(messages.len() + 2);
+    for message in messages.drain(..) {
+        match message.content {
+            InputContent::Blocks(blocks) if blocks.iter().any(is_mcp_block) => {
+                if matches!(message.role, Role::Assistant) {
+                    split_assistant_turn(blocks, &mut plain);
+                } else {
+                    plain.push(InputMessage {
+                        role: message.role,
+                        content: InputContent::Blocks(
+                            blocks.into_iter().map(plain_block).collect(),
+                        ),
+                    });
+                }
+            }
+            content => plain.push(InputMessage {
+                role: message.role,
+                content,
+            }),
+        }
+    }
+    *messages = plain;
+}
+
+/// Whether a block is one of a replayed MCP exchange.
+fn is_mcp_block(block: &InputContentBlock) -> bool {
+    matches!(
+        block,
+        InputContentBlock::McpToolUse(_) | InputContentBlock::McpToolResult(_)
+    )
+}
+
+/// Whether a message carries a block of a replayed MCP exchange.
+fn carries_mcp_block(message: &InputMessage) -> bool {
+    match &message.content {
+        InputContent::Blocks(blocks) => blocks.iter().any(is_mcp_block),
+        InputContent::String(_) => false,
+    }
+}
+
+/// The plain block of a replayed MCP block; any other block as it came.
+fn plain_block(block: InputContentBlock) -> InputContentBlock {
+    match block {
+        InputContentBlock::McpToolUse(mcp) => InputContentBlock::ToolUse(ToolUseBlock {
+            id: mcp.id,
+            name: mcp.name,
+            input: mcp.input,
+            cache_control: mcp.cache_control,
+        }),
+        InputContentBlock::McpToolResult(mcp) => InputContentBlock::ToolResult(ToolResultBlock {
+            tool_use_id: mcp.tool_use_id,
+            content: mcp.content,
+            is_error: mcp.is_error,
+            cache_control: mcp.cache_control,
+        }),
+        block => block,
+    }
+}
+
+/// One replayed assistant turn, split so that every result sits in a user
+/// turn right after the calls it answers, parallel calls kept in one turn.
+fn split_assistant_turn(blocks: Vec<InputContentBlock>, out: &mut Vec<InputMessage>) {
+    let turn = |role: Role, blocks: Vec<InputContentBlock>| InputMessage {
+        role,
+        content: InputContent::Blocks(blocks),
+    };
+    let mut assistant = Vec::new();
+    let mut results = Vec::new();
+    for block in blocks.into_iter().map(plain_block) {
+        match block {
+            InputContentBlock::ToolResult(_) => results.push(block),
+            InputContentBlock::ToolUse(_) => assistant.push(block),
+            _ => {
+                if !results.is_empty() {
+                    if !assistant.is_empty() {
+                        out.push(turn(Role::Assistant, std::mem::take(&mut assistant)));
+                    }
+                    out.push(turn(Role::User, std::mem::take(&mut results)));
+                }
+                assistant.push(block);
+            }
+        }
+    }
+    if !assistant.is_empty() {
+        out.push(turn(Role::Assistant, assistant));
+    }
+    if !results.is_empty() {
+        out.push(turn(Role::User, results));
+    }
+}
+
 // ============================================================================
 // Tool execution
 // ============================================================================
@@ -201,12 +325,17 @@ async fn execute_mcp_tool_calls(
     tool_calls: &[ToolUseBlock],
     session: &McpToolSession<'_>,
     model_id: &str,
-) -> (
-    Vec<McpToolCall>,
-    Vec<InputContentBlock>,
-    Vec<InputContentBlock>,
-) {
-    let assistant_content_blocks = build_assistant_content_blocks(content);
+) -> Result<
+    (
+        Vec<McpToolCall>,
+        Vec<InputContentBlock>,
+        Vec<InputContentBlock>,
+    ),
+    String,
+> {
+    // Built before any tool runs: an answer the next round cannot carry
+    // stops the loop with no tool's side effect.
+    let assistant_content_blocks = build_assistant_content_blocks(content)?;
 
     let mut mcp_calls = Vec::new();
     let mut tool_result_blocks: Vec<InputContentBlock> = Vec::new();
@@ -267,7 +396,7 @@ async fn execute_mcp_tool_calls(
         }));
     }
 
-    (mcp_calls, assistant_content_blocks, tool_result_blocks)
+    Ok((mcp_calls, assistant_content_blocks, tool_result_blocks))
 }
 
 // ============================================================================
@@ -486,7 +615,15 @@ fn convert_tool_entry_to_anthropic_tool(entry: &ToolEntry, defer_loading: bool) 
     }
 }
 
-fn build_assistant_content_blocks(content: &[ContentBlock]) -> Vec<InputContentBlock> {
+/// The answer's blocks as the assistant turn of the next round's request: each
+/// block in its input form. A block of a kind this build does not read goes
+/// back in the input form the request reads it into, so a field the crate does
+/// not model is dropped; one the request cannot carry is the error, naming its
+/// type, so the loop stops before it runs a tool rather than send the upstream
+/// an incomplete history.
+fn build_assistant_content_blocks(
+    content: &[ContentBlock],
+) -> Result<Vec<InputContentBlock>, String> {
     let mut blocks = Vec::new();
     for block in content {
         match block {
@@ -561,13 +698,24 @@ fn build_assistant_content_blocks(content: &[ContentBlock]) -> Vec<InputContentB
                     block_type: "tool_reference".to_string(),
                     tool_name: tool_name.clone(),
                     description: description.clone(),
+                    cache_control: None,
                 }));
             }
             // MCP blocks are handled separately by rebuild_response_with_mcp_blocks
             ContentBlock::McpToolUse { .. } | ContentBlock::McpToolResult { .. } => {}
+            ContentBlock::Other(block) => match InputContentBlock::deserialize(block) {
+                Ok(block) => blocks.push(block),
+                Err(error) => {
+                    let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    warn!(%error, block_type, "an answer block the next round cannot carry");
+                    return Err(format!(
+                        "The answer holds a '{block_type}' block, which the MCP loop cannot carry into its next round; tool calls will not be executed"
+                    ));
+                }
+            },
         }
     }
-    blocks
+    Ok(blocks)
 }
 
 fn push_mcp_blocks(content: &mut Vec<ContentBlock>, call: &McpToolCall) {
@@ -586,7 +734,7 @@ fn push_mcp_blocks(content: &mut Vec<ContentBlock>, call: &McpToolCall) {
                 citations: None,
             }),
         ])),
-        is_error: call.is_error.then_some(true),
+        is_error: Some(call.is_error),
     });
 }
 
@@ -605,40 +753,5 @@ fn extract_output_from_value(output: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-    use smg_mcp::Tool as McpTool;
-
-    use super::*;
-
-    #[test]
-    fn mcp_tool_schema_keeps_the_servers_key_order() {
-        // More keys than a hash map would keep in order by chance.
-        let names = [
-            "zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "gamma",
-        ];
-        let properties: Map<String, Value> = names
-            .iter()
-            .map(|name| (name.to_string(), json!({"type": "string"})))
-            .collect();
-        let schema = json!({
-            "type": "object",
-            "properties": properties,
-            "required": ["mu", "alpha"],
-            "title": "Lookup",
-            "additionalProperties": false,
-            "$defs": {}
-        });
-        let tool = McpTool::new(
-            "lookup".to_string(),
-            "look a value up",
-            schema.as_object().unwrap().clone(),
-        );
-        let entry = ToolEntry::from_server_tool("server", tool);
-        let custom = convert_tool_entry_to_anthropic_tool(&entry, false);
-        assert_eq!(
-            serde_json::to_string(&custom.input_schema).unwrap(),
-            serde_json::to_string(&schema).unwrap()
-        );
-    }
-}
+#[path = "../../tests/unit/anthropic/mcp/tests.rs"]
+mod tests;

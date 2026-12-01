@@ -2,9 +2,11 @@
 //! style does not write: Ling's, with the template's newline after the call's name, after each
 //! `</arg_key>` and before `</tool_call>`; GLM 4.5 and 4.6's, with it after the name, after each
 //! `</arg_key>` and after each `</arg_value>`; K2-Horizon's, the same under `ifm|`-prefixed tags
-//! with the block's newline before each call and before its close; and Hy4's, every tag suffixed
-//! `:opensource` and the calls in a block. GLM 4.7's and IQuest's compact spelling keeps the
-//! `glm_xml` style, the shape the gateway writes for it today.
+//! with the block's newline before each call and before its close; LongCat's, the same under
+//! `longcat_`-prefixed tags with no block; Hy4's, every tag suffixed `:opensource` and the calls
+//! in a block; and Hy V3's, K2-Horizon's newlines under the plain tags with `<tool_sep>` after
+//! the name. GLM 4.7's and IQuest's compact spelling keeps the `glm_xml` style, the shape the
+//! gateway writes for it today.
 //!
 //! A call is the call's opener and the tool's name, then one `<arg_key>` and `<arg_value>` pair per
 //! property of the tool's schema, in the schema's order, each optional unless the schema requires
@@ -15,6 +17,8 @@
 //! block, the block's ways in frame one or more calls, as Kimi K3's do.
 //!
 //! [`shape`]: crate::shape
+
+use std::sync::Arc;
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
@@ -63,22 +67,31 @@ pub(super) fn calls(
 /// Keyed arguments in the compact spelling (GLM 4.7 and later, IQuest): each call is the call
 /// opener and the tool's name, the schema written in the engines' `glm_xml` style (`<arg_key>`
 /// and `<arg_value>` pairs with nothing between them), and the call's close; the shape
-/// xgrammar's built-in GLM tag has and the gateway writes today. Ling's and Hy4's spellings
-/// are not this one, and are written from their own tags instead ([`calls()`]).
+/// xgrammar's built-in GLM tag has and the gateway's older parser writes. The style ends a value
+/// at `</arg_value>` alone, so the schema excludes what else ends one ([`Ends`]): the terminals
+/// the table has a row for out of the arguments state, which the engine takes inside a value too.
+/// Without them a value the tag let hold `</tool_call>` was read as a call cut there, and a quoted
+/// `<tool_call>` after it as a call the tag never allowed. Ling's and Hy4's spellings are not this
+/// one, and are written from their own tags instead ([`calls()`]).
 pub(super) fn compact_calls(
     markers: &CallMarkers<'_>,
     tools: &[&Tool],
     count: Count<'_>,
 ) -> Grammar {
+    let excludes: Vec<String> = markers
+        .call_exits
+        .iter()
+        .map(|exit| exit.to_string())
+        .collect();
     let tags = tools
         .iter()
         .map(|tool| {
             Tag::new(
                 format!("{}{}", markers.call_open, tool.function.name),
                 Grammar::JsonSchema {
-                    schema: tool.function.parameters_schema().clone(),
+                    schema: Arc::new(tool.function.parameters_schema().clone()),
                     style: Some("glm_xml".to_string()),
-                    excludes: Vec::new(),
+                    excludes: excludes.clone(),
                     whitespace: Whitespace::Free,
                 },
                 markers.call_close,
@@ -106,8 +119,9 @@ impl Ends<'_> {
     }
 }
 
-/// One call as its three parts: the opener with the name and the newline the spelling writes after
-/// it, the arguments, and the newline the spelling writes before the close with the close.
+/// One call as its three parts: the opener with the name, the text the spelling writes after the
+/// name (Hy V3's `<tool_sep>`) and its newline, the arguments, and the newline the spelling writes
+/// before the close with the close.
 fn call(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -116,7 +130,10 @@ fn call(
     parameters: &Value,
 ) -> (String, Grammar, String) {
     (
-        format!("{}{name}{}", markers.call_open, tags.newlines.after_name),
+        format!(
+            "{}{name}{}{}",
+            markers.call_open, tags.name_end, tags.newlines.after_name
+        ),
         arguments(tags, ends, parameters),
         format!("{}{}", tags.newlines.before_close, markers.call_close),
     )
@@ -166,6 +183,14 @@ mod tests {
         testing::{tool, weather_tools},
     };
 
+    /// The tags of the calls of a required turn on a table that says the text its template writes
+    /// between two calls: the calls repeat, that text allowed after each.
+    fn required_calls(payload: &serde_json::Value) -> &[serde_json::Value] {
+        payload["format"]["content"]["elements"][0]["elements"]
+            .as_array()
+            .expect("the calls' tags")
+    }
+
     #[test]
     fn ling_writes_each_call_with_the_templates_newlines() {
         // Ling's template: `<tool_call>` and the name, a newline, then per argument `<arg_key>`,
@@ -183,12 +208,15 @@ mod tests {
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
+        // The table says the newline its template writes between two calls: required calls repeat
+        // with that newline allowed after each, and no other text.
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
-                "tags": [
+                "type": "plus",
+                "content": {"type": "sequence", "elements": [{"type": "or", "elements": [
                     {
                         "type": "tag",
                         "begin": "<tool_call>get_weather\n",
@@ -232,8 +260,7 @@ mod tests {
                         ]}},
                         "end": "\n</tool_call>",
                     },
-                ],
-                "at_least_one": true,
+                ]}, newline, newline]},
             }})
         );
     }
@@ -248,7 +275,7 @@ mod tests {
             .grammar(&[tool("ping", value!({"type": "object"}))], true, false)
             .expect("a grammar")
             .payload();
-        let tag = &payload["format"]["tags"][0];
+        let tag = &required_calls(&payload)[0];
         let written = format!(
             "{}{}",
             tag["begin"].as_str().expect("begin"),
@@ -267,7 +294,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let tags = payload["format"]["tags"].as_array().expect("two tags");
+        let tags = required_calls(&payload);
         assert_eq!(tags[0]["begin"], "<tool_call>get_weather\n");
         assert_eq!(tags[0]["end"], "</tool_call>");
         let pairs = tags[0]["content"]["elements"]
@@ -287,6 +314,35 @@ mod tests {
             tags[1]["end"].as_str().expect("end")
         );
         assert_eq!(written, "<tool_call>ping\n</tool_call>");
+    }
+
+    #[test]
+    fn longcat_writes_glm4s_newlines_under_its_prefixed_tags_with_no_block() {
+        // LongCat's template writes GLM 4.6's newlines under `longcat_`-prefixed tags, each call
+        // bare: in longcat-2.5's recorded parse sets, 18 of 18 calls read
+        // `<longcat_tool_call>NAME\n`, 28 of 28 pairs `</longcat_arg_key>\n<longcat_arg_value>`
+        // and `</longcat_arg_value>\n`, and the one without arguments
+        // `<longcat_tool_call>NAME\n</longcat_tool_call>`.
+        let payload = formats::longcat()
+            .grammar(&weather_tools(), true, false)
+            .expect("a grammar")
+            .payload();
+        let tags = required_calls(&payload);
+        assert_eq!(tags[0]["begin"], "<longcat_tool_call>get_weather\n");
+        assert_eq!(tags[0]["end"], "</longcat_tool_call>");
+        let pairs = tags[0]["content"]["elements"]
+            .as_array()
+            .expect("three pairs");
+        let city = pairs[0]["elements"].as_array().expect("a pair's parts");
+        assert_eq!(city[2]["value"], "</longcat_arg_key>\n<longcat_arg_value>");
+        assert_eq!(city[4]["value"], "</longcat_arg_value>\n");
+        // A call without arguments: the name's newline, then the close; no block around it.
+        let written = format!(
+            "{}{}",
+            tags[1]["begin"].as_str().expect("begin"),
+            tags[1]["end"].as_str().expect("end")
+        );
+        assert_eq!(written, "<longcat_tool_call>ping\n</longcat_tool_call>");
     }
 
     #[test]
@@ -327,14 +383,15 @@ mod tests {
         assert_eq!(ping[0]["value"], "<ifm|tool_call>ping\n");
         assert_eq!(ping[1]["type"], "star");
         assert_eq!(ping[2]["value"], "</ifm|tool_call>");
-        // With the thought open, the same block follows a prefix that excludes the call tags.
+        // With the thought open, the same block follows a prefix that excludes the call tags and,
+        // the call being owed, the thought's close, which stands behind it once or not at all.
         let with_prefix = formats::k2_horizon()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
             .payload();
         let parts = with_prefix["format"]["elements"]
             .as_array()
-            .expect("prefix, then the block");
+            .expect("prefix, the thought's close, then the block");
         let excludes = parts[0]["excludes"].as_array().expect("the excluded tags");
         for tag in [
             "<ifm|tool_calls>",
@@ -351,16 +408,26 @@ mod tests {
                 "{tag} is excluded from the prefix"
             );
         }
-        assert_eq!(parts[1]["tags"][0]["begin"], "<ifm|tool_calls>");
+        assert_eq!(excludes.last(), Some(&value!("</ifm|think>")));
+        assert_eq!(
+            parts[1],
+            value!({"type": "optional", "content": {
+                "type": "const_string",
+                "value": "</ifm|think>",
+            }})
+        );
+        assert_eq!(parts[2]["tags"][0]["begin"], "<ifm|tool_calls>");
     }
 
     #[test]
     fn hy4_with_the_reasoning_open_takes_the_prefix_and_its_one_way_in() {
         // Hy4's prompt opens the thought, so this is the path it takes most: the prefix is free
         // text that can write none of the four call terminals nor the four suffixed tags, the
-        // thought's own two allowed so the model may close it where the engine runs the grammar
-        // from the first token, and nothing owed at its end; the block behind it has its one way
-        // in, from content, with no close of its own before the opener.
+        // thought's opener allowed, and nothing owed at its end; the call being owed, the
+        // thought's close leaves the text and follows it once or not at all, so the model may
+        // close it where the engine runs the grammar from the first token and the block follows
+        // that close at once; the block has its one way in, from content, with no close of its
+        // own before the opener.
         let payload = formats::hy4()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
@@ -383,12 +450,78 @@ mod tests {
                 "</arg_key:opensource>",
                 "<arg_value:opensource>",
                 "</arg_value:opensource>",
+                "</think:opensource>",
             ])
         );
-        let block = &payload["format"]["elements"][1];
+        assert_eq!(
+            payload["format"]["elements"][1],
+            value!({"type": "optional", "content": {
+                "type": "const_string",
+                "value": "</think:opensource>",
+            }})
+        );
+        let block = &payload["format"]["elements"][2];
         assert_eq!(block["triggers"], value!(["<tool_calls:opensource>"]));
         assert_eq!(block["tags"][0]["begin"], "<tool_calls:opensource>");
         assert_eq!(block["at_least_one"], true);
+    }
+
+    #[test]
+    fn hy_v3_writes_the_separator_after_the_name_and_k2_horizons_newlines() {
+        // Hy V3's template writes `<tool_calls>`, each call after a newline as `<tool_call>`, the
+        // name, `<tool_sep>` and a newline, GLM 4.6's pairs and `</tool_call>`, then a newline and
+        // `</tool_calls>` (every call of hy-memory-30b-a3b's recorded parse sets); a zero-argument
+        // call is its name, the separator and the newline.
+        let payload = formats::hy_v3()
+            .grammar(&weather_tools(), true, false)
+            .expect("a grammar")
+            .payload();
+        let block = &payload["format"]["tags"][0];
+        assert_eq!(block["begin"], "<tool_calls>");
+        assert_eq!(block["end"], "</tool_calls>");
+        let inside = block["content"]["elements"]
+            .as_array()
+            .expect("calls, then the newline");
+        assert_eq!(inside[1], value!({"type": "const_string", "value": "\n"}));
+        let each = inside[0]["content"]["elements"]
+            .as_array()
+            .expect("the newline, then one of the calls");
+        assert_eq!(each[0], value!({"type": "const_string", "value": "\n"}));
+        let calls = each[1]["elements"].as_array().expect("two tools");
+        let weather = calls[0]["elements"].as_array().expect("a call's parts");
+        assert_eq!(weather[0]["value"], "<tool_call>get_weather<tool_sep>\n");
+        assert_eq!(weather[2]["value"], "</tool_call>");
+        let city = weather[1]["elements"][0]["elements"]
+            .as_array()
+            .expect("the first pair's parts");
+        assert_eq!(city[2]["value"], "</arg_key>\n<arg_value>");
+        assert_eq!(city[4]["value"], "</arg_value>\n");
+        let ping = calls[1]["elements"]
+            .as_array()
+            .expect("the zero-argument call's parts");
+        assert_eq!(ping[0]["value"], "<tool_call>ping<tool_sep>\n");
+        assert_eq!(ping[1]["type"], "star");
+        assert_eq!(ping[2]["value"], "</tool_call>");
+        // The separator is no tag: the prefix before the block excludes the block's markers, the
+        // four tags and, the call being owed, the thought's close behind them, and nothing else.
+        let with_prefix = formats::hy_v3()
+            .grammar(&weather_tools(), true, true)
+            .expect("a grammar")
+            .payload();
+        assert_eq!(
+            with_prefix["format"]["elements"][0]["excludes"],
+            value!([
+                "<tool_calls>",
+                "</tool_calls>",
+                "<tool_call>",
+                "</tool_call>",
+                "<arg_key>",
+                "</arg_key>",
+                "<arg_value>",
+                "</arg_value>",
+                "</think>",
+            ])
+        );
     }
 
     #[test]
@@ -470,6 +603,38 @@ mod tests {
                 "{}",
                 format.name()
             );
+        }
+    }
+
+    #[test]
+    fn a_compact_value_holds_nothing_that_ends_the_call() {
+        // The engine ends a call at the table's call terminals wherever they stand, a value
+        // included (`docs/engine.md`), so every value's text excludes them, as the tags written
+        // from the table's own tags exclude them (`Ends`): the call's close, and its opener, which
+        // ends the call open and starts the next. A value the tag let hold `</tool_call>` was read
+        // as the call cut there, and a quoted `<tool_call>` after it as a second call.
+        let tools = weather_tools();
+        for (format, exits) in [
+            (formats::glm(), ["</tool_call>", "<tool_call>"]),
+            (
+                formats::iquest(),
+                ["</iquest_tool_call>", "<iquest_tool_call>"],
+            ),
+        ] {
+            let payload = format
+                .grammar(&tools, true, false)
+                .expect("a grammar")
+                .payload();
+            let tags = payload["format"]["tags"].as_array().expect("the tags");
+            assert!(!tags.is_empty(), "{}", format.name());
+            for tag in tags {
+                assert_eq!(
+                    tag["content"]["excludes"],
+                    value!(exits),
+                    "{}",
+                    format.name()
+                );
+            }
         }
     }
 }

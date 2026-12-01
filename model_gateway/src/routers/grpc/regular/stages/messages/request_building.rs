@@ -15,7 +15,7 @@ use crate::routers::{
             selection_context_length, BuildStage,
         },
         context::{
-            stage_output, AttemptStamp, BuildOutput, ExecutionPlan, ExecutionPlanKind,
+            stage_output, AttemptStamp, BuildOutput, ExecutionPlan, PlanSettings,
             PreparationOutput, RequestContext,
         },
         proto_wrapper::MultimodalData,
@@ -33,16 +33,12 @@ use crate::routers::{
 /// Builds a backend-specific proto GenerateRequest from the PreparationOutput
 /// and CreateMessageRequest sampling parameters.
 pub(crate) struct MessageRequestBuildingStage {
-    inject_pd_metadata: bool,
-    plan_kind: ExecutionPlanKind,
+    settings: PlanSettings,
 }
 
 impl MessageRequestBuildingStage {
-    pub fn new(inject_pd_metadata: bool, plan_kind: ExecutionPlanKind) -> Self {
-        Self {
-            inject_pd_metadata,
-            plan_kind,
-        }
+    pub fn new(settings: PlanSettings) -> Self {
+        Self { settings }
     }
 }
 
@@ -61,8 +57,7 @@ fn build_messages_backed_plan(
     first_token_tag: bool,
     require_reasoning: bool,
     multimodal_data: Option<MultimodalData>,
-    inject_pd_metadata: bool,
-    plan_kind: ExecutionPlanKind,
+    settings: PlanSettings,
 ) -> Result<(ExecutionPlan, AttemptStamp), Response> {
     let sampling_mask = helpers::SamplingDefaultsMask::from_request_type(&ctx.input.request_type);
     backed_plan::build(
@@ -72,6 +67,8 @@ fn build_messages_backed_plan(
             id_prefix: "msg_",
             model: &messages_request.model,
             processed_text,
+            // A Messages answer has no field for the prompt.
+            return_prompt_text: false,
             token_ids,
             tool_constraints,
             // A Messages body names no format of its own.
@@ -81,8 +78,7 @@ fn build_messages_backed_plan(
             require_reasoning,
             multimodal_data,
             sampling_mask,
-            inject_pd_metadata,
-            plan_kind,
+            settings,
         },
         |client, request_id, processed_text, token_ids, options| {
             client.build_messages_request(
@@ -161,6 +157,7 @@ impl BuildStage for MessageRequestBuildingStage {
             symphony::Asks::Messages {
                 request: &messages_request,
                 continues: messages_request.continues_final_assistant(),
+                has_tools: spec.has_tools,
             },
             &spec.chat_tools,
             &processed_messages.text,
@@ -182,6 +179,7 @@ impl BuildStage for MessageRequestBuildingStage {
                         request: Arc::clone(&messages_request),
                         tools,
                         continues: continued_final_message,
+                        has_tools: spec.has_tools,
                     },
                     reasoning_open: require_reasoning,
                     thought_closed,
@@ -200,8 +198,7 @@ impl BuildStage for MessageRequestBuildingStage {
             first_token,
             require_reasoning,
             multimodal_data,
-            self.inject_pd_metadata,
-            self.plan_kind,
+            self.settings,
         )?;
         spec.reasoning_in_prefill = require_reasoning;
         spec.prompt_tokens = prompt_tokens;
@@ -227,65 +224,10 @@ impl BuildStage for MessageRequestBuildingStage {
 
     #[cfg(test)]
     fn signature(&self) -> String {
-        format!(
-            "MessageRequestBuildingStage(inject_pd_metadata={}, {:?})",
-            self.inject_pd_metadata, self.plan_kind
-        )
+        format!("MessageRequestBuildingStage({})", self.settings.signature())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::messages::CreateMessageRequest;
-    use serde_json::json;
-
-    use super::*;
-    use crate::routers::grpc::{
-        context::ClientSelection,
-        regular::stages::testing::{
-            assert_fixed_request_plan, components, mock_backend_client, FORCED_CALL_TAG,
-        },
-    };
-
-    const MODEL: &str = "test-model";
-
-    /// The builder's sequence on the fixed request of
-    /// [`assert_fixed_request_plan`], asked as a Messages request with no
-    /// worker selected and the prompt's thought decided closed: the plan and
-    /// the stamp read as pinned there, with the id under the Messages prefix.
-    #[tokio::test]
-    async fn a_fixed_messages_request_builds_the_pinned_plan_and_stamp() {
-        let (client, engine) = mock_backend_client(MODEL).await;
-        let messages: Arc<CreateMessageRequest> = Arc::new(
-            serde_json::from_value(json!({
-                "model": MODEL, "temperature": 0.5, "max_tokens": 7,
-                "messages": [{"role": "user", "content": "hi"}]
-            }))
-            .expect("a Messages request"),
-        );
-        let mut ctx = RequestContext::for_messages(
-            Arc::clone(&messages),
-            None,
-            MODEL.to_string(),
-            components(),
-        );
-        ctx.state.clients = Some(ClientSelection::Single { client });
-        let (plan, stamp) = build_messages_backed_plan(
-            &mut ctx,
-            &messages,
-            "<prompt>".to_string(),
-            vec![1, 2, 3],
-            Some(("structural_tag".to_string(), FORCED_CALL_TAG.to_string())),
-            None,
-            false,
-            false,
-            None,
-            false,
-            ExecutionPlanKind::Single,
-        )
-        .map_err(|refusal| refusal.status())
-        .expect("built");
-        engine.abort();
-        assert_fixed_request_plan(&plan, &stamp, "msg_");
-    }
-}
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/messages/request_building/tests.rs"]
+mod tests;

@@ -1,7 +1,7 @@
 //! Chat message processing, tool constraints, and shared utilities for gRPC routers.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -15,15 +15,18 @@ use axum::{
 use bytes::Bytes;
 use llm_multimodal::{MediaPartOrder, Modality};
 use llm_tokenizer::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, PreparedTools},
+    chat_template::{
+        ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, TemplateFailure,
+        TemplateRefusal, ThinkingKeyName,
+    },
     traits::{Encoding, PromptEncoding, Tokenizer},
     StopRules, StopSequenceConfig, StopSequenceDecoder,
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     common::{
-        ContentPart, FunctionCallResponse, StringOrArray, Tool, ToolCall, ToolChoice,
-        ToolChoiceValue,
+        ContentPart, FunctionCallResponse, ResponseFormat, StringOrArray, Tool, ToolCall,
+        ToolChoice, ToolChoiceValue,
     },
     generate::GenerateFinishReason,
     profile::ProviderProfile,
@@ -35,7 +38,7 @@ use tool_parser::types::ToolCallItem;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
-use super::prepared_tools::prepare_tools;
+use super::prepared_tools::{prepare_tools_with_calls, ForcedCalls};
 use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
@@ -399,18 +402,27 @@ where
 
 /// Tokenize `text` through the offload policy of [`offload`]: a prompt below
 /// the threshold ([`offloads`]) encodes in place, from the caller's own text;
-/// one at or above it is copied once, for the blocking task, which outlives
-/// the borrow.
+/// one at or above it is lent to the blocking task, which outlives a borrow:
+/// the text moves into the task and comes back with its encoding, so the task
+/// reads the caller's own bytes and the prompt is not copied. A failed encode
+/// hands the text back as well; a pool that fails itself (a task that
+/// panicked) leaves `text` empty.
 pub(crate) async fn encode_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     add_special_tokens: bool,
 ) -> anyhow::Result<Encoding> {
     if !offloads(text.len()) {
         return tokenizer.encode(text, add_special_tokens);
     }
-    let text = text.to_string();
-    pool(move || tokenizer.encode(&text, add_special_tokens)).await
+    let lent = std::mem::take(text);
+    let (encoding, lent) = pool(move || {
+        let encoding = tokenizer.encode(&lent, add_special_tokens);
+        Ok((encoding, lent))
+    })
+    .await?;
+    *text = lent;
+    encoding
 }
 
 /// What one call has encoded or decoded on the runtime thread since it last
@@ -589,11 +601,11 @@ where
 }
 
 /// Tokenize a rendered chat prompt the way its renderer said to: a deferred
-/// encode runs as the job the renderer prepared, anything else encodes `text`.
-/// Both take the same offload policy as [`encode_blocking`].
+/// encode runs as the job the renderer prepared, anything else encodes `text`,
+/// lent as [`encode_blocking`] takes it. Both take the same offload policy.
 pub(crate) async fn encode_prompt_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     encoding: PromptEncoding,
 ) -> anyhow::Result<Encoding> {
     match encoding {
@@ -608,10 +620,21 @@ pub(crate) async fn encode_prompt_blocking(
 /// kept; absent arguments are an empty object.
 pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) {
     for msg in messages {
-        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        // One walk of the turn's few fields finds its role and its tool
+        // calls: a keyed lookup hashes its key, and most turns of a
+        // conversation hold no call.
+        let Some(fields) = msg.as_object_mut() else {
             continue;
+        };
+        let (mut assistant, mut tool_calls) = (false, None);
+        for (key, value) in fields.iter_mut() {
+            match key.as_str() {
+                "role" => assistant = value.as_str() == Some("assistant"),
+                "tool_calls" => tool_calls = value.as_array_mut(),
+                _ => {}
+            }
         }
-        let Some(tool_calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+        let (true, Some(tool_calls)) = (assistant, tool_calls) else {
             continue;
         };
         for call in tool_calls {
@@ -668,7 +691,7 @@ pub(crate) fn process_content_format(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, PromptError> {
     process_content_format_with_order(
         messages,
         content_format,
@@ -678,7 +701,7 @@ pub(crate) fn process_content_format(
 }
 
 pub(super) const REASONING_EFFORT_KEY: &str = "reasoning_effort";
-const TOOL_CHOICE_KEY: &str = "tool_choice";
+pub(super) const TOOL_CHOICE_KEY: &str = "tool_choice";
 const RESPONSE_FORMAT_KEY: &str = "response_format";
 
 /// The template kwarg both prompt paths tell the tool choice through: the
@@ -698,18 +721,49 @@ pub(crate) fn insert_tool_choice_kwarg(
 /// owns interpretation (level→value mapping, `tool_choice`/`response_format`
 /// rendering, defaulting, and validation); an explicit `chat_template_kwargs`
 /// entry wins, except for `reasoning_effort`: the request-level effort
-/// (`thinking.effort`, else the top-level field) is written over an entry,
-/// as the engine's own server renders it.
-fn build_chat_template_kwargs(request: &ChatCompletionRequest) -> HashMap<String, Value> {
+/// (`thinking.effort`, else the top-level field) owns the key, as the
+/// engine's own server renders it, written over an entry as the request's
+/// provider profile hands it to the template
+/// (`ProviderProfile::template_reasoning_effort`, given the thinking
+/// preference the prompt renders with: the template's own `thinking_mode`
+/// switch among the kwargs where the template reads that key, `thinking_key`
+/// being the tokenizer's detected thinking key as the backed plan gates its
+/// mode kwargs, else the typed toggle or the profile's reading of the effort),
+/// and the entry removed when the profile hands the template none. A control
+/// the renderer never reads (`reads`: the tokenizer's
+/// [`Tokenizer::template_reads`]) is left out: it could not reach the prompt,
+/// and a `response_format` carries a schema the copy into the kwarg walks
+/// node by node.
+fn build_chat_template_kwargs(
+    request: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    thinking_key: Option<ThinkingKeyName>,
+    reads: impl Fn(&str) -> bool,
+) -> HashMap<String, Value> {
     let request_kwargs = request
         .chat_template_kwargs
         .as_ref()
         .map_or(0, HashMap::len);
-    let reasoning_effort = request.effective_reasoning_effort();
+    let explicit = matches!(thinking_key, Some(ThinkingKeyName::ThinkingMode))
+        .then(|| provider.thinking_from_template_kwargs(request.chat_template_kwargs.as_ref()))
+        .flatten();
+    let reasoning_effort = provider.template_reasoning_effort(
+        request.effective_reasoning_effort(),
+        explicit.or_else(|| request.template_thinking_for(provider)),
+    );
+    let tool_choice = request
+        .tool_choice
+        .as_ref()
+        .filter(|_| reads(TOOL_CHOICE_KEY));
+    let response_format = request
+        .response_format
+        .as_ref()
+        .filter(|_| reads(RESPONSE_FORMAT_KEY));
     // A plain request (no tool choice, no response format, no kwargs, no
-    // effort) renders with no kwargs at all: its map stays unallocated.
-    let mut combined = if request.tool_choice.is_some()
-        || request.response_format.is_some()
+    // effort), or one whose controls the template never reads, renders with
+    // no kwargs at all: its map stays unallocated.
+    let mut combined = if tool_choice.is_some()
+        || response_format.is_some()
         || request_kwargs > 0
         || reasoning_effort.is_some()
     {
@@ -717,10 +771,10 @@ fn build_chat_template_kwargs(request: &ChatCompletionRequest) -> HashMap<String
     } else {
         HashMap::new()
     };
-    if let Some(tool_choice) = &request.tool_choice {
+    if let Some(tool_choice) = tool_choice {
         insert_tool_choice_kwarg(&mut combined, tool_choice);
     }
-    if let Some(response_format) = &request.response_format {
+    if let Some(response_format) = response_format {
         if let Ok(value) = serde_json::to_value(response_format) {
             combined.insert(RESPONSE_FORMAT_KEY.to_string(), value);
         }
@@ -728,11 +782,18 @@ fn build_chat_template_kwargs(request: &ChatCompletionRequest) -> HashMap<String
     if let Some(template_kwargs) = &request.chat_template_kwargs {
         combined.extend(template_kwargs.clone());
     }
-    if let Some(reasoning_effort) = reasoning_effort {
-        combined.insert(
-            REASONING_EFFORT_KEY.to_string(),
-            Value::String(reasoning_effort.to_string()),
-        );
+    if request.effective_reasoning_effort().is_some() {
+        match reasoning_effort {
+            Some(reasoning_effort) => {
+                combined.insert(
+                    REASONING_EFFORT_KEY.to_string(),
+                    Value::String(reasoning_effort.to_string()),
+                );
+            }
+            None => {
+                combined.remove(REASONING_EFFORT_KEY);
+            }
+        }
     }
     combined
 }
@@ -748,9 +809,60 @@ fn resolve_template_thinking(
     request.template_thinking_for(provider)
 }
 
-/// gRPC backends require content parts the gateway knows how to render, and
-/// a refusal part only where the contract defines it: on an assistant turn.
+/// Validate content sent to a model template, using the tool declarations
+/// that the template will receive; `media` says how the caller's road lists
+/// the request's media.
+pub(crate) fn validate_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    media: MediaListing,
+) -> Result<(), String> {
+    validate_chat_parts(&request.messages, Some(request), media)
+}
+
+/// Validate gRPC chat content outside the regular template preparation path:
+/// the door of the plain render ([`process_chat_messages_with_encoding`]) and
+/// of a builder that lists no media ahead of it.
 pub(crate) fn validate_chat_content_parts(messages: &[ChatMessage]) -> Result<(), String> {
+    validate_chat_parts(messages, None, MediaListing::AsRendered)
+}
+
+/// How the road a chat request takes lists its media for the placeholders of
+/// its prompt, which decides the roles the door takes a media part in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaListing {
+    /// As the rendered prompt holds them
+    /// (`multimodal::media_plan_chat_as_rendered`): a media part is taken in
+    /// every role whose media the plan lists.
+    AsRendered,
+    /// In request order: a renderer may move a system, developer or root
+    /// message, and a media part of one would then be bound to the
+    /// placeholder of another, so the door keeps media to user and tool
+    /// messages.
+    RequestOrder,
+}
+
+impl MediaListing {
+    /// The roles a media part is taken in, as the refusal names them.
+    fn taking_roles(self) -> &'static str {
+        match self {
+            Self::AsRendered => "user, tool, system, developer and root",
+            Self::RequestOrder => "user and tool",
+        }
+    }
+}
+
+/// Reject unsupported parts and permit a homogeneous list of declared Flash
+/// tool references only in a tool message sent to the model template.
+fn validate_chat_parts(
+    messages: &[ChatMessage],
+    template_request: Option<&ChatCompletionRequest>,
+    media: MediaListing,
+) -> Result<(), String> {
+    let mut declared = DeclaredFunctions::of(
+        template_request
+            .and_then(|request| request.tools.as_deref())
+            .unwrap_or_default(),
+    );
     for message in messages {
         let content = match message {
             ChatMessage::System { content, .. }
@@ -762,6 +874,24 @@ pub(crate) fn validate_chat_content_parts(messages: &[ChatMessage]) -> Result<()
             ChatMessage::Function { .. } => None,
         };
         let assistant = matches!(message, ChatMessage::Assistant { .. });
+        // The roles whose content this door keeps to text: a media part
+        // there is refused here, before any fetch, in this door's own
+        // sentence. The plan lists no media of an assistant message, so such
+        // a part would reach no prompt on any road, or stand one too many
+        // against the anchors of a template that renders it. A system,
+        // developer or root part is refused where the road lists media in
+        // request order ([`MediaListing::RequestOrder`]). The binding carries
+        // the role's article for the sentence.
+        let in_request_order = media == MediaListing::RequestOrder;
+        let text_only_role = match message {
+            ChatMessage::System { .. } => in_request_order.then_some("a system"),
+            ChatMessage::Developer { .. } => in_request_order.then_some("a developer"),
+            ChatMessage::Assistant { .. } => Some("an assistant"),
+            ChatMessage::Root { .. } => in_request_order.then_some("a root"),
+            ChatMessage::User { .. } | ChatMessage::Tool { .. } | ChatMessage::Function { .. } => {
+                None
+            }
+        };
         if let Some(MessageContent::Parts(parts)) = content {
             for part in parts {
                 match part {
@@ -770,6 +900,15 @@ pub(crate) fn validate_chat_content_parts(messages: &[ChatMessage]) -> Result<()
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("<missing>");
+                        if template_request.is_some_and(|request| {
+                            type_name == "tool_reference"
+                                && matches!(message, ChatMessage::Tool { .. })
+                                && ProviderProfile::for_model(&request.model)
+                                    .supports_chat_tool_references(&request.model)
+                        }) {
+                            validate_tool_references(parts, &mut declared)?;
+                            break;
+                        }
                         return Err(format!(
                             "Unsupported chat content part type {type_name:?} for gRPC backends"
                         ));
@@ -781,9 +920,122 @@ pub(crate) fn validate_chat_content_parts(messages: &[ChatMessage]) -> Result<()
                                 .to_string(),
                         );
                     }
-                    _ => {}
+                    _ => {
+                        if let (Some(kind), Some(role)) = (media_part_type(part), text_only_role) {
+                            return Err(format!(
+                                "Unsupported chat content part type {kind:?} in {role} message \
+                                 for gRPC backends: media parts are taken in {} messages",
+                                media.taking_roles()
+                            ));
+                        }
+                    }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// The wire name (`type`) of a media content part; `None` for any other part.
+fn media_part_type(part: &ContentPart) -> Option<&'static str> {
+    match part {
+        ContentPart::ImageUrl { .. } => Some("image_url"),
+        ContentPart::AudioUrl { .. } => Some("audio_url"),
+        ContentPart::InputAudio { .. } => Some("input_audio"),
+        ContentPart::VideoUrl { .. } => Some("video_url"),
+        ContentPart::Text { .. } | ContentPart::Refusal { .. } | ContentPart::Unknown(_) => None,
+    }
+}
+
+/// The tool references of a request that scan its declarations: an ordinary
+/// request holds a handful, and a scan for each costs less than gathering
+/// every declared name.
+const SCANNED_TOOL_REFERENCES: usize = 8;
+
+/// Whether the function tools of a request declare a name, asked once for
+/// each tool reference of the request.
+///
+/// The first [`SCANNED_TOOL_REFERENCES`] questions scan the declarations;
+/// from the next on the names are gathered once into a set. A request so
+/// reads its declarations at most `SCANNED_TOOL_REFERENCES + 1` times over,
+/// whatever the count of its references and of the messages that hold them.
+struct DeclaredFunctions<'a> {
+    tools: &'a [Tool],
+    asked: usize,
+    names: Option<HashSet<&'a str>>,
+}
+
+impl<'a> DeclaredFunctions<'a> {
+    fn of(tools: &'a [Tool]) -> Self {
+        Self {
+            tools,
+            asked: 0,
+            names: None,
+        }
+    }
+
+    fn holds(&mut self, name: &str) -> bool {
+        let tools = self.tools;
+        if self.asked < SCANNED_TOOL_REFERENCES {
+            self.asked += 1;
+            return function_names(tools).any(|declared| declared == name);
+        }
+        self.names
+            .get_or_insert_with(|| function_names(tools).collect())
+            .contains(name)
+    }
+}
+
+/// The names of the function tools among `tools`, in their order.
+fn function_names(tools: &[Tool]) -> impl Iterator<Item = &str> {
+    tools.iter().filter_map(|tool| {
+        #[cfg(test)]
+        count_declaration_read();
+        (tool.tool_type == "function").then_some(tool.function.name.as_str())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tool declarations this thread read to answer tool references: the
+    /// work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static DECLARATIONS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one tool declaration read on this thread.
+#[cfg(test)]
+fn count_declaration_read() {
+    DECLARATIONS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The tool declarations this thread read to answer tool references so far.
+#[cfg(test)]
+fn declarations_read() -> u64 {
+    DECLARATIONS_READ.with(std::cell::Cell::get)
+}
+
+/// The template selects the reference path by the first block and emits only
+/// matching tools. Refuse mixed lists and unknown names before they can lose
+/// content in that rendering.
+fn validate_tool_references(
+    parts: &[ContentPart],
+    declared: &mut DeclaredFunctions<'_>,
+) -> Result<(), String> {
+    for part in parts {
+        let fields = match part {
+            ContentPart::Unknown(fields)
+                if fields.get("type").and_then(Value::as_str) == Some("tool_reference") =>
+            {
+                fields
+            }
+            _ => return Err("tool_reference content must contain only tool references".into()),
+        };
+        let name = fields.get("name").and_then(Value::as_str);
+        if !name.is_some_and(|name| declared.holds(name)) {
+            return Err(
+                "tool_reference.name must name a function available to the template".into(),
+            );
         }
     }
     Ok(())
@@ -802,16 +1054,80 @@ pub(crate) fn empty_content(content_format: ChatTemplateContentFormat) -> Value 
     }
 }
 
+/// Media text shorter than this stays in the template value: leaving it out
+/// takes a copy of the message, which costs more than a short text does.
+const MEDIA_TEXT_LEFT_OUT: usize = 64 << 10;
+
+/// A copy of `message` with the text of each media part (a URL, a `data:`
+/// URL, base64 audio) left empty, for a template value whose content
+/// transform drops that text: megabytes the value would otherwise copy.
+/// `None` where the media text is short, or shorter than the text the copy
+/// clones.
+fn without_media_text(message: &ChatMessage) -> Option<ChatMessage> {
+    let content = match message {
+        ChatMessage::System { content, .. }
+        | ChatMessage::User { content, .. }
+        | ChatMessage::Tool { content, .. }
+        | ChatMessage::Developer { content, .. }
+        | ChatMessage::Root { content, .. } => content,
+        ChatMessage::Assistant { .. } | ChatMessage::Function { .. } => return None,
+    };
+    let MessageContent::Parts(parts) = content else {
+        return None;
+    };
+    let (mut media, mut text) = (0, 0);
+    for part in parts {
+        match part {
+            ContentPart::ImageUrl { image_url } => media += image_url.url.len(),
+            ContentPart::AudioUrl { audio_url } => media += audio_url.url.len(),
+            ContentPart::VideoUrl { video_url } => media += video_url.url.len(),
+            ContentPart::InputAudio { input_audio } => media += input_audio.data.len(),
+            _ => text += part.text().map_or(0, str::len),
+        }
+    }
+    if media < MEDIA_TEXT_LEFT_OUT.max(text) {
+        return None;
+    }
+    let mut light = message.clone();
+    if let ChatMessage::System { content, .. }
+    | ChatMessage::User { content, .. }
+    | ChatMessage::Tool { content, .. }
+    | ChatMessage::Developer { content, .. }
+    | ChatMessage::Root { content, .. } = &mut light
+    {
+        if let MessageContent::Parts(parts) = content {
+            for part in parts {
+                match part {
+                    ContentPart::ImageUrl { image_url } => image_url.url = Arc::default(),
+                    ContentPart::AudioUrl { audio_url } => audio_url.url = Arc::default(),
+                    ContentPart::VideoUrl { video_url } => video_url.url = Arc::default(),
+                    ContentPart::InputAudio { input_audio } => input_audio.data = Arc::default(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(light)
+}
+
 fn process_content_format_with_order(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, PromptError> {
+    // The transform below writes a media part without its text under the
+    // OpenAI format, and under the string format wherever the template has
+    // placeholders: there the text stays out of the value from the start.
+    let drops_media_text =
+        matches!(content_format, ChatTemplateContentFormat::OpenAI) || placeholder_tokens.is_some();
     messages
         .iter()
         .map(|message| {
-            let mut message_json = serde_json::to_value(message)
+            let light = drops_media_text
+                .then(|| without_media_text(message))
+                .flatten();
+            let mut message_json = serde_json::to_value(light.as_ref().unwrap_or(message))
                 .map_err(|e| format!("Failed to serialize message: {e}"))?;
 
             if let Some(obj) = message_json.as_object_mut() {
@@ -819,8 +1135,14 @@ fn process_content_format_with_order(
                 // template from its content, tool calls, reasoning and name. A
                 // replayed refusal, audio reference or deprecated function call
                 // is kept for an upstream and left out here, so the prompt is
-                // the one the engine itself renders.
-                if obj.get("role").and_then(Value::as_str) == Some("assistant") {
+                // the one the engine itself renders. The message's own fields
+                // say what its JSON form holds, here and below: a turn of plain
+                // text pays no keyed lookup.
+                if matches!(
+                    message,
+                    ChatMessage::Assistant { refusal, audio, function_call, .. }
+                        if refusal.is_some() || audio.is_some() || function_call.is_some()
+                ) {
                     for key in ["refusal", "audio", "function_call"] {
                         obj.remove(key);
                     }
@@ -834,20 +1156,36 @@ fn process_content_format_with_order(
                 // tests, splits or concatenates every message's content cannot
                 // take.
                 if matches!(
-                    obj.get("role").and_then(|v| v.as_str()),
-                    Some("assistant" | "function")
-                ) && obj.get("content").is_none_or(Value::is_null)
-                {
+                    message,
+                    ChatMessage::Assistant { content: None, .. }
+                        | ChatMessage::Function { content: None, .. }
+                ) {
                     obj.insert("content".to_string(), empty_content(content_format));
                 }
 
-                if let Some(content_value) = obj.get_mut("content") {
-                    transform_content_field(
-                        content_value,
-                        content_format,
-                        placeholder_tokens,
-                        media_order,
-                    )?;
+                // Only a list of parts is transformed.
+                let parts = match message {
+                    ChatMessage::System { content, .. }
+                    | ChatMessage::Root { content, .. }
+                    | ChatMessage::User { content, .. }
+                    | ChatMessage::Tool { content, .. }
+                    | ChatMessage::Developer { content, .. } => {
+                        matches!(content, MessageContent::Parts(_))
+                    }
+                    ChatMessage::Assistant { content, .. } => {
+                        matches!(content, Some(MessageContent::Parts(_)))
+                    }
+                    ChatMessage::Function { .. } => false,
+                };
+                if parts {
+                    if let Some(content_value) = obj.get_mut("content") {
+                        transform_content_field(
+                            content_value,
+                            content_format,
+                            placeholder_tokens,
+                            media_order,
+                        )?;
+                    }
                 }
             }
 
@@ -877,7 +1215,7 @@ fn transform_content_field(
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
-) -> Result<(), String> {
+) -> Result<(), PromptError> {
     let Some(content_array) = content_value.as_array() else {
         return Ok(()); // Not multimodal, keep as-is
     };
@@ -887,9 +1225,11 @@ fn transform_content_field(
             // Replace media parts with placeholders. The default order builds
             // separate media/text buckets for the front placement; the
             // authored order appends each rendered part as it is encountered.
-            let mut media_parts: Vec<String> = Vec::new();
-            let mut text_parts: Vec<String> = Vec::new();
-            let mut authored_parts: Vec<String> = Vec::new();
+            // The lists borrow the parts from the message's own values and the
+            // template's placeholders; the join copies each part once.
+            let mut media_parts: Vec<&str> = Vec::new();
+            let mut text_parts: Vec<&str> = Vec::new();
+            let mut authored_parts: Vec<&str> = Vec::new();
             for part in content_array {
                 let Some(obj) = part.as_object() else {
                     continue;
@@ -900,8 +1240,8 @@ fn transform_content_field(
                     Some(type_name @ ("text" | "refusal")) => {
                         if let Some(t) = obj.get(type_name).and_then(|t| t.as_str()) {
                             match media_order {
-                                MediaPartOrder::MediaFirst => text_parts.push(t.to_string()),
-                                MediaPartOrder::Authored => authored_parts.push(t.to_string()),
+                                MediaPartOrder::MediaFirst => text_parts.push(t),
+                                MediaPartOrder::Authored => authored_parts.push(t),
                             }
                         }
                     }
@@ -912,17 +1252,21 @@ fn transform_content_field(
                         let Some(tokens) = placeholder_tokens else {
                             continue;
                         };
+                        // Media for a model whose template takes one
+                        // string per message and has no placeholder for
+                        // it: the request asks what the model does not
+                        // take.
                         let placeholder = tokens.get(modality).ok_or_else(|| {
-                            format!(
+                            PromptError::Refused(format!(
                                 "missing {modality} placeholder for string-format chat template"
-                            )
+                            ))
                         })?;
                         match media_order {
                             MediaPartOrder::MediaFirst => {
-                                media_parts.push(placeholder.to_string());
+                                media_parts.push(placeholder);
                             }
                             MediaPartOrder::Authored => {
-                                authored_parts.push(placeholder.to_string());
+                                authored_parts.push(placeholder);
                             }
                         }
                     }
@@ -930,7 +1274,7 @@ fn transform_content_field(
                 }
             }
 
-            let ordered: Vec<String> = match media_order {
+            let ordered: Vec<&str> = match media_order {
                 MediaPartOrder::MediaFirst => media_parts.into_iter().chain(text_parts).collect(),
                 MediaPartOrder::Authored => authored_parts,
             };
@@ -1054,6 +1398,105 @@ pub fn request_as_rendered(
     }
 }
 
+/// Why a request's conversation or input did not become a prompt.
+///
+/// [`Self::Refused`] is a cause the request itself brings and its client can
+/// fix: media for a template with no placeholder for it, a block or a document
+/// source the route does not take, a response format the renderer does not
+/// take with the request's other fields, a conversation the model's template
+/// rejects through its own `raise_exception`, a generate input the route does
+/// not take. A stage writes one WARN for it and marks its answer reported.
+///
+/// [`Self::TemplateFailed`] is a render the model's chat template failed on
+/// its own account, whatever the request holds ([`TemplateFailure`]): the
+/// template is not there to render, or its source alone asks the engine for
+/// another template, a filter, a test or a function that is not there. A
+/// template is its deployment's to fix, so this one cause is answered in the
+/// server's class ([`Self::answer`]) and a broken template alerts instead of
+/// reading as its clients' mistakes.
+///
+/// Every other cause is [`Self::Failed`], which is also what a bare message
+/// converts into: a failure nobody typed as the request's is the
+/// deployment's, and the stage keeps its ERROR line for it. Its answer keeps
+/// the 400 it had, because a request can be the cause of these: a render
+/// that stops on a value (a `chat_template_kwargs` entry of a kind the
+/// template does not expect, or one that takes the name of a function it
+/// calls), a continuation the render cannot make, a tool the template cannot
+/// be handed. A template that breaks on some values fails the same way, and
+/// the render does not tell the two apart.
+#[derive(Debug)]
+pub enum PromptError {
+    Refused(String),
+    TemplateFailed(String),
+    Failed(String),
+}
+
+impl PromptError {
+    /// Whether the request itself is at fault.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+
+    /// Whether the model's chat template failed on its own account.
+    pub fn is_template_failure(&self) -> bool {
+        matches!(self, Self::TemplateFailed(_))
+    }
+
+    /// A template render's failure: the template's own refusal of the
+    /// conversation is the request's, and a failure that is the template's
+    /// whatever the request holds is the template's; any other (no template
+    /// set, a render that stops on a value, a check of the request the render
+    /// makes) is neither.
+    pub(crate) fn of_render(error: &anyhow::Error) -> Self {
+        let message = format!("Failed to apply chat template: {error}");
+        if TemplateRefusal::is(error) {
+            Self::Refused(message)
+        } else if TemplateFailure::is(error) {
+            Self::TemplateFailed(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+
+    /// The answer to the client, under the failure's own text: a 500
+    /// `chat_template_render_failed` for the template's own failure, the 400
+    /// `process_messages_failed` for every other cause. The one mapping for
+    /// the chat stage, the Messages stage and the token count, so the three
+    /// answer a conversation alike.
+    pub(crate) fn answer(self) -> Response {
+        match self {
+            Self::TemplateFailed(message) => {
+                error::internal_error("chat_template_render_failed", message)
+            }
+            Self::Refused(message) | Self::Failed(message) => {
+                error::bad_request("process_messages_failed", message)
+            }
+        }
+    }
+}
+
+impl fmt::Display for PromptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::Refused(message) | Self::TemplateFailed(message) | Self::Failed(message)) = self;
+        f.write_str(message)
+    }
+}
+
+impl From<String> for PromptError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<PromptError> for String {
+    fn from(error: PromptError) -> Self {
+        let (PromptError::Refused(message)
+        | PromptError::TemplateFailed(message)
+        | PromptError::Failed(message)) = error;
+        message
+    }
+}
+
 /// Process chat messages and apply template (shared by both routers)
 /// Requires HuggingFace tokenizer with chat template support
 ///
@@ -1105,6 +1548,7 @@ pub fn process_chat_messages_with_encoding(
         MediaPartOrder::MediaFirst,
         ProviderProfile::for_model(&request.model),
     )
+    .map_err(String::from)
 }
 
 /// Render the chat prompt. The second element says how the tokenize step must
@@ -1116,8 +1560,29 @@ pub(crate) fn process_chat_messages_with_placeholders(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     provider: ProviderProfile,
-) -> Result<(ProcessedMessages, PromptEncoding), String> {
-    let rendered = {
+) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
+    process_chat_messages_with_kept_calls(
+        request,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+    )
+    .map(|(processed, encoding, _)| (processed, encoding))
+}
+
+/// [`process_chat_messages_with_placeholders`] with what the prepared set of
+/// the request's tools keeps for its forced calls (`prepared_tools`), where
+/// the table keeps the set: the chat preparation hands it to the constraint
+/// of a forced call over that very list, which then walks no tools.
+pub(crate) fn process_chat_messages_with_kept_calls(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
+    let (rendered, forced_calls) = {
         // Get content format and transform messages accordingly: the format
         // of the template this request renders through, which a checkpoint
         // may pick by whether the request declares tools.
@@ -1141,9 +1606,38 @@ pub(crate) fn process_chat_messages_with_placeholders(
 
         // The tools as the template reads them, prepared once per distinct
         // tool set and shared by every request that carries the same tools.
-        let prepared_tools = request.tools.as_deref().map(prepare_tools).transpose()?;
+        let (prepared_tools, forced_calls) = request
+            .tools
+            .as_deref()
+            .map(prepare_tools_with_calls)
+            .transpose()?
+            .unzip();
 
-        let combined_template_kwargs = build_chat_template_kwargs(request);
+        let combined_template_kwargs =
+            build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
+                tokenizer.template_reads(name)
+            });
+
+        // A renderer may constrain JSON responses: the actual response format
+        // and the continuation the render will take (an explicit template
+        // argument over the request field) decide the check.
+        if matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+        ) {
+            let continuation = combined_template_kwargs
+                .get("continue_final_message")
+                .and_then(Value::as_bool)
+                .unwrap_or(request.continue_final_message);
+            let assistant_prefix = transformed_messages
+                .last()
+                .filter(|message| continuation && message["role"] == "assistant")
+                .and_then(|message| message["content"].as_str());
+            tokenizer
+                .renderer_capabilities()
+                .validate_json_response(request.separate_reasoning, assistant_prefix)
+                .map_err(|error| PromptError::Refused(error.to_string()))?;
+        }
 
         let final_template_kwargs = if combined_template_kwargs.is_empty() {
             None
@@ -1195,6 +1689,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
                         generation_prompt: false,
                     },
                     PromptEncoding::FromText,
+                    None,
                 ));
             };
             last_msg
@@ -1208,13 +1703,14 @@ pub(crate) fn process_chat_messages_with_placeholders(
         // Apply chat template with the (now possibly shorter) list of messages.
         // The prefill goes into the same call so the text and its encoding are
         // produced together and cannot drift apart.
-        tokenizer
+        let rendered = tokenizer
             .apply_chat_template_with_encoding_owned(
                 transformed_messages,
                 params,
                 assistant_prefix.as_deref(),
             )
-            .map_err(|e| format!("Failed to apply chat template: {e}"))?
+            .map_err(|e| PromptError::of_render(&e))?;
+        (rendered, forced_calls.flatten())
     };
 
     let text = anchor_rendered_markers(placeholder_tokens, &rendered.encoding, rendered.text);
@@ -1226,6 +1722,7 @@ pub(crate) fn process_chat_messages_with_placeholders(
             generation_prompt: rendered.generation_prompt,
         },
         rendered.encoding,
+        forced_calls,
     ))
 }
 
@@ -1414,28 +1911,51 @@ pub(crate) fn generate_tool_call_id(
     tool_index: usize,
     history_count: usize,
 ) -> String {
-    // Case-insensitive substring checks without allocation.
-    let is_kimi = model
-        .as_bytes()
-        .windows(4) // "kimi".len()
-        .any(|window| window.eq_ignore_ascii_case(b"kimi"));
-
-    if !is_kimi {
+    match CallIdFamily::of(model) {
+        Some(family) => family.id(tool_name, tool_index, history_count),
         // Standard OpenAI format: call_{24-char-uuid}
-        return format!("call_{}", &Uuid::now_v7().simple().to_string()[..24]);
+        None => format!("call_{}", &Uuid::now_v7().simple().to_string()[..24]),
+    }
+}
+
+/// A model family whose call ids are numbered by the call's place in the
+/// conversation ([`generate_tool_call_id`] has the forms); every other
+/// model's ids are minted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallIdFamily {
+    KimiK2,
+    KimiK3,
+}
+
+impl CallIdFamily {
+    /// The family `model` names, read from the name.
+    pub(crate) fn of(model: &str) -> Option<Self> {
+        // Case-insensitive substring checks without allocation.
+        let names = |word: &[u8]| {
+            model
+                .as_bytes()
+                .windows(word.len())
+                .any(|window| window.eq_ignore_ascii_case(word))
+        };
+        if !names(b"kimi") {
+            return None;
+        }
+        Some(if names(b"k3") {
+            Self::KimiK3
+        } else {
+            Self::KimiK2
+        })
     }
 
-    let is_k3 = model
-        .as_bytes()
-        .windows(2) // "k3".len()
-        .any(|window| window.eq_ignore_ascii_case(b"k3"));
-
-    if is_k3 {
-        // Kimi-K3 (XTML) opaque format: {name}_{global_index}.
-        format!("{tool_name}_{}", history_count + tool_index)
-    } else {
-        // Kimi-K2 format: functions.{name}:{global_index}.
-        format!("functions.{}:{}", tool_name, history_count + tool_index)
+    /// The id of the call to `tool_name`, the `tool_index`-th of its message,
+    /// after `history_count` calls in the conversation's earlier messages.
+    pub(crate) fn id(self, tool_name: &str, tool_index: usize, history_count: usize) -> String {
+        match self {
+            // Kimi-K3 (XTML) opaque format: {name}_{global_index}.
+            Self::KimiK3 => format!("{tool_name}_{}", history_count + tool_index),
+            // Kimi-K2 format: functions.{name}:{global_index}.
+            Self::KimiK2 => format!("functions.{}:{}", tool_name, history_count + tool_index),
+        }
     }
 }
 
@@ -1517,4 +2037,5 @@ pub(crate) fn parse_finish_reason(
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/utils/chat_utils/tests.rs"]
 mod tests;

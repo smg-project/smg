@@ -62,6 +62,7 @@ pub fn muse_spark() -> Format {
         .transition("call", "eot", "message")
         .calls(CallSyntax::Shaped(shape::intern(call_shape())))
         .framing("message")
+        .addressed_messages()
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|end_of_text|>", "<|eot|>"])
@@ -191,6 +192,8 @@ fn word() -> Class {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use openai_protocol::common::Tool;
     use serde_json::{json as value, Value};
 
@@ -547,6 +550,111 @@ mod tests {
     }
 
     #[test]
+    fn a_text_handed_on_without_its_thought_reads_its_answer_and_calls_in_their_messages() {
+        // Turns as the template renders them, each read twice with no prompt, as two readers in
+        // a row read a whole text: the first takes the thought and hands on its content, the
+        // second reads the answer, an update and the calls of what it was handed. The bytes
+        // handed on are pinned: the header of an answer and of an update, each invoke and the
+        // end of every message but a call's closed whole stand as written, the thought's end
+        // too; a call's own header, its block and the end after the block are text between two
+        // messages, dropped.
+        let thought = " to=self<|message|>The user asks about Paris.<|eom|><|start|>assistant";
+        let call = concat!(
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let paris = ("get_weather".to_string(), value!({"city": "Paris"}));
+        // An invoke up to its close, and whole: what the first reader hands on of a call.
+        let cut = concat!(
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+        );
+        let invoke = format!("{cut}</atem:invoke>");
+        let done = "<|start|>assistant to=user<|message|>Done";
+        let turns = [
+            (
+                thought,
+                " to=user<|message|>It is sunny.<|eot|>".to_string(),
+                "<|eom|>to=user<|message|>It is sunny.<|eot|>".to_string(),
+                "It is sunny.",
+                vec![],
+            ),
+            (
+                thought,
+                format!(" to=user<|message|>It is sunny.<|eom|>{call}"),
+                format!("<|eom|>to=user<|message|>It is sunny.<|eom|>{invoke}"),
+                "It is sunny.",
+                vec![paris.clone()],
+            ),
+            (
+                thought,
+                format!(" to=commentary<|message|>Checking.<|eom|>{call}"),
+                format!("<|eom|>to=commentary<|message|>Checking.<|eom|>{invoke}"),
+                "Checking.",
+                vec![paris.clone()],
+            ),
+            (
+                "",
+                format!(" to=user<|message|>It is sunny.<|eom|>{call}"),
+                format!("to=user<|message|>It is sunny.<|eom|>{invoke}"),
+                "It is sunny.",
+                vec![paris.clone()],
+            ),
+            // A call cut by the end of its message, an answer behind it: the end handed on
+            // closes the call for the second reader too.
+            (
+                thought,
+                format!(" to=get_weather<|message|><atem:function_calls>\n{cut}<|eom|>{done}"),
+                format!("<|eom|>{cut}<|eom|>to=user<|message|>Done"),
+                "Done",
+                vec![paris],
+            ),
+        ];
+        for (opening, rest, written, answer, asked) in turns {
+            let output = format!("{opening}{rest}");
+            let first = muse_spark().without_calls_as_written();
+            let prompt = first.unprompted(&output);
+            let events = drive_to(
+                &mut Engine::new(first, declared()),
+                &prompt,
+                &[output.as_str()],
+                EngineFinish::Stop,
+            );
+            let told = if opening.is_empty() {
+                ""
+            } else {
+                "The user asks about Paris."
+            };
+            assert_eq!(reasoning(&events), told, "{output:?}");
+            assert_eq!(malformed_texts(&events), Vec::<&str>::new(), "{output:?}");
+            let handed = content(&events);
+            assert_eq!(handed, written, "{output:?}");
+            let second = muse_spark().without_reasoning();
+            let prompt = second.unprompted(&handed);
+            let events = drive_to(
+                &mut Engine::new(second, declared()),
+                &prompt,
+                &[handed.as_str()],
+                EngineFinish::Stop,
+            );
+            assert_eq!(content(&events), answer, "{handed:?}");
+            assert_eq!(calls(&events), asked, "{handed:?}");
+            assert_eq!(malformed_texts(&events), Vec::<&str>::new(), "{handed:?}");
+        }
+        // With the variant that keeps the thought, whichever is made first, every marker of the
+        // frame is shown, the thought's header too.
+        let both = [
+            muse_spark().without_calls_as_written().without_reasoning(),
+            muse_spark().without_reasoning().without_calls_as_written(),
+        ];
+        for format in both {
+            assert!((0..7).all(|terminal| format.shown(terminal)));
+        }
+    }
+
+    #[test]
     fn the_prompt_decides_where_the_output_starts() {
         // An earlier turn's call and a user's quoted markers move nothing: the replay starts
         // after the last `<|start|>assistant`.
@@ -604,24 +712,29 @@ mod tests {
 
     #[test]
     fn a_forced_call_is_written_as_the_template_writes_a_calls_message() {
+        // Each call is a message of its own: its lead, then the invoke. Between two calls the
+        // template closes one message and opens the next.
         let payload = required_payload(false);
-        assert_eq!(
-            payload["format"]["elements"][0],
-            value!({"type": "or", "elements": [
-                {"type": "const_string", "value": " to=get_weather<|message|><atem:function_calls>\n"},
-                {"type": "const_string", "value": " to=lookup<|message|><atem:function_calls>\n"},
-            ]})
-        );
-        let calls = &payload["format"]["elements"][1];
-        assert_eq!(calls["type"], "triggered_tags");
-        assert_eq!(calls["triggers"], value!(["<atem:invoke"]));
+        let calls = &payload["format"]["elements"][0];
+        assert_eq!(calls["type"], "tags_with_separator");
         assert_eq!(calls["at_least_one"], true);
         assert_eq!(
+            calls["separator"],
+            "\n</atem:function_calls><|eom|><|start|>assistant"
+        );
+        assert_eq!(
             calls["tags"][0]["begin"],
-            "<atem:invoke name=\"get_weather\">\n"
+            " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
         );
         assert_eq!(calls["tags"][0]["end"], "</atem:invoke>");
-        assert_eq!(calls["tags"][1]["begin"], "<atem:invoke name=\"lookup\">\n");
+        assert_eq!(
+            calls["tags"][1]["begin"],
+            " to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n"
+        );
+        assert_eq!(
+            payload["format"]["elements"][1],
+            value!({"type": "const_string", "value": "\n</atem:function_calls>"})
+        );
         let city = calls["tags"][0]["content"].to_string();
         assert!(
             city.contains("<atem:parameter name=\\\"city\\\">"),
@@ -641,6 +754,13 @@ mod tests {
             )
             .expect("a tag")
             .payload();
+        assert_eq!(
+            one["format"]["elements"][0],
+            value!({"type": "or", "elements": [
+                {"type": "const_string", "value": " to=get_weather<|message|><atem:function_calls>\n"},
+                {"type": "const_string", "value": " to=lookup<|message|><atem:function_calls>\n"},
+            ]})
+        );
         assert_eq!(one["format"]["elements"][1]["stop_after_first"], true);
         // With the thought left open by the prompt, free text leads the call.
         let open = required_payload(true);
@@ -650,7 +770,7 @@ mod tests {
     #[test]
     fn a_json_answer_is_the_answers_message_with_the_schema_in_it() {
         let grammar = muse_spark()
-            .answer_grammar(&value!({"type": "object"}), false)
+            .answer_grammar(&Arc::new(value!({"type": "object"})), false)
             .expect("an answer tag");
         let payload = grammar.payload();
         assert_eq!(payload["format"]["type"], "tag");

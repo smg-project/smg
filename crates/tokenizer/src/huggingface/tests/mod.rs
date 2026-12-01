@@ -1,3 +1,4 @@
+mod built;
 mod segment;
 mod structural;
 
@@ -628,6 +629,48 @@ fn a_llama_class_checkpoint_shipped_without_config_json_encodes_as_its_class() {
     assert_eq!(ids_of(&tokenizer, text), class);
 }
 
+/// Written with a `config.json` whose model type the reference reads as
+/// the file (`phi3`), the same fixture keeps its `Prepend` normalizer and
+/// takes the direct path, with the file's ids: the marker before the space
+/// after `<s>` (`▁▁`, 259) is what the normalizer adds and the class's
+/// `Always` scheme does not. The direct path needs the byte tokens a
+/// byte-fallback vocabulary carries, so the test adds the 256 of them at
+/// the ids such a vocabulary gives them (3..=258), below every id the
+/// fixture's pieces have. Under the opt-in v1 pipeline every file takes
+/// that pipeline, so the test runs without it.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_file_kept_for_its_model_type_takes_the_direct_path_with_the_files_ids() {
+    let temp = TempDir::new().unwrap();
+    let mut file: serde_json::Value = serde_json::from_str(BYTE_FALLBACK_TOKENIZER_JSON).unwrap();
+    let vocab = file["model"]["vocab"].as_object_mut().unwrap();
+    for byte in 0..=255u32 {
+        vocab.insert(format!("<0x{byte:02X}>"), json!(3 + byte));
+    }
+    let path = temp.path().join("tokenizer.json");
+    fs::write(&path, file.to_string()).unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({
+            "tokenizer_class": "LlamaTokenizer", "legacy": false, "bos_token": "<s>",
+            "eos_token": "</s>", "unk_token": "<unk>", "clean_up_tokenization_spaces": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        json!({"model_type": "phi3", "architectures": ["Phi3ForCausalLM"]}).to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    assert_eq!(tokenizer.encode_path(), EncodePath::Native);
+    assert_eq!(
+        ids_of(&tokenizer, "> <s> </s> <|"),
+        [1405, 29871, 1, 259, 2, 29871, 529, 29989]
+    );
+}
+
 #[test]
 fn response_template_is_retained_from_tokenizer_config() {
     let temp = TempDir::new().unwrap();
@@ -944,6 +987,41 @@ fn the_loader_reads_a_named_template_list_and_a_template_file_stands_alone() {
             .unwrap(),
         "f"
     );
+}
+
+/// The order of a request's media follows the template the request renders
+/// through, and a declared tools list picks the `tool_use` template of a
+/// named pair also where it holds no tool. The `default` template here has
+/// a branch for the `developer` role and the `tool_use` one has none, so
+/// only a request that declares a list has its developer message merged to
+/// the front.
+#[test]
+fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    let tool_use = "{% for message in messages %}{{ message['content'] }}{% endfor %}";
+    let default = "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>\
+                   {% endif %}{{ message['content'] }}{% endfor %}";
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "default", "template": default},
+            {"name": "tool_use", "template": tool_use}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+
+    let roles = ["user", "developer"];
+    assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+    for declared in [0, 1] {
+        assert_eq!(
+            tokenizer.rendered_message_order(&roles, Some(declared)),
+            Some(vec![1, 0])
+        );
+    }
 }
 
 /// A multimodal checkpoint may ship the processor's legacy

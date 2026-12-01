@@ -62,6 +62,17 @@ pub struct WorkerOverrides {
 }
 
 impl WorkerOverrides {
+    /// Serving, with no info, both info RPCs served and no load poll yet.
+    fn fresh() -> Self {
+        Self {
+            serving: AtomicBool::new(true),
+            info: Mutex::new(BTreeMap::new()),
+            loads_polls: AtomicUsize::new(0),
+            model_info: AtomicU8::new(InfoAnswer::Served as u8),
+            server_info: AtomicU8::new(InfoAnswer::Served as u8),
+        }
+    }
+
     /// Whether the health check answers `healthy` (the default).
     pub fn serving(&self) -> bool {
         self.serving.load(Ordering::Relaxed)
@@ -136,34 +147,59 @@ static OVERRIDES: OnceLock<Mutex<BTreeMap<u16, Arc<WorkerOverrides>>>> = OnceLoc
 pub fn for_port(port: u16) -> Arc<WorkerOverrides> {
     let map = OVERRIDES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(map.entry(port).or_insert_with(|| {
-        Arc::new(WorkerOverrides {
-            serving: AtomicBool::new(true),
-            info: Mutex::new(BTreeMap::new()),
-            loads_polls: AtomicUsize::new(0),
-            model_info: AtomicU8::new(InfoAnswer::Served as u8),
-            server_info: AtomicU8::new(InfoAnswer::Served as u8),
-        })
-    }))
+    Arc::clone(
+        map.entry(port)
+            .or_insert_with(|| Arc::new(WorkerOverrides::fresh())),
+    )
 }
 
-/// The reported info as the `server_args` struct of a server-info answer.
+/// Fresh overrides for a worker about to serve on `port`, in place of any
+/// that a finished worker on the same port left. A test that binds port 0
+/// can be handed a port an earlier test's worker served on, and would
+/// otherwise inherit that worker's answers (a failing model info, a patched
+/// info, a health check answering not serving). Take them after binding and
+/// before the worker serves, so the worker and its caller hold the same
+/// overrides.
+pub fn fresh_for_port(port: u16) -> Arc<WorkerOverrides> {
+    let map = OVERRIDES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    let fresh = Arc::new(WorkerOverrides::fresh());
+    map.insert(port, Arc::clone(&fresh));
+    fresh
+}
+
+/// The reported info as the `server_args` struct of a server-info answer: a
+/// list and an object go out as a list and a struct of their members, as an
+/// engine servicer sends its server args.
 pub fn server_args(info: &BTreeMap<String, Value>) -> prost_types::Struct {
-    let fields = info
-        .iter()
-        .map(|(key, value)| {
-            let kind = match value {
-                Value::Bool(b) => prost_types::value::Kind::BoolValue(*b),
-                Value::Number(n) => {
-                    prost_types::value::Kind::NumberValue(n.as_f64().unwrap_or(0.0))
-                }
-                Value::String(s) => prost_types::value::Kind::StringValue(s.clone()),
-                other => prost_types::value::Kind::StringValue(other.to_string()),
-            };
-            (key.clone(), prost_types::Value { kind: Some(kind) })
-        })
-        .collect();
-    prost_types::Struct { fields }
+    prost_types::Struct {
+        fields: info
+            .iter()
+            .map(|(key, value)| (key.clone(), proto_value(value)))
+            .collect(),
+    }
+}
+
+/// A JSON value as the proto value of its own kind.
+fn proto_value(value: &Value) -> prost_types::Value {
+    use prost_types::value::Kind;
+
+    let kind = match value {
+        Value::Null => Kind::NullValue(0),
+        Value::Bool(flag) => Kind::BoolValue(*flag),
+        Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or(0.0)),
+        Value::String(text) => Kind::StringValue(text.clone()),
+        Value::Array(items) => Kind::ListValue(prost_types::ListValue {
+            values: items.iter().map(proto_value).collect(),
+        }),
+        Value::Object(entries) => Kind::StructValue(prost_types::Struct {
+            fields: entries
+                .iter()
+                .map(|(key, value)| (key.clone(), proto_value(value)))
+                .collect(),
+        }),
+    };
+    prost_types::Value { kind: Some(kind) }
 }
 
 #[cfg(test)]
@@ -194,6 +230,88 @@ mod tests {
         assert!(
             !overrides.info().contains_key("weight_version"),
             "a null removes the key"
+        );
+    }
+
+    /// A list and an object of the reported info go out as a list and a
+    /// struct of their members, as an engine servicer sends its server args,
+    /// not as one string of their JSON text.
+    #[test]
+    fn a_list_and_an_object_of_the_info_keep_their_kinds() {
+        use prost_types::value::Kind;
+
+        let value = |kind| prost_types::Value { kind: Some(kind) };
+        let list = |values| value(Kind::ListValue(prost_types::ListValue { values }));
+        let patch = json!({
+            "schemes": ["file", 2, null],
+            "limits": {"image": 4, "kinds": [true]},
+            "window": 8,
+        });
+        let overrides = WorkerOverrides::fresh();
+        overrides.patch_info(patch.as_object().unwrap());
+
+        let limits = BTreeMap::from([
+            ("image".to_string(), value(Kind::NumberValue(4.0))),
+            (
+                "kinds".to_string(),
+                list(vec![value(Kind::BoolValue(true))]),
+            ),
+        ]);
+        let expected = BTreeMap::from([
+            (
+                "limits".to_string(),
+                value(Kind::StructValue(prost_types::Struct { fields: limits })),
+            ),
+            (
+                "schemes".to_string(),
+                list(vec![
+                    value(Kind::StringValue("file".to_string())),
+                    value(Kind::NumberValue(2.0)),
+                    value(Kind::NullValue(0)),
+                ]),
+            ),
+            ("window".to_string(), value(Kind::NumberValue(8.0))),
+        ]);
+        assert_eq!(server_args(&overrides.info()).fields, expected);
+    }
+
+    /// A worker on a port that an earlier worker served on starts from fresh
+    /// overrides, not from the answers that worker was left with, and shares
+    /// them with whoever asks for the port's overrides after it.
+    #[test]
+    fn a_reused_port_starts_from_fresh_overrides() {
+        let stale = for_port(65_002);
+        stale.set_serving(false);
+        stale.set_model_info(InfoAnswer::Failing);
+        stale.set_server_info(InfoAnswer::Unimplemented);
+        stale.patch_info(
+            json!({"kv_connector": "MooncakeConnector"})
+                .as_object()
+                .unwrap(),
+        );
+        stale.note_loads_poll();
+
+        let fresh = fresh_for_port(65_002);
+        assert!(fresh.serving(), "a fresh worker answers serving");
+        assert_eq!(
+            fresh.model_info(),
+            InfoAnswer::Served,
+            "a fresh worker serves its model info"
+        );
+        assert_eq!(
+            fresh.server_info(),
+            InfoAnswer::Served,
+            "a fresh worker serves its server info"
+        );
+        assert!(fresh.info().is_empty(), "a fresh worker reports no info");
+        assert_eq!(
+            fresh.loads_polls(),
+            0,
+            "a fresh worker has answered no load poll"
+        );
+        assert!(
+            Arc::ptr_eq(&fresh, &for_port(65_002)),
+            "the worker and its caller hold the same overrides"
         );
     }
 }

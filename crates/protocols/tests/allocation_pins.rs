@@ -1,0 +1,243 @@
+//! What the Responses id generator, the read of a rerank answer, the strict
+//! schema walk and the cleanup of a replayed history allocate, pinned at
+//! today's counts, so the next change that formats an id or a path piece by
+//! piece, or copies the keys of an answer or the call ids of a history, fails
+//! a test rather than moving a number inside a benchmark's noise.
+//! A separate executable, so it can declare the counting allocator the pins
+//! need.
+
+#![expect(
+    clippy::print_stderr,
+    reason = "the count a pin reads is printed for the Numbers table"
+)]
+#![expect(
+    unsafe_code,
+    reason = "a counting global allocator is the only way to see what a call allocated"
+)]
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    collections::HashSet,
+};
+
+use openai_protocol::{
+    common::strict_schema_missing_additional_properties,
+    rerank::RerankWorkerResponse,
+    responses::{generate_id, without_outputs_of_missing_calls, ResponseInputOutputItem},
+};
+use serde_json::{json, Value};
+
+thread_local! {
+    /// Allocation and reallocation calls this thread made.
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        // SAFETY: the same layout contract as the caller's, forwarded to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `alloc` with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// What `work` returns, and the allocation calls this thread made during it.
+fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = CALLS.with(Cell::get);
+    let out = work();
+    (out, CALLS.with(Cell::get) - before)
+}
+
+/// An id is its prefix, an underscore and 50 lowercase hex digits, built in
+/// the one string that is returned: one allocation per id.
+#[test]
+fn generating_an_id_allocates_once() {
+    // Warm: the thread's random generator is set up by the first call, not the pin's.
+    assert!(generate_id("warm").starts_with("warm_"));
+    let (id, calls) = allocations_during(|| generate_id("resp"));
+    eprintln!("allocation calls per generated id: {calls}");
+    assert_eq!(&id[..5], "resp_");
+    assert_eq!(id.len(), "resp_".len() + 50);
+    assert!(
+        id[5..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "the digits after the underscore are lowercase hex: {id}"
+    );
+    assert_eq!(calls, 1, "one allocation per id");
+}
+
+/// An engine's rerank answer is read with its keys compared in place: the
+/// read allocates for the results, the document texts, the id and the
+/// usage, and makes no owned copy of a key. The id and the usage are
+/// buffered as a `Value` first, so a dependency that stores a `Value` in
+/// another way moves this figure; the case below holds the same claim on
+/// answers that buffer nothing.
+#[test]
+fn reading_a_rerank_answer_copies_no_key() {
+    let answer = r#"{"id":"rerank-1","results":[{"index":0,"relevance_score":0.9,"document":{"text":"alpha"}},{"index":1,"relevance_score":0.1,"document":{"text":"beta"}}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#;
+    let (response, calls) =
+        allocations_during(|| serde_json::from_str::<RerankWorkerResponse>(answer));
+    let response = response.expect("the answer reads");
+    eprintln!("allocation calls per rerank answer of two documents: {calls}");
+    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results[1].document.as_deref(), Some("beta"));
+    assert_eq!(calls, 9, "no allocation for a key: 14 with owned keys");
+}
+
+/// A key the visitors ignore costs no allocation either, on answers that
+/// buffer nothing, so neither figure rests on how a dependency stores a
+/// map: an answer of ignored keys around an empty list reads without one
+/// allocation, and a `{text}` object beside an ignored key costs what the
+/// same text costs as a plain string.
+#[test]
+fn an_ignored_key_of_a_rerank_answer_costs_nothing() {
+    let read = |answer: &str| {
+        let (response, calls) =
+            allocations_during(|| serde_json::from_str::<RerankWorkerResponse>(answer));
+        (response.expect("the answer reads"), calls)
+    };
+    let (empty, empty_calls) = read(r#"{"model":"m","object":"list","results":[]}"#);
+    let (plain, plain_calls) =
+        read(r#"{"results":[{"index":0,"relevance_score":0.9,"document":"alpha"}]}"#);
+    let (object, object_calls) = read(
+        r#"{"results":[{"index":0,"relevance_score":0.9,"document":{"title":"a","text":"alpha"}}]}"#,
+    );
+    eprintln!(
+        "allocation calls per rerank answer: {empty_calls} for ignored keys alone, \
+         {plain_calls} with a plain document, {object_calls} with a text object"
+    );
+    assert!(empty.results.is_empty());
+    assert_eq!(plain.results[0].document.as_deref(), Some("alpha"));
+    assert_eq!(object.results[0].document.as_deref(), Some("alpha"));
+    assert_eq!(
+        empty_calls, 0,
+        "no allocation for an ignored key: 3 with owned keys"
+    );
+    assert_eq!(
+        object_calls, plain_calls,
+        "a text object costs what the plain text costs: 2 more with owned keys"
+    );
+}
+
+/// A strict schema that pins every object node is the common request: the
+/// walk that looks for an unpinned node allocates nothing on it.
+#[test]
+fn walking_a_pinned_strict_schema_allocates_nothing() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "city": {"type": "string"},
+            "days": {"type": "array", "items": {"type": "integer"}},
+            "place": {
+                "type": "object",
+                "properties": {"lat": {"type": "number"}, "lon": {"type": "number"}},
+                "additionalProperties": false
+            },
+            "unit": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        },
+        "additionalProperties": false
+    });
+    let (missing, calls) =
+        allocations_during(|| strict_schema_missing_additional_properties(&schema));
+    eprintln!("allocation calls per walk of a pinned strict schema: {calls}");
+    assert_eq!(missing, None);
+    assert_eq!(
+        calls, 0,
+        "a schema that holds the rule is walked without an allocation"
+    );
+}
+
+/// The call id of the `index`th call of [`history`].
+fn call_id(index: usize) -> String {
+    format!("call_{index:024}")
+}
+
+/// A user message and `calls` function calls behind it, each followed by its
+/// output where `answered`: the JSON a stored history is read from.
+fn history(calls: usize, answered: bool) -> Value {
+    let mut items = vec![json!({"type": "message", "id": "msg_1", "role": "user",
+        "content": [{"type": "input_text", "text": "hi"}]})];
+    for index in 0..calls {
+        let call = json!({"type": "function_call", "call_id": call_id(index), "name": "calc",
+            "arguments": "{}", "status": "completed"});
+        items.push(call);
+        if answered {
+            let output = json!({"type": "function_call_output", "call_id": call_id(index),
+                "output": "1"});
+            items.push(output);
+        }
+    }
+    Value::Array(items)
+}
+
+/// A history that holds no tool output has nothing the cleanup could remove:
+/// it comes back as it came, without an allocation.
+#[test]
+fn cleaning_a_history_with_no_tool_output_allocates_nothing() {
+    let items: Vec<ResponseInputOutputItem> =
+        serde_json::from_value(history(64, false)).expect("the items deserialize");
+    let before = serde_json::to_value(&items).expect("the items serialize");
+    let (kept, calls) = allocations_during(|| without_outputs_of_missing_calls(items));
+    eprintln!("allocation calls per cleanup of 64 calls with no output: {calls}");
+    assert_eq!(
+        serde_json::to_value(&kept).expect("the items serialize"),
+        before
+    );
+    assert_eq!(
+        calls, 0,
+        "a history with no tool output is handed back as it came"
+    );
+}
+
+/// A history whose outputs all have their calls keeps every item: the cleanup
+/// allocates the set of the borrowed call ids and nothing else: it builds no
+/// mask and copies no id.
+#[test]
+fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
+    let items: Vec<ResponseInputOutputItem> =
+        serde_json::from_value(history(64, true)).expect("the items deserialize");
+    let before = serde_json::to_value(&items).expect("the items serialize");
+    // What a set of 64 borrowed ids allocates as it grows, read here so that
+    // the pin does not rest on the growth rule of the hash table. The filter
+    // removes nothing: it keeps the lower size hint of the iterator at zero,
+    // as the `filter_map` of the cleanup does, so that this set grows step by
+    // step like the set of the cleanup. Without it the set would reserve its
+    // room in one allocation and the two counts would differ.
+    let ids: Vec<String> = (0..64).map(call_id).collect();
+    let (set, set_calls) = allocations_during(|| {
+        ids.iter()
+            .filter(|id| !id.is_empty())
+            .map(String::as_str)
+            .collect::<HashSet<&str>>()
+    });
+    assert_eq!(set.len(), 64);
+    let (kept, calls) = allocations_during(|| without_outputs_of_missing_calls(items));
+    eprintln!(
+        "allocation calls per cleanup of 64 answered calls: {calls} (the set of borrowed ids alone: {set_calls})"
+    );
+    assert_eq!(
+        serde_json::to_value(&kept).expect("the items serialize"),
+        before
+    );
+    assert_eq!(
+        calls, set_calls,
+        "the set of the borrowed ids alone: no mask is built and no id is copied"
+    );
+}

@@ -1,6 +1,11 @@
 //! Redis storage implementation using RedisStore helper
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -9,7 +14,10 @@ use redis::{AsyncCommands, AsyncConnectionConfig};
 use serde_json::Value;
 
 use crate::{
-    common::{parse_json_value, parse_raw_response, resolve_extra_column_values},
+    common::{
+        parse_conversation_metadata, parse_json_value, parse_raw_response,
+        resolve_extra_column_values,
+    },
     config::RedisConfig,
     context::current_extra_columns,
     core::{
@@ -124,6 +132,15 @@ impl RedisConversationStorage {
         Self { store }
     }
 
+    /// A pooled connection, or this store's error for an unavailable pool.
+    async fn conn(&self) -> Result<Connection, ConversationStorageError> {
+        self.store
+            .pool
+            .get()
+            .await
+            .map_err(|e| ConversationStorageError::pool_unavailable(&e))
+    }
+
     fn conversation_key(&self, id: &str) -> String {
         match &self.store.schema.owner {
             Some(owner) => format!("{owner}:conversation:{id}"),
@@ -134,8 +151,7 @@ impl RedisConversationStorage {
     fn parse_metadata(
         metadata: Option<String>,
     ) -> Result<Option<ConversationMetadata>, ConversationStorageError> {
-        crate::common::parse_conversation_metadata(metadata)
-            .map_err(ConversationStorageError::StorageError)
+        parse_conversation_metadata(metadata).map_err(ConversationStorageError::StorageError)
     }
 
     /// The tenant stored on a conversation's hash: `None` when the schema
@@ -172,12 +188,7 @@ impl ConversationStorage for RedisConversationStorage {
 
         let s = &self.store.schema.conversations;
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
         let key = self.conversation_key(id_str);
 
         let mut pipe = redis::pipe();
@@ -223,12 +234,7 @@ impl ConversationStorage for RedisConversationStorage {
 
         let id_str = id.0.as_str();
         let key = self.conversation_key(id_str);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let exists: bool = conn
             .exists(&key)
@@ -278,12 +284,7 @@ impl ConversationStorage for RedisConversationStorage {
 
         let id_str = id.0.as_str();
         let key = self.conversation_key(id_str);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let exists: bool = conn
             .exists(&key)
@@ -335,12 +336,7 @@ impl ConversationStorage for RedisConversationStorage {
         let key = self.conversation_key(id_str);
         let items_key = format!("{key}:items");
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         // The pipeline answers one count per DEL (the conversation key, then
         // its item index); the conversation existed if its key was deleted.
@@ -362,6 +358,15 @@ pub(super) struct RedisConversationItemStorage {
 impl RedisConversationItemStorage {
     pub fn new(store: RedisStore) -> Self {
         Self { store }
+    }
+
+    /// A pooled connection, or this store's error for an unavailable pool.
+    async fn conn(&self) -> Result<Connection, ConversationItemStorageError> {
+        self.store
+            .pool
+            .get()
+            .await
+            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))
     }
 
     fn item_key(&self, id: &str) -> String {
@@ -473,6 +478,336 @@ impl RedisConversationItemStorage {
     }
 }
 
+/// How many ids a read of a conversation's index asks: from the head the caller's count
+/// and one more, which tells whether a link stands behind the count; behind a cursor 32
+/// more, for the cursor itself and the links that share its score. A sum past the
+/// largest signed value is asked as that value, which no index holds; added and cast
+/// unchecked it overflows or wraps.
+fn index_count(limit: usize, behind_cursor: bool) -> isize {
+    let slack = if behind_cursor { 32 } else { 1 };
+    isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
+}
+
+/// The fewest rows a list read asks behind a batch that held an expired row.
+const EXPIRED_STRIDE: usize = 32;
+
+/// One read of a conversation's index.
+struct Links {
+    /// The ids in the order of the read: from the cursor on where the index holds it
+    /// (the cursor and the links that share its score first), else from the start.
+    ids: Vec<String>,
+    /// The index holds the cursor of the read.
+    behind_cursor: bool,
+    /// The index answered every id asked for, so it may hold more.
+    full: bool,
+}
+
+/// The reads of the store behind a list read, so that a test drives [`list_walk`]
+/// against a scripted index.
+trait LinkReads {
+    /// Whether the read runs newest first.
+    fn newest_first(&self) -> bool;
+
+    /// One read of the index for `count` links behind `after`: [`index_count`] ids. A
+    /// read behind a cursor the index holds leaves out the first `skip` of them.
+    fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> impl Future<Output = ConversationItemResult<Links>> + Send;
+
+    /// How many links of the index share the score of `after`, itself among them: none
+    /// where the index does not hold it.
+    fn tied(&mut self, after: &str) -> impl Future<Output = ConversationItemResult<usize>> + Send;
+
+    /// Appends the rows of `ids` that are still there, none past `limit` rows in `items`,
+    /// and answers how many were there.
+    fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> impl Future<Output = ConversationItemResult<usize>> + Send;
+}
+
+/// The ids a list read keeps of one read of the index, `count` at most behind the
+/// cursor, and whether the index may hold more behind them: it answered every id asked
+/// for, or the cut dropped ids behind the kept ones.
+fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) {
+    let Links {
+        mut ids,
+        behind_cursor,
+        full,
+    } = links;
+    let Some(cursor) = cursor.filter(|_| behind_cursor) else {
+        ids.truncate(count);
+        return (ids, full);
+    };
+    let behind = ids
+        .iter()
+        .position(|id| id == cursor)
+        .map_or(ids.len(), |at| at + 1);
+    let more = full || ids.len() - behind > count;
+    (ids.into_iter().skip(behind).take(count).collect(), more)
+}
+
+/// Whether a read behind `cursor` answered every id asked for and holds no link behind
+/// the cursor: the cursor is its last link, or stands later among the links that share
+/// its score than the read reached. [`cut`] keeps nothing of such a read.
+fn holds_none_behind(links: &Links, cursor: &str) -> bool {
+    links.behind_cursor
+        && links.full
+        && links
+            .ids
+            .iter()
+            .position(|id| id == cursor)
+            .is_none_or(|at| at + 1 == links.ids.len())
+}
+
+/// A read behind a cursor, read on where it holds no link behind the cursor. Such a
+/// read starts at the first link that shares the cursor's score, so with `count + 31`
+/// such links or more before the cursor a full read ends at the cursor or before it,
+/// and the list read would keep none of it over live rows. Each further read of the
+/// same range starts at the last link read, so a cursor that ended one read stands
+/// first in the next, and none starts past the links that share the cursor's score:
+/// the index counts them once, so a link that leaves it meanwhile cannot send the read
+/// through the whole index. With `T` such links before the cursor that is one count and
+/// `T / (count + 31)` further reads, rounded down; a read that holds a link behind its
+/// cursor, or that the index did not fill, asks nothing more.
+///
+/// A further read is the answer only where it holds the cursor. One that does not (a
+/// link before the cursor left the index meanwhile, or the cursor itself did) tells
+/// nothing of what stands behind the cursor, so the first read stays the answer:
+/// [`cut`] keeps none of it and more may follow, as without the further reads.
+async fn read_on_to_cursor<R: LinkReads + Send>(
+    reads: &mut R,
+    links: Links,
+    cursor: &str,
+    count: usize,
+) -> ConversationItemResult<Links> {
+    if !holds_none_behind(&links, cursor) {
+        return Ok(links);
+    }
+    let tied = reads.tied(cursor).await?;
+    let mut skip = links.ids.len().saturating_sub(1);
+    while skip < tied {
+        let on = reads.links(Some(cursor), count, skip).await?;
+        if !holds_none_behind(&on, cursor) {
+            let holds_cursor = on.ids.iter().any(|id| id == cursor);
+            return Ok(if holds_cursor { on } else { links });
+        }
+        skip += on.ids.len().saturating_sub(1).max(1);
+    }
+    Ok(links)
+}
+
+/// A list read over `reads`: `limit` rows behind `after`. The first batch is the whole
+/// read unless it held a row that expired: such a row leaves its link in the index, so
+/// a batch can come back short while live rows follow it. The read then goes on behind
+/// the last link it read, and only then, so a read that met no expired row asks
+/// nothing more. A further batch asks the rows owed, [`EXPIRED_STRIDE`] at least. A
+/// link written again between two batches comes back behind the cursor: its row is
+/// listed once, the batch that read it again is short by it as by an expired row, and
+/// the next batch starts behind the last link read, so it is not read a third time.
+/// A further batch that brings no live row ends the read, also one whose every link is
+/// listed already: a run of expired rows that fills one reads as the end of the list,
+/// and an index whose rows all expired is not walked to its end. Each further batch
+/// that does not end the read brought a new row and left the count short, so a read
+/// asks `limit` further batches at most.
+/// Newest first, a batch that held a live row and ends in an expired one ends the read
+/// too: retention takes rows in link order, so nothing older is live.
+///
+/// A cursor late among links that share its score, the caller's or the read's own: a
+/// read of the index that holds no link behind it is read on to the cursor
+/// ([`read_on_to_cursor`]), so the page lists the rows behind the cursor.
+///
+/// The read also answers whether the list ended behind the rows it lists: `true` only
+/// where the index holds no link behind the last link the read read and that link is
+/// the last row listed; with no link read, where the index holds none behind the
+/// cursor. A link behind the last row leaves it `false`, also one whose row expired or
+/// lies past the count, and so does a read that ends on its own cursor.
+async fn list_walk<R: LinkReads + Send>(
+    reads: &mut R,
+    mut after: Option<String>,
+    limit: usize,
+) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+    let mut items: Vec<ConversationItem> = Vec::new();
+    let mut count = limit;
+    let mut first = true;
+    let mut ended = false;
+    loop {
+        let mut links = reads.links(after.as_deref(), count, 0).await?;
+        if let Some(cursor) = after.as_deref() {
+            links = read_on_to_cursor(reads, links, cursor, count).await?;
+        }
+        // A caller's cursor the index does not hold reads from the start; the read's
+        // own, a link that left the index meanwhile, ends the read.
+        if !first && !links.behind_cursor {
+            break;
+        }
+        let (mut ids, more) = cut(links, after.as_deref(), count);
+        // A batch that brings no link: the list ended where the index holds none behind
+        // the cursor and, in a further batch, that cursor is the last row listed.
+        ended = !more
+            && ids.is_empty()
+            && (first || after.as_ref() == items.last().map(|item| &item.id.0));
+        // The links this batch read: one that brings no new row leaves the batch short.
+        let read = ids.len();
+        // The last link read where the drop takes it: the next batch starts behind it.
+        let mut listed_last = None;
+        if !first {
+            // A link written again between two batches is read twice: its row is listed once.
+            let listed: HashSet<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+            if ids.last().is_some_and(|id| listed.contains(id.as_str())) {
+                listed_last = ids.pop();
+            }
+            ids.retain(|id| !listed.contains(id.as_str()));
+        }
+        if ids.is_empty() {
+            break;
+        }
+        let live = reads.rows(&ids, &mut items, limit).await?;
+        // A batch that brought links: the list ended where the index holds none behind
+        // them and the last of them is the last row listed. A link whose row expired,
+        // was listed before or lies past the count stands behind the rows.
+        ended = !more && listed_last.is_none() && items.last().map(|item| &item.id.0) == ids.last();
+        let owed = limit.saturating_sub(items.len());
+        let short = live < read;
+        let run_of_expired = !first && live == 0;
+        // Newest first, nothing older than an expired row is live where retention took it:
+        // a batch that held a live row and ends in an expired one ends the read. Its last
+        // link was live where the last row built is its own: a batch that owes rows built
+        // every live row it read.
+        let expired_tail =
+            reads.newest_first() && live > 0 && items.last().map(|item| &item.id.0) != ids.last();
+        if owed == 0 || !more || !short || run_of_expired || expired_tail {
+            break;
+        }
+        after = listed_last.or_else(|| ids.into_iter().next_back());
+        count = owed.max(EXPIRED_STRIDE);
+        first = false;
+    }
+    Ok((items, ended))
+}
+
+/// The store's reads of one list read: a conversation's index and the rows of its
+/// links, on one connection.
+struct IndexReads<'a> {
+    storage: &'a RedisConversationItemStorage,
+    conn: Connection,
+    key: String,
+    order: SortOrder,
+}
+
+impl LinkReads for IndexReads<'_> {
+    fn newest_first(&self) -> bool {
+        self.order == SortOrder::Desc
+    }
+
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
+        let mut min = "-inf".to_string();
+        let mut max = "+inf".to_string();
+        let mut behind_cursor = false;
+
+        if let Some(after_id) = after {
+            let score: Option<f64> = self
+                .conn
+                .zscore(&self.key, after_id)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?;
+            if let Some(s) = score {
+                behind_cursor = true;
+                match self.order {
+                    SortOrder::Asc => min = s.to_string(),
+                    SortOrder::Desc => max = s.to_string(),
+                }
+            }
+        }
+
+        let fetch_limit = index_count(count, behind_cursor);
+        // Only a read behind a cursor the index holds starts at the links of one score.
+        let offset = if behind_cursor {
+            isize::try_from(skip).unwrap_or(isize::MAX)
+        } else {
+            0
+        };
+
+        let ids: Vec<String> = match self.order {
+            SortOrder::Asc => self
+                .conn
+                .zrangebyscore_limit(&self.key, min, max, offset, fetch_limit)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?,
+            SortOrder::Desc => self
+                .conn
+                .zrevrangebyscore_limit(&self.key, max, min, offset, fetch_limit)
+                .await
+                .map_err(ConversationItemStorageError::from_redis)?,
+        };
+        let full = isize::try_from(ids.len()).is_ok_and(|n| n >= fetch_limit);
+
+        Ok(Links {
+            ids,
+            behind_cursor,
+            full,
+        })
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<usize> {
+        let score: Option<f64> = self
+            .conn
+            .zscore(&self.key, after)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+        let Some(score) = score.map(|s| s.to_string()) else {
+            return Ok(0);
+        };
+        self.conn
+            .zcount(&self.key, &score, &score)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        let mut pipe = redis::pipe();
+        for iid in ids {
+            pipe.hgetall(self.storage.item_key(iid));
+        }
+
+        let results: Vec<HashMap<String, String>> = pipe
+            .query_async(&mut self.conn)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+
+        // A further batch reads more rows than the read owes: none is built past the count.
+        let mut live = 0;
+        items.reserve_exact(results.len().min(limit.saturating_sub(items.len())));
+        for (i, map) in results.into_iter().enumerate() {
+            if map.is_empty() {
+                continue;
+            }
+
+            live += 1;
+            if items.len() < limit {
+                items.push(self.storage.build_item_from_map(&map, &ids[i])?);
+            }
+        }
+
+        Ok(live)
+    }
+}
+
 /// The sorted-set score of a conversation link: `added_at` in milliseconds, with the
 /// microseconds as the fraction. Links a microsecond apart keep their order (on whole
 /// milliseconds they tied, and Redis orders a tie by the member, the random item id); a
@@ -528,12 +863,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         let id_str = conversation_item.id.0.as_str();
         let key = self.item_key(id_str);
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let mut fields: Vec<(&str, String)> = vec![(si.col("id"), id_str.to_string())];
         if !si.is_skipped("response_id") {
@@ -611,12 +941,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
 
         let score = link_score(added_at);
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
         // The link and the index's expiry in the one round trip.
         let mut pipe = redis::pipe();
         pipe.zadd(&key, iid, score).ignore();
@@ -640,12 +965,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         let cid = conversation_id.0.as_str();
         let key = self.conv_items_key(cid);
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let mut pipe = redis::pipe();
         for (item_id, added_at) in items {
@@ -665,87 +985,29 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let (items, _) = self.list_page(conversation_id, params).await?;
+        Ok(items)
+    }
+
+    /// The list read of this store with what its index knows. A read can come back
+    /// short while rows follow (an expired row, links that share a score), so the list
+    /// ended only where the last read of the index found no link behind the rows.
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
         let cid = conversation_id.0.as_str();
         let key = self.conv_items_key(cid);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let conn = self.conn().await?;
 
-        let mut min = "-inf".to_string();
-        let mut max = "+inf".to_string();
-        let mut cursor_score: Option<f64> = None;
-        let mut cursor_id: Option<String> = None;
-
-        if let Some(after_id) = &params.after {
-            let score: Option<f64> = conn
-                .zscore(&key, after_id)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?;
-            if let Some(s) = score {
-                cursor_score = Some(s);
-                cursor_id = Some(after_id.clone());
-                match params.order {
-                    SortOrder::Asc => min = s.to_string(),
-                    SortOrder::Desc => max = s.to_string(),
-                }
-            }
-        }
-
-        let fetch_limit = if cursor_score.is_some() {
-            (params.limit + 32) as isize
-        } else {
-            params.limit as isize
+        let mut reads = IndexReads {
+            storage: self,
+            conn,
+            key,
+            order: params.order,
         };
-
-        let item_ids: Vec<String> = match params.order {
-            SortOrder::Asc => conn
-                .zrangebyscore_limit(&key, min, max, 0, fetch_limit)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?,
-            SortOrder::Desc => conn
-                .zrevrangebyscore_limit(&key, max, min, 0, fetch_limit)
-                .await
-                .map_err(ConversationItemStorageError::from_redis)?,
-        };
-
-        let item_ids: Vec<String> = if let (Some(_), Some(ref c_id)) = (cursor_score, &cursor_id) {
-            item_ids
-                .into_iter()
-                .skip_while(|id| id != c_id)
-                .skip(1)
-                .take(params.limit)
-                .collect()
-        } else {
-            item_ids.into_iter().take(params.limit).collect()
-        };
-
-        if item_ids.is_empty() {
-            return Ok(Vec::<ConversationItem>::new());
-        }
-
-        let mut pipe = redis::pipe();
-        for iid in &item_ids {
-            pipe.hgetall(self.item_key(iid));
-        }
-
-        let results: Vec<HashMap<String, String>> = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(ConversationItemStorageError::from_redis)?;
-
-        let mut items: Vec<ConversationItem> = Vec::with_capacity(results.len());
-        for (i, map) in results.into_iter().enumerate() {
-            if map.is_empty() {
-                continue;
-            }
-
-            items.push(self.build_item_from_map(&map, &item_ids[i])?);
-        }
-
-        Ok(items)
+        list_walk(&mut reads, params.after, params.limit).await
     }
 
     async fn get_item(
@@ -754,12 +1016,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
     ) -> ConversationItemResult<Option<ConversationItem>> {
         let iid = item_id.0.as_str();
         let key = self.item_key(iid);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let map: HashMap<String, String> = conn
             .hgetall(&key)
@@ -782,12 +1039,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         let iid = item_id.0.as_str();
         let key = self.conv_items_key(cid);
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
         let score: Option<f64> = conn
             .zscore(&key, iid)
             .await
@@ -805,12 +1057,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         let iid = item_id.0.as_str();
         let key = self.conv_items_key(cid);
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ConversationItemStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
         conn.zrem::<_, _, ()>(&key, iid)
             .await
             .map_err(ConversationItemStorageError::from_redis)?;
@@ -826,6 +1073,15 @@ pub(super) struct RedisResponseStorage {
 impl RedisResponseStorage {
     pub fn new(store: RedisStore) -> Self {
         Self { store }
+    }
+
+    /// A pooled connection, or this store's error for an unavailable pool.
+    async fn conn(&self) -> Result<Connection, ResponseStorageError> {
+        self.store
+            .pool
+            .get()
+            .await
+            .map_err(|e| ResponseStorageError::pool_unavailable(&e))
     }
 
     fn response_key(&self, id: &str) -> String {
@@ -1186,6 +1442,53 @@ impl RedisResponseStorage {
         }
         Ok((out, gone))
     }
+
+    /// Takes `ids` out of the identifier index under `index`, each only while
+    /// its record is gone ([`TAKE_OUT_GONE_SCRIPT`]). The caller read or
+    /// deleted the records by an earlier command: a response stored again
+    /// under one of the ids since then keeps its place in the index.
+    ///
+    /// A server that answers the script with an error ([`server_answered`])
+    /// gets the plain `ZREM` behind it, which takes the ids out whatever
+    /// stands under their records: there alone a response stored again since
+    /// the earlier command still loses its place. A failure without an
+    /// answer is returned as it is.
+    async fn take_out_gone<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        self.take_out_gone_by(conn, TAKE_OUT_GONE_SCRIPT, index, ids)
+            .await
+    }
+
+    /// [`Self::take_out_gone`] with the script given by its text.
+    async fn take_out_gone_by<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        script: &str,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        let script = redis::Script::new(script);
+        let mut invocation = script.key(index);
+        for id in ids {
+            invocation
+                .key(self.response_key(id.as_ref()))
+                .arg(id.as_ref());
+        }
+        let outcome: redis::RedisResult<()> = invocation.invoke_async(conn).await;
+        match outcome {
+            Err(answer) if server_answered(&answer) => {
+                let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+                conn.zrem::<_, _, ()>(index, ids)
+                    .await
+                    .map_err(ResponseStorageError::from_redis)
+            }
+            outcome => outcome.map_err(ResponseStorageError::from_redis),
+        }
+    }
 }
 
 #[async_trait]
@@ -1198,12 +1501,7 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(&response_id.0);
         let fields = self.hash_fields(&response)?;
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         // The hash, the keys that go with it and the identifier's index
         // entry in the one round trip.
@@ -1227,12 +1525,7 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.response_key(&response.id.0);
         let fields = self.hash_fields(&response)?;
 
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         // The status check, the hash write, the output-item keys and the
         // expiry run as one script: nothing closes the record between the
@@ -1293,12 +1586,7 @@ impl ResponseStorage for RedisResponseStorage {
         }
         let key = self.response_key(&id.0);
         let json_raw_response = serde_json::to_string(&raw_response)?;
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
         // The same script as the full store, with the object's field alone;
         // the output-item keys and the expiry follow the object in the same
         // run.
@@ -1345,12 +1633,7 @@ impl ResponseStorage for RedisResponseStorage {
     ) -> Result<Option<StoredResponse>, ResponseStorageError> {
         let id = response_id.0.as_str();
         let key = self.response_key(id);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let map: HashMap<String, String> = conn
             .hgetall(&key)
@@ -1371,12 +1654,7 @@ impl ResponseStorage for RedisResponseStorage {
         if self.store.schema.responses.is_skipped("raw_response") {
             return Ok(None);
         }
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let response_id: Option<String> = conn
             .get(self.output_item_key(item_id))
@@ -1393,12 +1671,7 @@ impl ResponseStorage for RedisResponseStorage {
 
         let id = response_id.0.as_str();
         let key = self.response_key(id);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let output_item_keys = self
             .output_item_keys_of_many(&mut conn, std::slice::from_ref(&key))
@@ -1419,10 +1692,12 @@ impl ResponseStorage for RedisResponseStorage {
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
 
+            // The id leaves its identifier's index only while the record is
+            // still gone: a response stored again under it meanwhile keeps
+            // its place.
             if let Some(s) = safety {
-                conn.zrem::<_, _, ()>(self.safety_key(&s), id)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
+                self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
+                    .await?;
             }
         }
 
@@ -1441,12 +1716,7 @@ impl ResponseStorage for RedisResponseStorage {
         after: Duration,
     ) -> ResponseResult<()> {
         let key = self.response_key(response_id.0.as_str());
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         // The record and the output-item keys pointing at it go together;
         // the identifier index tolerates a member whose record is gone.
@@ -1478,12 +1748,7 @@ impl ResponseStorage for RedisResponseStorage {
         }
 
         let key = self.safety_key(identifier);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         // The whole index, newest first: the tenant is a field of each
         // record, so the limit applies after the records the caller may not
@@ -1496,11 +1761,10 @@ impl ResponseStorage for RedisResponseStorage {
         let (mut out, gone) = self
             .visible_responses(&mut conn, &response_ids, tenant)
             .await?;
-        // The ids whose hash the retention took leave the index here.
+        // The ids whose hash the retention took leave the index here, each
+        // only while its record is still gone.
         if !gone.is_empty() {
-            conn.zrem::<_, _, ()>(&key, &gone)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
+            self.take_out_gone(&mut conn, &key, &gone).await?;
         }
         if let Some(limit) = limit {
             out.truncate(limit);
@@ -1519,12 +1783,7 @@ impl ResponseStorage for RedisResponseStorage {
         }
 
         let key = self.safety_key(identifier);
-        let mut conn = self
-            .store
-            .pool
-            .get()
-            .await
-            .map_err(|e| ResponseStorageError::pool_unavailable(&e))?;
+        let mut conn = self.conn().await?;
 
         let response_ids: Vec<String> = conn
             .zrange(&key, 0, -1)
@@ -1535,18 +1794,17 @@ impl ResponseStorage for RedisResponseStorage {
         }
 
         // Only the records the caller may see go; the others keep their
-        // place in the index; the ids whose hash is already gone leave it too.
+        // place in the index; the ids whose hash is already gone leave it too,
+        // each only while its record is still gone.
         let (visible, gone) = self
             .visible_responses(&mut conn, &response_ids, tenant)
             .await?;
+        if !gone.is_empty() {
+            self.take_out_gone(&mut conn, &key, &gone).await?;
+        }
         let visible_ids: Vec<String> = visible.into_iter().map(|response| response.id.0).collect();
         let count = visible_ids.len();
         if count == 0 {
-            if !gone.is_empty() {
-                conn.zrem::<_, _, ()>(&key, &gone)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
-            }
             return Ok(0);
         }
 
@@ -1564,9 +1822,7 @@ impl ResponseStorage for RedisResponseStorage {
             pipe.del(item_key);
         }
         // An index left empty goes with its last member.
-        let mut leaving = visible_ids;
-        leaving.extend(gone);
-        pipe.zrem(&key, &leaving);
+        pipe.zrem(&key, &visible_ids);
 
         pipe.query_async::<()>(&mut conn)
             .await
@@ -1574,6 +1830,24 @@ impl ResponseStorage for RedisResponseStorage {
 
         Ok(count)
     }
+}
+
+/// The take-out of ids from an identifier's index, one run on the server:
+/// `KEYS[1]` the index, `KEYS[2..]` the record keys of the ids `ARGV[1..]`, in
+/// the same order. An id leaves the index only while no key stands under its
+/// record: the caller found the record gone by an earlier command, and a
+/// response stored again under the id since then keeps its place in the index.
+const TAKE_OUT_GONE_SCRIPT: &str = "
+for i = 1, #ARGV do if redis.call('EXISTS', KEYS[i + 1]) == 0 then redis.call('ZREM', KEYS[1], ARGV[i]) end end
+";
+
+/// Whether `error` is an error the server answered, of any code: one the
+/// client knows by kind or one it does not ([`redis::ErrorKind::Extension`]).
+/// A failure without an answer (a lost connection, a timeout, an error of the
+/// client itself) is none.
+fn server_answered(error: &redis::RedisError) -> bool {
+    use redis::ErrorKind;
+    matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
 
 /// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is
@@ -1634,148 +1908,5 @@ fn output_item_ids(raw_response: &Value) -> Vec<&str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn output_item_ids_reads_the_output_array_only() {
-        let raw = json!({
-            "id": "resp_1",
-            "output": [
-                {"type": "reasoning", "id": "rs_1"},
-                {"type": "message", "id": "msg_1"},
-                {"type": "message"}
-            ]
-        });
-        assert_eq!(output_item_ids(&raw), vec!["rs_1", "msg_1"]);
-        assert!(output_item_ids(&json!({"id": "resp_2"})).is_empty());
-        assert!(output_item_ids(&Value::Null).is_empty());
-    }
-
-    #[test]
-    fn link_scores_a_microsecond_apart_keep_their_order() {
-        let base = DateTime::from_timestamp_micros(1_700_000_000_123_456).unwrap();
-        let later = base + chrono::TimeDelta::microseconds(1);
-        assert!(link_score(base) < link_score(later));
-        assert!(link_score(later) < link_score(later + chrono::TimeDelta::microseconds(1)));
-    }
-
-    #[test]
-    fn link_score_of_a_whole_millisecond_is_its_millisecond_count() {
-        // The score links were stored with before, so stored and new links sort together.
-        let whole = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
-        assert_eq!(
-            link_score(whole).to_bits(),
-            1_700_000_000_123.0_f64.to_bits()
-        );
-    }
-
-    #[test]
-    fn create_item_script_answers_an_existing_hash_and_writes_only_a_missing_one() {
-        let script = CREATE_ITEM_SCRIPT;
-        let answered = script
-            .find("if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('HGETALL', KEYS[1]) end")
-            .expect("an existing hash is answered as it is");
-        for write in [
-            "for i = 2, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
-            "if ARGV[1] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[1]) end",
-        ] {
-            let at = script
-                .find(write)
-                .unwrap_or_else(|| panic!("the script writes: {write}"));
-            assert!(
-                at > answered,
-                "written only past the existence check: {write}"
-            );
-        }
-        assert!(script.trim_end().ends_with("return {}"));
-    }
-
-    #[test]
-    fn store_if_open_script_writes_an_existing_hash_without_a_status_and_refuses_a_missing_one() {
-        let script = store_if_open_script();
-        // The object field is read only when the schema has one.
-        assert!(
-            script.contains("if ARGV[1] ~= '' then raw = redis.call('HGET', KEYS[1], ARGV[1]) end")
-        );
-        // Without it, or without the field in the hash, the hash itself
-        // decides between missing and open.
-        assert!(script.contains(
-            "if not raw and redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end"
-        ));
-        assert!(script.contains(
-            "if status == 'completed' or status == 'incomplete' or status == 'failed' or \
-             status == 'cancelled' then return 'closed' end"
-        ));
-        assert!(script.trim_end().ends_with("return 'stored'"));
-    }
-
-    #[test]
-    fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fields() {
-        let script = store_if_open_script();
-        let check = script.find("return 'closed'").expect("the status check");
-        // Everything a stored record carries is written in the one run, after
-        // the check: the fields, one key per output item under the retention
-        // (a plain SET without one), the hash's expiry.
-        for write in [
-            "for i = 4, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
-            "for k = 2, #KEYS do",
-            "if ARGV[3] == '' then redis.call('SET', KEYS[k], ARGV[2]) \
-             else redis.call('SETEX', KEYS[k], ARGV[3], ARGV[2]) end",
-            "if ARGV[3] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end",
-        ] {
-            let at = script
-                .find(write)
-                .unwrap_or_else(|| panic!("the script writes: {write}"));
-            assert!(at > check, "written after the status check: {write}");
-        }
-        assert!(script.trim_end().ends_with("return 'stored'"));
-    }
-
-    #[test]
-    fn the_object_field_argument_is_empty_when_the_schema_skips_the_column() {
-        let storage = |schema: Option<SchemaConfig>| {
-            RedisResponseStorage::new(
-                RedisStore::new(RedisConfig {
-                    url: "redis://127.0.0.1:1/0".to_string(),
-                    pool_max: 1,
-                    op_timeout_secs: 1,
-                    schema,
-                    retention_days: None,
-                })
-                .expect("a pool is built without a connection"),
-            )
-        };
-        assert_eq!(storage(None).object_field_arg(), "raw_response");
-        let mut mapped = SchemaConfig::default();
-        mapped
-            .responses
-            .columns
-            .insert("raw_response".to_string(), "payload".to_string());
-        assert_eq!(storage(Some(mapped)).object_field_arg(), "payload");
-        let mut skipped = SchemaConfig::default();
-        skipped
-            .responses
-            .skip_columns
-            .insert("raw_response".to_string());
-        assert_eq!(storage(Some(skipped)).object_field_arg(), "");
-    }
-
-    #[test]
-    fn the_retention_in_seconds_is_the_configured_days() {
-        let store = |retention_days: Option<u64>| {
-            RedisStore::new(RedisConfig {
-                url: "redis://127.0.0.1:1/0".to_string(),
-                pool_max: 1,
-                op_timeout_secs: 1,
-                schema: None,
-                retention_days,
-            })
-            .expect("a pool is built without a connection")
-        };
-        assert_eq!(store(Some(2)).retention_seconds(), Some(172_800));
-        assert_eq!(store(None).retention_seconds(), None);
-    }
-}
+#[path = "../tests/unit/redis/tests.rs"]
+mod tests;

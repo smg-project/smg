@@ -8,6 +8,8 @@
 //! size of the pools they would select from, so traffic can migrate between
 //! HTTP and gRPC and between regular and disaggregated fleets gradually.
 
+mod lora;
+
 use std::{
     collections::HashMap,
     future::Future,
@@ -16,7 +18,12 @@ use std::{
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use axum::{body::Body, extract::Request, http::HeaderMap, response::Response};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderMap, HeaderValue},
+    response::Response,
+};
 use openai_protocol::{
     chat::ChatCompletionRequest,
     classify::ClassifyRequest,
@@ -34,26 +41,33 @@ use openai_protocol::{
     responses::ResponsesRequest,
     systemone::SystemOneRequest,
     transcription::{AudioFile, TranscriptionRequest},
+    worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
+use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
+use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
 use crate::{
     app_context::AppContext,
     config::RoutingMode,
     middleware::TenantRequestMeta,
+    policies::PolicyRegistry,
     routers::{
-        common::body_policy::REASON_MODEL_SELECTION,
+        common::{
+            body_policy::REASON_MODEL_SELECTION,
+            header_utils::ROUTING_KEY_HINT_MAX_BYTES,
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+        },
         error as route_error,
         factory::{router_ids, RouterId},
         grpc::regular::stages::decisions::supports_worker as supports_decisions_worker,
-        message_threads::MessageThreads,
+        message_threads::{MessageThreads, ThreadTurn},
         BodyPolicy, RouterFactory, RouterTrait,
     },
     server::ServerConfig,
     tenant::storage_tenant,
-    worker::{ConnectionMode, ProviderType, RoutingPool, WorkerRegistry},
 };
 
 /// A router family the weighted selection chooses among: its router and the
@@ -138,6 +152,9 @@ pub struct Gateway {
     /// The message threads of the Messages route: resolved before the
     /// family routers see a request, stored after one answers.
     threads: MessageThreads,
+    /// The policies' reading of the routing key, for a thread turn's lineage
+    /// key; `None` where a gateway is built without them (tests).
+    policies: Option<Arc<PolicyRegistry>>,
 }
 
 /// The answer when no router serves a request: the JSON error object, a 404
@@ -156,7 +173,22 @@ impl Gateway {
             mounts: Mutex::new(()),
             enable_igw: false,
             threads: MessageThreads::new(),
+            policies: None,
         }
+    }
+
+    /// The gateway with the policies a thread turn's routing key is read
+    /// through: the registry the routers select workers with.
+    pub fn with_policies(mut self, policies: Arc<PolicyRegistry>) -> Self {
+        self.policies = Some(policies);
+        self
+    }
+
+    /// The gateway with its message threads in a store bounded as the
+    /// operator's `memory` section says.
+    fn with_thread_bounds(mut self, memory: &MemoryConfig) -> Self {
+        self.threads = MessageThreads::from_config(memory);
+        self
     }
 
     fn try_register(
@@ -180,7 +212,18 @@ impl Gateway {
         config: &ServerConfig,
         app_context: &Arc<AppContext>,
     ) -> Result<Arc<Self>, String> {
-        let mut gateway = Self::new(app_context.worker_registry.clone());
+        let memory = config.router_config.memory.unwrap_or_default();
+        memory.validate()?;
+        info!(
+            "Message threads: at most {} turns, retention {}",
+            memory.max_responses,
+            memory
+                .retention()
+                .map_or_else(|| "none".to_string(), |r| format!("{} s", r.as_secs()))
+        );
+        let mut gateway = Self::new(app_context.worker_registry.clone())
+            .with_policies(app_context.policy_registry.clone())
+            .with_thread_bounds(&memory);
         gateway.enable_igw = config.router_config.enable_igw;
         let gateway = Arc::new(gateway);
 
@@ -460,6 +503,41 @@ impl Gateway {
         .or_else(|| self.select_router_for_request(Some(model_id)))
     }
 
+    /// The router for a fleet-wide info GET (`/get_server_info`,
+    /// `/get_model_info`). The info is rendered by a router that proxies the
+    /// GET to a healthy worker of its pool (the HTTP families; a
+    /// disaggregated family qualifies by its prefill pool alone, the pool its
+    /// proxy reads), so each HTTP family weighs its pool's healthy workers: a
+    /// fleet served over both wires answers from an HTTP router every time
+    /// rather than by the weighted draw, which gave such a fleet a gRPC
+    /// router's not-implemented answer on a share of the calls, and an HTTP
+    /// family whose workers are all unhealthy takes no part, where its share
+    /// of a membership draw was a `503` beside a router that could answer. A
+    /// fleet with no healthy HTTP worker takes the normal draw: a gRPC
+    /// router's not-implemented answer (the honest one on a fleet that is
+    /// up), an HTTP router's `503`, or the default router's answer.
+    fn select_router_for_fleet_info(&self) -> Option<Arc<dyn RouterTrait>> {
+        if !self.enable_igw {
+            return self.select_router_for_request(None);
+        }
+        let snapshot = self.worker_registry.get_routing_snapshot(UNKNOWN_MODEL_ID);
+        let healthy = |pool| {
+            snapshot
+                .pool(pool)
+                .iter()
+                .filter(|worker| worker.is_healthy())
+                .count()
+        };
+        self.pick_router_by_weights(&[
+            0,
+            0,
+            healthy(RoutingPool::HttpPrefill),
+            0,
+            healthy(RoutingPool::HttpRegular),
+        ])
+        .or_else(|| self.select_router_for_request(None))
+    }
+
     /// Whether an external worker serves `model` through a provider router
     /// this build does not carry. Such a request must fail rather than fall
     /// through to a self-hosted router that would proxy it untranslated.
@@ -526,7 +604,20 @@ impl Gateway {
         F: FnOnce(Arc<dyn RouterTrait>) -> Fut,
         Fut: Future<Output = Response>,
     {
-        match self.select_router_for_request(model) {
+        Self::dispatch_to(self.select_router_for_request(model), miss, run).await
+    }
+
+    /// [`Self::dispatch`] to a router already selected (`None`: the miss).
+    async fn dispatch_to<F, Fut>(
+        router: Option<Arc<dyn RouterTrait>>,
+        miss: impl FnOnce() -> Response,
+        run: F,
+    ) -> Response
+    where
+        F: FnOnce(Arc<dyn RouterTrait>) -> Fut,
+        Fut: Future<Output = Response>,
+    {
+        match router {
             Some(router) => run(router).await,
             None => miss(),
         }
@@ -534,9 +625,7 @@ impl Gateway {
 
     /// The router of a Messages request: in IGW mode an empty message (a
     /// `max_tokens` of 0) may go to a router that answers it without an
-    /// engine. Takes the request's `max_tokens`, not the request: a local
-    /// that was borrowed keeps its slot in the route's task across the awaits
-    /// that follow, a second copy of the request per plain request.
+    /// engine. Takes the request's `max_tokens`, the one field it reads.
     fn select_messages_router(
         &self,
         max_tokens: u32,
@@ -549,28 +638,72 @@ impl Gateway {
         }
     }
 
+    /// Under the routing-key override a plain request routes on its `rid`
+    /// lineage; a thread turn's `rid` is the minted message id by the time a
+    /// router reads it, so its client's key rides the configured routing-key
+    /// header instead, when the request set none. The headers with that key,
+    /// or `None` when nothing changes: no policies, the override off, no
+    /// client `rid`, a routing-key header already set (it wins), or a key
+    /// that is no header value.
+    fn thread_lineage_headers(
+        &self,
+        headers: Option<&HeaderMap>,
+        turn: Option<&ThreadTurn>,
+    ) -> Option<HeaderMap> {
+        let policies = self.policies.as_ref()?;
+        let rid = turn?.trace()?;
+        let key = policies.derive_rid_key(Some(rid))?;
+        if policies.resolve_routing_key(headers).is_some() {
+            return None;
+        }
+        let name = policies.routing_key_header()?.clone();
+        // The header carries the client's rid itself: placement strips its
+        // lineage suffixes once, as `derive_rid_key` does for a plain
+        // request, so both paths key a nested rid alike. A rid over the
+        // header's byte cap goes as the derived key, and placement's strip
+        // then takes a further suffix off a nested one: a key one level
+        // coarser than the plain request's, by choice, since no header would
+        // scatter the turns. A nested rid that crosses the cap mid-thread (a
+        // turn number gaining a digit, a `_r<n>` retry) moves to that coarser
+        // key at the crossing.
+        let carried = if rid.len() <= ROUTING_KEY_HINT_MAX_BYTES {
+            rid
+        } else {
+            key
+        };
+        let value = HeaderValue::from_str(carried).ok()?;
+        let mut with_key = headers.cloned().unwrap_or_default();
+        with_key.insert(name, value);
+        Some(with_key)
+    }
+
     /// A thread turn: resolved before the router sees it (a create as it
-    /// came, a continue as the rebuilt conversation), stored after the
+    /// came, a continue as the rebuilt conversation), routed under its
+    /// client's lineage key where the override asks one, stored after the
     /// router answers.
     async fn route_messages_thread(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
+        // The resolver rebuilds a continued turn, so it takes the request
+        // out of the pointer; the resolved request goes on behind a new one.
         let (body, turn) = match self
             .threads
-            .resolve(body, storage_tenant(tenant_meta))
+            .resolve(Arc::unwrap_or_clone(body), storage_tenant(tenant_meta))
             .await
         {
             Ok(resolved) => resolved,
             Err(refused) => return refused,
         };
+        let lineage = self.thread_lineage_headers(headers, turn.as_ref());
+        let headers = lineage.as_ref().or(headers);
         let response = match self.select_messages_router(body.max_tokens, model_id) {
             Some(router) => {
                 router
-                    .route_messages(headers, tenant_meta, body, model_id)
+                    .route_messages(headers, tenant_meta, Arc::new(body), model_id)
                     .await
             }
             None => no_router(),
@@ -612,22 +745,27 @@ impl RouterTrait for Gateway {
 
     async fn get_server_info(&self, req: Request<Body>) -> Response {
         let miss = || route_error::service_unavailable("no_routers", "No routers available");
-        self.dispatch(None, miss, |router| async move {
-            router.get_server_info(req).await
-        })
+        Self::dispatch_to(
+            self.select_router_for_fleet_info(),
+            miss,
+            |router| async move { router.get_server_info(req).await },
+        )
         .await
     }
 
     async fn get_model_info(&self, req: Request<Body>) -> Response {
-        // Model info is fleet-wide: the default router answers, else any.
-        let router = match self.default_router.load_full() {
-            Some(default) => default.router.clone(),
-            None => self.routers.load().values().next().cloned(),
-        };
-        match router {
-            Some(router) => router.get_model_info(req).await,
-            None => route_error::service_unavailable("no_routers", "No routers available"),
-        }
+        // Fleet-wide, as the server info is: an HTTP router when one has a
+        // healthy worker, else the request draw (see
+        // `select_router_for_fleet_info`), not the router mounted first,
+        // whose answer for a wire it has no worker on read as an outage on a
+        // fleet that was up.
+        let miss = || route_error::service_unavailable("no_routers", "No routers available");
+        Self::dispatch_to(
+            self.select_router_for_fleet_info(),
+            miss,
+            |router| async move { router.get_model_info(req).await },
+        )
+        .await
     }
 
     async fn route_generate(
@@ -643,62 +781,96 @@ impl RouterTrait for Gateway {
                 "/generate requests must include a model when IGW routing is enabled",
             );
         }
-        self.dispatch(Some(model_id), no_router, |router| async move {
-            router
-                .route_generate(headers, tenant_meta, body, model_id)
-                .await
-        })
-        .await
+        let router = self.select_router_for_adapter(
+            model_id,
+            body.lora_path.as_deref().or(body.lora_id.as_deref()),
+        );
+        match router {
+            Some(router) => {
+                router
+                    .route_generate(headers, tenant_meta, body, model_id)
+                    .await
+            }
+            None => no_router(),
+        }
     }
 
     async fn route_chat(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ChatCompletionRequest,
+        mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.dispatch(Some(model_id), no_router, |router| async move {
-            router
-                .route_chat(headers, tenant_meta, body, model_id)
-                .await
-        })
-        .await
+        // The handler's `Arc` is the only handle at this point, so this
+        // borrows the request in place.
+        let request = Arc::make_mut(&mut body);
+        let lora_model = match lora::normalize_model(
+            &self.worker_registry,
+            &mut request.model,
+            &mut request.lora_path,
+        ) {
+            Ok(model) => model,
+            Err(response) => return response,
+        };
+        let model_id = lora_model.as_deref().unwrap_or(model_id);
+        let router = if lora_model.is_some() {
+            self.select_lora_router(model_id)
+        } else {
+            self.select_router_for_adapter(model_id, body.lora_path.as_deref())
+        };
+        match router {
+            Some(router) => {
+                router
+                    .route_chat(headers, tenant_meta, body, model_id)
+                    .await
+            }
+            None => no_router(),
+        }
     }
 
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CompletionRequest,
+        mut body: CompletionRequest,
         model_id: &str,
     ) -> Response {
-        self.dispatch(Some(model_id), no_router, |router| async move {
-            router
-                .route_completion(headers, tenant_meta, body, model_id)
-                .await
-        })
-        .await
+        let lora_model = match lora::normalize_model(
+            &self.worker_registry,
+            &mut body.model,
+            &mut body.lora_path,
+        ) {
+            Ok(model) => model,
+            Err(response) => return response,
+        };
+        let model_id = lora_model.as_deref().unwrap_or(model_id);
+        let router = if lora_model.is_some() {
+            self.select_lora_router(model_id)
+        } else {
+            self.select_router_for_adapter(model_id, body.lora_path.as_deref())
+        };
+        match router {
+            Some(router) => {
+                router
+                    .route_completion(headers, tenant_meta, body, model_id)
+                    .await
+            }
+            None => no_router(),
+        }
     }
 
     async fn route_messages(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
         // A thread turn runs as its own boxed future: its locals (the chain
         // walk, the rebuild, the answer read back) would otherwise size every
-        // plain request's task. The request is read by value and moved, never
-        // borrowed, before the awaits: a borrowed local keeps a second copy of
-        // the request in every plain request's task (`is_some()` borrows it;
-        // the `matches!` reads the discriminant in place).
-        #[expect(
-            clippy::redundant_pattern_matching,
-            reason = "is_some() borrows the request; a borrowed local keeps its slot in the task"
-        )]
-        if matches!(body.thread, Some(_)) {
+        // plain request's task, which holds the request's pointer alone.
+        if body.thread.is_some() {
             return Box::pin(self.route_messages_thread(headers, tenant_meta, body, model_id))
                 .await;
         }
@@ -1080,14 +1252,19 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::{http::StatusCode, response::IntoResponse};
-    use openai_protocol::model_card::ModelCard;
+    use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+    use smg_worker::{
+        health::circuit_breaker::CircuitBreakerConfig,
+        identity::basic::{RuntimeType, WorkerType},
+    };
 
     use super::*;
     use crate::{
+        config::types::{PolicyConfig, RoutingKeyOverrideConfig},
         middleware::{RouteRequestMeta, TenantKey},
-        routers::{factory::router_ids, tests::error_shape},
-        worker::{
-            BasicWorkerBuilder, CircuitBreakerConfig, RuntimeType, WorkerRegistry, WorkerType,
+        routers::{
+            common::snapshot::WorkerRegistry, factory::router_ids,
+            grpc::backend_client::BasicWorkerBuilder, tests::error_shape,
         },
     };
 
@@ -1378,9 +1555,9 @@ mod tests {
                     .route_chat(
                         None,
                         &meta,
-                        body(
+                        Arc::new(body(
                             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
-                        ),
+                        )),
                         "m",
                     )
                     .await,
@@ -1420,10 +1597,10 @@ mod tests {
                     .route_messages(
                         None,
                         &meta,
-                        body(json!({
+                        Arc::new(body(json!({
                             "model": "m", "max_tokens": 16,
                             "messages": [{"role": "user", "content": "hi"}]
-                        })),
+                        }))),
                         "m",
                     )
                     .await,
@@ -1766,7 +1943,7 @@ mod tests {
             &self,
             _headers: Option<&HeaderMap>,
             _tenant_meta: &TenantRequestMeta,
-            _body: CreateMessageRequest,
+            _body: Arc<CreateMessageRequest>,
             _model_id: &str,
         ) -> Response {
             (StatusCode::OK, self.0).into_response()
@@ -1774,6 +1951,237 @@ mod tests {
 
         fn router_type(&self) -> &'static str {
             self.0
+        }
+    }
+
+    /// An HTTP router on the fleet-wide GET routes: it answers them itself
+    /// (the real one proxies them to a worker), naming itself in the body so
+    /// a test sees which router the gateway chose.
+    #[derive(Debug)]
+    struct HttpInfoRouter;
+
+    #[async_trait]
+    impl RouterTrait for HttpInfoRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn get_server_info(&self, _req: Request<Body>) -> Response {
+            (StatusCode::OK, "http").into_response()
+        }
+
+        async fn get_model_info(&self, _req: Request<Body>) -> Response {
+            (StatusCode::OK, "http").into_response()
+        }
+
+        fn router_type(&self) -> &'static str {
+            "http"
+        }
+    }
+
+    /// A gRPC router on the fleet-wide GET routes: like the real ones it
+    /// overrides neither, so both answer the trait's `501` not implemented.
+    #[derive(Debug)]
+    struct GrpcInfoRouter;
+
+    #[async_trait]
+    impl RouterTrait for GrpcInfoRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn router_type(&self) -> &'static str {
+            "grpc"
+        }
+    }
+
+    /// A disaggregated HTTP router on the fleet-wide GET routes, naming
+    /// itself as [`HttpInfoRouter`] does (the real one proxies them to a
+    /// healthy prefill worker).
+    #[derive(Debug)]
+    struct PdInfoRouter;
+
+    #[async_trait]
+    impl RouterTrait for PdInfoRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn get_server_info(&self, _req: Request<Body>) -> Response {
+            (StatusCode::OK, "pd").into_response()
+        }
+
+        async fn get_model_info(&self, _req: Request<Body>) -> Response {
+            (StatusCode::OK, "pd").into_response()
+        }
+
+        fn router_type(&self) -> &'static str {
+            "pd"
+        }
+    }
+
+    async fn answered_by(answer: Response) -> (StatusCode, String) {
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("drain body");
+        (
+            status,
+            String::from_utf8(body.to_vec()).expect("a router's answer"),
+        )
+    }
+
+    /// The HTTP router's answer on an info route.
+    fn http_answer() -> (StatusCode, String) {
+        (StatusCode::OK, "http".to_string())
+    }
+
+    /// A gRPC router's answer on an info route: the trait's `501` under `code`.
+    fn assert_not_implemented(answer: (StatusCode, String), code: &str) {
+        assert_eq!(answer.0, StatusCode::NOT_IMPLEMENTED, "{}", answer.1);
+        assert!(answer.1.contains(code), "{}", answer.1);
+    }
+
+    /// A multi-router gateway with the HTTP regular router mounted first (the
+    /// default) and the gRPC regular router beside it.
+    fn info_gateway() -> Arc<Gateway> {
+        let gateway = test_gateway(true);
+        gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(HttpInfoRouter));
+        gateway.register_router(router_ids::GRPC_REGULAR, Arc::new(GrpcInfoRouter));
+        gateway
+    }
+
+    /// The fleet-wide GET routes go to a router of the fleet's workers: an
+    /// HTTP router when one has workers, else the request draw. On a
+    /// multi-router gateway whose workers are all on the gRPC wire the draw
+    /// gives the gRPC router, so `/get_model_info` answers its `501` not
+    /// implemented (the real gRPC routers' answer), as `/get_server_info`
+    /// already did, not the default router's answer (the HTTP router, mounted
+    /// first), which for a fleet with no HTTP worker reads as an outage
+    /// (`no_workers`) on a fleet that is up. With no worker of any family the
+    /// default router answers both.
+    #[tokio::test]
+    async fn the_model_info_route_goes_to_the_router_whose_family_has_the_workers() {
+        let gateway = info_gateway();
+        let empty = || Request::new(Body::empty());
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer()
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "no family has workers: the default router answers"
+        );
+        for url in ["grpc://w1:30000", "grpc://w2:30000"] {
+            register_worker(&gateway, url, ConnectionMode::Grpc, WorkerType::Regular);
+        }
+        assert_not_implemented(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            "server_info_not_implemented",
+        );
+        assert_not_implemented(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            "model_info_not_implemented",
+        );
+    }
+
+    /// A fleet on the HTTP wire keeps the HTTP router's answer on both routes:
+    /// the proxied model info of an HTTP engine is unchanged by the pick.
+    #[tokio::test]
+    async fn the_model_info_route_stays_with_the_http_router_on_an_http_fleet() {
+        let gateway = info_gateway();
+        register_worker(
+            &gateway,
+            "http://w1:8000",
+            ConnectionMode::Http,
+            WorkerType::Regular,
+        );
+        let empty = || Request::new(Body::empty());
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer()
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer()
+        );
+    }
+
+    /// A fleet served over both wires answers both info routes from the HTTP
+    /// router every time: the router that renders the info for a worker. The
+    /// weighted draw of a request would give the gRPC router, which answers
+    /// neither route, three calls in four on this fleet.
+    #[tokio::test]
+    async fn the_info_routes_answer_from_the_http_router_on_a_mixed_fleet() {
+        let gateway = info_gateway();
+        register_worker(
+            &gateway,
+            "http://w1:8000",
+            ConnectionMode::Http,
+            WorkerType::Regular,
+        );
+        for url in ["grpc://w2:30000", "grpc://w3:30000", "grpc://w4:30000"] {
+            register_worker(&gateway, url, ConnectionMode::Grpc, WorkerType::Regular);
+        }
+        let empty = || Request::new(Body::empty());
+        for call in 0..20 {
+            assert_eq!(
+                answered_by(gateway.get_server_info(empty()).await).await,
+                http_answer(),
+                "server info, call {call}"
+            );
+            assert_eq!(
+                answered_by(gateway.get_model_info(empty()).await).await,
+                http_answer(),
+                "model info, call {call}"
+            );
+        }
+    }
+
+    /// An HTTP family whose pool has no healthy worker takes no part in the
+    /// info draw: the routers' proxies read a healthy worker of their pool
+    /// and answer `503` without one, an answer the other HTTP router would
+    /// not have given. A ready regular worker beside a not-ready prefill
+    /// worker (no decode) answers both routes from the regular router on
+    /// every call, and the mirror from the disaggregated router; a draw by
+    /// the pools' membership gave each router half the calls in both cases.
+    #[tokio::test]
+    async fn the_info_routes_skip_an_http_family_with_no_healthy_worker() {
+        for (regular, prefill, expected) in [
+            (WorkerStatus::Ready, WorkerStatus::NotReady, "http"),
+            (WorkerStatus::NotReady, WorkerStatus::Ready, "pd"),
+        ] {
+            let gateway = info_gateway();
+            gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+            register_worker_in(
+                &gateway,
+                "http://w1:8000",
+                ConnectionMode::Http,
+                WorkerType::Regular,
+                regular,
+            );
+            register_worker_in(
+                &gateway,
+                "http://w2:8000",
+                ConnectionMode::Http,
+                WorkerType::Prefill,
+                prefill,
+            );
+            let empty = || Request::new(Body::empty());
+            let expected = (StatusCode::OK, expected.to_string());
+            for call in 0..20 {
+                assert_eq!(
+                    answered_by(gateway.get_server_info(empty()).await).await,
+                    expected,
+                    "server info, call {call}, regular {regular:?}, prefill {prefill:?}"
+                );
+                assert_eq!(
+                    answered_by(gateway.get_model_info(empty()).await).await,
+                    expected,
+                    "model info, call {call}, regular {regular:?}, prefill {prefill:?}"
+                );
+            }
         }
     }
 
@@ -1785,27 +2193,31 @@ mod tests {
         .unwrap()
     }
 
-    /// A plain Messages request's task holds the request once: a local
-    /// borrowed before the move keeps a second copy across the awaits (the
-    /// task read 1,072 bytes around a 488-byte request that way, 584 with
-    /// the request moved).
+    /// A plain Messages request's task holds the request's pointer, never
+    /// the request: the task is smaller than one request (it read 584
+    /// bytes around a 488-byte request while the request came by value).
     #[test]
-    fn a_plain_messages_task_holds_the_request_once() {
+    fn a_plain_messages_task_holds_the_request_behind_its_pointer() {
         let gateway = test_gateway(true);
         let meta = test_tenant_meta();
-        let task = gateway.route_messages(None, &meta, message_request(1), "m");
+        let task = gateway.route_messages(None, &meta, Arc::new(message_request(1)), "m");
         let task = size_of_val(&*task);
         let request = size_of::<CreateMessageRequest>();
         assert!(
-            task < 2 * request,
-            "the task is {task} bytes around a request of {request}"
+            task < request,
+            "the task is {task} bytes beside a request of {request}"
         );
     }
 
     /// The name of the router that answered a Messages request for `m`.
     async fn messages_router(gateway: &Gateway, max_tokens: u32) -> String {
         let response = gateway
-            .route_messages(None, &test_tenant_meta(), message_request(max_tokens), "m")
+            .route_messages(
+                None,
+                &test_tenant_meta(),
+                Arc::new(message_request(max_tokens)),
+                "m",
+            )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1814,7 +2226,19 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
+    /// A worker of `role` on `mode`, registered ready: the state a worker
+    /// past its health checks is in, the one the routers' proxies read.
     fn register_worker(gateway: &Gateway, url: &str, mode: ConnectionMode, role: WorkerType) {
+        register_worker_in(gateway, url, mode, role, WorkerStatus::Ready);
+    }
+
+    fn register_worker_in(
+        gateway: &Gateway,
+        url: &str,
+        mode: ConnectionMode,
+        role: WorkerType,
+        status: WorkerStatus,
+    ) {
         gateway
             .worker_registry
             .register(Arc::new(
@@ -1822,6 +2246,7 @@ mod tests {
                     .connection_mode(mode)
                     .worker_type(role)
                     .model(ModelCard::new("m"))
+                    .status(status)
                     .build(),
             ))
             .unwrap();
@@ -1923,7 +2348,7 @@ mod tests {
         let mut no_router = Gateway::new(Arc::new(WorkerRegistry::new()));
         no_router.enable_igw = true;
         let response = no_router
-            .route_messages(None, &test_tenant_meta(), message_request(0), "m")
+            .route_messages(None, &test_tenant_meta(), Arc::new(message_request(0)), "m")
             .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -2279,5 +2704,274 @@ mod tests {
             .select_router_for_request(Some("model-alias"))
             .expect("alias should select the PD router");
         assert_eq!(router.router_type(), "pd");
+    }
+
+    /// A router double that records the headers of each Messages request it
+    /// is handed and answers 200 with an empty body.
+    #[derive(Debug, Default)]
+    struct HeaderRecordingRouter {
+        seen: Mutex<Vec<Option<HeaderMap>>>,
+    }
+
+    #[async_trait]
+    impl RouterTrait for HeaderRecordingRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn route_messages(
+            &self,
+            headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            _body: Arc<CreateMessageRequest>,
+            _model_id: &str,
+        ) -> Response {
+            self.seen.lock().unwrap().push(headers.cloned());
+            StatusCode::OK.into_response()
+        }
+
+        fn router_type(&self) -> &'static str {
+            "recording"
+        }
+    }
+
+    impl HeaderRecordingRouter {
+        /// The headers of the last request this router was handed.
+        fn last_headers(&self) -> Option<HeaderMap> {
+            self.seen
+                .lock()
+                .unwrap()
+                .last()
+                .expect("a request was routed")
+                .clone()
+        }
+
+        /// The value under `name` on the last request this router was handed.
+        fn last_header(&self, name: &str) -> Option<String> {
+            let seen = self.seen.lock().unwrap();
+            let headers = seen.last().expect("a request was routed").as_ref()?;
+            let value = headers.get(name)?;
+            Some(value.to_str().expect("a text key").to_string())
+        }
+
+        /// The routing key of the last request this router was handed.
+        fn last_routing_key(&self) -> Option<String> {
+            self.last_header("x-smg-routing-key")
+        }
+    }
+
+    /// A gateway over one recording router, its policies built with the
+    /// routing-key override on or off.
+    fn recording_gateway(override_on: bool) -> (Gateway, Arc<HeaderRecordingRouter>) {
+        recording_gateway_with(RoutingKeyOverrideConfig {
+            enabled: override_on,
+            ..Default::default()
+        })
+    }
+
+    /// A gateway over one recording router, its policies built with the
+    /// given routing-key override.
+    fn recording_gateway_with(
+        config: RoutingKeyOverrideConfig,
+    ) -> (Gateway, Arc<HeaderRecordingRouter>) {
+        let policies = PolicyRegistry::with_override(PolicyConfig::RoundRobin, config);
+        let gateway =
+            Gateway::new(Arc::new(WorkerRegistry::new())).with_policies(Arc::new(policies));
+        let recorder = Arc::new(HeaderRecordingRouter::default());
+        gateway.register_router(router_ids::HTTP_REGULAR, recorder.clone());
+        gateway.set_default_router(router_ids::HTTP_REGULAR);
+        (gateway, recorder)
+    }
+
+    /// Under the routing-key override a thread turn routes on its client's
+    /// `rid` lineage, as a plain request does: the header carries the rid
+    /// itself when the request set none, so placement's one strip gives the
+    /// plain request's key, nested suffixes included; a rid over the header's
+    /// byte cap goes as its derived key, which places one suffix coarser, and
+    /// a nested rid crossing the cap mid-thread moves to that coarser key at
+    /// the crossing; a header the client set wins; without the override, a
+    /// client `rid` or a `thread`, nothing is added.
+    #[tokio::test]
+    async fn a_thread_turn_carries_its_client_lineage_as_the_routing_key_under_the_override() {
+        use serde_json::json;
+
+        let turn = |rid: serde_json::Value, thread: bool| -> CreateMessageRequest {
+            let mut request = json!({
+                "model": "m", "max_tokens": 8, "rid": rid,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            if thread {
+                request["thread"] = json!({"type": "create"});
+            }
+            body(request)
+        };
+        let meta = test_tenant_meta();
+
+        let (gateway, seen) = recording_gateway(true);
+        let policies = gateway.policies.clone().expect("policies");
+        let placed = |seen: &HeaderRecordingRouter| -> Option<String> {
+            let headers = seen.last_headers()?;
+            policies
+                .sticky_header_key(Some(&headers))
+                .map(str::to_string)
+        };
+        gateway
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t2"), true)), "m")
+            .await;
+        assert_eq!(
+            seen.last_routing_key().as_deref(),
+            Some("conv_t2"),
+            "the header carries the rid itself"
+        );
+        assert_eq!(
+            placed(&seen).as_deref(),
+            Some("conv"),
+            "placed once stripped"
+        );
+
+        gateway
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t1_t2"), true)), "m")
+            .await;
+        assert_eq!(
+            placed(&seen).as_deref(),
+            policies.derive_rid_key(Some("conv_t1_t2")),
+            "a nested suffix keys as the plain request does"
+        );
+        assert_eq!(placed(&seen).as_deref(), Some("conv_t1"));
+
+        let base = "a".repeat(ROUTING_KEY_HINT_MAX_BYTES - 3);
+        let long = format!("{base}_t1_t2");
+        gateway
+            .route_messages(None, &meta, Arc::new(turn(json!(long), true)), "m")
+            .await;
+        assert_eq!(
+            seen.last_routing_key().as_deref(),
+            policies.derive_rid_key(Some(&long)),
+            "a rid over the header's byte cap goes as its derived key"
+        );
+        assert_eq!(
+            placed(&seen).as_deref(),
+            Some(base.as_str()),
+            "placed one suffix coarser than the plain request's key"
+        );
+
+        let near = "b".repeat(ROUTING_KEY_HINT_MAX_BYTES - 6);
+        for (rid, key, why) in [
+            (
+                format!("{near}_t1_t9"),
+                format!("{near}_t1"),
+                "a nested rid at the cap goes whole and places once stripped",
+            ),
+            (
+                format!("{near}_t1_t10"),
+                near.clone(),
+                "one byte over the cap, it moves to the coarser key",
+            ),
+        ] {
+            gateway
+                .route_messages(None, &meta, Arc::new(turn(json!(rid), true)), "m")
+                .await;
+            assert_eq!(placed(&seen).as_deref(), Some(key.as_str()), "{why}");
+        }
+
+        let mut mine = HeaderMap::new();
+        mine.insert("x-smg-routing-key", "mine".parse().unwrap());
+        gateway
+            .route_messages(
+                Some(&mine),
+                &meta,
+                Arc::new(turn(json!("conv_t2"), true)),
+                "m",
+            )
+            .await;
+        assert_eq!(placed(&seen).as_deref(), Some("mine"));
+
+        gateway
+            .route_messages(None, &meta, Arc::new(turn(json!(null), true)), "m")
+            .await;
+        assert_eq!(seen.last_routing_key(), None, "no client rid");
+
+        gateway
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t2"), false)), "m")
+            .await;
+        assert_eq!(seen.last_routing_key(), None, "a plain request");
+
+        let (gateway, seen) = recording_gateway(false);
+        gateway
+            .route_messages(None, &meta, Arc::new(turn(json!("conv_t2"), true)), "m")
+            .await;
+        assert_eq!(seen.last_routing_key(), None, "the override off");
+    }
+
+    /// With several routing-key names configured, the thread layer sends the
+    /// lineage key under the first, the one placement reads first; a client
+    /// header under a later name still wins, since the request then carries a
+    /// routing key already.
+    #[tokio::test]
+    async fn a_thread_turn_sends_its_lineage_key_under_the_first_configured_name() {
+        use serde_json::json;
+
+        let (gateway, seen) = recording_gateway_with(RoutingKeyOverrideConfig {
+            enabled: true,
+            headers: vec!["x-routing-key".to_string(), "x-smg-routing-key".to_string()],
+            ..Default::default()
+        });
+        let policies = gateway.policies.clone().expect("policies");
+        let meta = test_tenant_meta();
+        let turn = || -> CreateMessageRequest {
+            body(json!({
+                "model": "m", "max_tokens": 8, "rid": "conv_t2",
+                "thread": {"type": "create"},
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+        };
+        let placed = |seen: &HeaderRecordingRouter| -> Option<String> {
+            let headers = seen.last_headers()?;
+            policies
+                .sticky_header_key(Some(&headers))
+                .map(str::to_string)
+        };
+
+        gateway
+            .route_messages(None, &meta, Arc::new(turn()), "m")
+            .await;
+        assert_eq!(
+            seen.last_header("x-routing-key").as_deref(),
+            Some("conv_t2"),
+            "the key goes out under the first configured name"
+        );
+        assert_eq!(
+            seen.last_header("x-smg-routing-key"),
+            None,
+            "nothing under the second"
+        );
+        let names: Vec<String> = seen
+            .last_headers()
+            .expect("the lineage headers")
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["x-routing-key"],
+            "the writer adds the configured name and no other: the loader vets that name"
+        );
+        assert_eq!(
+            placed(&seen).as_deref(),
+            Some("conv"),
+            "placed once stripped"
+        );
+
+        let mut mine = HeaderMap::new();
+        mine.insert("x-smg-routing-key", "mine".parse().unwrap());
+        gateway
+            .route_messages(Some(&mine), &meta, Arc::new(turn()), "m")
+            .await;
+        assert_eq!(
+            seen.last_header("x-routing-key"),
+            None,
+            "a client header under the second name wins: nothing is added under the first"
+        );
+        assert_eq!(placed(&seen).as_deref(), Some("mine"));
     }
 }

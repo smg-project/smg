@@ -11,7 +11,7 @@
 //! reach travel with it, and the annotations JSON Schema defines as such (`title`, `description`,
 //! `examples`, `$comment`), which constrain nothing, are dropped at every schema position.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use serde_json::{json, Value};
 
@@ -185,7 +185,7 @@ pub(super) fn shape(
     let kind = kind(schema, definitions)?;
     let target = definitions.target_of(schema);
     let json = |schema: Value| Grammar::JsonSchema {
-        schema,
+        schema: Arc::new(schema),
         style: None,
         excludes: Vec::new(),
         whitespace: Whitespace::Free,
@@ -265,7 +265,7 @@ impl<'a> Definitions<'a> {
     /// names, as far as the pointers reach: the definitions travel with the property, so a pointer
     /// at nothing inside one of them reaches the engine too. A definition that names itself is
     /// followed once.
-    fn pointers_resolve(self, schema: &Value) -> bool {
+    pub(super) fn pointers_resolve(self, schema: &Value) -> bool {
         self.whole || self.pointers_resolve_from(schema, &mut HashSet::new())
     }
 
@@ -297,7 +297,7 @@ impl<'a> Definitions<'a> {
     /// definitions its pointers reach attached, so a local pointer in it still resolves when the
     /// engine compiles it on its own. A definition the schema declares itself stays; the root's
     /// fill in the names it lacks, those reached and no other, since the grammars copy the leaf.
-    fn attached_to(self, schema: &Value) -> Value {
+    pub(super) fn attached_to(self, schema: &Value) -> Value {
         let mut attached = without_annotations(schema);
         if self.defs.is_none() && self.definitions.is_none() || !has_local_reference(schema) {
             return attached;

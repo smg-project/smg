@@ -16,7 +16,7 @@ requests ask for Symphony by header, so the reader runs whatever parser the
 lane starts the gateway with.
 
 Usage:
-    E2E_RUNTIME=mock pytest e2e_test/chat_completions/test_reader_panic.py -v
+    E2E_RUNTIME=mock E2E_ENGINE=mock pytest e2e_test/chat_completions/test_reader_panic.py -v
 """
 
 from __future__ import annotations
@@ -58,7 +58,8 @@ def _panicked_outputs(gateway) -> int:
 @pytest.mark.gpu(1)
 @pytest.mark.model("RedHatAI/Llama-3.2-1B-Instruct-FP8")
 @pytest.mark.gateway(
-    extra_args=["--tool-call-parser", "llama"],
+    # --debug-headers: the streamed case reads the answer's x-smg-parser.
+    extra_args=["--tool-call-parser", "llama", "--debug-headers"],
     # The trap armed; the panic hook without a backtrace, since symbolizing one
     # of a debug build takes tens of seconds on a loaded host and the hook's
     # cost is not what this class measures.

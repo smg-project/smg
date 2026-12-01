@@ -7,7 +7,15 @@
 //! - MCP tool execution loops within streaming responses
 //! - Event transformation and output index remapping
 
-use std::{borrow::Cow, io, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    future::Future,
+    io,
+    pin::{pin, Pin},
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use axum::{
     body::Body,
@@ -15,7 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use openai_protocol::{
     event_types::{
         is_function_call_type, is_response_event, FunctionCallEvent, ItemType, McpEvent,
@@ -23,6 +31,7 @@ use openai_protocol::{
     },
     responses::{ResponseTool, ResponsesRequest},
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use smg_mcp::{McpOrchestrator, McpServerBinding, McpToolSession};
 use tokio_stream::wrappers::ReceiverStream;
@@ -53,14 +62,19 @@ use crate::{
     openai::{
         context::{RequestContext, StreamingEventContext, StreamingRequest},
         mcp::{
-            build_resume_payload, execute_streaming_tool_calls, inject_mcp_metadata_streaming,
-            mcp_list_tools_bindings_to_emit, prepare_mcp_tools_as_functions, retained_output_items,
+            close_streaming_open_items, execute_streaming_tool_calls, inject_mcp_metadata_last,
+            prepare_mcp_tools_as_functions, resume_payload_in_place, retained_output_items,
             send_mcp_list_tools_events, skip_streaming_tool_calls, StreamAction,
-            StreamingToolHandler, ToolLoopState, TOOL_CALL_LIMIT_REASON,
+            StreamingToolHandler, ToolLoopState, NOT_EXECUTED_AT_STREAM_BREAK,
+            NOT_EXECUTED_AT_TOOL_CALL_LIMIT, TOOL_CALL_LIMIT_REASON,
         },
     },
-    persistence_utils::persist_conversation_items,
+    persistence_utils::persist_conversation_items_owned,
     sse::{sse_channel, SseEncoder, SseSender},
+    upstream_body::{
+        error_body_text, read_response_body_limited, ReadBodyResult, ERROR_BODY_TOO_LARGE,
+        MAX_ERROR_RESPONSE_SIZE,
+    },
 };
 
 /// Apply all transformations to event data in-place (rewrite + transform)
@@ -543,75 +557,106 @@ fn end_at_tool_call_limit(response: &mut Value, original_request: &ResponsesRequ
     );
 }
 
-/// Send the `response.completed` event that ends the tool loop's stream:
-/// the final response built from the handler's snapshot, the loop's items
-/// in place, the client's view of the tools, the request's metadata, and
-/// the note of a loop stopped at its tool-call allowance.
-/// Returns false if client disconnected
-pub(super) async fn send_final_response_event(
-    handler: &StreamingToolHandler,
-    tx: &SseSender,
-    enc: &mut SseEncoder,
-    sequence_number: &mut u64,
-    state: &ToolLoopState,
+/// The loop's final response shaped once, for the wire and the record alike:
+/// the preserved response id written back, the loop's items in place (the
+/// kept `mcp_list_tools` items move in; nothing reads them afterwards), the
+/// client's view of the tools, the request's metadata, and the note of a
+/// loop stopped at its tool-call allowance.
+pub(super) fn shape_final_response(
+    final_response: &mut Value,
+    preserved_response_id: Option<&str>,
+    state: &mut ToolLoopState,
     ctx: &StreamingEventContext<'_>,
     end: ToolLoopEnd,
-) -> bool {
-    let mut final_response = match handler.snapshot_final_response() {
-        Some(resp) => resp,
-        None => {
-            warn!("Final response snapshot unavailable; skipping synthetic completion event");
-            return true;
-        }
-    };
-
-    if let Some(original_id) = handler.original_response_id() {
+) {
+    if let Some(original_id) = preserved_response_id {
         if let Some(obj) = final_response.as_object_mut() {
             obj.insert("id".to_string(), Value::String(original_id.to_string()));
         }
     }
 
     if let Some(session) = ctx.session {
-        inject_mcp_metadata_streaming(&mut final_response, state, session);
+        inject_mcp_metadata_last(final_response, state, session);
     }
 
     // With the session, the wire hides what the record hides: the internal
     // servers' items and the calls to their tools. The asks for the session's
     // exposed tools that a limit stop leaves beside their not-executed items
     // are dropped by `end_at_tool_call_limit` below.
-    restore_original_tools(&mut final_response, ctx.original_request, ctx.session);
+    restore_original_tools(final_response, ctx.original_request, ctx.session);
     patch_response_with_request_metadata(
-        &mut final_response,
+        final_response,
         ctx.original_request,
         ctx.previous_response_id,
     );
 
-    if let Some(obj) = final_response.as_object_mut() {
-        obj.insert("status".to_string(), Value::String("completed".to_string()));
-    }
     if end == ToolLoopEnd::ToolCallLimit {
-        end_at_tool_call_limit(&mut final_response, ctx.original_request);
+        end_at_tool_call_limit(final_response, ctx.original_request);
     }
+}
 
-    let completed_payload = json!({
-        "type": ResponseEvent::COMPLETED,
-        "sequence_number": *sequence_number,
-        "response": final_response
-    });
+/// Send the `response.completed` event that ends the tool loop's stream with
+/// the shaped final response. The event's response reads `completed` for
+/// either end of the loop; the value keeps the status it carried afterwards,
+/// so the record stores what the upstream said. Returns false if the client
+/// disconnected.
+pub(super) async fn send_final_response_event(
+    final_response: &mut Value,
+    tx: &SseSender,
+    enc: &mut SseEncoder,
+    sequence_number: &mut u64,
+) -> bool {
+    let upstream_status = final_response
+        .as_object_mut()
+        .map(|obj| obj.insert("status".to_string(), Value::String("completed".to_string())));
+
+    let sequence = *sequence_number;
     *sequence_number += 1;
+    let completed_payload = CompletedEventPayload {
+        event_type: ResponseEvent::COMPLETED,
+        sequence_number: sequence,
+        response: final_response,
+    };
 
-    match enc.encode_event(ResponseEvent::COMPLETED, &completed_payload) {
+    let sent = match enc.encode_event(ResponseEvent::COMPLETED, &completed_payload) {
         Ok(bytes) => tx.send(Ok(bytes)).await.is_ok(),
         Err(e) => {
             warn!("failed to encode response.completed via SseEncoder, falling back: {e}");
             let completed_event = format!(
                 "event: {}\ndata: {}\n\n",
                 ResponseEvent::COMPLETED,
-                completed_payload
+                json!({
+                    "type": ResponseEvent::COMPLETED,
+                    "sequence_number": sequence,
+                    "response": final_response
+                })
             );
             tx.send(Ok(Bytes::from(completed_event))).await.is_ok()
         }
+    };
+
+    if let (Some(previous), Some(obj)) = (upstream_status, final_response.as_object_mut()) {
+        match previous {
+            Some(status) => {
+                obj.insert("status".to_string(), status);
+            }
+            None => {
+                obj.remove("status");
+            }
+        }
     }
+    sent
+}
+
+/// The `response.completed` event's payload, serialised onto the wire from
+/// the final response where it stands; `json!` would copy the whole response,
+/// its `mcp_list_tools` schemas included, into the event first.
+#[derive(Serialize)]
+struct CompletedEventPayload<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    sequence_number: u64,
+    response: &'a Value,
 }
 
 /// Simple pass-through streaming without MCP interception
@@ -634,7 +679,7 @@ pub(super) async fn handle_simple_streaming_passthrough(
             worker.record_outcome(502);
             return (
                 StatusCode::BAD_GATEWAY,
-                format!("Failed to forward request to OpenAI: {err}"),
+                format!("Failed to forward request to OpenAI: {}", err.without_url()),
             )
                 .into_response();
         }
@@ -645,10 +690,15 @@ pub(super) async fn handle_simple_streaming_passthrough(
     worker.record_outcome(status.as_u16());
 
     if !status.is_success() {
-        let error_body = response
-            .text()
-            .await
-            .unwrap_or_else(|err| format!("Failed to read upstream error body: {err}"));
+        let error_body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
+            ReadBodyResult::Ok(body) => body,
+            ReadBodyResult::TooLarge => {
+                return error::create_error(status, "upstream_error", ERROR_BODY_TOO_LARGE);
+            }
+            // The reader's text of a failed read is the body stream's own, which
+            // carries no request URL.
+            ReadBodyResult::Error(err) => format!("Failed to read upstream error body: {err}"),
+        };
         let error_body = error::sanitize_error_body(&error_body);
         return (status, error_body).into_response();
     }
@@ -681,12 +731,12 @@ pub(super) async fn handle_simple_streaming_passthrough(
 
                     while let Some(raw_block) = chunk_processor.next_block() {
                         let block_cow = match rewrite_streaming_block(
-                            &raw_block,
+                            raw_block,
                             &original_request,
                             previous_response_id.as_deref(),
                         ) {
                             Some(modified) => Cow::Owned(modified),
-                            None => Cow::Borrowed(raw_block.as_str()),
+                            None => Cow::Borrowed(raw_block),
                         };
 
                         if should_store {
@@ -731,11 +781,11 @@ pub(super) async fn handle_simple_streaming_passthrough(
                 );
 
                 // Always persist conversation items and response (even without conversation)
-                if let Err(err) = persist_conversation_items(
+                if let Err(err) = persist_conversation_items_owned(
                     storage.conversation.clone(),
                     storage.conversation_item.clone(),
                     storage.response.clone(),
-                    &response_json,
+                    response_json,
                     &original_request,
                     storage.tenant.as_deref(),
                     storage.request_context.clone(),
@@ -757,8 +807,9 @@ pub(super) async fn handle_simple_streaming_passthrough(
     *response.status_mut() = status;
 
     let headers_mut = response.headers_mut();
+    // One pair per value: a repeated upstream header keeps every value here too.
     for (name, value) in &preserved_headers {
-        headers_mut.insert(name, value.clone());
+        headers_mut.append(name, value.clone());
     }
 
     if !headers_mut.contains_key(CONTENT_TYPE) {
@@ -766,6 +817,372 @@ pub(super) async fn handle_simple_streaming_passthrough(
     }
 
     response
+}
+
+/// The most a turn's read-ahead holds, in bytes: what was taken off the
+/// upstream's stream while a tool call ran and the relay has not read yet.
+const READ_AHEAD_BOUND: usize = 8 * 1024 * 1024;
+
+/// One upstream turn's byte stream, read ahead while the turn's tool calls
+/// run. What `read_during` takes off the stream waits here in order, up to
+/// `bound` bytes, and is yielded before the stream is polled again. At the
+/// bound the rest of the turn waits unread until the calls are done.
+struct TurnStream<S> {
+    upstream: S,
+    read_ahead: VecDeque<reqwest::Result<Bytes>>,
+    /// The bytes waiting in `read_ahead`.
+    read_ahead_bytes: usize,
+    /// `READ_AHEAD_BOUND`, or a test's own.
+    bound: usize,
+    /// The stream ended or broke under `read_during`: it is not polled
+    /// again.
+    ended: bool,
+    /// A call of this turn ran under `read_during`: from here on an error
+    /// of the stream ends the turn, not the request.
+    handed_over: bool,
+}
+
+impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> TurnStream<S> {
+    fn new(upstream: S) -> Self {
+        Self {
+            upstream,
+            read_ahead: VecDeque::new(),
+            read_ahead_bytes: 0,
+            bound: READ_AHEAD_BOUND,
+            ended: false,
+            handed_over: false,
+        }
+    }
+
+    /// Runs `work` to its end and reads the stream meanwhile, up to the
+    /// read-ahead's bound.
+    async fn read_during<T>(&mut self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        self.handed_over = true;
+        loop {
+            tokio::select! {
+                output = &mut work => return output,
+                read = futures_util::future::poll_fn(|cx| self.poll_upstream(cx)), if !self.ended && !self.read_ahead_is_full() => match read {
+                    Some(chunk) => {
+                        match &chunk {
+                            Ok(bytes) => self.read_ahead_bytes += bytes.len(),
+                            Err(_) => self.ended = true,
+                        }
+                        self.read_ahead.push_back(chunk);
+                    }
+                    None => self.ended = true,
+                },
+            }
+        }
+    }
+
+    /// Whether the read-ahead holds its bound: the stream waits unread.
+    fn read_ahead_is_full(&self) -> bool {
+        self.read_ahead_bytes >= self.bound
+    }
+
+    fn poll_upstream(&mut self, cx: &mut Context<'_>) -> Poll<Option<reqwest::Result<Bytes>>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let read = self.upstream.poll_next_unpin(cx);
+        if matches!(read, Poll::Ready(Some(Err(_)) | None)) {
+            self.ended = true;
+        }
+        read
+    }
+}
+
+impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for TurnStream<S> {
+    type Item = reqwest::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = self.read_ahead.pop_front() {
+            if let Ok(bytes) = &chunk {
+                self.read_ahead_bytes -= bytes.len();
+            }
+            return Poll::Ready(Some(chunk));
+        }
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        self.poll_upstream(cx)
+    }
+}
+
+/// What one relayed upstream stream ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayEnd {
+    /// The stream ended with no call waiting in the handler: the model's
+    /// answer, or the end of a turn whose calls the loop has run.
+    Answered,
+    /// The turn was cut behind a call of it the loop ran (its stream broke,
+    /// carried a terminal other than `response.completed`, or ended with
+    /// none): the turn ends there and the loop asks the upstream again.
+    Broke,
+    /// The handler holds complete tool calls; the loop executes them.
+    ToolCalls,
+    /// The client is gone or the stream broke (its error event sent):
+    /// nothing follows.
+    Stopped,
+}
+
+/// The tool loop's flags the relay reads and sets across its iterations.
+struct RelayFlags {
+    /// Only the first upstream stream forwards `response.created` and
+    /// `response.in_progress`; a resumed stream's copies are skipped.
+    first_iteration: bool,
+    /// The MCP list-tools items go out once, at the first `in_progress`.
+    mcp_list_tools_sent: bool,
+}
+
+/// The cause an upstream terminal other than `response.completed` names, a
+/// short word: a failed response's error code, an incomplete response's
+/// reason, the `error` event's code. The upstream's free text stays out of
+/// the log.
+fn unfinished_turn_cause(event: &Value) -> Option<&str> {
+    [
+        "/response/error/code",
+        "/response/incomplete_details/reason",
+        "/code",
+    ]
+    .iter()
+    .find_map(|pointer| event.pointer(pointer).and_then(Value::as_str))
+}
+
+/// Relays one upstream event stream to the client: every block but the
+/// upstream's end sentinel (the loop ends the client's stream with its own)
+/// goes through the handler and is forwarded, buffered or dropped as it says;
+/// the MCP list-tools items (the loop's, built once with its session; none
+/// without one) go out at the first `in_progress` of the first stream; a
+/// tool-call trigger ends the relay with the calls pending in the handler.
+/// The caller runs them and relays the same stream again: `chunk_processor`
+/// keeps the blocks this relay split off and did not read, so the next relay
+/// goes on from where this one stopped.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The relay reads the loop's client side as the loop's own text did (the sender, the encoder, the sequence number) beside the handler and its two flags; a struct for one call would be a type the loop's other phases do not share."
+)]
+async fn relay_upstream_stream(
+    upstream_stream: &mut TurnStream<impl Stream<Item = reqwest::Result<Bytes>> + Unpin>,
+    chunk_processor: &mut ChunkProcessor,
+    handler: &mut StreamingToolHandler,
+    flags: &mut RelayFlags,
+    list_tools_items: &[Value],
+    tx: &SseSender,
+    sse_encoder: &mut SseEncoder,
+    streaming_ctx: &StreamingEventContext<'_>,
+    sequence_number: &mut u64,
+) -> RelayEnd {
+    let mut seen_in_progress = false;
+    // An empty chunk first: the blocks an earlier relay of this turn left in
+    // the processor are read before the stream is awaited again.
+    let mut chunk_result: reqwest::Result<Bytes> = Ok(Bytes::new());
+    loop {
+        match chunk_result {
+            Ok(chunk) => {
+                chunk_processor.push_chunk(&chunk);
+
+                while let Some(raw_block) = chunk_processor.next_block() {
+                    // Parse event
+                    let (event_name, data) = parse_sse_block(raw_block);
+
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+
+                    // Parse the payload once: the handler's gate and record, the skip and
+                    // in_progress checks below and the forward all read this value.
+                    let parsed = serde_json::from_str::<Value>(data.as_ref()).ok();
+                    let action = match parsed.as_ref() {
+                        Some(value) => handler.process_parsed(event_name, value),
+                        // An unparsable payload: the handler's own path logs and forwards it.
+                        None => handler.process_event(event_name, data.as_ref()),
+                    };
+
+                    match action {
+                        StreamAction::Forward => {
+                            // Behind a call of this turn the loop ran, an
+                            // upstream terminal other than
+                            // `response.completed` ends the turn as a broken
+                            // stream does: it is not forwarded (the loop
+                            // writes the request's one terminal) and the
+                            // upstream is asked again.
+                            if upstream_stream.handed_over {
+                                let terminal = parsed
+                                    .as_ref()
+                                    .and_then(|v| v.get("type"))
+                                    .and_then(|t| t.as_str())
+                                    .filter(|kind| {
+                                        matches!(
+                                            *kind,
+                                            ResponseEvent::INCOMPLETE
+                                                | ResponseEvent::FAILED
+                                                | "error"
+                                        )
+                                    });
+                                if let Some(terminal) = terminal {
+                                    warn!(
+                                        event = terminal,
+                                        cause = parsed.as_ref().and_then(unfinished_turn_cause),
+                                        "An upstream turn ended unfinished behind a tool call of that turn: the turn ends there and the upstream is asked again"
+                                    );
+                                    return RelayEnd::Broke;
+                                }
+                            }
+
+                            // Skip response.created and response.in_progress on subsequent iterations
+                            let should_skip = if flags.first_iteration {
+                                false
+                            } else {
+                                parsed.as_ref().is_some_and(|v| {
+                                    matches!(
+                                        v.get("type").and_then(|t| t.as_str()),
+                                        Some(ResponseEvent::CREATED)
+                                            | Some(ResponseEvent::IN_PROGRESS)
+                                    )
+                                })
+                            };
+
+                            // Check in_progress before moving parsed into SseEventData
+                            let is_in_progress = !seen_in_progress
+                                && parsed.as_ref().is_some_and(|v| {
+                                    v.get("type").and_then(|t| t.as_str())
+                                        == Some(ResponseEvent::IN_PROGRESS)
+                                });
+
+                            if !should_skip {
+                                // Forward the event with pre-parsed value (moved, not cloned)
+                                if !forward_streaming_event(
+                                    SseEventData {
+                                        raw_block,
+                                        event_name,
+                                        data: data.as_ref(),
+                                        pre_parsed: parsed,
+                                    },
+                                    handler,
+                                    tx,
+                                    sse_encoder,
+                                    streaming_ctx,
+                                    sequence_number,
+                                )
+                                .await
+                                {
+                                    return RelayEnd::Stopped;
+                                }
+                            }
+
+                            if is_in_progress {
+                                seen_in_progress = true;
+                                if !flags.mcp_list_tools_sent {
+                                    for item in list_tools_items {
+                                        let list_tools_index =
+                                            handler.allocate_synthetic_output_index();
+                                        if !send_mcp_list_tools_events(
+                                            tx,
+                                            sse_encoder,
+                                            item,
+                                            list_tools_index,
+                                            sequence_number,
+                                        )
+                                        .await
+                                        {
+                                            // Client disconnected
+                                            return RelayEnd::Stopped;
+                                        }
+                                    }
+                                    flags.mcp_list_tools_sent = true;
+                                }
+                            }
+                        }
+                        StreamAction::Buffer => {
+                            // Don't forward, just buffer
+                        }
+                        StreamAction::Drop => {
+                            // R6.7c native passthrough: upstream
+                            // emitted an `output_item.done` for a
+                            // hosted tool-call item that we did
+                            // NOT wrap as a function_call (and so
+                            // did not track in `pending_calls`).
+                            // The upstream envelope arrives
+                            // mis-ordered BEFORE
+                            // `response.<type>.completed`, so we
+                            // drop it here to preserve the wire
+                            // invariant that `output_item.done`
+                            // is the LAST event for a given item.
+                            // Unlike `ExecuteTools`, this does NOT
+                            // kick the tool loop — there is no
+                            // dispatched call to finish. The same
+                            // holds for the upstream's own
+                            // `output_item.done` of a call the loop
+                            // took already: the loop writes that
+                            // call's umbrella itself.
+                        }
+                        StreamAction::ExecuteTools {
+                            forward_triggering_event,
+                        } => {
+                            // When the upstream signals tool completion via
+                            // `output_item.done` (instead of a preceding
+                            // `function_call_arguments.done`), forwarding the
+                            // event here would emit an umbrella
+                            // `response.output_item.done` BEFORE
+                            // `response.<tool>.completed`, violating spec
+                            // sub-event ordering. The tool loop emits its own
+                            // `output_item.done` at the correct position after
+                            // the `.completed` sub-event; suppress here.
+                            if forward_triggering_event
+                                && !forward_streaming_event(
+                                    SseEventData {
+                                        raw_block,
+                                        event_name,
+                                        data: data.as_ref(),
+                                        pre_parsed: parsed,
+                                    },
+                                    handler,
+                                    tx,
+                                    sse_encoder,
+                                    streaming_ctx,
+                                    sequence_number,
+                                )
+                                .await
+                            {
+                                return RelayEnd::Stopped;
+                            }
+                            return RelayEnd::ToolCalls;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                // Behind a call of this turn the loop ran, the turn ends at
+                // the error and the upstream is asked again, as it was asked
+                // after every call before one stream served a whole turn.
+                if upstream_stream.handed_over {
+                    warn!(
+                        error = %e.without_url(),
+                        "The stream of an upstream turn broke behind a tool call of that turn: the turn ends there and the upstream is asked again"
+                    );
+                    return RelayEnd::Broke;
+                }
+                let message = format!("Stream error: {}", e.without_url());
+                send_error_event(tx, sse_encoder, sequence_number, STREAM_ERROR, &message).await;
+                return RelayEnd::Stopped;
+            }
+        }
+        chunk_result = match upstream_stream.next().await {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    // Behind a call of this turn the loop ran, a stream that ends without
+    // the turn's `response.completed` is a cut turn as well.
+    if upstream_stream.handed_over && !handler.accumulator.is_completed() {
+        warn!(
+            "The stream of an upstream turn ended without its terminal event behind a tool call of that turn: the turn ends there and the upstream is asked again"
+        );
+        return RelayEnd::Broke;
+    }
+    RelayEnd::Answered
 }
 
 /// Handle streaming WITH MCP tool call interception and execution
@@ -791,7 +1208,6 @@ pub(super) fn handle_streaming_with_tool_interception(
     let client_clone = client.clone();
     let url_clone = url.clone();
     let headers_opt = headers.cloned();
-    let payload_clone = payload.clone();
     let orchestrator_clone = Arc::clone(orchestrator);
     let forwarded_headers = extract_forwardable_request_headers(headers);
 
@@ -805,26 +1221,25 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         // Create session inside spawned task (borrows from orchestrator_clone which lives in closure)
         let session_request_id = format!("resp_{}", uuid::Uuid::now_v7());
-        let session = McpToolSession::new_with_headers(
+        let mut session = McpToolSession::new_with_headers(
             &orchestrator_clone,
             mcp_servers.clone(),
             &session_request_id,
             forwarded_headers.clone(),
         );
-        let mut current_payload = payload_clone;
+        if let Some(tools) = original_request.tools.as_deref() {
+            openai_bridge::configure_response_tools_approval(&mut session, tools);
+        }
+        let mut current_payload = payload;
         prepare_mcp_tools_as_functions(&mut current_payload, &session);
-        let tools_json = current_payload.get("tools").cloned().unwrap_or(json!([]));
-        let base_payload = current_payload.clone();
-        let mut mcp_list_tools_sent = false;
-        let mut is_first_iteration = true;
+        let mut flags = RelayFlags {
+            first_iteration: true,
+            mcp_list_tools_sent: false,
+        };
         let mut sequence_number: u64 = 0;
         let mut sse_encoder = SseEncoder::new();
         let mut next_output_index: usize = 0;
         let mut preserved_response_id: Option<String> = None;
-        let list_tools_bindings = mcp_list_tools_bindings_to_emit(
-            &state.existing_mcp_list_tools_labels,
-            session.mcp_servers(),
-        );
 
         let streaming_ctx = StreamingEventContext {
             original_request: &original_request,
@@ -836,7 +1251,9 @@ pub(super) fn handle_streaming_with_tool_interception(
         let auth_header =
             provider.extract_auth_header(headers_opt.as_ref(), worker_api_key.as_ref());
 
-        let (handler, end) = loop {
+        // The read-ahead's bound is logged once a request.
+        let mut read_ahead_full_logged = false;
+        let (handler, end) = 'turns: loop {
             // Make streaming request
             let mut request_builder = client_clone.post(&url_clone).json(&current_payload);
             request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
@@ -860,265 +1277,217 @@ pub(super) fn handle_streaming_with_tool_interception(
 
             if !response.status().is_success() {
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                let body = error::sanitize_error_body(&body);
+                let body = error_body_text(response).await;
                 let (code, message) = upstream_status_error(status, &body);
                 send_error_event(&tx, &mut sse_encoder, &mut sequence_number, &code, &message)
                     .await;
                 return;
             }
 
-            let mut upstream_stream = response.bytes_stream();
+            let mut upstream_stream = TurnStream::new(response.bytes_stream());
             let mut handler = StreamingToolHandler::with_starting_index(next_output_index);
             if let Some(ref id) = preserved_response_id {
                 handler.original_response_id = Some(id.clone());
             }
+            // One upstream turn. The relay hands over at each complete call,
+            // the call runs, and the relay reads the same stream on from
+            // where it stopped: a turn that asks for several tools is served
+            // call by call in this one round trip, and the model is not asked
+            // for the rest again.
             let mut chunk_processor = ChunkProcessor::new();
-            let mut tool_calls_detected = false;
-            let mut seen_in_progress = false;
+            let mut calls_ran = false;
+            loop {
+                let end = relay_upstream_stream(
+                    &mut upstream_stream,
+                    &mut chunk_processor,
+                    &mut handler,
+                    &mut flags,
+                    state.mcp_list_tools_items(&session),
+                    &tx,
+                    &mut sse_encoder,
+                    &streaming_ctx,
+                    &mut sequence_number,
+                )
+                .await;
+                if end == RelayEnd::Stopped {
+                    return;
+                }
 
-            while let Some(chunk_result) = upstream_stream.next().await {
-                match chunk_result {
-                    Ok(chunk) => {
-                        chunk_processor.push_chunk(&chunk);
+                next_output_index = handler.next_output_index();
+                if let Some(id) = handler.original_response_id().map(|s| s.to_string()) {
+                    preserved_response_id = Some(id);
+                }
 
-                        while let Some(raw_block) = chunk_processor.next_block() {
-                            // Parse event
-                            let (event_name, data) = parse_sse_block(&raw_block);
-
-                            if data.is_empty() {
-                                continue;
-                            }
-
-                            // Process through handler
-                            let action = handler.process_event(event_name, data.as_ref());
-
-                            match action {
-                                StreamAction::Forward => {
-                                    // Parse data once and reuse for skip check, forwarding, and in_progress check
-                                    let parsed = serde_json::from_str::<Value>(data.as_ref()).ok();
-
-                                    // Skip response.created and response.in_progress on subsequent iterations
-                                    let should_skip = if is_first_iteration {
-                                        false
-                                    } else {
-                                        parsed.as_ref().is_some_and(|v| {
-                                            matches!(
-                                                v.get("type").and_then(|t| t.as_str()),
-                                                Some(ResponseEvent::CREATED)
-                                                    | Some(ResponseEvent::IN_PROGRESS)
-                                            )
-                                        })
-                                    };
-
-                                    // Check in_progress before moving parsed into SseEventData
-                                    let is_in_progress = !seen_in_progress
-                                        && parsed.as_ref().is_some_and(|v| {
-                                            v.get("type").and_then(|t| t.as_str())
-                                                == Some(ResponseEvent::IN_PROGRESS)
-                                        });
-
-                                    if !should_skip {
-                                        // Forward the event with pre-parsed value (moved, not cloned)
-                                        if !forward_streaming_event(
-                                            SseEventData {
-                                                raw_block: &raw_block,
-                                                event_name,
-                                                data: data.as_ref(),
-                                                pre_parsed: parsed,
-                                            },
-                                            &mut handler,
-                                            &tx,
-                                            &mut sse_encoder,
-                                            &streaming_ctx,
-                                            &mut sequence_number,
-                                        )
-                                        .await
-                                        {
-                                            return;
-                                        }
-                                    }
-
-                                    if is_in_progress {
-                                        seen_in_progress = true;
-                                        if !mcp_list_tools_sent {
-                                            for (server_label, server_key) in &list_tools_bindings {
-                                                let list_tools_index =
-                                                    handler.allocate_synthetic_output_index();
-                                                if !send_mcp_list_tools_events(
-                                                    &tx,
-                                                    &session,
-                                                    server_label,
-                                                    list_tools_index,
-                                                    &mut sequence_number,
-                                                    server_key,
-                                                )
-                                                .await
-                                                {
-                                                    // Client disconnected
-                                                    return;
-                                                }
-                                            }
-                                            mcp_list_tools_sent = true;
-                                        }
-                                    }
-                                }
-                                StreamAction::Buffer => {
-                                    // Don't forward, just buffer
-                                }
-                                StreamAction::Drop => {
-                                    // R6.7c native passthrough: upstream
-                                    // emitted an `output_item.done` for a
-                                    // hosted tool-call item that we did
-                                    // NOT wrap as a function_call (and so
-                                    // did not track in `pending_calls`).
-                                    // The upstream envelope arrives
-                                    // mis-ordered BEFORE
-                                    // `response.<type>.completed`, so we
-                                    // drop it here to preserve the wire
-                                    // invariant that `output_item.done`
-                                    // is the LAST event for a given item.
-                                    // Unlike `ExecuteTools`, this does NOT
-                                    // kick the tool loop — there is no
-                                    // dispatched call to finish.
-                                }
-                                StreamAction::ExecuteTools {
-                                    forward_triggering_event,
-                                } => {
-                                    // When the upstream signals tool completion via
-                                    // `output_item.done` (instead of a preceding
-                                    // `function_call_arguments.done`), forwarding the
-                                    // event here would emit an umbrella
-                                    // `response.output_item.done` BEFORE
-                                    // `response.<tool>.completed`, violating spec
-                                    // sub-event ordering. The tool loop emits its own
-                                    // `output_item.done` at the correct position after
-                                    // the `.completed` sub-event; suppress here.
-                                    if forward_triggering_event
-                                        && !forward_streaming_event(
-                                            SseEventData {
-                                                raw_block: &raw_block,
-                                                event_name,
-                                                data: data.as_ref(),
-                                                pre_parsed: None,
-                                            },
-                                            &mut handler,
-                                            &tx,
-                                            &mut sse_encoder,
-                                            &streaming_ctx,
-                                            &mut sequence_number,
-                                        )
-                                        .await
-                                    {
-                                        return;
-                                    }
-                                    tool_calls_detected = true;
-                                    break; // Exit stream processing to execute tools
-                                }
-                            }
-                        }
-
-                        if tool_calls_detected {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let message = format!("Stream error: {}", e.without_url());
-                        send_error_event(
+                // The stream's end: this turn has nothing more to hand over.
+                // Behind a call of it that ran, a call the upstream
+                // announced and never closed is closed as not executed, as
+                // a cut turn's is: no item the stream announced stays open.
+                if end == RelayEnd::Answered {
+                    if calls_ran
+                        && !skip_streaming_tool_calls(
+                            handler.take_half_open_calls(),
+                            NOT_EXECUTED_AT_STREAM_BREAK,
+                            &session,
+                            &format_registry,
                             &tx,
-                            &mut sse_encoder,
+                            &mut state,
                             &mut sequence_number,
-                            STREAM_ERROR,
-                            &message,
                         )
-                        .await;
+                        .await
+                    {
                         return;
                     }
+                    break;
                 }
-            }
+                // The turn was cut behind a call of it: the turn ends there.
+                // A call it left half-open is closed as not executed, any
+                // other item it left half-open as incomplete with what was
+                // streamed, and the upstream is asked again with the calls
+                // that ran.
+                if end == RelayEnd::Broke {
+                    let half_open = handler.take_half_open_calls();
+                    if !skip_streaming_tool_calls(
+                        half_open,
+                        NOT_EXECUTED_AT_STREAM_BREAK,
+                        &session,
+                        &format_registry,
+                        &tx,
+                        &mut state,
+                        &mut sequence_number,
+                    )
+                    .await
+                        || !close_streaming_open_items(
+                            handler.take_open_items(),
+                            &tx,
+                            &mut state,
+                            &mut sequence_number,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    break;
+                }
+                calls_ran = true;
 
-            next_output_index = handler.next_output_index();
-            if let Some(id) = handler.original_response_id().map(|s| s.to_string()) {
-                preserved_response_id = Some(id);
+                // Execute tools
+                let mut pending_calls = handler.take_pending_calls();
+
+                // Check iteration limit
+                state.iteration += 1;
+                state.total_calls += pending_calls.len();
+
+                // Record tool loop iteration metric: one a hand-over, so the
+                // calls of a turn count the same whether the upstream is
+                // asked once for them all or once for each.
+                Metrics::record_mcp_tool_iteration(&original_request.model);
+
+                let effective_limit = match max_tool_calls {
+                    Some(user_max) => user_max.min(DEFAULT_MAX_ITERATIONS),
+                    None => DEFAULT_MAX_ITERATIONS,
+                };
+
+                // The calls that fit the request's remaining allowance run, as
+                // the non-streamed loop runs them; the rest of the batch is the
+                // stop, the loop's end before an answer.
+                let over_limit = state.total_calls.saturating_sub(effective_limit);
+                let mut skipped =
+                    pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
+
+                // Execute all pending tool calls. Pass the caller-declared tools so
+                // hosted-tool overrides (e.g. image_generation size/quality) are
+                // merged into dispatch args before MCP execution. The request-level
+                // `user` is also forwarded into hosted-tool dispatch args.
+                // The turn's stream goes on being read while the calls run,
+                // up to the read-ahead's bound. The calls' future stays in
+                // this task's own state and is handed over pinned: it is
+                // neither moved into the read's future nor boxed.
+                let executed = {
+                    let calls = pin!(execute_streaming_tool_calls(
+                        pending_calls,
+                        &session,
+                        &format_registry,
+                        &tx,
+                        &mut state,
+                        &mut sequence_number,
+                        &original_request.model,
+                        original_request.tools.as_deref().unwrap_or(&[]),
+                        original_request.user.as_deref(),
+                    ));
+                    upstream_stream.read_during(calls).await
+                };
+                if !executed {
+                    return;
+                }
+                if upstream_stream.read_ahead_is_full() && !read_ahead_full_logged {
+                    read_ahead_full_logged = true;
+                    warn!(
+                        bound_bytes = READ_AHEAD_BOUND,
+                        "The read-ahead of an upstream turn reached its bound while a tool call ran: the rest of the turn waits unread"
+                    );
+                }
+
+                if !skipped.is_empty() {
+                    // The stop ends the turn: a call whose arguments still
+                    // stream there is closed as not executed with the rest.
+                    skipped.extend(handler.take_half_open_calls());
+                    warn!(
+                        effective_limit,
+                        skipped = skipped.len(),
+                        "Reached the tool call limit during streaming: the remaining calls are not executed"
+                    );
+                    if !skip_streaming_tool_calls(
+                        skipped,
+                        NOT_EXECUTED_AT_TOOL_CALL_LIMIT,
+                        &session,
+                        &format_registry,
+                        &tx,
+                        &mut state,
+                        &mut sequence_number,
+                    )
+                    .await
+                        // The stop ends the turn where it stands: an item
+                        // the upstream still holds open there is closed as
+                        // a cut turn's is.
+                        || !close_streaming_open_items(
+                            handler.take_open_items(),
+                            &tx,
+                            &mut state,
+                            &mut sequence_number,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    // The final response of this stop is built from this
+                    // turn's handler: the items the upstream closed behind
+                    // a call of the turn leave it for their places among
+                    // the loop's items, by the output index the client
+                    // read, and are not listed behind the calls.
+                    for (output_index, item) in handler.take_closed_items() {
+                        state.retain_streamed_item(output_index, item);
+                    }
+                    break 'turns (handler, ToolLoopEnd::ToolCallLimit);
+                }
             }
 
             // The model answered without asking for a tool: the loop's end.
-            if !tool_calls_detected {
+            if !calls_ran {
                 break (handler, ToolLoopEnd::Answered);
             }
 
-            // Execute tools
-            let mut pending_calls = handler.take_pending_calls();
-
-            // Check iteration limit
-            state.iteration += 1;
-            state.total_calls += pending_calls.len();
-
-            // Record tool loop iteration metric
-            Metrics::record_mcp_tool_iteration(&original_request.model);
-
-            let effective_limit = match max_tool_calls {
-                Some(user_max) => user_max.min(DEFAULT_MAX_ITERATIONS),
-                None => DEFAULT_MAX_ITERATIONS,
-            };
-
-            // The calls that fit the request's remaining allowance run, as
-            // the non-streamed loop runs them; the rest of the batch is the
-            // stop, the loop's end before an answer.
-            let over_limit = state.total_calls.saturating_sub(effective_limit);
-            let skipped = pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
-
-            // Execute all pending tool calls. Pass the caller-declared tools so
-            // hosted-tool overrides (e.g. image_generation size/quality) are
-            // merged into dispatch args before MCP execution. The request-level
-            // `user` is also forwarded into hosted-tool dispatch args.
-            if !execute_streaming_tool_calls(
-                pending_calls,
-                &session,
-                &format_registry,
-                &tx,
-                &mut state,
-                &mut sequence_number,
-                &original_request.model,
-                original_request.tools.as_deref().unwrap_or(&[]),
-                original_request.user.as_deref(),
-            )
-            .await
-            {
-                return;
+            // The next turn's handler replaces this one: the items the
+            // upstream closed behind a call of this turn stay for the final
+            // response, each at the output index the client read for it.
+            for (output_index, item) in handler.take_closed_items() {
+                state.retain_streamed_item(output_index, item);
             }
 
-            if !skipped.is_empty() {
-                warn!(
-                    effective_limit,
-                    skipped = skipped.len(),
-                    "Reached the tool call limit during streaming: the remaining calls are not executed"
-                );
-                if !skip_streaming_tool_calls(
-                    skipped,
-                    &session,
-                    &format_registry,
-                    &tx,
-                    &mut state,
-                    &mut sequence_number,
-                )
-                .await
-                {
-                    return;
-                }
-                break (handler, ToolLoopEnd::ToolCallLimit);
-            }
-
-            // Build resume payload
-            match build_resume_payload(
-                &base_payload,
-                &state.conversation_history,
-                &tools_json,
-                true, // is_streaming = true
-            ) {
-                Ok(resume_payload) => {
-                    current_payload = resume_payload;
-                    is_first_iteration = false;
+            // The next turn's payload: this one, the calls just executed
+            // appended
+            match resume_payload_in_place(&mut current_payload, state.history_to_append(), true) {
+                Ok(()) => {
+                    flags.first_iteration = false;
                 }
                 Err(e) => {
                     let message = format!("Failed to build resume payload: {e}");
@@ -1136,51 +1505,41 @@ pub(super) fn handle_streaming_with_tool_interception(
         };
 
         // The loop's end, answered or stopped at the tool-call allowance: the
-        // terminal event, the record, the sentinel.
+        // final response once, shaped once, the terminal event from it, the
+        // same value the record, the sentinel.
+        let mut final_response = match handler.accumulator.into_final_response() {
+            Some(resp) => resp,
+            None => {
+                warn!("Final response unavailable; skipping synthetic completion event");
+                let _ = tx.send(Ok(Bytes::from_static(SSE_DONE.as_bytes()))).await;
+                return;
+            }
+        };
+        shape_final_response(
+            &mut final_response,
+            preserved_response_id.as_deref(),
+            &mut state,
+            &streaming_ctx,
+            end,
+        );
         if !send_final_response_event(
-            &handler,
+            &mut final_response,
             &tx,
             &mut sse_encoder,
             &mut sequence_number,
-            &state,
-            &streaming_ctx,
-            end,
         )
         .await
         {
             return;
         }
 
-        let final_response_json = if should_store {
-            handler.accumulator.into_final_response()
-        } else {
-            None
-        };
-
-        if let Some(mut response_json) = final_response_json {
-            if let Some(ref id) = preserved_response_id {
-                if let Some(obj) = response_json.as_object_mut() {
-                    obj.insert("id".to_string(), Value::String(id.clone()));
-                }
-            }
-            inject_mcp_metadata_streaming(&mut response_json, &state, &session);
-
-            restore_original_tools(&mut response_json, &original_request, Some(&session));
-            patch_response_with_request_metadata(
-                &mut response_json,
-                &original_request,
-                previous_response_id.as_deref(),
-            );
-            if end == ToolLoopEnd::ToolCallLimit {
-                end_at_tool_call_limit(&mut response_json, &original_request);
-            }
-
+        if should_store {
             // Always persist conversation items and response (even without conversation)
-            if let Err(err) = persist_conversation_items(
+            if let Err(err) = persist_conversation_items_owned(
                 storage.conversation.clone(),
                 storage.conversation_item.clone(),
                 storage.response.clone(),
-                &response_json,
+                final_response,
                 &original_request,
                 storage.tenant.as_deref(),
                 storage.request_context.clone(),
@@ -1208,7 +1567,7 @@ pub(super) fn handle_streaming_with_tool_interception(
 
 /// Main entry point for streaming responses
 pub async fn handle_streaming_response(ctx: RequestContext) -> Response {
-    use crate::mcp_utils::{ensure_request_mcp_client, request_uses_mcp_routing};
+    use crate::mcp_utils::{ensure_request_mcp_routing, request_uses_mcp_routing};
 
     let worker = match ctx.worker() {
         Some(w) => w.clone(),
@@ -1241,9 +1600,10 @@ pub async fn handle_streaming_response(ctx: RequestContext) -> Response {
                 );
             };
             let registry = registry.clone();
-            ensure_request_mcp_client(&mcp_orchestrator, &registry, tools)
-                .await
-                .map(|servers| (servers, mcp_orchestrator, registry))
+            match ensure_request_mcp_routing(&mcp_orchestrator, &registry, tools).await {
+                Ok(servers) => servers.map(|servers| (servers, mcp_orchestrator, registry)),
+                Err(refusal) => return refusal,
+            }
         }
         _ => None,
     };
@@ -1272,231 +1632,5 @@ pub async fn handle_streaming_response(ctx: RequestContext) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use openai_protocol::responses::ResponseInput;
-
-    use super::*;
-
-    /// The terminal of a loop stopped at the request's tool-call allowance
-    /// is the terminal of an answered loop, `response.completed` with the
-    /// response `completed` at the stream's own sequence number, plus the
-    /// note the non-streamed loop leaves on the same stop,
-    /// `incomplete_details.reason` `max_tool_calls`; nothing else differs
-    /// between the two frames.
-    #[tokio::test]
-    async fn the_tool_call_limit_terminal_is_the_completed_terminal_with_the_non_streamed_note() {
-        let request = ResponsesRequest {
-            model: "m".to_string(),
-            input: ResponseInput::Text("hi".to_string()),
-            ..Default::default()
-        };
-        let ctx = StreamingEventContext {
-            original_request: &request,
-            previous_response_id: None,
-            session: None,
-            mcp_format_registry: None,
-        };
-        let state = ToolLoopState::new(Vec::new());
-        let mut handler = StreamingToolHandler::with_starting_index(0);
-        handler.accumulator.ingest_block(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\
-             \"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\
-             \"model\":\"m\",\"status\":\"in_progress\",\"output\":[]}}",
-        );
-
-        let mut frames = Vec::new();
-        for end in [ToolLoopEnd::Answered, ToolLoopEnd::ToolCallLimit] {
-            let (tx, mut rx) = sse_channel();
-            let mut enc = SseEncoder::new();
-            let mut sequence_number = 7;
-            assert!(
-                send_final_response_event(
-                    &handler,
-                    &tx,
-                    &mut enc,
-                    &mut sequence_number,
-                    &state,
-                    &ctx,
-                    end,
-                )
-                .await
-            );
-            drop(tx);
-            assert_eq!(sequence_number, 8, "{end:?}");
-            let frame = rx.recv().await.expect("the terminal").expect("a frame");
-            assert!(rx.recv().await.is_none(), "one frame, {end:?}");
-            frames.push(String::from_utf8(frame.to_vec()).expect("utf-8"));
-        }
-
-        let data = |frame: &str| -> Value {
-            let data = frame
-                .strip_prefix("event: response.completed\ndata: ")
-                .expect("the completed event");
-            serde_json::from_str(data.trim_end()).expect("json")
-        };
-        let answered = data(&frames[0]);
-        let mut limited = data(&frames[1]);
-        assert_eq!(limited["type"], "response.completed");
-        assert_eq!(limited["sequence_number"], 7);
-        assert_eq!(limited["response"]["status"], "completed");
-        assert_eq!(
-            limited["response"]["incomplete_details"],
-            json!({ "reason": "max_tool_calls" })
-        );
-        assert!(answered["response"].get("incomplete_details").is_none());
-        limited["response"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("incomplete_details");
-        assert_eq!(answered, limited, "the note is the only difference");
-    }
-
-    /// The error event that ends a failed stream is the frame every router
-    /// writes for one, at the stream's own sequence number, which it
-    /// advances; nothing follows it.
-    #[tokio::test]
-    async fn the_error_event_is_the_shared_frame_at_the_streams_sequence_number() {
-        let (tx, mut rx) = sse_channel();
-        let mut enc = SseEncoder::new();
-        let mut sequence_number = 4;
-        send_error_event(
-            &tx,
-            &mut enc,
-            &mut sequence_number,
-            STREAM_ERROR,
-            "Stream error: connection reset",
-        )
-        .await;
-        drop(tx);
-        assert_eq!(sequence_number, 5);
-        let frame = rx.recv().await.expect("the error frame").expect("a frame");
-        assert_eq!(
-            frame,
-            SseEncoder::new().encode_responses_error(
-                "stream_error",
-                "Stream error: connection reset",
-                4
-            )
-        );
-        assert!(rx.recv().await.is_none(), "nothing follows the error event");
-    }
-
-    /// An upstream status answered after the stream began: the body's own
-    /// code (else its type) and message when it carries the error envelope;
-    /// the status's error type, with the status and the body, when it does
-    /// not.
-    #[test]
-    fn an_upstream_status_keeps_the_bodys_code_and_message_when_it_has_them() {
-        let cases = [
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                r#"{"error":{"code":"overloaded","type":"server_error","message":"busy"}}"#,
-                "overloaded",
-                "busy",
-            ),
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
-                "rate_limit_error",
-                "slow down",
-            ),
-            (
-                StatusCode::BAD_REQUEST,
-                r#"{"error":{"message":"bad input"}}"#,
-                "invalid_request_error",
-                "bad input",
-            ),
-            (
-                StatusCode::BAD_GATEWAY,
-                "bad gateway",
-                "server_error",
-                "Upstream error 502 Bad Gateway: bad gateway",
-            ),
-        ];
-        for (status, body, code, message) in cases {
-            assert_eq!(
-                upstream_status_error(status, body),
-                (code.to_string(), message.to_string()),
-                "{status} {body}"
-            );
-        }
-    }
-
-    /// The routed-worker header of a streaming answer names the worker
-    /// masked: the header reaches every client of the stream and the access
-    /// log copies it, so a credential in a worker URL never reaches either.
-    #[tokio::test]
-    async fn the_routed_worker_header_names_the_worker_masked() {
-        use std::sync::Arc;
-
-        use axum::{
-            http::{header::CONTENT_TYPE, StatusCode},
-            routing::any,
-            Router,
-        };
-        use openai_protocol::responses::ResponsesRequest;
-        use serde_json::json;
-        use smg_data_connector::{
-            MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-        };
-
-        use crate::{
-            openai::context::StorageHandles,
-            test_support::{http_client, StubWorker},
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("a listener");
-        let port = listener.local_addr().expect("an address").port();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub upstream answering one event stream; aborted at the test's end"
-        )]
-        let upstream = tokio::spawn(async move {
-            let app = Router::new().fallback(any(|| async {
-                (
-                    [(CONTENT_TYPE, "text/event-stream")],
-                    "event: response.completed\ndata: {}\n\n",
-                )
-            }));
-            axum::serve(listener, app).await.expect("the stub serves");
-        });
-        let worker_url = format!("http://user:secret@127.0.0.1:{port}");
-        let request: ResponsesRequest =
-            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true}))
-                .expect("a request");
-        let req = StreamingRequest {
-            url: format!("{worker_url}/v1/responses"),
-            payload: json!({}),
-            original_body: request,
-            previous_response_id: None,
-            existing_mcp_list_tools_labels: Vec::new(),
-            storage: StorageHandles {
-                response: Arc::new(MemoryResponseStorage::new()),
-                conversation: Arc::new(MemoryConversationStorage::new()),
-                conversation_item: Arc::new(MemoryConversationItemStorage::new()),
-                request_context: None,
-                tenant: None,
-            },
-        };
-
-        let response = handle_simple_streaming_passthrough(
-            &http_client(),
-            &StubWorker::at(&worker_url),
-            None,
-            req,
-        )
-        .await;
-        upstream.abort();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let header = response
-            .headers()
-            .get("x-smg-routed-worker-id")
-            .and_then(|value| value.to_str().ok())
-            .expect("the routed-worker header");
-        assert!(!header.contains("secret"), "{header}");
-        assert_eq!(header, format!("http://***@127.0.0.1:{port}"));
-    }
-}
+#[path = "../../../tests/unit/openai/responses/streaming/tests.rs"]
+mod tests;

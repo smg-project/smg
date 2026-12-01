@@ -8,7 +8,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use engine_zmq_adapter::{to_sglang_response, SglangGenerateStream};
 use futures::StreamExt;
-use smg_grpc_client::{sglang_proto as sg, vllm_proto as vllm};
+use smg_grpc_client::{
+    media_identity::{self as media, sglang as contract},
+    sglang_proto as sg, vllm_proto as vllm,
+};
 use tonic::Status;
 
 use super::{hidden_states_cap, HiddenStatesCap, SglangModelInfo, State};
@@ -34,10 +37,16 @@ pub(super) async fn generate(
 ) -> Result<BoxStream<sg::GenerateResponse>, Status> {
     // The request's arrival, the instant its latencies are measured from.
     let arrival = Instant::now();
+    // Quarantine applies to the entire prepared worker, including ordinary
+    // text requests arriving through a direct caller or stale router health.
+    if state.prepared.get().is_some_and(|runtime| !runtime.ready()) {
+        return Err(Status::unavailable("prepared runtime is unhealthy"));
+    }
     let client = state.shared.engine()?;
     if req.request_id.is_empty() {
         return Err(Status::invalid_argument("request_id is required"));
     }
+    req.lora_id = state.loras.resolve(&req.lora_id)?;
     if req.return_hidden_states {
         refuse_hidden_states_above_cap(&state.model)?;
     }
@@ -83,25 +92,24 @@ pub(super) async fn generate(
                 state.mm_hasher.as_ref(),
                 req.mm_inputs.as_mut(),
             ) {
-                if smg_grpc_client::sglang_media_identity::reusable_request(&original) {
+                if contract::reusable_request(&original) {
                     tokio::select! {
                         biased;
                         _ = &mut cancel => return Err(Status::cancelled("media identity request aborted")),
                         result = hasher.precompute_proto(mm, &req.request_id) => result?,
                     };
+                    let batch: &sg::MultimodalInputs = mm;
                     identity = sg::MediaIdentity {
-                        version: smg_grpc_client::sglang_media_identity::VERSION,
+                        version: contract::VERSION,
                         processor_key: key.to_string(),
-                        request_digest: smg_grpc_client::sglang_media_identity::request_digest(
-                            &original,
-                        ),
+                        request_digest: contract::request_digest(&original),
                         input_ids: req
                             .tokenized
                             .as_ref()
                             .map_or_else(Vec::new, |t| t.input_ids.clone()),
-                        mm_inputs: Some(smg_grpc_client::sglang_media_identity::pixel_less(mm)),
+                        mm_inputs: media::identity(batch),
                     };
-                    if smg_grpc_client::sglang_media_identity::validate(&identity, &original, key) {
+                    if contract::validate(&identity, &original, key) {
                         state.shared.metrics.media_identity("prepared");
                     } else {
                         identity = sg::MediaIdentity::default();
@@ -112,6 +120,7 @@ pub(super) async fn generate(
         early_identity = Some(sg::GenerateResponse {
             request_id: req.request_id.clone(),
             media_identity: Some(identity),
+            prepared_input: Vec::new(),
             response: None,
         });
     }

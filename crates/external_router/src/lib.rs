@@ -16,6 +16,8 @@ pub mod error;
 #[cfg(feature = "gemini")]
 pub mod gemini;
 pub mod header_utils;
+#[cfg(any(feature = "gemini", feature = "openai"))]
+mod json_utils;
 pub mod mcp_utils;
 pub mod metrics;
 #[cfg(feature = "openai")]
@@ -33,6 +35,7 @@ pub mod upstream_body;
 pub mod worker;
 
 #[cfg(test)]
+#[path = "../tests/unit/test_support.rs"]
 pub(crate) mod test_support;
 
 pub use context::ExternalContext;

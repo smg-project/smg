@@ -1,37 +1,39 @@
 //! One relay of a worker's streaming body to the client, for the HTTP
 //! routers: the regular router's answer and the disaggregated router's decode
-//! side read through the same task. The head's success is the worker's before
-//! the task can sample the body's failure; a body the worker ends with an
-//! error after a successful head is accounted to its source and, when the
-//! head was SSE, ended with the typed error event on its own frame; the load
-//! guard rides in the body's own stream; a client that leaves ends the
-//! upstream read. The regular relay re-chunks SSE deltas when the wire of
-//! the model the client asked for asks, by the wire's numbers; the decode
-//! relay reads each chunk through a hook (the prefill log-probability merge
-//! and the `[DONE]` cut).
+//! side read through the same task. A closed breaker samples a stream once,
+//! at its end; on a breaker that is not closed the head's success is the
+//! worker's before the task can sample the body's failure; a body the worker
+//! ends with an error after a successful head is accounted to its source
+//! and, when the head was SSE, ended with the typed error event on its own
+//! frame; the load guard rides in the body's own stream; a client that
+//! leaves ends the upstream read. The regular relay re-chunks SSE deltas
+//! when the wire of the model the client asked for asks, by the wire's
+//! numbers; the decode relay reads each chunk through a hook (the prefill
+//! log-probability merge and the `[DONE]` cut).
 
 use std::time::Duration;
 
 use axum::{
     body::Body,
-    http::{HeaderMap, StatusCode},
+    http::{header::CONTENT_LENGTH, HeaderMap, StatusCode},
     response::Response,
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use smg_worker::{health::circuit_breaker::CircuitState, identity::basic::WorkerLoadGuard};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
-use super::stream_failure::{
-    mark_head_success_recorded, note_sent, RelaySource, SentTail, UpstreamCut,
+use super::{
+    stream_failure::{mark_head_success_recorded, note_sent, RelaySource, SentTail, UpstreamCut},
+    usage::StreamUsageObserver,
 };
-use crate::{
-    routers::common::{
-        sse::SSE_CHANNEL_BUFFER,
-        sse_rechunk::{NoopObserver, SseRechunker},
-    },
-    worker::{GuardedStream, WorkerLoadGuard},
+use crate::routers::common::{
+    placement::RequestEnd,
+    sse::SSE_CHANNEL_BUFFER,
+    sse_rechunk::{FlushTimer, NoopObserver, SseRechunker},
+    stream::GuardedStream,
 };
 
 /// What a chunk became through the relay's hook, and whether it ends the
@@ -39,6 +41,27 @@ use crate::{
 pub(crate) struct ChunkStep {
     pub(crate) bytes: Bytes,
     pub(crate) last: bool,
+}
+
+/// The decode side's reading of its stream: what each chunk becomes, whether
+/// it ends the relay, and what the hook still holds when the upstream ends.
+/// A closure is a hook that holds nothing.
+pub(crate) trait ChunkHook: Send {
+    /// One upstream chunk, read.
+    fn step(&mut self, chunk: Bytes) -> ChunkStep;
+
+    /// The bytes held back for a later chunk (a frame cut short of its
+    /// delimiter) when the upstream ends: sent before the stream's end or
+    /// its error event. Nothing by default.
+    fn finish(&mut self) -> Bytes {
+        Bytes::new()
+    }
+}
+
+impl<F: FnMut(Bytes) -> ChunkStep + Send> ChunkHook for F {
+    fn step(&mut self, chunk: Bytes) -> ChunkStep {
+        self(chunk)
+    }
 }
 
 /// How the relay reads each upstream chunk: as it is; through the SSE
@@ -49,7 +72,7 @@ pub(crate) struct ChunkStep {
 pub(crate) enum ChunkMode {
     Plain,
     Rechunk(Box<SseRechunker<NoopObserver>>),
-    Hook(Box<dyn FnMut(Bytes) -> ChunkStep + Send>),
+    Hook(Box<dyn ChunkHook>),
 }
 
 impl ChunkMode {
@@ -59,24 +82,20 @@ impl ChunkMode {
         matches!(self, Self::Rechunk(rechunker) if rechunker.stopped().is_some())
     }
 
-    /// Whether the re-chunker holds text an idle flush should release.
-    fn has_pending(&self) -> bool {
-        matches!(self, Self::Rechunk(rechunker) if rechunker.has_pending())
-    }
-
-    /// The re-chunker's idle flush; the timer is never armed without one.
-    fn idle_flush(&self) -> Duration {
-        match self {
-            Self::Rechunk(rechunker) => rechunker.policy().idle_flush,
-            Self::Plain | Self::Hook(_) => Duration::ZERO,
+    /// Arms `timer` for the text the re-chunker holds, or disarms it
+    /// (`sse_rechunk::FlushTimer`). Never armed without a re-chunker.
+    fn arm(&self, flush: &mut FlushTimer, timer: std::pin::Pin<&mut tokio::time::Sleep>) {
+        if let Self::Rechunk(rechunker) = self {
+            flush.arm(rechunker, timer);
         }
     }
 
-    /// The re-chunker's tail at the stream's end, or nothing.
+    /// The re-chunker's or the hook's tail at the stream's end, or nothing.
     fn finish(&mut self) -> Bytes {
         match self {
             Self::Rechunk(rechunker) => rechunker.finish(),
-            Self::Plain | Self::Hook(_) => Bytes::new(),
+            Self::Hook(hook) => hook.finish(),
+            Self::Plain => Bytes::new(),
         }
     }
 }
@@ -93,15 +112,28 @@ pub(crate) struct Relay {
     pub(crate) source: RelaySource,
     /// The worker's load, released when the body is dropped.
     pub(crate) guard: WorkerLoadGuard,
-    /// The response headers, prepared by the caller.
+    /// The handle the relay reports the stream's end through: its caller's
+    /// word on whether its route tells Grand Central its requests'
+    /// ends. A route that tells them asks it of `guard`
+    /// ([`RequestEnd::of`]). A route that tells none hands the empty
+    /// handle, and the relay says nothing: the pair route, until it tells
+    /// every answer of its two sides.
+    pub(crate) end: RequestEnd,
+    /// The response headers, prepared by the caller. Under `upstream_sse` the
+    /// relay removes the upstream's `Content-Length` from them, since it may
+    /// lengthen the body.
     pub(crate) headers: HeaderMap,
     /// How each chunk is read before it is sent.
     pub(crate) mode: ChunkMode,
+    /// Optional per-tenant usage observer for successful SSE responses.
+    pub(crate) usage: Option<StreamUsageObserver>,
 }
 
-/// Relay `stream` to the client as the response's body. The head's success
-/// is recorded before the task starts; the task runs under the request's
-/// span; the response carries the head-success mark the callers read.
+/// Relay `stream` to the client as the response's body. A closed breaker
+/// samples the stream once, at its end; on a breaker that is not closed the
+/// head's success is recorded before the task starts; the task runs under
+/// the request's span; the response carries the head-success mark the
+/// callers read.
 pub(crate) fn relay_streaming_body<S>(stream: S, relay: Relay) -> Response
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -111,24 +143,64 @@ where
         upstream_sse,
         source,
         guard,
-        headers,
+        end,
+        mut headers,
         mut mode,
+        usage,
     } = relay;
+    // The relay may change an SSE body's length: re-chunking re-slices it,
+    // a decode-side hook re-encodes it, and a cut after a successful head
+    // appends the error event and the stream's end. So a streamed SSE body
+    // never carries the upstream's `Content-Length`, whichever router
+    // relays it.
+    if upstream_sse {
+        headers.remove(CONTENT_LENGTH);
+    }
     // Bounded channel applies backpressure: a slow client makes the
     // relay await on `send` instead of buffering the whole response.
     let (tx, rx) = mpsc::channel(SSE_CHANNEL_BUFFER);
 
-    // The head's success is the worker's before the relay can sample
-    // the body's failure: on a multi-threaded runtime the task may
-    // run first with a body error already buffered behind the head,
-    // and the head's success recorded by the caller afterwards would
+    // A good head's stream is one sample of a closed breaker, taken by the
+    // task at the stream's end: the cut's failure alone, or the success of
+    // an end the worker did not cut. A success recorded at the head would
+    // reset the failure streak the cut then counts into, and a worker that
+    // cuts every stream behind a good head would read one failure for ever
+    // and never open. On a breaker that is not closed the head's success
+    // stays the worker's before the relay can sample the body's failure: a
+    // trial is answered by its head, and on a multi-threaded runtime the
+    // task may run first with a body error already buffered behind the
+    // head, so the head's success recorded by the caller afterwards would
     // reset the breaker's failure streak and erase the cut's sample.
+    // The two ends differ there on purpose: a good head is the worker
+    // answering now, whichever request it answers, and a trial cannot wait
+    // for a stream's end, so the head counts; the end's success is the
+    // closed breaker's sample of the whole stream, and a stream that began
+    // before a trip is no part of the trial.
     // A failed head is the caller's to record (through its ledger on
     // the typed route); the relay never accounts its body.
-    let head_success_recorded = status.is_success();
-    if head_success_recorded {
+    // The read below is the worker's one read of its breaker, and it moves
+    // an open breaker whose timeout has passed to half-open as a
+    // selection's read does: the trial then starts at this head, and the
+    // routing state's series follows at the next selection's read, which
+    // publishes the move it finds made.
+    let good_head = status.is_success();
+    let sampled_at_end =
+        good_head && source.worker().circuit_breaker_state() == CircuitState::Closed;
+    if good_head && !sampled_at_end {
         source.worker().record_outcome(status.as_u16());
     }
+    // A good head's end is the relay's to report, as its cut is the
+    // relay's to account: the task holds the handle its caller handed. A
+    // failed head is the caller's to report with its record, so the handle
+    // is let go here and that report waits for no task. A client that
+    // leaves is reported by nobody.
+    let end = if good_head {
+        end
+    } else {
+        drop(end);
+        RequestEnd::default()
+    };
+    let mut usage = if good_head { usage } else { None };
 
     // The relay runs under the request's span, so a failure after
     // the head went out is logged with the request's id.
@@ -145,34 +217,47 @@ where
             // written on a frame boundary.
             let mut relayed: u64 = 0;
             let mut sent_tail = SentTail::default();
-            // One timer, reset per chunk, instead of a fresh sleep per token.
-            let idle_flush = mode.idle_flush();
-            let idle = tokio::time::sleep(idle_flush);
-            tokio::pin!(idle);
+            // One timer, re-armed as the held text changes, instead of a
+            // fresh sleep per token (the policy's `FlushTiming` says from
+            // when it counts).
+            let mut flush = FlushTimer::default();
+            let timer = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(timer);
             // One wait for the client's leaving, kept across the chunks: a
             // `closed()` built per `select!` round registers a waiter on the
             // channel and drops it on every chunk; kept, it registers once.
             let client_gone = tx.closed();
             tokio::pin!(client_gone);
+            // The success a closed breaker is owed at the stream's end,
+            // unless the worker cuts the stream: the cut is then its sample.
+            let mut owes_success = sampled_at_end;
+            let mut ended_cleanly = false;
             loop {
                 tokio::select! {
                     chunk = stream.next() => {
-                        if let ChunkMode::Rechunk(_) = mode {
-                            idle.as_mut().reset(tokio::time::Instant::now() + idle_flush);
-                        }
                         match chunk {
                             // An empty upstream chunk must not become an empty
-                            // h2 DATA frame toward the client.
-                            Some(Ok(bytes)) if bytes.is_empty() => {}
+                            // h2 DATA frame toward the client. It still
+                            // restarts an idle wait, as every chunk does; a
+                            // deadline is not moved by it.
+                            Some(Ok(bytes)) if bytes.is_empty() => {
+                                mode.arm(&mut flush, timer.as_mut());
+                            }
                             Some(Ok(bytes)) => {
+                                if upstream_sse {
+                                    if let Some(observer) = usage.as_mut() {
+                                        observer.feed(&bytes);
+                                    }
+                                }
                                 let (bytes, last) = match &mut mode {
                                     ChunkMode::Plain => (bytes, false),
                                     ChunkMode::Rechunk(rechunker) => (rechunker.feed(bytes), false),
-                                    ChunkMode::Hook(read) => {
-                                        let step = read(bytes);
+                                    ChunkMode::Hook(hook) => {
+                                        let step = hook.step(bytes);
                                         (step.bytes, step.last)
                                     }
                                 };
+                                mode.arm(&mut flush, timer.as_mut());
                                 if !bytes.is_empty() {
                                     relayed += bytes.len() as u64;
                                     note_sent(&mut sent_tail, &bytes);
@@ -185,6 +270,10 @@ where
                                 // event was the last frame, and letting go of
                                 // the upstream cancels the engine's work.
                                 if last || mode.stopped() {
+                                    if last {
+                                        end.report(status.as_u16(), || true);
+                                    }
+                                    ended_cleanly = last && !mode.stopped();
                                     break;
                                 }
                             }
@@ -199,7 +288,10 @@ where
                                 // worker's to account.
                                 if mode.stopped() {
                                     if status.is_success() {
-                                        source.account(&UpstreamCut::of(&e), relayed);
+                                        let cut = UpstreamCut::of(&e);
+                                        source.account(&cut, relayed);
+                                        owes_success = false;
+                                        end.report(cut.status().as_u16(), || false);
                                     }
                                     break;
                                 }
@@ -212,6 +304,8 @@ where
                                 if status.is_success() {
                                     let cut = UpstreamCut::of(&e);
                                     source.account(&cut, relayed);
+                                    owes_success = false;
+                                    end.report(cut.status().as_u16(), || false);
                                     if upstream_sse {
                                         // On its own frame: a cut inside a frame leaves
                                         // a partial line the event must not merge into.
@@ -226,21 +320,22 @@ where
                             }
                             None => {
                                 let tail = mode.finish();
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(tail)).await;
-                                }
+                                let tail_sent =
+                                    tail.is_empty() || tx.send(Ok(tail)).await.is_ok();
+                                end.report(status.as_u16(), || true);
+                                ended_cleanly = tail_sent && !mode.stopped();
                                 break;
                             }
                         }
                     },
-                    () = &mut idle, if mode.has_pending() => {
-                        idle.as_mut().reset(tokio::time::Instant::now() + idle_flush);
+                    () = &mut timer, if flush.armed() => {
                         if let ChunkMode::Rechunk(rechunker) = &mut mode {
-                            let tail = rechunker.flush_pending();
+                            let tail = rechunker.flush_due();
                             if !tail.is_empty() && tx.send(Ok(tail)).await.is_err() {
                                 break;
                             }
                         }
+                        mode.arm(&mut flush, timer.as_mut());
                         if mode.stopped() {
                             break;
                         }
@@ -251,6 +346,26 @@ where
                     // engine abort generation.
                     () = &mut client_gone => break,
                 }
+            }
+            if let Some(observer) = usage {
+                if ended_cleanly {
+                    observer.finish_clean();
+                } else {
+                    observer.finish_interrupted();
+                }
+            }
+            // The closed breaker's one sample of a stream the worker did
+            // not cut: a clean end, a hook's or an observer's stop, a
+            // client that left. A breaker that is not closed at the stream's
+            // end takes none: the success belongs to the closed breaker the
+            // head found, and on a tripped one it would count toward a
+            // trial this stream never was. The state is read at the two ends
+            // alone, so a breaker that tripped and closed again in between
+            // takes the success as one that stayed closed does. The read is
+            // the head's: it moves an open breaker past its timeout to
+            // half-open, with no sample.
+            if owes_success && source.worker().circuit_breaker_state() == CircuitState::Closed {
+                source.worker().record_outcome(status.as_u16());
             }
         }
         .instrument(span),
@@ -263,151 +378,14 @@ where
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
-    if head_success_recorded {
+    // Every good head carries the mark: the breaker's sample of its stream
+    // is the relay's, at the head or at the end, and the caller records none.
+    if good_head {
         mark_head_success_recorded(&mut response);
     }
     response
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-        time::Duration,
-    };
-
-    use axum::{
-        http::{HeaderMap, StatusCode},
-        response::Response,
-    };
-    use bytes::Bytes;
-    use futures_util::{stream, Stream};
-    use http_body_util::BodyExt;
-
-    use super::{relay_streaming_body, ChunkMode, ChunkStep, Relay};
-    use crate::{
-        routers::{common::sse::SSE_CHANNEL_BUFFER, http::stream_failure::RelaySource},
-        worker::{BasicWorkerBuilder, Worker, WorkerLoadGuard},
-    };
-
-    /// The relay of `upstream` in `mode`: a successful SSE head from a worker
-    /// at a port nobody listens on.
-    fn relay_of<S>(upstream: S, mode: ChunkMode) -> Response
-    where
-        S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
-    {
-        let worker: Arc<dyn Worker> =
-            Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:1").build());
-        relay_streaming_body(
-            upstream,
-            Relay {
-                status: StatusCode::OK,
-                upstream_sse: true,
-                source: RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
-                guard: WorkerLoadGuard::new(worker, None),
-                headers: HeaderMap::new(),
-                mode,
-            },
-        )
-    }
-
-    /// The frames the client gets when the upstream yields `chunks` through
-    /// the relay in `mode`.
-    async fn frames_through(chunks: Vec<&'static [u8]>, mode: ChunkMode) -> Vec<Bytes> {
-        let upstream = stream::iter(
-            chunks
-                .into_iter()
-                .map(|chunk| Ok::<_, reqwest::Error>(Bytes::from_static(chunk))),
-        );
-        let mut body = relay_of(upstream, mode).into_body();
-        let mut frames = Vec::new();
-        while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.expect("a relayed frame").into_data() {
-                frames.push(data);
-            }
-        }
-        frames
-    }
-
-    /// An empty upstream chunk becomes no frame at all, on the plain path and
-    /// through the decode side's hook alike; the bytes around it are relayed as
-    /// they came.
-    #[tokio::test]
-    async fn an_empty_upstream_chunk_is_no_frame_toward_the_client() {
-        let chunks: Vec<&'static [u8]> = vec![b"data: a\n\n", b"", b"data: [DONE]\n\n"];
-        let plain = frames_through(chunks.clone(), ChunkMode::Plain).await;
-        assert_eq!(
-            plain,
-            [
-                Bytes::from_static(b"data: a\n\n"),
-                Bytes::from_static(b"data: [DONE]\n\n")
-            ]
-        );
-
-        let hook: Box<dyn FnMut(Bytes) -> ChunkStep + Send> = Box::new(|bytes: Bytes| ChunkStep {
-            last: bytes.as_ref() == b"data: [DONE]\n\n",
-            bytes,
-        });
-        let hooked = frames_through(chunks, ChunkMode::Hook(hook)).await;
-        assert_eq!(hooked, plain);
-    }
-
-    /// The hook's `last` ends the relay: a chunk after it is not read.
-    #[tokio::test]
-    async fn the_hooks_last_chunk_ends_the_relay() {
-        let hook: Box<dyn FnMut(Bytes) -> ChunkStep + Send> = Box::new(|bytes: Bytes| ChunkStep {
-            last: bytes.as_ref() == b"data: [DONE]\n\n",
-            bytes,
-        });
-        let frames = frames_through(
-            vec![b"data: a\n\n", b"data: [DONE]\n\n", b"data: after\n\n"],
-            ChunkMode::Hook(hook),
-        )
-        .await;
-        assert_eq!(
-            frames,
-            [
-                Bytes::from_static(b"data: a\n\n"),
-                Bytes::from_static(b"data: [DONE]\n\n")
-            ]
-        );
-    }
-
-    /// A client that stops reading stops the upstream read: the relay holds
-    /// at most `SSE_CHANNEL_BUFFER` chunks for it, plus the one its parked
-    /// `send` carries, and never the rest of the stream. One frame the client
-    /// reads frees one slot.
-    #[tokio::test]
-    async fn a_client_that_stops_reading_bounds_the_upstream_read_at_the_relays_buffer() {
-        let pulled = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&pulled);
-        let upstream = stream::repeat_with(move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, reqwest::Error>(Bytes::from_static(b"data: x\n\n"))
-        });
-        let mut body = relay_of(upstream, ChunkMode::Plain).into_body();
-
-        // The relay fills its channel and parks on the next send.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let unread = pulled.load(Ordering::SeqCst);
-        assert!(
-            (SSE_CHANNEL_BUFFER..=SSE_CHANNEL_BUFFER + 1).contains(&unread),
-            "the relay pulled {unread} chunks for a client that read none"
-        );
-
-        // One frame read frees one slot: one more chunk, not the stream.
-        body.frame()
-            .await
-            .expect("a frame")
-            .expect("a relayed frame");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after_one = pulled.load(Ordering::SeqCst);
-        assert!(
-            (unread + 1..=unread + 2).contains(&after_one),
-            "the relay pulled {after_one} chunks after one frame was read, {unread} before"
-        );
-    }
-}
+#[path = "../../../tests/unit/routers/http/stream_relay/tests.rs"]
+mod tests;

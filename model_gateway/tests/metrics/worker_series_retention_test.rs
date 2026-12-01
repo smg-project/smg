@@ -14,11 +14,15 @@
 use std::sync::Arc;
 
 use smg::{
-    observability::{metrics::Metrics, metrics_server::start_metrics_server},
-    worker::{BasicWorkerBuilder, Worker, WorkerRegistry, WorkerType},
+    observability::metrics_server::start_metrics_server,
+    routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+};
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    metrics::writers::{Metrics, WorkerHandles},
 };
 
-use crate::common::test_app::scrape;
+use crate::{common::test_app::scrape, metrics::recorder};
 
 const URL: &str = "grpc://[fd00::1]:50051";
 
@@ -42,8 +46,8 @@ fn worker() -> Arc<dyn Worker> {
 
 #[tokio::test]
 async fn removed_worker_series_leave_the_scrape() {
-    let handle = crate::metrics::recorder();
-    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0)
+    let handle = recorder();
+    let (addr, _server) = start_metrics_server(handle, "127.0.0.1".to_string(), 0, None)
         .await
         .expect("metrics server binds an ephemeral port");
     let registry = WorkerRegistry::new();
@@ -76,16 +80,21 @@ async fn removed_worker_series_leave_the_scrape() {
         "one family header per metric name:\n{body}"
     );
 
-    assert!(registry.remove(&worker_id).is_some());
+    let removed = registry
+        .remove(&worker_id)
+        .expect("the registration is removed");
     // Writes that arrive after the removal: a health check that raced it,
-    // the outcome of a request that was in flight.
+    // the outcome of a request that was in flight. Their writers hold the
+    // worker, as every path that can write for an address does; the store
+    // keeps the address retired while any of them can.
     Metrics::set_worker_health(URL, true);
-    Metrics::record_worker_cb_outcome(URL, "failure");
+    Metrics::record_worker_cb_outcome(&WorkerHandles::new(URL), "failure");
     let body = scrape(addr).await;
     assert!(
         worker_lines(&body).is_empty(),
         "series of the removed worker still in the scrape:\n{body}"
     );
+    drop(removed);
 
     // The same address registered again (a pod IP reused) records again,
     // from fresh series.
@@ -98,8 +107,14 @@ async fn removed_worker_series_leave_the_scrape() {
         has_family(&lines, "smg_worker_health{") && has_family(&lines, "smg_worker_cb_state{"),
         "series missing after re-registration:\n{body}"
     );
+    // The removed registration's count (closed -> open, 1) never returns.
+    // The registration publishes the fresh breaker's transition counters at
+    // zero, as for any new worker.
     assert!(
-        !has_family(&lines, "smg_worker_cb_transitions_total{"),
+        lines
+            .iter()
+            .filter(|line| line.starts_with("smg_worker_cb_transitions_total{"))
+            .all(|line| line.ends_with(" 0")),
         "the removed registration's counter came back:\n{body}"
     );
 }

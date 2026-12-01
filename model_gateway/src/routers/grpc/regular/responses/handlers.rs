@@ -36,9 +36,11 @@ use crate::{
         common::json_response,
         error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, naming_parser, BackgroundStream, ResponsesContext,
+            ensure_mcp_connection, load_history, naming_parser, BackgroundStream, ReplayInto,
+            ResponsesContext,
         },
     },
+    tenant::storage_tenant,
 };
 
 /// Main handler for POST /v1/responses
@@ -147,18 +149,24 @@ async fn route_responses_streaming(
     background: Option<BackgroundStream>,
 ) -> Response {
     // 1. Load conversation history, as the caller's tenant may see it
-    let tenant = crate::tenant::storage_tenant(&params.tenant_request_meta);
-    let modified_request =
-        match load_history(ctx.history_stores(), &request, tenant.as_deref()).await {
-            Ok(req) => req,
-            Err(response) => return response, // Already a Response with proper status code
-        };
+    let tenant = storage_tenant(&params.tenant_request_meta);
+    let modified_request = match load_history(
+        ctx.history_stores(),
+        &request,
+        tenant.as_deref(),
+        ReplayInto::Chat,
+    )
+    .await
+    {
+        Ok(req) => req,
+        Err(response) => return response, // Already a Response with proper status code
+    };
 
     // 2. Check MCP connection and get whether MCP tools are present
     let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
-        request.tools.as_deref(),
+        modified_request.tools.as_deref(),
     )
     .await
     {
@@ -184,10 +192,7 @@ async fn route_responses_streaming(
     let chat_request = match conversions::responses_to_chat(&modified_request) {
         Ok(req) => Arc::new(req),
         Err(e) => {
-            return error::bad_request(
-                "convert_request_failed",
-                format!("Failed to convert request: {e}"),
-            );
+            return error::bad_request(e.code(), e.to_string());
         }
     };
 
@@ -195,6 +200,7 @@ async fn route_responses_streaming(
     streaming::convert_chat_stream_to_responses_stream(
         ctx,
         chat_request,
+        modified_request.tools,
         params,
         &request,
         background,

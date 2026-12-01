@@ -1,5 +1,6 @@
 """The shared-runner device guard must survive Python optimization."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -21,8 +22,15 @@ def test_shared_admission_remains_opt_in_on_a_separate_runner():
         job["with"] for job in workflow["jobs"].values() if "gpu_lease" in job.get("with", {})
     ]
     assert callers
+    env = reusable["jobs"]["run"]["env"]
+    for variable, field in [("AMD_CI_NODES", "nodes"), ("AMD_CI_GPU_COUNT", "gpus_per_node")]:
+        assert (
+            env[variable]
+            == "${{ inputs.gpu_lease && fromJSON(inputs.resources)." + field + " || '' }}"
+        )
     for inputs in callers:
         tier = inputs["gpu_tier"]
+        assert json.loads(inputs["resources"]) == {"nodes": 1, "gpus_per_node": int(tier)}
         assert inputs["gpu_lease"] == "${{ vars.SMG_AMD_SHARED_GPUS == 'true' }}"
         assert inputs["runner"] == (
             "${{ vars.SMG_AMD_SHARED_GPUS == 'true' && "

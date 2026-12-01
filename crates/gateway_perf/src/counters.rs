@@ -34,9 +34,13 @@ fn clk_tck() -> f64 {
     })
 }
 
-/// utime + stime of the whole process (every thread), in seconds.
-pub fn proc_cpu_seconds(pid: u32) -> Result<f64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+/// Where the kernel publishes a process's times and memory; a test reads a directory of
+/// its own in its place.
+const PROC: &str = "/proc";
+
+/// utime + stime of the whole process (every thread), in seconds, from `<proc>/<pid>/stat`.
+fn proc_cpu_seconds(proc: &Path, pid: u32) -> Result<f64> {
+    let text = fs::read_to_string(proc.join(pid.to_string()).join("stat"))?;
     cpu_seconds_of_stat(&text, clk_tck())
 }
 
@@ -59,9 +63,9 @@ fn cpu_seconds_of_stat(text: &str, tck: f64) -> Result<f64> {
     Ok((utime + stime) / tck)
 }
 
-/// VmRSS, VmHWM, RssAnon, RssFile and Threads of `/proc/<pid>/status` (kB, a count).
-pub fn proc_status(pid: u32) -> Result<BTreeMap<String, u64>> {
-    let text = fs::read_to_string(format!("/proc/{pid}/status"))?;
+/// VmRSS, VmHWM, RssAnon, RssFile and Threads of `<proc>/<pid>/status` (kB, a count).
+fn proc_status(proc: &Path, pid: u32) -> Result<BTreeMap<String, u64>> {
+    let text = fs::read_to_string(proc.join(pid.to_string()).join("status"))?;
     Ok(status_fields(&text))
 }
 
@@ -112,15 +116,40 @@ pub struct Snapshot {
     pub loadavg: f64,
 }
 
+/// How long a settled snapshot waits between its scrape and its memory read. The scrape
+/// is the gateway's first allocating work after an idle second, and the allocator's purge
+/// pass it starts steps the anonymous set down for up to half a second. Read four times a
+/// second beside the prefill-decode chat cell, the set stepped down within half a second
+/// of the scrape in every run and stayed level from there to the process's end.
+pub const STATUS_SETTLE: Duration = Duration::from_secs(1);
+
+/// The gateway's state now: the scrape, then the clock, the CPU time and the memory.
 pub fn snapshot(bed: &Bed) -> Result<Snapshot> {
+    snapshot_with(Path::new(PROC), bed, || ())
+}
+
+/// A [`snapshot`] for the read after a window: the memory is read [`STATUS_SETTLE`]
+/// after the scrape, once the purge the scrape started has ended. The clock and the CPU
+/// time are taken before the wait, where [`snapshot`] takes them, so the wait is in
+/// neither.
+pub fn settled_snapshot(bed: &Bed) -> Result<Snapshot> {
+    snapshot_with(Path::new(PROC), bed, || thread::sleep(STATUS_SETTLE))
+}
+
+/// The order every snapshot keeps: the scrape, the clock and the CPU time, `settle`, the
+/// memory.
+fn snapshot_with(proc: &Path, bed: &Bed, settle: impl FnOnce()) -> Result<Snapshot> {
     let pid = bed.pid()?;
     let gauges = http::get(bed.metrics_url()?, Duration::from_secs(10))
         .map(|text| metrics_gauges(&text))
         .unwrap_or_default();
+    let t = now_seconds();
+    let cpu_s = proc_cpu_seconds(proc, pid)?;
+    settle();
     Ok(Snapshot {
-        t: now_seconds(),
-        cpu_s: proc_cpu_seconds(pid)?,
-        status: proc_status(pid)?,
+        t,
+        cpu_s,
+        status: proc_status(proc, pid)?,
         gauges,
         loadavg: loadavg(),
     })
@@ -241,120 +270,128 @@ pub fn parse_perf_csv(text: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// jemalloc's exit statistics (the JSON the gateway prints at a clean shutdown with
-/// `stats_print:true,stats_print_opts:Jaxe`): allocation requests over the process's
+/// The line jemalloc's text statistics begin with.
+const JEMALLOC_BEGIN: &str = "___ Begin jemalloc statistics ___";
+
+/// The line they end with: a print without it was cut short.
+const JEMALLOC_END: &str = "--- End jemalloc statistics ---";
+
+/// One printed row of a size-class table of jemalloc's text statistics.
+struct ClassRow {
+    size: u64,
+    nmalloc: u64,
+    nrequests: u64,
+}
+
+/// jemalloc's exit statistics (the text the gateway prints at a clean shutdown with
+/// `stats_print:true,stats_print_opts:axe`): allocation requests over the process's
 /// life (tcache hits included) and the bytes requested, summed as size class x
-/// requests over the merged arena's bins and large extents. An object with `error`
-/// when the log holds none.
+/// requests over the merged arena's `bins:` and `large:` tables. The text form, because
+/// the JSON form carries no request count for a large size class. An object with
+/// `error` when the log holds none, a print without its end line (a gateway killed
+/// while it printed) or a table whose rows do not sum to its summary row (a table that
+/// ended at a line this reader cannot parse): each would read low.
 pub fn parse_jemalloc(log: &str) -> Value {
-    let Some(i) = log.find("\"jemalloc\"") else {
+    let Some((_, stats)) = log.rsplit_once(JEMALLOC_BEGIN) else {
         return json!({"error": "no jemalloc statistics in the gateway log"});
     };
-    let Some(j0) = log[..i].rfind('{') else {
-        return json!({"error": "no jemalloc statistics in the gateway log"});
+    let Some((stats, _)) = stats.split_once(JEMALLOC_END) else {
+        return json!({"error": "jemalloc statistics unreadable: the print has no end line"});
     };
-    let mut stream = serde_json::Deserializer::from_str(&log[j0..]).into_iter::<Value>();
-    let obj = match stream.next() {
-        Some(Ok(obj)) => obj,
-        Some(Err(err)) => return json!({"error": format!("jemalloc statistics unreadable: {err}")}),
-        None => return json!({"error": "jemalloc statistics unreadable: empty"}),
+    let (Some(small), Some(large)) = (class_rows(stats, "bins:"), class_rows(stats, "large:"))
+    else {
+        return json!({"error": "jemalloc statistics unreadable: no table of size classes"});
     };
-    let st = &obj["jemalloc"];
-    let merged = &st["stats.arenas"]["merged"];
-    let (small, large) = (&merged["small"], &merged["large"]);
-    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let empty = Vec::new();
-    let bins_cfg = st["arenas"]["bin"].as_array().unwrap_or(&empty);
-    let lext_cfg = st["arenas"]["lextent"].as_array().unwrap_or(&empty);
-    let mut bytes_requested: u64 = 0;
-    for (k, b) in merged["bins"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .enumerate()
-    {
-        if let Some(size) = bins_cfg.get(k).map(|c| count(c, "size")).filter(|s| *s > 0) {
-            bytes_requested += size * count(b, "nrequests");
-        }
-    }
-    for (k, b) in merged["lextents"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .enumerate()
-    {
-        if let Some(size) = lext_cfg.get(k).map(|c| count(c, "size")).filter(|s| *s > 0) {
-            bytes_requested += size * count(b, "nrequests");
-        }
+    let requests = |rows: &[ClassRow]| rows.iter().map(|r| r.nrequests).sum::<u64>();
+    let calls = |rows: &[ClassRow]| rows.iter().map(|r| r.nmalloc).sum::<u64>();
+    let bytes = |rows: &[ClassRow]| rows.iter().map(|r| r.size * r.nrequests).sum::<u64>();
+    let whole = |name: &str, rows: &[ClassRow]| {
+        class_totals(stats, name) == Some((calls(rows), requests(rows)))
+    };
+    if !whole("small:", &small) || !whole("large:", &large) {
+        return json!({
+            "error": "jemalloc statistics unreadable: a table does not sum to its summary row"
+        });
     }
     json!({
-        "nrequests": count(small, "nrequests") + count(large, "nrequests"),
-        "small_nrequests": count(small, "nrequests"),
-        "large_nrequests": count(large, "nrequests"),
-        "nmalloc": count(small, "nmalloc") + count(large, "nmalloc"),
-        "bytes_requested": bytes_requested,
-        "allocated": st["stats"].get("allocated").cloned().unwrap_or(Value::Null),
-        "resident": st["stats"].get("resident").cloned().unwrap_or(Value::Null),
+        "nrequests": requests(&small) + requests(&large),
+        "small_nrequests": requests(&small),
+        "large_nrequests": requests(&large),
+        "nmalloc": calls(&small) + calls(&large),
+        "bytes_requested": bytes(&small) + bytes(&large),
+        "allocated": summary(stats, "Allocated: "),
+        "resident": summary(stats, "resident: "),
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn perf_csv_skips_unsupported_and_comments() {
-        let text = "# started\n123,,instructions:u,1000,100.00,,\n<not supported>,,cycles,0,100.00,,\n4.5,msec,task-clock,1,100.00,,\n";
-        let parsed = parse_perf_csv(text);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed["instructions:u"], 123.0);
-        assert_eq!(parsed["task-clock"], 4.5);
+/// The rows of the table of the text statistics whose header row begins with `name`
+/// (`bins:` or `large:`): the size class, the allocations and the requests of every
+/// printed class, the columns found by the header's names. jemalloc prints `---` for a
+/// run of classes nothing was asked of; the table ends at the first other line. The
+/// first such table is the merged arena's (the per-arena ones are not asked for).
+/// None without the table.
+fn class_rows(stats: &str, name: &str) -> Option<Vec<ClassRow>> {
+    let mut lines = stats.lines();
+    let header: Vec<&str> = lines
+        .by_ref()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|cells| cells.first() == Some(&name) && cells.contains(&"size"))?;
+    let column = |key: &str| header.iter().skip(1).position(|cell| *cell == key);
+    let (size, nmalloc, nrequests) = (column("size")?, column("nmalloc")?, column("nrequests")?);
+    let mut rows = Vec::new();
+    for line in lines {
+        let cells: Vec<&str> = line.split_whitespace().collect();
+        if cells == ["---"] {
+            continue;
+        }
+        let number = |k: usize| cells.get(k).and_then(|cell| cell.parse::<u64>().ok());
+        let (Some(size), Some(nmalloc), Some(nrequests)) =
+            (number(size), number(nmalloc), number(nrequests))
+        else {
+            break;
+        };
+        rows.push(ClassRow {
+            size,
+            nmalloc,
+            nrequests,
+        });
     }
-
-    const JEMALLOC_LOG: &str = concat!(
-        "gateway lines\n",
-        r#"{"jemalloc": {"stats": {"allocated": 10, "resident": 20},"#,
-        r#" "arenas": {"bin": [{"size": 8}, {"size": 16}], "lextent": [{"size": 16384}]},"#,
-        r#" "stats.arenas": {"merged": {"small": {"nrequests": 30, "nmalloc": 20}, "large": {"nrequests": 2, "nmalloc": 2},"#,
-        r#" "bins": [{"nrequests": 10}, {"nrequests": 20}], "lextents": [{"nrequests": 2}]}}}}"#,
-        "\ntrailer\n"
-    );
-
-    #[test]
-    fn jemalloc_exit_statistics_count_requests_and_bytes_by_size_class() {
-        let je = parse_jemalloc(JEMALLOC_LOG);
-        assert_eq!(je["nrequests"], 32);
-        assert_eq!(je["small_nrequests"], 30);
-        assert_eq!(je["large_nrequests"], 2);
-        assert_eq!(je["bytes_requested"], 10 * 8 + 20 * 16 + 2 * 16384);
-        assert_eq!(je["nmalloc"], 22);
-        assert_eq!(je["allocated"], 10);
-        assert!(parse_jemalloc("no statistics here").get("error").is_some());
-        assert!(parse_jemalloc(r#"{"jemalloc": {broken"#)
-            .get("error")
-            .is_some());
-    }
-
-    #[test]
-    fn proc_stat_and_status_lines_are_read() {
-        let stat = "123 (smg worker) S 1 2 3 4 5 6 7 8 9 10 250 50 0 0 20 0 9 0 100 1 2 3\n";
-        assert_eq!(cpu_seconds_of_stat(stat, 100.0).unwrap(), 3.0);
-        let status =
-            "Name:\tsmg\nVmRSS:\t   61440 kB\nVmHWM:\t   70000 kB\nThreads:\t9\nOther:\t1\n";
-        let fields = status_fields(status);
-        assert_eq!(fields["VmRSS"], 61440);
-        assert_eq!(fields["VmHWM"], 70000);
-        assert_eq!(fields["Threads"], 9);
-        assert!(!fields.contains_key("Other"));
-        assert!(clk_tck() > 0.0);
-    }
-
-    #[test]
-    fn gauges_are_read_with_or_without_labels() {
-        let text = "# HELP x\nsmg_allocator_allocated_bytes 19100000\nsmg_allocator_resident_bytes{a=\"b\"} 2e7\nother 1\n";
-        let gauges = metrics_gauges(text);
-        assert_eq!(gauges["smg_allocator_allocated_bytes"], 19_100_000.0);
-        assert_eq!(gauges["smg_allocator_resident_bytes"], 2e7);
-        assert_eq!(gauges.len(), 2);
-    }
+    Some(rows)
 }
+
+/// The allocations and the requests of the merged arena's summary row `name` (`small:`
+/// or `large:`, under the header row `allocated nmalloc (#/sec) ndalloc (#/sec)
+/// nrequests ..` above the tables), the columns found by the header's names. jemalloc
+/// sums both over the size classes of the row's table, so the rows of a table read
+/// whole sum to them. None without the row.
+fn class_totals(stats: &str, name: &str) -> Option<(u64, u64)> {
+    let mut lines = stats
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>());
+    let header = lines
+        .by_ref()
+        .find(|cells| cells.first() == Some(&"allocated"))?;
+    let row = lines.find(|cells| cells.first() == Some(&name))?;
+    // the row's first cell is its name: a column stands one cell behind its header cell
+    let number = |key: &str| {
+        let column = header.iter().position(|cell| *cell == key)?;
+        row.get(column + 1)?.parse::<u64>().ok()
+    };
+    Some((number("nmalloc")?, number("nrequests")?))
+}
+
+/// The byte count behind `key` on the summary line of the text statistics
+/// (`Allocated: .., active: .., metadata: .., resident: .., ..`); null when absent.
+fn summary(stats: &str, key: &str) -> Value {
+    stats
+        .lines()
+        .find(|line| line.starts_with("Allocated: "))
+        .and_then(|line| line.split(key).nth(1))
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .map_or(Value::Null, Value::from)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/counters/tests.rs"]
+mod tests;

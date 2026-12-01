@@ -13,9 +13,9 @@ use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg::{
     app_context::AppContext,
     config::{RouterConfig, RouterConfigBuilder},
-    routers::{RouterFactory, RouterTrait},
-    worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType},
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
 };
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{body::Body, server::NamedService, transport::Server};
@@ -59,9 +59,36 @@ pub async fn serve_mock_worker_with(
     configure: impl FnOnce(u16) -> mock_worker::config::Config,
 ) -> u16 {
     let (listener, port) = ephemeral_listener().await;
+    // A port an earlier test's engine served on keeps that engine's
+    // overrides; this engine starts from fresh ones.
+    mock_worker::overrides::fresh_for_port(port);
     tokio::spawn(mock_worker::grpc::serve_with_listener(
         Arc::new(configure(port)),
         listener,
+    ));
+    port
+}
+
+/// [`serve_mock_worker_with`] for a worker that answers a bootstrap port:
+/// `bootstrap` is handed over bound, on the port `configure` numbers for the
+/// worker, so the number stays taken from the caller's bind on.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper - the spawned mock server task is fire-and-forget for the test \
+              process's lifetime"
+)]
+pub async fn serve_mock_worker_with_bootstrap(
+    bootstrap: TcpListener,
+    configure: impl FnOnce(u16) -> mock_worker::config::Config,
+) -> u16 {
+    let (listener, port) = ephemeral_listener().await;
+    // As above: this engine starts from fresh overrides.
+    mock_worker::overrides::fresh_for_port(port);
+    tokio::spawn(mock_worker::grpc::serve_with_listeners_until(
+        Arc::new(configure(port)),
+        listener,
+        bootstrap,
+        std::future::pending(),
     ));
     port
 }
@@ -238,20 +265,4 @@ pub fn build_grpc_router(
 ) -> Pin<Box<dyn Future<Output = Box<dyn RouterTrait>> + Send>> {
     let app_context = grpc_test_context(config, model);
     Box::pin(async move { grpc_router(&app_context.await, workers).await })
-}
-
-/// An ephemeral loopback port, bound once to learn its number and released:
-/// the port is free only at return, and another test of the binary may bind
-/// it before the caller does. Use it only where the port has to be named
-/// before something else binds it (an engine restarted on the same port, a
-/// port handed to a configuration); everywhere else bind `127.0.0.1:0` and
-/// keep the listener, as `ephemeral_listener` does.
-#[expect(clippy::expect_used, reason = "test helper")]
-pub async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("ephemeral port address")
-        .port()
 }

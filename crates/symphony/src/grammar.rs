@@ -13,13 +13,16 @@
 //! [`Format::grammar`] derives the tree from the table's rows and the request's tools, one spelling
 //! per call syntax. Notes on how, and on what it leaves open: `docs/grammar.md`.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use openai_protocol::common::Tool;
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{json, Value};
 
-pub use self::output::{Output, OutputAnswer, OutputChoice, OutputPosition, OutputSpelling, Turn};
+pub use self::{
+    output::{Output, OutputAnswer, OutputChoice, OutputPosition, OutputSpelling, Turn},
+    spelling::{AddedTokens, GrammarBackend, Inexpressible, Lark, Spelling, Unspelled},
+};
 use crate::{
     format::{CallSyntax, Emits, Format, Whitespace},
     shape::{Layout, Message},
@@ -36,6 +39,7 @@ mod output;
 mod pythonic;
 mod schema;
 mod shaped;
+mod spelling;
 mod tagged;
 mod xml;
 mod xtml;
@@ -53,9 +57,11 @@ pub enum Grammar {
     /// (`glm_xml` writes it as `<arg_key>`/`<arg_value>` pairs). Its strings and keys hold none of
     /// `excludes`, a list xgrammar enforces from 0.2.8 on and an older xgrammar ignores; an empty
     /// list is not written. Its `whitespace` between tokens is free, as JSON has it, or bounded to
-    /// runs of so many characters ([`Whitespace`]); only a bound is written.
+    /// runs of so many characters ([`Whitespace`]); only a bound is written. The schema is shared,
+    /// not copied: an answer's tag keeps one for every worker start and retry, and each node it
+    /// builds reads the tag's.
     JsonSchema {
-        schema: Value,
+        schema: Arc<Value>,
         style: Option<String>,
         excludes: Vec<String>,
         whitespace: Whitespace,
@@ -305,7 +311,7 @@ impl Serialize for Grammar {
                 whitespace,
             } => {
                 map.serialize_entry("type", "json_schema")?;
-                map.serialize_entry("json_schema", schema)?;
+                map.serialize_entry("json_schema", schema.as_ref())?;
                 if let Some(style) = style {
                     map.serialize_entry("style", style)?;
                 }
@@ -558,6 +564,11 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
             triggers.push(trigger.to_string());
         }
     }
+    // The text between two calls is written inside the block: none stands between two blocks.
+    let count = Count {
+        between: count.between.map(|_| ""),
+        ..count
+    };
     count.triggered(triggers, tags)
 }
 
@@ -572,7 +583,10 @@ pub struct Options {
     pub reasoning_open: bool,
     /// The prompt closed the thought itself and wrote what the template writes after the close (a
     /// request with thinking switched off): the tag owes nothing before its first text, and a
-    /// thought the model writes anyway carries its own ([`Format::thought_closed`]).
+    /// thought the model writes anyway carries its own ([`Format::thought_closed`]). Where the
+    /// template leaves the thought to the model (MiniMax M3) the prompt ends with the close, and
+    /// calls the request owes ([`Self::at_least_one`]) are then written at once: the tag holds
+    /// no thought and no second close.
     pub thought_closed: bool,
     /// At most one call: a named function, or `parallel_tool_calls: false`. The tag stops after
     /// the first call, and the call's end carries what the template writes after the last call to
@@ -618,6 +632,8 @@ pub enum GrammarStart {
 struct Count<'a> {
     at_least_one: bool,
     one: bool,
+    /// What the table's layout says its template writes between two calls, where it says.
+    between: Option<&'a str>,
     /// The terminal that ends the turn wherever the model stands (Kimi K3's message close), or
     /// nothing for a table whose turn a stop token ends.
     last: &'a str,
@@ -655,6 +671,29 @@ impl Count<'_> {
     /// Tags `triggers` open in free text, as many as the count lets the model write; with one
     /// call, each tag's end carries the end of the turn.
     fn triggered(&self, triggers: Vec<String>, tags: Vec<Tag>) -> Grammar {
+        // Free text after a required call is read as content beside it, so several required
+        // calls take none; only a table that says what its template writes between calls.
+        if let (true, false, Some(between)) = (self.at_least_one, self.one, self.between) {
+            let calls = if between.is_empty() {
+                self.separated(tags)
+            } else {
+                // That text may follow each call, once or twice (a group's own template may
+                // write it twice where the table's writes it once): between two calls and before
+                // the turn ends.
+                let spacing =
+                    Grammar::Optional(Box::new(Grammar::ConstString(between.to_string())));
+                Grammar::Plus(Box::new(Grammar::Sequence(vec![
+                    Grammar::Or(tags.into_iter().map(Grammar::Tag).collect()),
+                    spacing.clone(),
+                    spacing,
+                ])))
+            };
+            return if self.last.is_empty() {
+                calls
+            } else {
+                Grammar::Sequence(vec![calls, Grammar::ConstString(self.last.to_string())])
+            };
+        }
         let tags = tags
             .into_iter()
             .map(|tag| Tag {
@@ -680,6 +719,16 @@ impl Count<'_> {
             stop_after_first: self.one,
         }
     }
+}
+
+/// One of the words.
+fn words(words: &[&str]) -> Grammar {
+    Grammar::Or(
+        words
+            .iter()
+            .map(|word| Grammar::ConstString(word.to_string()))
+            .collect(),
+    )
 }
 
 /// `item` once or more, `separator` before every repeat: the one shape of a separated list, for
@@ -744,7 +793,9 @@ impl Format {
     /// either way; so is xLAM's list, whose table has no thought. With the thought left to the
     /// model (the turn's own state opens it and closes an empty one: MiniMax M3), the tag admits
     /// the thought, or the bare close, or nothing, before the calls, since a forced call is
-    /// written at once (`Self::led`). The tag for any number of calls:
+    /// written at once (`Self::led`). Where the template opens no turn (Inkling 2's), the opener
+    /// the model writes itself leads a call owed at once: owed where the engine starts the
+    /// grammar at the first token, optional otherwise. The tag for any number of calls:
     /// [`Self::grammar_for`] with these two and [`Options::one_call`] unset.
     pub fn grammar(
         &self,
@@ -782,6 +833,9 @@ impl Format {
         let count = Count {
             at_least_one: options.at_least_one,
             one: options.one_call,
+            between: self
+                .layout()
+                .and_then(|layout| layout.between_calls.as_deref()),
             last: self.turn_end(),
         };
         // The markers are the syntaxes' with a region of calls; xLAM's list has none.
@@ -820,12 +874,12 @@ impl Format {
             }
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
-                let ways_in = self.ways_into_block(markers);
+                let ways_in = self.ways_into_block(markers, options);
                 (keyed::calls(markers, &ways_in, tags, &named, count), true)
             }
             CallSyntax::Tagged(spelling, _) => {
                 let markers = markers?;
-                let ways_in = self.ways_into_block(markers);
+                let ways_in = self.ways_into_block(markers, options);
                 (
                     tagged::calls(markers, &ways_in, *spelling, &named, count),
                     true,
@@ -837,13 +891,18 @@ impl Format {
                 None => (pythonic::list_alone(*dialect, &named, count), false),
                 Some(markers) => (pythonic::calls(markers, *dialect, &named, count), true),
             },
+            // Sarashina's list of dicts stands alone in the turn, as Llama 4's list does. Its
+            // prose holds no call marker: the reader would take the calls behind one.
+            CallSyntax::PythonDicts(marker) => {
+                (pythonic::dicts_alone(&named, count, *marker), false)
+            }
             // The named-arguments calls sit in a block (DeepSeek V3.1's, V3's) or stand each from
             // its own opener (Mistral's): in a block, between the block's ways in and its close.
             CallSyntax::NamedArguments {
                 marker,
                 between_calls,
             } => {
-                let ways_in = markers.map(|markers| self.ways_into_block(markers));
+                let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
                 (
                     json::named_arguments_calls(
                         self,
@@ -873,7 +932,7 @@ impl Format {
             // prefix inside the call's terminal and write the rest as free text, a call no tag
             // constrains.
             CallSyntax::Shaped(shape) => {
-                let ways_in = markers.map(|markers| self.ways_into_block(markers));
+                let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
                 (
                     shaped::calls(
                         self,
@@ -888,22 +947,35 @@ impl Format {
                 )
             }
             // The forced call's constraint is the request's own schema, which the gateway writes
-            // for the function `tool_choice` names; the format derives nothing of its own.
-            CallSyntax::ForcedArguments => return None,
+            // for the function `tool_choice` names or for a required call's list; the format
+            // derives nothing of its own.
+            CallSyntax::ForcedArguments | CallSyntax::ForcedList => return None,
         };
         // The calls' tag takes what the template writes after the thought's close where it starts
         // there; an answer's keeps the schema alone, the engine's own constraint
         // ([`Self::answer_grammar_for`]).
         let after = self.around(|layout| layout.thought.as_ref()).1;
-        self.led(
+        let tag = self.led(
             calls,
             options.reasoning_open,
             options.thought_closed,
+            options.at_least_one,
             prefixed,
             options.start,
             after,
-        )
-        .map(|grammar| self.bounded(grammar))
+        )?;
+        // Where the template opens no turn (Inkling 2's), a call owed at once starts between
+        // the messages: the opener the model writes itself leads it, as in the answer's tag.
+        let lead = (options.at_least_one && !options.reasoning_open)
+            .then(|| self.unopened_lead())
+            .flatten()
+            .map(Grammar::ConstString);
+        let tag = match (lead, options.start) {
+            (Some(lead), GrammarStart::FirstToken) => Grammar::Sequence(vec![lead, tag]),
+            (Some(lead), _) => Grammar::Sequence(vec![Grammar::Optional(Box::new(lead)), tag]),
+            (None, _) => tag,
+        };
+        Some(self.bounded(tag))
     }
 
     /// The structural tag for an answer that is JSON `schema` accepts (`response_format`
@@ -927,8 +999,11 @@ impl Format {
     /// the prompt opens no thought, the tag admits the thought first, closed and the next message
     /// opened, with the way into the answer owed after it, and leaves the way in optional without
     /// the thought unless the engine starts the grammar at the first token
-    /// (`Self::thought_message`).
-    pub fn answer_grammar(&self, schema: &Value, reasoning_open: bool) -> Option<Grammar> {
+    /// (`Self::thought_message`). A table whose template opens no turn for the model (Inkling 2's)
+    /// writes the rows from where the unopened turn starts to the turn's own state before the
+    /// thought and the marker ([`Format::unopened_turn_starts_in`]): owed outright where the
+    /// engine starts at the first token, inside the optional way in otherwise.
+    pub fn answer_grammar(&self, schema: &Arc<Value>, reasoning_open: bool) -> Option<Grammar> {
         self.answer_grammar_for(schema, reasoning_open, GrammarStart::Unknown)
     }
 
@@ -938,15 +1013,16 @@ impl Format {
     /// thought, closed, before the schema (`Self::led`); one that does not say gets the schema
     /// alone as well, its own constraint applied where it starts, and engines of either kind
     /// ([`GrammarStart::Either`]) keep the prefix a forced call takes, loosely, since no one tag
-    /// fits both.
+    /// fits both. The node shares `schema` with its keeper instead of copying it: a tag that keeps
+    /// the schema builds its grammar at every worker start and retry at no copy.
     pub fn answer_grammar_for(
         &self,
-        schema: &Value,
+        schema: &Arc<Value>,
         reasoning_open: bool,
         start: GrammarStart,
     ) -> Option<Grammar> {
         let answer = Grammar::JsonSchema {
-            schema: schema.clone(),
+            schema: Arc::clone(schema),
             style: None,
             excludes: Vec::new(),
             whitespace: self.answer_whitespace(),
@@ -984,7 +1060,7 @@ impl Format {
                 start => start,
             };
             return self
-                .led(answer, reasoning_open, false, true, start, "")
+                .led(answer, reasoning_open, false, false, true, start, "")
                 .map(|grammar| self.bounded(grammar));
         }
         // The model starts in its thought when the prompt opened it, and otherwise in the turn's
@@ -1044,17 +1120,25 @@ impl Format {
         // and nothing has consumed it, at the gate included, where the tag's thought is open to
         // the model once more past its own marker (the table reads the kind said again there as
         // the kind). The thought comes first either way, so an engine that starts before it does
-        // not force the answer into the model's first message.
+        // not force the answer into the model's first message. Where the table's template opens
+        // no turn for the model (Inkling 2's), the turn starts between the messages, and the rows
+        // from there to the turn's own state lead the tag: owed before the thought where the
+        // engine starts at the first token, and inside the optional way in otherwise, since an
+        // engine that gates on its reasoning parser has consumed them with the kind's marker
+        // (`Self::unopened_lead`).
         if !reasoning_open {
             if let Some(thought) = self.thought_message() {
                 let opener = (!begin.is_empty()).then(|| Grammar::ConstString(begin));
+                let lead = self.unopened_lead().map(Grammar::ConstString);
                 let mut parts = Vec::new();
                 if self.writes_thought_first() {
+                    parts.extend(lead);
                     parts.push(thought);
                     parts.extend(opener);
                 } else {
                     match (opener, start) {
                         (Some(opener), GrammarStart::FirstToken) => {
+                            parts.extend(lead);
                             parts.push(Grammar::Optional(Box::new(thought)));
                             parts.push(opener);
                         }
@@ -1064,12 +1148,20 @@ impl Format {
                             | GrammarStart::Unknown
                             | GrammarStart::Either,
                         ) => {
-                            parts.push(Grammar::Optional(Box::new(Grammar::Or(vec![
+                            let way = Grammar::Or(vec![
                                 Grammar::Sequence(vec![thought, opener.clone()]),
                                 opener,
-                            ]))));
+                            ]);
+                            let way = match lead {
+                                Some(lead) => Grammar::Sequence(vec![lead, way]),
+                                None => way,
+                            };
+                            parts.push(Grammar::Optional(Box::new(way)));
                         }
-                        (None, _) => parts.push(Grammar::Optional(Box::new(thought))),
+                        (None, _) => {
+                            parts.extend(lead);
+                            parts.push(Grammar::Optional(Box::new(thought)));
+                        }
                     }
                 }
                 parts.push(answer);
@@ -1084,6 +1176,7 @@ impl Format {
             reasoning_open,
             false,
             false,
+            false,
             start,
             "",
         )
@@ -1093,16 +1186,19 @@ impl Format {
     /// `body` after what the model writes before it. With the prompt's thought open, the prefix
     /// for a tag that takes one (`prefixed`, [`Self::after_the_thought`]), and nothing for a tag
     /// whose ways in close the thought themselves, when the engine does not say where it starts
-    /// the grammar; nothing either way for one that starts after its reasoning parser, and the
+    /// the grammar (the prefix of a call the request owes, `owed`, takes the thought's close
+    /// behind its text, once or not at all, and no text after it); nothing either way for one
+    /// that starts after its reasoning parser, and the
     /// thought closed by its own marker either way for one that starts at the first token
     /// ([`Self::after_the_closed_thought`]). With the thought not open, the thought itself
     /// where the table writes one before every call and answer ([`Format::thinks_first`]): the
     /// thought's opener, its text, which writes none of the table's terminals nor the call
     /// syntax's inner tags, and its close; `None` when the thought does not open from the turn's
     /// own state, where the output starts, and close back there. A table that leaves the thought
-    /// to the model, the turn's own state opening it and closing an empty one, admits it first
-    /// ([`Self::thought_the_model_may_write_first`]); one that does neither has nothing before
-    /// `body` but, where the grammar starts after the thought's close, `after`.
+    /// to the model, the turn's own state opening it and closing an empty one, admits it first,
+    /// but for a call the request forces (`owed`) on a prompt that closed the thought itself,
+    /// which starts at once ([`Self::thought_the_model_may_write_first`]); one that does neither
+    /// has nothing before `body` but, where the grammar starts after the thought's close, `after`.
     ///
     /// `after` is what the template writes after the thought's close, before what comes next
     /// ([`Message::after`]), where the tag writes the close or starts right after it: after the
@@ -1115,11 +1211,17 @@ impl Format {
     /// the caller writes `after` itself (an answer's tag). Where the prompt closed the thought
     /// itself and wrote `after` (`thought_closed`: a request with thinking switched off), the tag
     /// owes it on no start ([`Self::thought_the_model_may_write_first`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the body, whether the request owes it, and where the prompt and the engine \
+                  leave the model"
+    )]
     fn led(
         &self,
         body: Grammar,
         reasoning_open: bool,
         thought_closed: bool,
+        owed: bool,
         prefixed: bool,
         start: GrammarStart,
         after: &str,
@@ -1136,9 +1238,10 @@ impl Format {
                 // the close, or the body itself) before the model has thought.
                 GrammarStart::FirstToken => self.after_the_closed_thought(body, after),
                 // The engine does not say, or the engines that may take the request are of
-                // either kind: the prefix that fits both where the tag takes one.
+                // either kind: the prefix that fits both where the tag takes one. Before a call
+                // the request owes, nothing stands between a close the model writes and the call.
                 GrammarStart::Unknown | GrammarStart::Either if prefixed => {
-                    self.after_the_thought(body, after)
+                    self.after_the_thought(body, after, owed)
                 }
                 GrammarStart::Unknown | GrammarStart::Either => Some(body),
             };
@@ -1149,10 +1252,12 @@ impl Format {
                 start,
                 after,
                 thought_closed,
+                owed,
             ));
         }
         let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let thought = self.region(reasoning, |state| self.is_call_state(state))?;
+        let written = self.written_close(reasoning);
+        let thought = self.region(reasoning, |state| self.is_call_state(state), written)?;
         if thought.home != 0 {
             return None;
         }
@@ -1180,23 +1285,49 @@ impl Format {
 
     /// `body` after the prefix a prompt's open thought takes: free text that can write none of the
     /// table's terminals but the thought's own, nor the call syntax's inner tags, with nothing
-    /// owed at its end, then `after` ([`Self::led`]). A table without a thought has no prefix,
+    /// owed at its end, then `after` ([`Self::led`]). Before a call the request owes (`owed`),
+    /// the text cannot write the thought's close: the close follows the text once or not at
+    /// all, and `after` and `body` follow at once, a block's way in that would restate the
+    /// close starting behind it ([`Self::ways_into_block`]). So an engine that starts at the
+    /// first token gets no prose between the close the model writes and the call, and one that
+    /// starts after its reasoning parser, which has consumed the close, reads the text it read
+    /// before. A table without a thought has no prefix,
     /// and gives `body` as it is; a thought that closes only into the block has no prefix, its
     /// close being its own way in, and gives `None`; one that closes into the text after it takes
     /// the prefix with that close as its own ([`Self::thought_markers`]).
-    fn after_the_thought(&self, body: Grammar, after: &str) -> Option<Grammar> {
+    fn after_the_thought(&self, body: Grammar, after: &str, owed: bool) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
         };
-        // The thought's own markers stay writable: the model closes its thought inside the
+        // The thought's own markers stay writable, its closes only where no call is owed (before
+        // an owed call they leave the text, below): the model closes its thought inside the
         // prefix where the engine applies the grammar from the first token, and an engine that
         // runs a reasoning parser has consumed them before the grammar starts. They are its
         // opener and every close the model writes for it, since the model writes the one its
         // chat template renders, whichever the tags would write.
         let (open, closes) = self.thought_markers(reasoning)?;
-        let own: Vec<&str> = std::iter::once(open).chain(closes).collect();
-        let excludes = self.excluded_but(&own);
-        let mut elements = vec![Grammar::AnyText { excludes }];
+        let own: Vec<&str> = std::iter::once(open)
+            .chain(closes.iter().copied())
+            .collect();
+        let mut excludes = self.excluded_but(&own);
+        let mut elements = Vec::with_capacity(4);
+        if owed {
+            // The close leaves the text and stands behind it, written or not.
+            excludes.extend(closes.iter().map(|close| (*close).to_string()));
+            let close = match closes.as_slice() {
+                [close] => Grammar::ConstString((*close).to_string()),
+                closes => Grammar::Or(
+                    closes
+                        .iter()
+                        .map(|close| Grammar::ConstString((*close).to_string()))
+                        .collect(),
+                ),
+            };
+            elements.push(Grammar::AnyText { excludes });
+            elements.push(Grammar::Optional(Box::new(close)));
+        } else {
+            elements.push(Grammar::AnyText { excludes });
+        }
         elements.extend(after_the_close_then(after, body));
         Some(Grammar::Sequence(elements))
     }
@@ -1253,7 +1384,8 @@ impl Format {
             }
             closes
         };
-        if let Some(thought) = self.region(reasoning, |state| self.is_call_state(state)) {
+        let written = self.written_close(reasoning);
+        if let Some(thought) = self.region(reasoning, |state| self.is_call_state(state), written) {
             let home = thought.home;
             let closes = closes_to(&|target| target == home);
             return Some((thought.open, closes));
@@ -1265,7 +1397,7 @@ impl Format {
         if closes.is_empty() {
             return None;
         }
-        if let Some(named) = self.written_close(reasoning) {
+        if let Some(named) = written {
             if let Some(at) = closes.iter().position(|close| *close == named) {
                 closes.swap(0, at);
             }
@@ -1283,10 +1415,18 @@ impl Format {
     /// the two: a forced call is written at once, and without this the tag would take the thought
     /// away. A table
     /// whose prompt opens the thought has only the opener's row there, if that, and adds nothing.
-    /// A prompt with the thought closed is both the template's adaptive default and a request
-    /// with thinking switched off (its generation prompt ends with the thought's close): the tag
-    /// admits the thought, or a second close, in both, and an answer that writes one with thinking
-    /// off reads back as content, as the legacy parser's tag has it.
+    /// A prompt with no marker is the template's adaptive default: the tag admits the thought
+    /// there, before a forced call and an answer too. A prompt that ends with the thought's
+    /// close is a request with thinking switched off, the template closing the thought in the
+    /// model's place (`thought_closed`, [`Format::thought_closed`]): a call the request forces
+    /// (`owed`) then starts at once, the tag holding no thought and no second close, since a
+    /// model offered the thought again may never leave it, and then spends its tokens there and
+    /// never writes the call. The `auto` tag admits the thought, or a second close, there too,
+    /// and an answer that writes one with thinking off reads back as content, as the legacy
+    /// parser's tag has it. A JSON answer's grammar takes no closed reading
+    /// (`Format::answer_grammar_for`): asked as on a prompt with no marker its tag admits them
+    /// too, and a caller that read the prompt closed asks it as after the thought
+    /// (`reasoning_open` with `GrammarStart::AfterReasoning`) and gets the schema alone.
     ///
     /// A table with the opener's row alone (Seed-OSS, whose template writes no empty thought)
     /// leaves the thought to the model too, and where its grammar starts is the engine's: after
@@ -1308,31 +1448,22 @@ impl Format {
         start: GrammarStart,
         after: &str,
         thought_closed: bool,
+        owed: bool,
     ) -> Grammar {
-        let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
+        let Some((open, close)) = self.thought_from_the_turn_start() else {
             return body;
         };
-        let opens_from_start = self
-            .transitions()
-            .any(|(source, _, target)| source == 0 && target == reasoning);
-        let Some((open, closes)) = opens_from_start
-            .then(|| self.thought_markers(reasoning))
-            .flatten()
-        else {
-            return body;
-        };
-        let Some(&close) = closes.first() else {
-            return body;
-        };
-        let closes_from_start = self
-            .transitions()
-            .any(|(source, on, _)| source == 0 && self.terminal_text(on) == close);
-        if !closes_from_start {
+        if !self.closes_from_the_turn_start(close) {
             return if start == GrammarStart::AfterReasoning && !thought_closed {
                 after_the_close(after, body)
             } else {
                 body
             };
+        }
+        // The prompt closed the thought in the model's place: a call the request forces starts
+        // at once, since a model offered the thought again may never leave it.
+        if owed && thought_closed {
+            return body;
         }
         let text = Grammar::AnyText {
             excludes: self.excluded_but(&[]),
@@ -1362,6 +1493,54 @@ impl Format {
         Grammar::Sequence(elements)
     }
 
+    /// The thought's opener and its close, where a row leads from the turn's own state, where the
+    /// output starts, into the thought: the model may open the thought itself.
+    fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {
+        let reasoning = self.state_emitting(Emits::Reasoning)?;
+        let opens_from_start = self
+            .transitions()
+            .any(|(source, _, target)| source == 0 && target == reasoning);
+        let (open, closes) = opens_from_start
+            .then(|| self.thought_markers(reasoning))
+            .flatten()?;
+        Some((open, *closes.first()?))
+    }
+
+    /// The thought's close where the template leaves the thought to the model, which the table
+    /// says with two rows from the turn's own state, where the output starts: one on the
+    /// thought's opener and one on its close, the model writing the thought or closing an empty
+    /// one (MiniMax M3). A prompt that ends with it closed the thought in the model's place
+    /// ([`Format::thought_closed`]). `None` for a table that writes the thought before every
+    /// call and answer ([`Format::thinks_first`]), one whose turn start has the opener's row
+    /// alone, and one without a thought.
+    pub(crate) fn close_left_to_the_model(&self) -> Option<&str> {
+        if self.writes_thought_first() {
+            return None;
+        }
+        let (_, close) = self.thought_from_the_turn_start()?;
+        self.closes_from_the_turn_start(close).then_some(close)
+    }
+
+    /// Whether a row from the turn's own state, where the output starts, stands on `close`, the
+    /// thought's close: the model may close an empty thought itself.
+    fn closes_from_the_turn_start(&self, close: &str) -> bool {
+        self.transitions()
+            .any(|(source, on, _)| source == 0 && self.terminal_text(on) == close)
+    }
+
+    /// Whether `prompt` ends with the close of a thought the template leaves to the model
+    /// ([`Self::close_left_to_the_model`]). The prompt's end is held against the rows of the
+    /// turn's own state first, which allocates nothing and finds no row for nearly every prompt:
+    /// only a prompt that ends with a terminal of such a row pays the walk of the thought's rows
+    /// that says whether that terminal is the thought's close.
+    pub(crate) fn ends_with_the_close_left_to_the_model(&self, prompt: &str) -> bool {
+        self.transitions()
+            .any(|(source, on, _)| source == 0 && prompt.ends_with(self.terminal_text(on)))
+            && self
+                .close_left_to_the_model()
+                .is_some_and(|close| prompt.ends_with(close))
+    }
+
     /// The thought where it is a message of its own, as Inkling's: it opens from the turn's own
     /// state, and its close leaves the engine between the template's messages instead of back
     /// where it opened ([`Self::close_of`]'s second case), from where rows lead back to the turn's
@@ -1372,8 +1551,9 @@ impl Format {
     /// back where it opened (ChatML's), into the text after it (MiniMax M3's), or no thought.
     fn thought_message(&self) -> Option<Grammar> {
         let reasoning = self.state_emitting(Emits::Reasoning)?;
+        let written = self.written_close(reasoning);
         if self
-            .region(reasoning, |state| self.is_call_state(state))
+            .region(reasoning, |state| self.is_call_state(state), written)
             .is_some()
         {
             return None;
@@ -1444,7 +1624,7 @@ impl Format {
     fn call_markers(&self) -> Option<CallMarkers<'_>> {
         let arguments = self.state_emitting(Emits::Arguments)?;
         let is_arguments = |state: usize| self.emits(state) == Emits::Arguments;
-        let call = self.region(arguments, |_| false)?;
+        let call = self.region(arguments, |_| false, None)?;
         let block = self
             .transitions()
             .find(|&(source, _, target)| {
@@ -1453,7 +1633,7 @@ impl Format {
             .map(|(source, _, _)| source);
         let block = match block {
             Some(state) => {
-                let Region { open, close, .. } = self.region(state, is_arguments)?;
+                let Region { open, close, .. } = self.region(state, is_arguments, None)?;
                 Some(Block { state, open, close })
             }
             None => None,
@@ -1501,12 +1681,47 @@ impl Format {
         exits
     }
 
-    /// The ways into the block the calls sit in, or none when they sit in no block.
-    fn ways_into_block(&self, markers: &CallMarkers<'_>) -> Vec<WayIn<'_>> {
-        markers
+    /// The ways into the block the calls sit in, or none when they sit in no block. Where the
+    /// tag's lead writes the thought's close itself ([`Self::closes_the_lead_writes`]), a way in
+    /// that restates that close is its path alone, the same way in once: the close stands in
+    /// the lead, and the block opens from where it leaves the engine.
+    fn ways_into_block(&self, markers: &CallMarkers<'_>, options: Options) -> Vec<WayIn<'_>> {
+        let ways = markers
             .block
             .as_ref()
             .map(|block| self.ways_into(block.state))
+            .unwrap_or_default();
+        let closes = self.closes_the_lead_writes(options);
+        if closes.is_empty() {
+            return ways;
+        }
+        let mut behind: Vec<WayIn<'_>> = Vec::with_capacity(ways.len());
+        for mut way in ways {
+            if way.close.is_some_and(|close| closes.contains(&close)) {
+                way.close = None;
+            }
+            if !behind.iter().any(|known| known.begin() == way.begin()) {
+                behind.push(way);
+            }
+        }
+        behind
+    }
+
+    /// The closes of the thought the lead of the calls' tag writes itself, behind its text:
+    /// those of a call the request owes on a prompt that left the thought open, where the
+    /// engine does not say where it starts the grammar ([`Self::after_the_thought`]). None on
+    /// any other request, nor for a table without a thought or one whose thought closes only
+    /// into the block.
+    fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
+        let led = options.at_least_one
+            && options.reasoning_open
+            && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either);
+        if !led {
+            return Vec::new();
+        }
+        self.state_emitting(Emits::Reasoning)
+            .and_then(|reasoning| self.thought_markers(reasoning))
+            .map(|(_, closes)| closes)
             .unwrap_or_default()
     }
 
@@ -1558,7 +1773,14 @@ impl Format {
     /// template renders, and otherwise the first such row. The turn's own state, where the opener
     /// leaves the engine, is no region: the rows back into it close the regions it holds. A kind
     /// said again inside a body ([`Self::is_kind_switch`]) neither enters nor closes one.
-    fn region(&self, state: usize, within: impl Fn(usize) -> bool + Copy) -> Option<Region<'_>> {
+    /// `written` is the close the layout names ([`Self::written_close`]); a region of the calls
+    /// hands none, as a layout names the close of a thought or an answer alone.
+    fn region(
+        &self,
+        state: usize,
+        within: impl Fn(usize) -> bool + Copy,
+        written: Option<&str>,
+    ) -> Option<Region<'_>> {
         if state == 0 {
             return None;
         }
@@ -1573,7 +1795,6 @@ impl Format {
                     && !self.is_kind_switch(source, on, target)
             })
         };
-        let written = self.written_close(state);
         let (_, close, home) = written
             .and_then(|text| closes().find(|&(_, on, _)| self.terminal_text(on) == text))
             .or_else(|| closes().next())?;
@@ -1591,6 +1812,10 @@ impl Format {
     /// the terminal its chat template renders there.
     fn written_close(&self, state: usize) -> Option<&str> {
         let layout = self.layout()?;
+        // A layout that says the text between two calls alone names no close: no state is sought.
+        if layout.thought.is_none() && layout.answer.is_none() {
+            return None;
+        }
         let message = if Some(state) == self.state_emitting(Emits::Reasoning) {
             layout.thought.as_ref()
         } else if Some(state) == self.answer_state() {
@@ -1647,8 +1872,9 @@ impl Format {
     /// ([`Self::is_kind_switch`]), which leads into a body, not between the messages; the turn's
     /// own state is no region and has no close.
     fn close_of(&self, state: usize) -> Option<(&str, usize)> {
+        let written = self.written_close(state);
         if let Some(Region { close, home, .. }) =
-            self.region(state, |state| self.is_call_state(state))
+            self.region(state, |state| self.is_call_state(state), written)
         {
             return Some((close, home));
         }
@@ -1717,6 +1943,23 @@ impl Format {
             }
         }
         None
+    }
+
+    /// The rows from the state an unopened turn starts in to the turn's own state, for a table
+    /// whose unopened row names a state between the template's messages (Inkling 2's: the
+    /// template opens no turn for the model, so every generation prompt leaves the turn
+    /// unopened and the model writes the message's opener itself). The answer's tag leads with
+    /// them, and so does the tag of a call the request owes at once. `None` for a table without
+    /// the row, with no rows from its state to the turn's own,
+    /// or whose unopened turn starts in a body (DeepSeek V4's thought, which `reasoning_open`
+    /// carries).
+    fn unopened_lead(&self) -> Option<String> {
+        let state = self.unopened_start()?;
+        if !self.between_messages(state) {
+            return None;
+        }
+        let rows = self.path(state, 0)?;
+        (!rows.is_empty()).then(|| rows.concat())
     }
 
     /// Whether `state` lies between the template's messages: its wrapping (a wrapper state), or
@@ -1823,10 +2066,11 @@ mod tests {
     }
 
     #[test]
-    fn glm_derives_the_tag_the_gateway_hand_writes_today() {
+    fn glm_derives_the_gateways_tag_with_the_call_markers_out_of_its_values() {
         // The old crate's `Glm4MoeParser::build_structural_tag`, which mirrors xgrammar's built-in
         // `glm_4_7` tag: one trigger, a `glm_xml`-styled schema per named tool as written (a
-        // no-argument tool's `{}` included), `at_least_one` as asked.
+        // no-argument tool's `{}` included), `at_least_one` as asked. Its values exclude the two
+        // markers the table ends a call on inside a value too, which the old tag left writable.
         let schema = value!({"type": "object", "properties": {"city": {"type": "string"}}});
         let grammar = formats::glm()
             .grammar(&weather_tools(), true, false)
@@ -1835,20 +2079,27 @@ mod tests {
             value!({
                 "type": "tag",
                 "begin": format!("<tool_call>{name}"),
-                "content": {"type": "json_schema", "json_schema": schema, "style": "glm_xml"},
+                "content": {
+                    "type": "json_schema",
+                    "json_schema": schema,
+                    "style": "glm_xml",
+                    "excludes": ["</tool_call>", "<tool_call>"],
+                },
                 "end": "</tool_call>",
             })
         };
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             grammar.payload(),
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
+                "type": "tags_with_separator",
                 "tags": [
                     per_tool("get_weather", &schema),
                     per_tool("lookup", &schema),
                     per_tool("ping", &value!({})),
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -1859,11 +2110,14 @@ mod tests {
     }
 
     #[test]
-    fn the_reasoning_prefix_wraps_the_tag_as_the_gateway_does() {
-        // `wrap_in_reasoning_prefix(tag, Glm4MoeParser::reasoning_prefix(..))`: a sequence of free
-        // text that writes none of the call markers, with nothing owed at its end (an engine that
-        // runs a reasoning parser applies the grammar only after the model's own `</think>`, so a
-        // prefix closed by `</think>` would be owed a second time), then the tag.
+    fn the_reasoning_prefix_of_an_owed_call_departs_from_the_gateways_wrap_at_the_close() {
+        // Before a call the request owes, the prefix departs from the gateway's
+        // `wrap_in_reasoning_prefix(tag, Glm4MoeParser::reasoning_prefix(..))` at the close. That
+        // wrap is a sequence of free text that writes none of the call markers, with nothing owed
+        // at its end (an engine that runs a reasoning parser applies the grammar only after the
+        // model's own `</think>`, so a prefix closed by `</think>` would be owed a second time),
+        // then the tag. Here the text cannot write `</think>` either: the close follows it, once
+        // or not at all, so the tag follows a close the model writes at once.
         let grammar = formats::glm()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar");
@@ -1871,7 +2125,7 @@ mod tests {
         assert_eq!(payload["format"]["type"], "sequence");
         let elements = payload["format"]["elements"]
             .as_array()
-            .expect("two elements");
+            .expect("three elements");
         assert_eq!(
             elements[0],
             value!({
@@ -1879,10 +2133,15 @@ mod tests {
                 "excludes": [
                     "<tool_call>", "</tool_call>",
                     "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
+                    "</think>",
                 ],
             })
         );
-        assert_eq!(elements[1]["type"], "triggered_tags");
+        assert_eq!(
+            elements[1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        assert_eq!(elements[2]["type"], "tags_with_separator");
     }
 
     #[test]
@@ -1892,10 +2151,10 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(
-            payload["format"]["triggers"],
-            value!(["<iquest_tool_call>"])
-        );
+        // Nothing stands between two calls of the template, the table says: required calls stand
+        // back to back.
+        assert_eq!(payload["format"]["type"], "tags_with_separator");
+        assert_eq!(payload["format"]["separator"], "");
         assert_eq!(
             payload["format"]["tags"][0]["begin"],
             "<iquest_tool_call>get_weather"
@@ -1910,10 +2169,12 @@ mod tests {
     #[test]
     fn the_prefix_excludes_each_tables_own_terminals_and_inner_tags() {
         // No old builder wraps these two, so the derived shape is pinned here: the prefix is free
-        // text whose excludes are the table's terminals in order, the thought's own two left out
-        // so the model may close it where the engine runs the grammar from the first token, and
-        // the syntax's inner tags; nothing is owed at its end; the second element is the tag as
-        // derived without it.
+        // text whose excludes are the table's terminals in order, the thought's own two left out,
+        // and the syntax's inner tags; nothing is owed at its end. The call is owed, so the
+        // thought's close is excluded behind them and follows the text, once or not at all: the
+        // model may close its thought where the engine runs the grammar from the first token,
+        // and the calls follow that close at once. The last element is the tag as derived
+        // without the prefix.
         let tools = weather_tools();
         for (format, excludes) in [
             (
@@ -1928,6 +2189,7 @@ mod tests {
                     "</｜DSML｜ invoke>",
                     "<｜DSML｜ parameter name=\"",
                     "</｜DSML｜ parameter>",
+                    "</think>",
                 ]),
             ),
             (
@@ -1940,11 +2202,12 @@ mod tests {
                     "</｜DSML｜invoke>",
                     "<｜DSML｜parameter name=\"",
                     "</｜DSML｜parameter>",
+                    "</think>",
                 ]),
             ),
             (
                 formats::qwen3(CallSyntax::Json),
-                value!(["<tool_call>", "</tool_call>"]),
+                value!(["<tool_call>", "</tool_call>", "</think>"]),
             ),
         ] {
             let wrapped = format
@@ -1962,8 +2225,17 @@ mod tests {
                 "{}",
                 format.name()
             );
+            assert_eq!(
+                wrapped["elements"][1],
+                value!({"type": "optional", "content": {
+                    "type": "const_string",
+                    "value": "</think>",
+                }}),
+                "{}",
+                format.name()
+            );
             // The calls come last: a table whose layout writes text after the thought's close
-            // (Qwen3's two newlines) puts it between the prefix and them.
+            // (Qwen3's two newlines) puts it between the close and them.
             let last = wrapped["elements"]
                 .as_array()
                 .and_then(|elements| elements.last())
@@ -2450,7 +2722,8 @@ mod tests {
                 ],
             }})
         );
-        // With the thought open, the lead is free text that may close it, then the same block.
+        // With the thought open, the lead is free text, then the thought's close once or not at
+        // all (the call is owed, so the text cannot write the close), then the same block.
         let open = formats::deepseek_v4()
             .grammar(&tools, true, true)
             .expect("a grammar")
@@ -2465,10 +2738,15 @@ mod tests {
                 "</｜DSML｜invoke>",
                 "<｜DSML｜parameter name=\"",
                 "</｜DSML｜parameter>",
+                "</think>",
             ]})
         );
         assert_eq!(
-            open["format"]["elements"][1]["elements"],
+            open["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        assert_eq!(
+            open["format"]["elements"][2]["elements"],
             grammar.payload()["format"]["elements"]
         );
     }
@@ -2479,14 +2757,11 @@ mod tests {
         for format in [formats::qwen3(CallSyntax::Json), formats::qwen2_5()] {
             let grammar = format.grammar(&tools, true, false).expect("a grammar");
             let payload = grammar.payload();
-            assert_eq!(
-                payload["format"]["type"],
-                "triggered_tags",
-                "{}",
-                format.name()
-            );
-            assert_eq!(payload["format"]["triggers"], value!(["<tool_call>"]));
-            let tags = payload["format"]["tags"].as_array().expect("tags");
+            // Both tables say the newline between calls: their calls repeat, the newline allowed
+            // after each.
+            assert_eq!(payload["format"]["type"], "plus");
+            let tags = &payload["format"]["content"]["elements"][0]["elements"];
+            let tags = tags.as_array().expect("tags");
             assert_eq!(tags.len(), 3, "a nameless tool has no tag");
             assert_eq!(
                 tags[0]["begin"],
@@ -2497,6 +2772,30 @@ mod tests {
             assert!(tags[0]["content"].get("style").is_none());
             assert_eq!(tags[2]["content"]["json_schema"], value!({}));
         }
+    }
+
+    #[test]
+    fn sarashina_writes_the_list_of_dicts_alone_each_call_named_in_single_quotes() {
+        let tools = weather_tools();
+        let payload = |required: bool| {
+            formats::sarashina()
+                .grammar(&tools, required, false)
+                .expect("a grammar")
+                .payload()
+                .to_string()
+        };
+        // A required call is the list itself; with none required, prose that opens with
+        // neither bracket stands beside it.
+        let (list, free) = (payload(true), payload(false));
+        for tool in tools.iter().filter(|tool| !tool.function.name.is_empty()) {
+            // A tool without properties takes a JSON object there, which opens its own brace.
+            let opening = format!("{{'name': '{}', 'arguments': ", tool.function.name);
+            assert!(list.contains(&opening), "{list}");
+            assert!(free.contains(&opening), "{free}");
+        }
+        assert!(list.contains(r#""value":"}}""#), "{list}");
+        assert!(!list.contains(r"[^\\s\\[{]"), "{list}");
+        assert!(free.contains(r"[^\\s\\[{]"), "{free}");
     }
 
     #[test]
@@ -2727,15 +3026,19 @@ mod tests {
         let open = formats::llama_nemotron()
             .grammar(&tools, true, true)
             .expect("a grammar");
+        // The call is owed: the thought's close leaves the text and follows it, once or not at
+        // all.
+        let close = Grammar::Optional(Box::new(Grammar::ConstString("</think>".to_string())));
         assert!(matches!(
             &open,
             Grammar::Sequence(parts)
-                if parts.len() == 2
+                if parts.len() == 3
                     && matches!(&parts[0], Grammar::AnyText { excludes }
                         if excludes.contains(&"<TOOLCALL>".to_string())
                             && excludes.contains(&"</TOOLCALL>".to_string())
                             && !excludes.contains(&"<think>".to_string())
-                            && !excludes.contains(&"</think>".to_string()))
+                            && excludes.last().is_some_and(|last| last == "</think>"))
+                    && parts[1] == close
         ));
     }
 
@@ -2796,7 +3099,7 @@ mod tests {
         // The engines' rule: an unbounded content (a repetition, free text, tags) behind an empty
         // end is refused; a bounded one (a JSON value, the v13 table's tags) may end with nothing.
         let object = Grammar::JsonSchema {
-            schema: value!({"type": "object"}),
+            schema: Arc::new(value!({"type": "object"})),
             style: None,
             excludes: Vec::new(),
             whitespace: Whitespace::Free,
@@ -2865,32 +3168,38 @@ mod tests {
                 "end": "",
             })
         };
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["[TOOL_CALLS]"],
+                "type": "tags_with_separator",
                 "tags": [
                     per_tool("get_weather", &schema),
                     per_tool("lookup", &schema),
                     per_tool("ping", &value!({})),
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
-        // The free text keeps the thought's own markers, and the arguments marker too: `[ARGS]`
-        // opens no call without `[TOOL_CALLS]` before it, which the text cannot write.
+        // The free text keeps the thought's opener, and the arguments marker too: `[ARGS]`
+        // opens no call without `[TOOL_CALLS]` before it, which the text cannot write. The call
+        // is owed: the thought's close leaves the text and follows it, once or not at all.
         let open = formats::mistral_v13()
             .grammar(&tools, true, true)
             .expect("a grammar");
+        let close = Grammar::Optional(Box::new(Grammar::ConstString("[/THINK]".to_string())));
         assert!(matches!(
             &open,
             Grammar::Sequence(parts)
-                if parts.len() == 2
+                if parts.len() == 3
                     && matches!(&parts[0], Grammar::AnyText { excludes }
                         if excludes.contains(&"[TOOL_CALLS]".to_string())
                             && !excludes.contains(&"[ARGS]".to_string())
-                            && !excludes.contains(&"[THINK]".to_string()))
+                            && !excludes.contains(&"[THINK]".to_string())
+                            && excludes.last().is_some_and(|last| last == "[/THINK]"))
+                    && parts[1] == close
         ));
     }
 
@@ -2990,6 +3299,12 @@ mod tests {
         payload
     }
 
+    /// `payload` with the call owed, or not, on the node at `pointer`.
+    fn owed_at(mut payload: Value, pointer: &str, owed: bool) -> Value {
+        payload.pointer_mut(pointer).expect("the node")["at_least_one"] = Value::Bool(owed);
+        payload
+    }
+
     #[test]
     fn one_call_is_the_qwen3_tag_stopping_after_the_first() {
         // A named function, or `parallel_tool_calls: false`: one tag per named tool, as for any
@@ -3027,29 +3342,46 @@ mod tests {
 
     #[test]
     fn one_call_stops_glm_and_gemma4_after_the_first_and_changes_nothing_else() {
-        // Each call is a tag of its own and a stop token ends the turn: the tags for any number
-        // of calls, pinned above and in `gemma`, stopping after the first, with the call optional
-        // or required and with the thought open or not (the prefix is the same).
+        // Each call is a tag of its own and a stop token ends the turn: the tags of a free choice,
+        // stopping after the first, with the call optional or owed and with the thought open or
+        // not (the prefix is the same). Several required calls, pinned above and in `gemma`, are
+        // not those tags: these tables say what their templates write between two calls, so
+        // those stand back to back.
         let tools = weather_tools();
         for format in [formats::glm(), formats::gemma4(), formats::iquest()] {
             for at_least_one in [true, false] {
                 let many = format
-                    .grammar(&tools, at_least_one, false)
+                    .grammar(&tools, false, false)
                     .expect("a grammar")
                     .payload();
                 assert_eq!(
                     one_call(&format, &tools, at_least_one, false),
-                    stopping_at(many, "/format"),
+                    stopping_at(owed_at(many, "/format", at_least_one), "/format"),
                     "{}",
                     format.name()
                 );
                 let open = format
-                    .grammar(&tools, at_least_one, true)
+                    .grammar(&tools, false, true)
                     .expect("a grammar")
                     .payload();
+                let calls = "/format/elements/1";
+                let stopping = stopping_at(owed_at(open, calls, at_least_one), calls);
+                // Before a call the request owes, the thought's close stands between the prefix
+                // and the tags, once or not at all: the prefix and the close of several owed
+                // calls, then those tags.
+                let expected = if at_least_one {
+                    let mut owed = format
+                        .grammar(&tools, true, true)
+                        .expect("a grammar")
+                        .payload();
+                    owed["format"]["elements"][2] = stopping["format"]["elements"][1].clone();
+                    owed
+                } else {
+                    stopping
+                };
                 assert_eq!(
                     one_call(&format, &tools, at_least_one, true),
-                    stopping_at(open, "/format/elements/1"),
+                    expected,
                     "{}",
                     format.name()
                 );
@@ -3088,14 +3420,16 @@ mod tests {
             one["format"]["elements"][2]["value"],
             "</minimax:tool_call>"
         );
-        // dots3's block around each call: a tag per tool, stopping after the first.
+        // dots3's block around each call: a tag per tool, stopping after the first. Several
+        // required calls repeat with the template's newline after each, so the tags to stop are a
+        // free choice's, the call owed.
         let dots3 = formats::dots3()
-            .grammar(&tools, true, false)
+            .grammar(&tools, false, false)
             .expect("a grammar")
             .payload();
         assert_eq!(
             one_call(&formats::dots3(), &tools, true, false),
-            stopping_at(dots3, "/format")
+            stopping_at(owed_at(dots3, "/format", true), "/format")
         );
     }
 
@@ -3173,6 +3507,7 @@ mod tests {
             formats::Table::DeepSeekV4_1,
             formats::Table::DeepSeekV4,
             formats::Table::Hy4,
+            formats::Table::HyV3,
             formats::Table::Xlam,
             formats::Table::MinimaxM3,
             formats::Table::KimiK3,
@@ -3302,11 +3637,45 @@ mod tests {
         value!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})
     }
 
+    /// [`answer_schema`] as a tag keeps it.
+    fn shared_schema() -> Arc<Value> {
+        Arc::new(answer_schema())
+    }
+
     /// The JSON answer's tag for `format`, as a payload.
     fn answer(format: &Format, reasoning_open: bool) -> Option<Value> {
         format
-            .answer_grammar(&answer_schema(), reasoning_open)
+            .answer_grammar(&shared_schema(), reasoning_open)
             .map(|grammar| grammar.payload())
+    }
+
+    /// The answer's node holds the schema its keeper gave it, not a copy: a tag builds its grammar
+    /// at every worker start and retry.
+    #[test]
+    fn an_answer_grammar_shares_the_schema_it_is_given() {
+        fn holds(grammar: &Grammar, schema: &Arc<Value>) -> bool {
+            match grammar {
+                Grammar::JsonSchema { schema: held, .. } => Arc::ptr_eq(held, schema),
+                Grammar::Sequence(parts) | Grammar::Or(parts) => {
+                    parts.iter().any(|part| holds(part, schema))
+                }
+                Grammar::Optional(content) | Grammar::Star(content) | Grammar::Plus(content) => {
+                    holds(content, schema)
+                }
+                Grammar::Tag(tag) => holds(&tag.content, schema),
+                Grammar::TriggeredTags { tags, .. } | Grammar::TagsWithSeparator { tags, .. } => {
+                    tags.iter().any(|tag| holds(&tag.content, schema))
+                }
+                _ => false,
+            }
+        }
+        let schema = shared_schema();
+        for format in [formats::qwen3(CallSyntax::Json), formats::deepseek_v4_1()] {
+            let grammar = format
+                .answer_grammar(&schema, false)
+                .expect("an answer tag");
+            assert!(holds(&grammar, &schema), "{}", format.name());
+        }
     }
 
     #[test]
@@ -3358,7 +3727,7 @@ mod tests {
             assert_eq!(
                 answer(&format, true),
                 format
-                    .answer_grammar_for(&answer_schema(), true, GrammarStart::AfterReasoning)
+                    .answer_grammar_for(&shared_schema(), true, GrammarStart::AfterReasoning)
                     .map(|grammar| grammar.payload()),
                 "{}: as after the gate",
                 format.name()
@@ -3385,8 +3754,9 @@ mod tests {
     fn with_the_thought_open_and_engines_of_either_kind_the_answer_keeps_the_prefix() {
         // The engines a request may run on name different starts: one would force the schema
         // from the first token, inside the open thought, the other applies it after its gate,
-        // and no one tag fits both. The answer keeps the prefix a forced call takes, the
-        // thought's own markers writable so the model closes it, loosely, as before.
+        // and no one tag fits both. The answer keeps the prefix a call the request does not owe
+        // takes, the thought's own markers writable so the model closes it, loosely, as before
+        // (the prefix of an owed call cannot write the close, which follows it).
         let schema = value!({"type": "json_schema", "json_schema": answer_schema()});
         let tools = weather_tools();
         for format in [
@@ -3400,7 +3770,7 @@ mod tests {
                 .grammar_for(
                     &tools,
                     Options {
-                        at_least_one: true,
+                        at_least_one: false,
                         reasoning_open: true,
                         thought_closed: false,
                         one_call: false,
@@ -3411,7 +3781,7 @@ mod tests {
                 .payload();
             assert_eq!(
                 format
-                    .answer_grammar_for(&answer_schema(), true, GrammarStart::Either)
+                    .answer_grammar_for(&shared_schema(), true, GrammarStart::Either)
                     .map(|grammar| grammar.payload()),
                 Some(value!({"format": {"type": "sequence", "elements": [
                     call["format"]["elements"][0].clone(),
@@ -3423,7 +3793,7 @@ mod tests {
             assert_eq!(
                 call["format"]["elements"][0]["type"],
                 "any_text",
-                "{}: the forced call's prefix",
+                "{}: the prefix of a call that is not owed",
                 format.name()
             );
         }
@@ -3452,7 +3822,7 @@ mod tests {
                     GrammarStart::FirstToken,
                 ] {
                     let Some(grammar) =
-                        format.answer_grammar_for(&answer_schema(), reasoning_open, start)
+                        format.answer_grammar_for(&shared_schema(), reasoning_open, start)
                     else {
                         continue;
                     };
@@ -3529,7 +3899,7 @@ mod tests {
         // after the thought, optional on its own.
         let answer_for = |start| {
             formats::inkling()
-                .answer_grammar_for(&answer_schema(), false, start)
+                .answer_grammar_for(&shared_schema(), false, start)
                 .expect("an answer")
                 .payload()
         };
@@ -3707,7 +4077,7 @@ mod tests {
         let schema = value!({"type": "json_schema", "json_schema": answer_schema()});
         let answer_for = |start| {
             format
-                .answer_grammar_for(&answer_schema(), reasoning_open, start)
+                .answer_grammar_for(&shared_schema(), reasoning_open, start)
                 .expect("an answer")
                 .payload()
         };
@@ -3786,13 +4156,13 @@ mod tests {
         assert!(kimi.reasoning_open(prompt));
         let close = "<|close|>think<|sep|>";
         let unknown = kimi
-            .answer_grammar_for(&answer_schema(), true, GrammarStart::Unknown)
+            .answer_grammar_for(&shared_schema(), true, GrammarStart::Unknown)
             .expect("an answer")
             .payload();
         let begin = unknown["format"]["begin"].as_str().expect("a tag");
         assert!(begin.starts_with(close), "{begin}");
         let gated = kimi
-            .answer_grammar_for(&answer_schema(), true, GrammarStart::AfterReasoning)
+            .answer_grammar_for(&shared_schema(), true, GrammarStart::AfterReasoning)
             .expect("an answer")
             .payload();
         let gated_begin = gated["format"]["begin"].as_str().expect("a tag");
@@ -3804,7 +4174,7 @@ mod tests {
         // does after the gate, the close consumed, so the model thinks before it answers and is
         // not made to spell the close.
         let first = kimi
-            .answer_grammar_for(&answer_schema(), true, GrammarStart::FirstToken)
+            .answer_grammar_for(&shared_schema(), true, GrammarStart::FirstToken)
             .expect("an answer")
             .payload();
         assert_eq!(first["format"]["type"], "sequence", "{first}");
@@ -3850,8 +4220,8 @@ mod tests {
             GrammarStart::FirstToken,
         ] {
             assert_eq!(
-                closed.answer_grammar_for(&answer_schema(), false, start),
-                closed.answer_grammar(&answer_schema(), false),
+                closed.answer_grammar_for(&shared_schema(), false, start),
+                closed.answer_grammar(&shared_schema(), false),
                 "{start:?}"
             );
         }
@@ -4126,10 +4496,22 @@ mod tests {
         assert_eq!(closed["format"]["elements"][2], *calls);
         let unknown = calls_for(true, GrammarStart::Unknown);
         assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");
-        assert_eq!(unknown["format"]["elements"][1], newline);
-        assert_eq!(unknown["format"]["elements"][2], *calls);
-        // The tag for any number of calls the same way, and the `auto` tag (no call owed).
-        for (at_least_one, one_call) in [(true, false), (false, false), (false, true)] {
+        assert_eq!(
+            unknown["format"]["elements"][1],
+            value!({"type": "optional", "content": {
+                "type": "const_string",
+                "value": "</seed:think>",
+            }})
+        );
+        assert_eq!(unknown["format"]["elements"][2], newline);
+        assert_eq!(unknown["format"]["elements"][3], *calls);
+        // The tag for any number of calls the same way, and the `auto` tag (no call owed). Several
+        // required calls repeat with the newline the table says between two, and no other text.
+        for (at_least_one, one_call, calls) in [
+            (true, false, "plus"),
+            (false, false, "triggered_tags"),
+            (false, true, "triggered_tags"),
+        ] {
             let tag = format
                 .grammar_for(
                     &tools,
@@ -4144,7 +4526,7 @@ mod tests {
                 .expect("a tag")
                 .payload();
             assert_eq!(tag["format"]["elements"][0], newline, "{tag}");
-            assert_eq!(tag["format"]["elements"][1]["type"], "triggered_tags");
+            assert_eq!(tag["format"]["elements"][1]["type"], calls);
         }
         // The answer: the schema alone after the gate, the engine's own constraint.
         for start in [
@@ -4153,7 +4535,7 @@ mod tests {
             GrammarStart::FirstToken,
         ] {
             let answer = format
-                .answer_grammar_for(&answer_schema(), false, start)
+                .answer_grammar_for(&shared_schema(), false, start)
                 .expect("an answer")
                 .payload();
             assert_eq!(
@@ -4295,13 +4677,315 @@ mod tests {
         assert_eq!(open["format"]["elements"][0]["type"], "any_text");
         assert_eq!(
             open["format"]["elements"][1],
+            value!({"type": "optional", "content": {
+                "type": "const_string",
+                "value": "</mm:think>",
+            }})
+        );
+        assert_eq!(
+            open["format"]["elements"][2],
             closed["format"]["elements"][1]
         );
         let glm = formats::glm()
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(glm["format"]["type"], "triggered_tags");
+        assert_eq!(glm["format"]["type"], "tags_with_separator");
+    }
+
+    /// The four places an engine may start a grammar at.
+    const STARTS: [GrammarStart; 4] = [
+        GrammarStart::Unknown,
+        GrammarStart::Either,
+        GrammarStart::AfterReasoning,
+        GrammarStart::FirstToken,
+    ];
+
+    /// What MiniMax M3's tags admit first where the thought is the model's: the thought, or the
+    /// bare close of an empty one, or nothing.
+    fn the_thought_the_model_may_write() -> Value {
+        value!({
+            "type": "optional",
+            "content": {"type": "or", "elements": [
+                {
+                    "type": "tag",
+                    "begin": "<mm:think>",
+                    "content": {"type": "any_text", "excludes": [
+                        "<mm:think>", "</mm:think>", "<tool_call>", "</tool_call>",
+                        "<invoke name=\"", "</invoke>", "]<]minimax[>["
+                    ]},
+                    "end": "</mm:think>"
+                },
+                {"type": "const_string", "value": "</mm:think>"}
+            ]}
+        })
+    }
+
+    #[test]
+    fn a_prompt_that_ends_with_the_close_reads_closed_where_the_thought_is_the_models() {
+        // MiniMax M3's template leaves the thought to the model and writes nothing after the
+        // close: a generation prompt that ends with the close (thinking switched off) closed the
+        // thought in the model's place. One with no marker did not, nor did one that opened it.
+        let format = formats::minimax_m3();
+        let turn = "]~b]user\nhi[e~[\n]~b]ai\n";
+        let closed = format!("{turn}</mm:think>");
+        assert!(format.thought_closed(&closed));
+        assert!(!format.reasoning_open(&closed));
+        assert!(!format.thought_closed(turn));
+        assert!(!format.reasoning_open(turn));
+        let open = format!("{turn}<mm:think>");
+        assert!(!format.thought_closed(&open));
+        assert!(format.reasoning_open(&open));
+    }
+
+    #[test]
+    fn a_forced_call_starts_at_once_on_a_prompt_that_closed_the_thought() {
+        // The prompt closed the thought in the model's place: a forced call, named or required,
+        // is the block alone on every start, with no thought and no second close before it. A
+        // tag that offered the thought again could hold the model there until its tokens ran out.
+        let tools = weather_tools();
+        let format = formats::minimax_m3();
+        for start in STARTS {
+            for one_call in [true, false] {
+                let tag = |thought_closed: bool| {
+                    format
+                        .grammar_for(
+                            &tools,
+                            Options {
+                                at_least_one: true,
+                                reasoning_open: false,
+                                thought_closed,
+                                one_call,
+                                start,
+                            },
+                        )
+                        .expect("a grammar")
+                        .payload()
+                };
+                let (closed, unmarked) = (tag(true), tag(false));
+                assert_eq!(
+                    unmarked["format"]["elements"][0],
+                    the_thought_the_model_may_write(),
+                    "{start:?} {one_call}"
+                );
+                assert_eq!(
+                    closed["format"], unmarked["format"]["elements"][1],
+                    "{start:?} {one_call}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_forced_call_starts_at_once_where_the_closed_prompt_wrote_the_text_after_the_close() {
+        // The two rows of MiniMax M3 under a layout that writes a newline after the close, a
+        // table outside the registry: the rule reads the rows. The prompt that closed the
+        // thought wrote the newline too, and a forced call is the block alone on every start:
+        // the tag writes no thought, no second close and no second newline.
+        let tools = weather_tools();
+        let format = formats::minimax_m3().with_layout(Layout {
+            thought: Some(Message {
+                before: "".into(),
+                after: "\n".into(),
+                stops: false,
+                close: Some("</mm:think>".into()),
+            }),
+            ..Layout::default()
+        });
+        let turn = "]~b]user\nhi[e~[\n]~b]ai\n";
+        assert!(format.thought_closed(&format!("{turn}</mm:think>\n")));
+        assert!(!format.thought_closed(&format!("{turn}</mm:think>")));
+        let tag = |thought_closed: bool, start: GrammarStart| {
+            format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        reasoning_open: false,
+                        thought_closed,
+                        one_call: true,
+                        start,
+                    },
+                )
+                .expect("a grammar")
+                .payload()
+        };
+        // With no marker the thought or the bare close come first, each with its newline, and
+        // the block follows.
+        let unmarked = tag(false, GrammarStart::Unknown);
+        assert_eq!(unmarked["format"]["elements"][0]["type"], "optional");
+        assert_eq!(
+            unmarked["format"]["elements"].as_array().map(Vec::len),
+            Some(2)
+        );
+        for start in STARTS {
+            assert_eq!(
+                tag(true, start)["format"],
+                unmarked["format"]["elements"][1],
+                "{start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prompt_with_no_marker_and_the_auto_tag_keep_the_thought_the_model_may_write() {
+        // The bound of the rule above. A prompt with no marker (the template's adaptive default)
+        // admits the thought before a forced call, a required one and a JSON answer, on every
+        // start. Under `auto` no call is forced, so the tag is the same whether or not the prompt
+        // closed the thought. A JSON answer's tag takes no closed reading at all: it admits the
+        // thought on a prompt that closed it as on one with no marker.
+        let tools = weather_tools();
+        let format = formats::minimax_m3();
+        let schema = Arc::new(value!({"type": "object"}));
+        let lead = the_thought_the_model_may_write();
+        for start in STARTS {
+            let tag = |at_least_one: bool, one_call: bool, thought_closed: bool| {
+                format
+                    .grammar_for(
+                        &tools,
+                        Options {
+                            at_least_one,
+                            reasoning_open: false,
+                            thought_closed,
+                            one_call,
+                            start,
+                        },
+                    )
+                    .expect("a grammar")
+                    .payload()
+            };
+            for (at_least_one, one_call) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let unmarked = tag(at_least_one, one_call, false);
+                assert_eq!(unmarked["format"]["type"], "sequence", "{start:?}");
+                assert_eq!(
+                    unmarked["format"]["elements"][0], lead,
+                    "{start:?} {at_least_one} {one_call}"
+                );
+                if !at_least_one {
+                    assert_eq!(tag(false, one_call, true), unmarked, "{start:?} {one_call}");
+                }
+            }
+            let answer = format
+                .answer_grammar_for(&schema, false, start)
+                .expect("a grammar")
+                .payload();
+            assert_eq!(answer["format"]["elements"][0], lead, "{start:?}");
+            assert_eq!(
+                answer["format"]["elements"][1]["type"], "json_schema",
+                "{start:?}"
+            );
+        }
+    }
+
+    /// The reach of the rule over the whole registry: which tables leave the thought to the
+    /// model, which prompts read closed that the layout's text after the close did not say so
+    /// of, and which tags the closed reading changes. The rule is by rows; the table is named
+    /// here as a gate on purpose: a table registered with the two rows changes its forced call
+    /// with them, and whoever adds it names it here.
+    #[test]
+    fn only_a_forced_call_of_a_table_that_leaves_the_thought_to_the_model_starts_at_once() {
+        use crate::formats::registry::Table;
+        let tools = weather_tools();
+        let turn = "the turn the prompt opened\n";
+        let (mut leaves, mut reads_closed) = (Vec::new(), Vec::new());
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let thought = format.layout().and_then(|layout| layout.thought.as_ref());
+            // What the template writes after the thought's close, and the reading that text
+            // alone gives: closed where the prompt ends with the close and the text.
+            let after = format.around(|layout| layout.thought.as_ref()).1;
+            // The close of gpt-oss ends every message of the conversation, so the close and the
+            // text after it at a prompt's end say nothing of the thought: the table reads no
+            // prompt closed (`docs/tables.md`).
+            let ends_every_message = name == "gpt_oss";
+            let by_the_layout = |prompt: &str| {
+                let close = thought.and_then(|thought| thought.close.as_deref());
+                !ends_every_message
+                    && !after.is_empty()
+                    && close.is_some_and(|close| {
+                        prompt
+                            .strip_suffix(after)
+                            .is_some_and(|before| before.ends_with(close))
+                    })
+            };
+            let left = format.close_left_to_the_model();
+            if left.is_some() {
+                leaves.push(name);
+            }
+            // A prompt with no marker, one that opened the thought, and one that ends with each
+            // of the thought's closes, bare and with the layout's text after it.
+            let mut prompts = vec![turn.to_string()];
+            let markers = format
+                .state_emitting(Emits::Reasoning)
+                .and_then(|reasoning| format.thought_markers(reasoning));
+            if let Some((open, closes)) = markers {
+                prompts.push(format!("{turn}{open}"));
+                for close in closes {
+                    prompts.push(format!("{turn}{close}"));
+                    prompts.push(format!("{turn}{close}{after}"));
+                }
+            }
+            for prompt in &prompts {
+                if format.thought_closed(prompt) == by_the_layout(prompt) {
+                    continue;
+                }
+                // The one reading the rows of a table add: the bare close of a table that
+                // leaves the thought to the model and writes nothing after it.
+                assert!(format.thought_closed(prompt), "{name}: {prompt:?}");
+                assert!(after.is_empty(), "{name}: {prompt:?}");
+                assert!(
+                    left.is_some_and(|close| prompt.ends_with(close)),
+                    "{name}: {prompt:?}"
+                );
+                if !reads_closed.contains(&name) {
+                    reads_closed.push(name);
+                }
+            }
+            for start in STARTS {
+                for (at_least_one, one_call) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    let tag = |thought_closed: bool| {
+                        format
+                            .grammar_for(
+                                &tools,
+                                Options {
+                                    at_least_one,
+                                    reasoning_open: false,
+                                    thought_closed,
+                                    one_call,
+                                    start,
+                                },
+                            )
+                            .map(|grammar| grammar.payload())
+                    };
+                    let (closed, unmarked) = (tag(true), tag(false));
+                    let cell = format!("{name}, {start:?}, forced {at_least_one}, {one_call}");
+                    if left.is_some() && at_least_one {
+                        // The forced call of a prompt read closed is what follows the thought
+                        // the tag of a prompt with no marker admits first: the block alone.
+                        let (closed, unmarked) = (closed.expect(&cell), unmarked.expect(&cell));
+                        assert_eq!(
+                            unmarked["format"]["elements"][0]["type"], "optional",
+                            "{cell}"
+                        );
+                        assert_eq!(
+                            closed["format"], unmarked["format"]["elements"][1],
+                            "{cell}"
+                        );
+                    } else if after.is_empty() {
+                        // Nothing else reads the closed prompt where the template writes
+                        // nothing after the close: the `auto` tag of a table that leaves the
+                        // thought to the model, and every tag of a table that does not.
+                        assert_eq!(closed, unmarked, "{cell}");
+                    }
+                }
+            }
+        }
+        assert_eq!(leaves, ["minimax_m3"]);
+        assert_eq!(reads_closed, leaves);
     }
 
     #[test]
@@ -4434,8 +5118,9 @@ mod tests {
         // stop token: the region's close is the answer's own, and no path steps on the token.
         let format = framed();
         let content = format.answer_state().expect("an answer state");
+        let written = format.written_close(content);
         let region = format
-            .region(content, |state| format.is_call_state(state))
+            .region(content, |state| format.is_call_state(state), written)
             .expect("the answer's region");
         assert_eq!((region.open, region.close), ("<a>", "</a>"));
         assert_eq!(format.close_of(content), Some(("</a>", 0)));
@@ -4577,15 +5262,23 @@ mod tests {
             answer(&format, true).map(|payload| payload["format"]["begin"].clone()),
             Some(value!("<e></t><a>"))
         );
-        // With the thought open, the prefix a forced call takes keeps both of the thought's closes
-        // writable, and `<e>` inside the one the template renders, but no other marker.
+        // With the thought open, the prefix a forced call takes can write neither of the
+        // thought's closes: one of them follows it, or none. `<e>`, which stands inside the one
+        // the template renders, stays writable, and no other marker.
         let wrapped = format
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
             .to_json();
         assert_eq!(
             wrapped["elements"][0],
-            value!({"type": "any_text", "excludes": ["<a>", "<c>", "</c>"]})
+            value!({"type": "any_text", "excludes": ["<a>", "<c>", "</c>", "<u>", "<e></t>"]})
+        );
+        assert_eq!(
+            wrapped["elements"][1],
+            value!({"type": "optional", "content": {"type": "or", "elements": [
+                {"type": "const_string", "value": "<u>"},
+                {"type": "const_string", "value": "<e></t>"},
+            ]}})
         );
         // Either close ends the thought, and `<e>` alone is the thought's text.
         let json = "{\"city\": \"Paris\"}";
@@ -4704,10 +5397,12 @@ mod tests {
         let tools = weather_tools();
         let plain = formats::gemma4();
         let bounded = formats::gemma4().marker_tokens(["<|\"|>", "<|tool_call>", "<tool_call|>"]);
-        for (at_least_one, reasoning_open, one_call) in [
-            (true, false, false),
-            (true, true, false),
-            (false, false, true),
+        // Several required calls stand back to back (the table says its template writes nothing
+        // between two calls), so only the tag of a free choice has a trigger.
+        for (at_least_one, reasoning_open, one_call, triggers) in [
+            (true, false, false, Value::Null),
+            (true, true, false, Value::Null),
+            (false, false, true, value!(["<|tool_call>"])),
         ] {
             let options = Options {
                 at_least_one,
@@ -4728,12 +5423,14 @@ mod tests {
             assert!(strings
                 .iter()
                 .all(|string| !string["value"].as_str().unwrap_or("").contains("<|\"|>")));
+            // The case with the thought open owes its call: the prefix, the thought's close,
+            // the tags.
             let tags = if reasoning_open {
-                &payload["format"]["elements"][1]
+                &payload["format"]["elements"][2]
             } else {
                 &payload["format"]
             };
-            assert_eq!(tags["triggers"], value!(["<|tool_call>"]));
+            assert_eq!(tags["triggers"], triggers);
             assert_eq!(tags["tags"][0]["begin"], "<|tool_call>call:get_weather{");
         }
         // The answer holds no marker, and is the same.
@@ -4905,7 +5602,7 @@ mod tests {
         // words out (written only when there are words to leave out), JSON whose whitespace is
         // bounded (written only when it is), and an EBNF grammar.
         let excluding = |excludes: &[&str]| Grammar::JsonSchema {
-            schema: value!({"type": "string"}),
+            schema: Arc::new(value!({"type": "string"})),
             style: None,
             excludes: excludes.iter().map(|word| word.to_string()).collect(),
             whitespace: Whitespace::Free,
@@ -4918,7 +5615,7 @@ mod tests {
             }),
             excluding(&[]),
             Grammar::JsonSchema {
-                schema: value!({"type": "object"}),
+                schema: Arc::new(value!({"type": "object"})),
                 style: None,
                 excludes: Vec::new(),
                 whitespace: Whitespace::Bounded(16),
@@ -4956,45 +5653,47 @@ mod tests {
 
     #[test]
     fn a_table_that_bounds_the_answers_whitespace_writes_the_bound_on_its_schema_alone() {
-        // LFM2.5's table bounds the runs of whitespace in a JSON answer; the bound is written on
+        // LFM2.5's table and MiniMax M3's bound the runs of whitespace in a JSON answer, written on
         // the answer's schema node, for every start and whether or not the prompt left the thought
         // open, for a schema and for `json_object`'s bare object alike, and nowhere else: the
         // calls' values are the schema's, and a table that does not bound keeps the node as it was.
-        let lfm = formats::lfm2_5();
-        let schema = value!({"type": "object", "properties": {"city": {"type": "string"}}});
-        for reasoning_open in [false, true] {
-            for start in [
-                GrammarStart::Unknown,
-                GrammarStart::AfterReasoning,
-                GrammarStart::FirstToken,
-            ] {
-                for schema in [&schema, &value!({"type": "object"})] {
-                    let answer = lfm
-                        .answer_grammar_for(schema, reasoning_open, start)
-                        .expect("an answer")
-                        .payload();
-                    let node = json_schema_node(&answer["format"]).expect("the schema node");
-                    assert_eq!(node["json_schema"], *schema, "{answer}");
-                    assert_eq!(
-                        node["max_whitespace_cnt"], 32,
-                        "reasoning_open={reasoning_open} {start:?}: {answer}"
-                    );
+        let schema =
+            Arc::new(value!({"type": "object", "properties": {"city": {"type": "string"}}}));
+        for table in [formats::lfm2_5(), formats::minimax_m3()] {
+            for reasoning_open in [false, true] {
+                for start in [
+                    GrammarStart::Unknown,
+                    GrammarStart::AfterReasoning,
+                    GrammarStart::FirstToken,
+                ] {
+                    for schema in [&schema, &Arc::new(value!({"type": "object"}))] {
+                        let answer = table
+                            .answer_grammar_for(schema, reasoning_open, start)
+                            .expect("an answer")
+                            .payload();
+                        let node = json_schema_node(&answer["format"]).expect("the schema node");
+                        assert_eq!(node["json_schema"], **schema, "{answer}");
+                        assert_eq!(
+                            node["max_whitespace_cnt"], 32,
+                            "reasoning_open={reasoning_open} {start:?}: {answer}"
+                        );
+                    }
                 }
+                let calls = table
+                    .grammar_for(
+                        &weather_tools(),
+                        Options {
+                            at_least_one: true,
+                            reasoning_open,
+                            thought_closed: false,
+                            one_call: false,
+                            start: GrammarStart::Unknown,
+                        },
+                    )
+                    .expect("a tag")
+                    .payload_text();
+                assert!(!calls.contains("max_whitespace_cnt"), "{calls}");
             }
-            let calls = lfm
-                .grammar_for(
-                    &weather_tools(),
-                    Options {
-                        at_least_one: true,
-                        reasoning_open,
-                        thought_closed: false,
-                        one_call: false,
-                        start: GrammarStart::Unknown,
-                    },
-                )
-                .expect("a tag")
-                .payload_text();
-            assert!(!calls.contains("max_whitespace_cnt"), "{calls}");
         }
         let qwen = formats::qwen3(CallSyntax::Json)
             .answer_grammar_for(&schema, false, GrammarStart::Unknown)
@@ -5042,7 +5741,7 @@ mod tests {
             },
             Grammar::Tag(tag(Bound::Text("<|e|>".to_string()))),
             Grammar::JsonSchema {
-                schema: value!({"z": [1, 2.5, null], "a": {"b": "\t"}}),
+                schema: Arc::new(value!({"z": [1, 2.5, null], "a": {"b": "\t"}})),
                 style: Some("glm_xml".to_string()),
                 excludes: vec!["<|e|>".to_string()],
                 whitespace: Whitespace::Bounded(8),

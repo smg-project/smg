@@ -7,6 +7,7 @@ from pathlib import Path
 
 from infra import worker as worker_module
 from infra.constants import ENV_SHOW_WORKER_LOGS, ConnectionMode
+from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker, rotate_previous_log
 
 

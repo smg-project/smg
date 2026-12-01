@@ -53,10 +53,12 @@ pub trait ProcessStage: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+pub(crate) mod cache_partition;
 mod client_acquisition;
 mod context_length;
 mod dispatch_metadata;
 pub(crate) mod encode;
+mod grouped_dp;
 pub(crate) mod helpers;
 pub(crate) mod pd_protocol;
 mod rate_limit;
@@ -77,6 +79,9 @@ pub(crate) use encode::EncodeStage;
 pub(crate) use rate_limit::RateLimitOutcome;
 pub(crate) use rate_limit::{iteration_charge, RateLimitCell, RateLimitReserveStage};
 pub(crate) use request_execution::execute_plan;
+#[cfg(any(test, feature = "test-util"))]
+pub use worker_selection::SelectionBench;
 pub(crate) use worker_selection::{
-    WorkerSelectionMode, WorkerSelectionStage, SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
+    MovedDecode, RequestAgain, WorkerSelectionMode, WorkerSelectionStage,
+    SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
 };

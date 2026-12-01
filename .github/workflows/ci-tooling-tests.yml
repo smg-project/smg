@@ -6,6 +6,7 @@ on:
       - .github/workflows/ci-tooling-tests.yml
       - .github/workflows/pr-test-rust.yml
       - .github/workflows/e2e-gpu-job.yml
+      - .github/workflows/nightly-benchmark-amd.yml
       - .github/workflows/nightly-bfcl.yml
       - .github/workflows/pr-naming-check.yml
       - .pre-commit-config.yaml
@@ -13,6 +14,7 @@ on:
       - e2e_test/**
       - grpc_servicer/**
       - crates/grpc_client/**
+      - crates/worker/proto/**
   workflow_dispatch:
 
 permissions:
