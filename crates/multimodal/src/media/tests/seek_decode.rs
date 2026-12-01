@@ -164,7 +164,8 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
 
         let sequential_bytes = selection.unique_count()
             * (rawvideo_frame_size(metadata.width, metadata.height).unwrap() + 64);
-        let budget = limited_video_budget(sequential_bytes);
+        let pick_bytes = selection.frame_indices.len() * PICK_RECORD_BYTES;
+        let budget = limited_video_budget(sequential_bytes + pick_bytes);
         let fallback = decode_video_with_ffmpeg(&path, input_bytes, cfg, Some(&budget))
             .await
             .expect("the sequential decoder fits without retaining seek output");
@@ -172,7 +173,11 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
             panic!("expected packed RGB");
         };
         assert_eq!(frame_bytes(&video), frame_bytes(&sequential));
-        assert_eq!(budget.usage.lock().unwrap().peak, sequential_bytes);
+        {
+            let usage = budget.usage.lock().unwrap();
+            assert_eq!(usage.peak, sequential_bytes);
+            assert_eq!(usage.pick_records, pick_bytes);
+        }
 
         // A seek that lands past its picks leaves them missing: an error
         // the sequential decode answers, never another frame.
@@ -436,7 +441,7 @@ async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_bud
         from_container: true,
         ..metadata
     };
-    assert!(ensure_probed_interval_picks_fit(overstated, interval, None).is_err());
+    assert!(ensure_probed_video_picks_fit(overstated, interval, None).is_err());
     let path = Path::new("overstated.mp4");
     let decoders = ProbedVideoInfo {
         width: Some(64),
@@ -447,7 +452,7 @@ async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_bud
         container_frames: metadata.container_frames,
     };
     probe_switch::ANSWER.with(|answer| answer.set(Some(decoders)));
-    let judged = interval_picks_fit_on_the_decoders_size(overstated, interval, path, None)
+    let judged = video_picks_fit_on_the_decoders_size(overstated, interval, path, None)
         .await
         .expect("the decoder's size fits the budget");
     assert_eq!((judged.width, judged.height), (64, 48));
@@ -459,13 +464,13 @@ async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_bud
             ..decoders
         }));
     });
-    let error = interval_picks_fit_on_the_decoders_size(overstated, interval, path, None)
+    let error = video_picks_fit_on_the_decoders_size(overstated, interval, path, None)
         .await
         .expect_err("no size from the probe: the container's refusal stands");
     assert!(matches!(error, MediaConnectorError::DecodedTooLarge { .. }));
     probe_switch::ANSWER.with(|answer| answer.set(None));
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
-    let error = interval_picks_fit_on_the_decoders_size(overstated, interval, path, None)
+    let error = video_picks_fit_on_the_decoders_size(overstated, interval, path, None)
         .await
         .expect_err("no probe: the container's refusal stands");
     probe_switch::UNAVAILABLE.with(|off| off.set(false));
@@ -476,13 +481,13 @@ async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_bud
         ..overstated
     };
     assert!(
-        interval_picks_fit_on_the_decoders_size(probed, interval, path, None)
+        video_picks_fit_on_the_decoders_size(probed, interval, path, None)
             .await
             .is_err()
     );
     probe_switch::ANSWER.with(|answer| answer.set(None));
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
-    let kept = interval_picks_fit_on_the_decoders_size(metadata, interval, path, None)
+    let kept = video_picks_fit_on_the_decoders_size(metadata, interval, path, None)
         .await
         .expect("within the budget");
     probe_switch::UNAVAILABLE.with(|off| off.set(false));

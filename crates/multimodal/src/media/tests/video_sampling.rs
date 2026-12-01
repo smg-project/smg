@@ -574,6 +574,31 @@ fn a_stated_loader_rate_leaves_a_clip_of_unknown_rate_its_first_frame() {
     }
 }
 
+#[test]
+fn budgeted_probe_charges_loader_picks_at_an_unknown_rate() {
+    let probed = VideoMetadata {
+        container_frames: Some(300),
+        ..metadata(None, Some(12))
+    };
+    for (loader_fps, picks) in [(Some(1.0), 1), (None, 12)] {
+        let config = VideoFetchConfig {
+            loader_fps,
+            ..up_to_cfg(32)
+        };
+        let bytes = picks * PICK_RECORD_BYTES;
+        let limited = limited_video_budget(bytes - 1);
+        assert!(matches!(
+            ensure_probed_video_picks_fit(probed, config, Some(&limited)),
+            Err(MediaConnectorError::InputBudgetExhausted(_))
+        ));
+        let budget = limited_video_budget(bytes);
+        ensure_probed_video_picks_fit(probed, config, Some(&budget)).unwrap();
+        assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+        let selection = FrameSelection::from_metadata(probed, config).expect("loader selection");
+        assert_eq!(selection.frame_indices.len(), picks);
+    }
+}
+
 /// A probe that states no frame rate: the budget rule reads the clip as the
 /// engine's loader does, zero seconds long, so a stated loader rate leaves
 /// its first frame alone and the bare budget spreads as over a clip that
@@ -2465,14 +2490,16 @@ fn opencv_admits_a_larger_bgr_frame_even_when_the_rgb_output_fits() {
         ..cfg()
     };
     let initial = 5 * 100 * 100 * 3;
-    let budget = limited_video_budget(initial);
+    let pick_bytes = config.max_frames * PICK_RECORD_BYTES;
+    let budget = limited_video_budget(initial + pick_bytes);
     assert!(matches!(
         decode_video_from_opencv_capture(open(), config, Some(&budget)),
         Err(MediaConnectorError::InputBudgetExhausted(_))
     ));
+    assert_eq!(budget.usage.lock().unwrap().peak, initial);
 
     let peak = initial + 40 * 100 * 3;
-    let budget = limited_video_budget(peak);
+    let budget = limited_video_budget(peak + pick_bytes);
     let decoded = decode_video_from_opencv_capture(open(), config, Some(&budget))
         .expect("the wider BGR frame fits");
     let DecodedVideoFrames::Rgb { video, .. } = decoded else {
@@ -2480,5 +2507,7 @@ fn opencv_admits_a_larger_bgr_frame_even_when_the_rgb_output_fits() {
     };
     assert_eq!(video.frames[1].width, 140);
     assert!(video.data.len() < 4 * 100 * 100 * 3);
-    assert_eq!(budget.usage.lock().unwrap().peak, peak);
+    let usage = budget.usage.lock().unwrap();
+    assert_eq!(usage.peak, peak);
+    assert_eq!(usage.pick_records, pick_bytes);
 }

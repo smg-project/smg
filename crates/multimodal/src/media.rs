@@ -1275,13 +1275,18 @@ async fn collect_http_body_with_limit(
     }
     let declared = declared as usize;
     reserve_input_bytes(reserve, declared)?;
+    let mut reserved_peak = declared;
     let mut body = Vec::with_capacity(declared);
     while let Some(chunk) = response.chunk().await? {
         let total = checked_payload_length(body.len(), chunk.len(), limit, media)?;
         if reserve.is_some() && total > body.capacity() {
-            // Admit the capacity, including slack, before accumulating the chunk.
-            let capacity = total.max(body.capacity().saturating_mul(2)).min(limit);
-            reserve_input_bytes(reserve, capacity - body.capacity())?;
+            let old_capacity = body.capacity();
+            let capacity = total.max(old_capacity.saturating_mul(2)).min(limit);
+            // A moving reallocation can hold both buffers. Charge only the
+            // increase over this body's previously admitted peak.
+            let peak = old_capacity.saturating_add(capacity);
+            reserve_input_bytes(reserve, peak.saturating_sub(reserved_peak))?;
+            reserved_peak = reserved_peak.max(peak);
             body.reserve_exact(capacity - body.len());
         }
         body.extend_from_slice(&chunk);
@@ -1933,7 +1938,7 @@ where
     } else {
         0
     };
-    ensure_interval_picks_fit(
+    ensure_video_picks_fit(
         total_frames,
         fps,
         frame_size,
@@ -2389,11 +2394,14 @@ fn torch_linspace_indices(total_frames: usize, count: usize) -> Vec<usize> {
         .collect()
 }
 
-/// `max(1, min(max_frames, total_frames))` frames spread from the first to the
-/// last, the engine loader's rule; a clip whose frame count is unknown (0)
-/// yields its first frame, as the loader's `max(1, ..)` makes it do.
+/// Spread the frames kept by the engine loader's budget rule.
 fn up_to_frame_indices(total_frames: usize, max_frames: usize) -> Vec<usize> {
-    spread_evenly(total_frames, total_frames.min(max_frames.max(1)))
+    spread_evenly(total_frames, up_to_frame_count(total_frames, max_frames))
+}
+
+/// The loader keeps one frame even when the clip's frame count is unknown.
+fn up_to_frame_count(total_frames: usize, max_frames: usize) -> usize {
+    total_frames.min(max_frames).max(1)
 }
 
 /// The frame budget of [`FrameSampling::UpTo`] for a clip of `total_frames`
@@ -2713,14 +2721,18 @@ fn numpy_linspace_indices(start: f64, end: f64, count: usize) -> Vec<usize> {
 }
 
 fn even_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> Vec<usize> {
-    let mut target_frames = if fps.is_finite() && fps > 0.0 {
+    spread_evenly(total_frames, even_frame_count(total_frames, fps, cfg))
+}
+
+/// The size of the even spread, including repeated picks on short clips.
+fn even_frame_count(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> usize {
+    let target_frames = if fps.is_finite() && fps > 0.0 {
         let duration = total_frames as f64 / fps;
         (duration * cfg.sample_fps).round() as usize
     } else {
         cfg.max_frames
     };
-    target_frames = target_frames.clamp(cfg.min_frames, cfg.max_frames);
-    spread_evenly(total_frames, target_frames)
+    target_frames.clamp(cfg.min_frames, cfg.max_frames).max(1)
 }
 
 fn spread_evenly(total_frames: usize, count: usize) -> Vec<usize> {
@@ -2814,7 +2826,7 @@ const INTERVAL_WALK_EPS: f64 = 1e-4;
 /// frame at or past each next instant `1 / rate` seconds on (an epsilon
 /// early, as the loader counts), and the clip's last frame when it lies past
 /// the last pick. Lazy, so a count of the picks can stop at a bound without
-/// holding them ([`ensure_interval_picks_fit`]).
+/// holding them ([`ensure_video_picks_fit`]).
 fn interval_walk(total_frames: usize, fps: f64, rate: f64) -> impl Iterator<Item = usize> {
     const EPS: f64 = INTERVAL_WALK_EPS;
     let interval = 1.0 / rate;
@@ -2872,20 +2884,11 @@ fn interval_walk(total_frames: usize, fps: f64, rate: f64) -> impl Iterator<Item
 /// length the decoder can be given it at.
 const PICK_RECORD_BYTES: usize = 128;
 
-/// Refuses, with the decoded-bytes budget's own error, a clip whose interval
-/// picks cannot fit `limit` (the budget), before any vector is sized by the
-/// container's frame claim: the walk is counted, not collected, and the count
-/// stops at the first pick past the budget, so a claim of any size costs the
-/// budget's picks in iterations and no memory. A pick costs its frame at
-/// source resolution and its records ([`PICK_RECORD_BYTES`]), so the bound is
-/// the later byte check's with the records added, and it holds for an unsized
-/// probe (`frame_size` 0) and for the smallest frames through the records
-/// alone. Whether the walk applies, and at what rate, is
-/// [`interval_walk_rate`]'s one answer, the same the selection is built
-/// from, so the count is of exactly the walk that would be built. The other
-/// rules are bounded by their frame caps, and a clip whose rate is unknown
-/// takes the bounded `Even` rule.
-fn ensure_interval_picks_fit(
+/// Admit managed interval, even and loader-budget pick records before building
+/// their vectors. The interval walk also holds its frames to the decoder's byte
+/// cap. It counts at most one pick beyond the cap, including for an unsized
+/// probe where only the record bytes bound it.
+fn ensure_video_picks_fit(
     total_frames: usize,
     fps: f64,
     frame_size: usize,
@@ -2893,37 +2896,60 @@ fn ensure_interval_picks_fit(
     limit: usize,
     budget: Option<&VideoByteBudget>,
 ) -> Result<(), MediaConnectorError> {
-    let Some(rate) = interval_walk_rate(fps, cfg) else {
+    let picks = if let Some(rate) = interval_walk_rate(fps, cfg) {
+        let pick_bytes = frame_size.saturating_add(PICK_RECORD_BYTES);
+        let picks = interval_walk(total_frames, fps, rate)
+            .take((limit / pick_bytes).saturating_add(1))
+            .count();
+        ensure_decoded_bytes_within(picks.saturating_mul(pick_bytes), limit)?;
+        picks
+    } else if budget.is_some() {
+        match cfg.sampling {
+            FrameSampling::UpTo { max_frames } => up_to_frame_count(
+                total_frames,
+                rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
+            ),
+            FrameSampling::Even | FrameSampling::Interval if total_frames > 0 => {
+                even_frame_count(total_frames, fps, cfg)
+            }
+            _ => return Ok(()),
+        }
+    } else {
         return Ok(());
     };
-    let pick_bytes = frame_size.saturating_add(PICK_RECORD_BYTES);
-    let picks = interval_walk(total_frames, fps, rate)
-        .take((limit / pick_bytes).saturating_add(1))
-        .count();
-    ensure_decoded_bytes_within(picks.saturating_mul(pick_bytes), limit)?;
     if let Some(budget) = budget {
         budget.admit_pick_records(picks)?;
     }
     Ok(())
 }
 
-/// [`ensure_interval_picks_fit`] on a probe, over the frames and rate its
-/// selection would be built from (a probe without them builds no selection);
-/// an unsized probe counts its picks' records alone.
-fn ensure_probed_interval_picks_fit(
+/// Preflight the picks the probe can describe. The budget rule uses the same
+/// container claim and visible count as the loader and reads an unknown rate as zero.
+fn ensure_probed_video_picks_fit(
     probed: VideoMetadata,
     cfg: VideoFetchConfig,
     budget: Option<&VideoByteBudget>,
 ) -> Result<(), MediaConnectorError> {
-    let (Some(total_frames), Some(fps)) = (probed.total_frames, probed.source_fps) else {
-        return Ok(());
-    };
+    let (total_frames, fps) =
+        if budget.is_some() && matches!(cfg.sampling, FrameSampling::UpTo { .. }) {
+            let claimed = probed.container_frames.unwrap_or(0);
+            let visible = probed.total_frames.unwrap_or(claimed);
+            (
+                loader_frame_total(claimed, visible),
+                probed.source_fps.unwrap_or(0.0),
+            )
+        } else {
+            let (Some(total_frames), Some(fps)) = (probed.total_frames, probed.source_fps) else {
+                return Ok(());
+            };
+            (total_frames, fps)
+        };
     let frame_size = if probed.is_unsized() {
         0
     } else {
         rawvideo_frame_size(probed.width, probed.height)?
     };
-    ensure_interval_picks_fit(
+    ensure_video_picks_fit(
         total_frames,
         fps,
         frame_size,
@@ -3044,7 +3070,7 @@ async fn decode_video_with_ffmpeg(
     }
     let metadata = match metadata {
         Some(probed) => {
-            Some(interval_picks_fit_on_the_decoders_size(probed, cfg, input_path, budget).await?)
+            Some(video_picks_fit_on_the_decoders_size(probed, cfg, input_path, budget).await?)
         }
         None => None,
     };
@@ -3658,17 +3684,17 @@ async fn decode_work_limit_on_the_decoders_size(
     .await
 }
 
-/// The interval picks' budget ([`ensure_probed_interval_picks_fit`]) judged on
+/// The pick budget ([`ensure_probed_video_picks_fit`]) judged on
 /// the probe's size and, where that is the container's, on the decoder's
 /// ([`judged_on_the_decoders_size`]).
-async fn interval_picks_fit_on_the_decoders_size(
+async fn video_picks_fit_on_the_decoders_size(
     probed: VideoMetadata,
     cfg: VideoFetchConfig,
     input_path: &Path,
     budget: Option<&VideoByteBudget>,
 ) -> Result<VideoMetadata, MediaConnectorError> {
     judged_on_the_decoders_size(probed, input_path, |probed| {
-        ensure_probed_interval_picks_fit(probed, cfg, budget)
+        ensure_probed_video_picks_fit(probed, cfg, budget)
     })
     .await
 }
@@ -6574,7 +6600,9 @@ fn video_resize_bytes(decoded: &DecodedVideoFrames, cap: u32) -> usize {
         // Repeated packed picks can grow past the source-sized initial buffer.
         if let DecodedVideoFrames::Rgb { video, .. } = decoded {
             if copies > video.data.len() {
-                copies = copies.saturating_mul(2);
+                // On growth, the old capacity is below the required size.
+                // The new capacity can be twice that size while the old one is still live.
+                copies = copies.saturating_mul(3);
             }
         }
         copies.saturating_add(scratch)
@@ -6632,13 +6660,10 @@ fn cap_decoded_frames(
                 };
             }
 
-            // Size from the capped geometry; the pre-cap length would leave a
-            // large allocation attached to the clip for its whole lifetime.
-            // Clamped to the source buffer: the descriptors are only validated
-            // per frame inside the loop below, so they must not drive the
-            // allocation on their own. The clamp never under-reserves, since
-            // the capped total is at most the uncapped total, which is at most
-            // the buffer.
+            // Size from capped geometry to avoid retaining the full source-sized buffer.
+            // Clamp the initial capacity to the source until the per-frame bounds
+            // checks run. Repeated picks can share source bytes and grow the
+            // packed destination beyond that initial capacity.
             let capacity: usize = video
                 .frames
                 .iter()

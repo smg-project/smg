@@ -1013,31 +1013,46 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
 }
 
 #[tokio::test]
-async fn rejects_an_http_body_that_exhausts_the_request_budget() {
+async fn http_body_reserves_each_growth_peak() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let charged = AtomicUsize::new(0);
-    let reserve = |additional| {
-        charged
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                let total = used + additional;
-                (total <= 4).then_some(total)
-            })
-            .map(|_| ())
-            .map_err(|_| "request budget exhausted".to_string())
-    };
-    let chunks = stream::iter([
-        Ok::<_, std::io::Error>(Bytes::from_static(b"123")),
-        Ok(Bytes::from_static(b"45")),
-    ]);
-    let response = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(chunks)));
-    let fetched = collect_http_body_with_limit(response, 8, "image", Some(&reserve)).await;
-    assert!(matches!(
-        fetched,
-        Err(MediaConnectorError::InputBudgetExhausted(message))
-            if message == "request budget exhausted"
-    ));
-    assert_eq!(charged.load(Ordering::Relaxed), 3);
+    // The 16-byte body fits the length cap. The final growth may hold the
+    // old 8-byte allocation alongside the new 16-byte one.
+    for budget in [23, 24] {
+        let charged = AtomicUsize::new(0);
+        let reserve = |additional| {
+            charged
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    let total = used + additional;
+                    (total <= budget).then_some(total)
+                })
+                .map(|_| ())
+                .map_err(|_| "request budget exhausted".to_string())
+        };
+        let chunks = stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"12")),
+            Ok(Bytes::from_static(b"34")),
+            Ok(Bytes::from_static(b"5678")),
+            Ok(Bytes::from_static(b"abcdefgh")),
+        ]);
+        let response =
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(chunks)));
+        let fetched = collect_http_body_with_limit(response, 16, "image", Some(&reserve)).await;
+        if budget == 23 {
+            assert!(matches!(
+                fetched,
+                Err(MediaConnectorError::InputBudgetExhausted(message))
+                    if message == "request budget exhausted"
+            ));
+            assert_eq!(charged.load(Ordering::Relaxed), 12);
+        } else {
+            assert_eq!(
+                fetched.expect("the growth peak fits"),
+                Bytes::from_static(b"12345678abcdefgh"),
+            );
+            assert_eq!(charged.load(Ordering::Relaxed), 24);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1378,7 +1393,7 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     let budget = super::video_max_decoded_bytes();
     for (total_frames, fps) in [(1usize << 31, 30.0), (1_000, 1.0)] {
         let refused =
-            super::ensure_interval_picks_fit(total_frames, fps, full_hd, interval, budget, None);
+            super::ensure_video_picks_fit(total_frames, fps, full_hd, interval, budget, None);
         assert!(
             matches!(
                 refused,
@@ -1395,22 +1410,20 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     // records alone: the claim is refused, a clip within the budget passes.
     for frame_size in [3, 0] {
         let refused =
-            super::ensure_interval_picks_fit(1 << 31, 30.0, frame_size, interval, budget, None);
+            super::ensure_video_picks_fit(1 << 31, 30.0, frame_size, interval, budget, None);
         assert!(
             matches!(refused, Err(MediaConnectorError::DecodedTooLarge { .. })),
             "frame size {frame_size}: {refused:?}"
         );
         assert!(
-            super::ensure_interval_picks_fit(1_000, 1.0, frame_size, interval, budget, None)
-                .is_ok()
+            super::ensure_video_picks_fit(1_000, 1.0, frame_size, interval, budget, None).is_ok()
         );
     }
-    assert!(super::ensure_interval_picks_fit(150, 30.0, full_hd, interval, budget, None).is_ok());
+    assert!(super::ensure_video_picks_fit(150, 30.0, full_hd, interval, budget, None).is_ok());
     let even = VideoFetchConfig::default();
-    assert!(super::ensure_interval_picks_fit(1 << 31, 30.0, full_hd, even, budget, None).is_ok());
+    assert!(super::ensure_video_picks_fit(1 << 31, 30.0, full_hd, even, budget, None).is_ok());
     assert!(
-        super::ensure_interval_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget, None)
-            .is_ok()
+        super::ensure_video_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget, None).is_ok()
     );
     // The boundary, pinned with a small budget and no allocation: at 1 fps
     // every frame is a pick, so the count is the frame count; the records
@@ -1418,9 +1431,9 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     let small = 1usize << 20;
     let record_bytes = 5 * super::PICK_RECORD_BYTES;
     let request_budget = limited_video_budget(record_bytes);
-    super::ensure_interval_picks_fit(5, 1.0, 3, interval, small, Some(&request_budget)).unwrap();
+    super::ensure_video_picks_fit(5, 1.0, 3, interval, small, Some(&request_budget)).unwrap();
     assert!(matches!(
-        super::ensure_interval_picks_fit(6, 1.0, 3, interval, small, Some(&request_budget)),
+        super::ensure_video_picks_fit(6, 1.0, 3, interval, small, Some(&request_budget)),
         Err(MediaConnectorError::InputBudgetExhausted(_))
     ));
     assert_eq!(
@@ -1429,13 +1442,45 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     );
     for (frame_size, fits, refused) in [(0, 8_192, 8_193), (3, 8_004, 8_005)] {
         assert!(
-            super::ensure_interval_picks_fit(fits, 1.0, frame_size, interval, small, None).is_ok()
+            super::ensure_video_picks_fit(fits, 1.0, frame_size, interval, small, None).is_ok()
         );
-        let error =
-            super::ensure_interval_picks_fit(refused, 1.0, frame_size, interval, small, None);
+        let error = super::ensure_video_picks_fit(refused, 1.0, frame_size, interval, small, None);
         assert!(
             matches!(error, Err(MediaConnectorError::DecodedTooLarge { limit, .. }) if limit == small),
             "frame size {frame_size}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn budgeted_video_admits_bounded_pick_records_before_sampling() {
+    let even = VideoFetchConfig {
+        min_frames: 4,
+        max_frames: 4,
+        ..VideoFetchConfig::default()
+    };
+    let up_to = VideoFetchConfig {
+        sampling: FrameSampling::UpTo {
+            max_frames: usize::MAX,
+        },
+        loader_fps: Some(2.0),
+        ..VideoFetchConfig::default()
+    };
+    // Even repeats a single frame to its minimum. The loader's rate bounds
+    // the otherwise unlimited UpTo sampler to four picks for a 2 s clip.
+    let bytes = 4 * super::PICK_RECORD_BYTES;
+    for (total_frames, cfg) in [(1, even), (60, up_to)] {
+        let limited = limited_video_budget(bytes - 1);
+        assert!(matches!(
+            super::ensure_video_picks_fit(total_frames, 30.0, 3, cfg, 4096, Some(&limited)),
+            Err(MediaConnectorError::InputBudgetExhausted(_))
+        ));
+        let budget = limited_video_budget(bytes);
+        super::ensure_video_picks_fit(total_frames, 30.0, 3, cfg, 4096, Some(&budget)).unwrap();
+        assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+        assert_eq!(
+            super::sampled_frame_indices(total_frames, 30.0, cfg).len(),
+            4
         );
     }
 }
