@@ -148,8 +148,10 @@ The crate defaults to `wasm`. Use `default-features = false` for the library wit
 | `in-process` | `InProcess`, the engine over a host's worker objects. | |
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
 | `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. | |
-| `controller` | The service, its protocol, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process` |
-| `client` | The reference client and the watcher. | `controller` |
+| `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
+| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
+| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
+| `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
 | `test-util` | Support for the crate's tests and benches. | |

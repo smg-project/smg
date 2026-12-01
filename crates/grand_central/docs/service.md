@@ -272,7 +272,7 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 
 ## A gateway that calls the service
 
-A gateway you host can call the standalone service. Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`. The crate's clients need the `client` feature, which implies `controller`.
+A gateway you host can call the standalone service. Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`. The crate's clients need the `follower` feature. It builds the protocol and the clients, and no part of the controller. The `client` feature turns on `follower` and `controller` together.
 
 **The stock gateway.**
 
@@ -479,7 +479,7 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 
 ## Holding a decision
 
-A host that decides in process calls `DecisionGuard::decide` with its door. A host with the `client` feature can share a `Link` to a controller and ask for the same kind of handle.
+A host that decides in process calls `DecisionGuard::decide` with its door. A host with the `follower` feature can share a `Link` to a controller and ask for the same kind of handle.
 
 ```rust
 let now = Instant::now();
@@ -621,7 +621,7 @@ placement.decode_placed(asked, &request)?;
 
 ## Following a controller's workers
 
-With the `client` feature, a host can keep a copy of the controller's worker rows in a `MemoryStore` through a `Watcher`.
+With the `follower` feature, a host can keep a copy of the controller's worker rows in a `MemoryStore` through a `Watcher`.
 
 - `Watcher::new(store, objects)` takes the store and the host's `Objects`, and the watcher writes each row through them. So a change's worker object stands when the event that told it returns, and a snapshot's rows stand when its last page does.
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.

@@ -282,7 +282,7 @@ impl EncodePlaced {
     /// what that answer says of the one key. Its reader empties it first
     /// ([`Self::clear`]) and writes them in the keys' order, as a decision
     /// in process does.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub(crate) fn room(&mut self, one: bool) -> &mut Vec<Target> {
         self.one = one;
         &mut self.encoders

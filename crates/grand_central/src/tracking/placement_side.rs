@@ -77,12 +77,12 @@
 //! may let the prefill side go before that call or behind it.
 
 use std::{fmt, sync::Arc, time::Instant};
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
 
 use super::{
@@ -93,7 +93,7 @@ use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     PlaceRequest, Unplaced,
 };
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::{engine::DecodeAsked, worker_host::Objects};
 
 /// One side of a placed request, kept by its host from that side's send to
@@ -175,7 +175,7 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
     }
     // A controller the placement tells hears nothing of an end with no
     // outcome, and the placement owes it that end no more.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     placement.tell(side, None);
     let Some(held) = placement.held.guard_mut() else {
         return;
@@ -337,7 +337,7 @@ impl Placement<'static> {
         // A tell takes an end as a stage does, and a pair's two sides share
         // the placement that tells, lease or none. Read where no stage
         // takes an end: the sides of one that does are those already.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         let (leased, told) = if !told && self.encoders.owes_tell() {
             (true, true)
         } else {
@@ -515,7 +515,7 @@ impl PlacementSide {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl PlacementSide {
     /// [`Placement::decode_asked`], the call of the pair's decode side:
     /// the first half of [`Self::decode_again`] for a host that runs under

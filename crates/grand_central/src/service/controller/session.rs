@@ -75,7 +75,6 @@ use super::{
     floor::{unbelieved, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     gateways::{
         over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
-        VETOES_MAX,
     },
     principal::Principal,
     service::{LeaseHand, Shared},
@@ -84,7 +83,10 @@ use super::{
 };
 use crate::{
     engine::view::WorkerId,
-    service::proto::{self, controller_frame, gateway_frame::Frame},
+    service::{
+        proto::{self, controller_frame, gateway_frame::Frame},
+        protocol::frame_ranges::VETOES_MAX,
+    },
     tracking::lease::DISPATCH_TTL,
 };
 

@@ -1,14 +1,14 @@
 //! The controller's protocol as Rust: the messages, the service and its
-//! client, generated from the two contract files when the `controller`
+//! client, generated from the two contract files when the `protocol`
 //! feature is on. The engine alone runs nothing here and needs no `protoc`.
 
-#[cfg(not(feature = "controller"))]
+#[cfg(not(feature = "protocol"))]
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
 /// One step for the server and the client, so the two cannot drift.
-#[cfg(feature = "controller")]
+#[cfg(feature = "protocol")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const CONTRACTS: [&str; 2] = [
         "contracts/policy_plugin.proto",

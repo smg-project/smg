@@ -695,10 +695,10 @@ impl<G: Generation> Objects<G> {
     /// alone among them. `None` as [`Self::standing`] answers it. The
     /// remainder is shared with the entry: a row laid again gets another.
     #[cfg_attr(
-        not(any(test, feature = "controller")),
+        not(any(test, feature = "follower", feature = "controller")),
         expect(
             dead_code,
-            reason = "a controller's standby reads the instant a row was admitted at"
+            reason = "a standby and a gateway's watcher read the instant a row was admitted at"
         )
     )]
     pub(crate) fn remainder(&self, object: &ObjectId) -> Option<Arc<RowRemainder>> {
@@ -744,7 +744,7 @@ impl<G: Generation> Objects<G> {
     /// write the two differ: an object the registry has let go answers its
     /// row here until the holder's own entry leaves.
     #[cfg_attr(
-        not(any(test, feature = "client")),
+        not(any(test, feature = "follower")),
         expect(dead_code, reason = "a host under a controller reads it")
     )]
     pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {

@@ -52,8 +52,8 @@ use smg_worker::registry::Generation;
 use crate::{
     service::{
         client::{self, Client, Link, Watch},
-        controller::worker_wire::{self, Refused},
         proto::{self, worker_event::Event},
+        protocol::told_rows::{self, Refused},
     },
     store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::Objects,
@@ -309,8 +309,7 @@ impl<G: Generation> Watcher<G> {
                     return Err(WatchPositionLost::Order);
                 }
                 if !matches!(event, Event::Needs(_)) {
-                    let (epoch, change, row) =
-                        worker_wire::told_change(told, now).map_err(unread)?;
+                    let (epoch, change, row) = told_rows::told_change(told, now).map_err(unread)?;
                     // A change that does not fit writes nothing, and one
                     // at the epoch the store held already moves none: the
                     // holder says whether the store took it.
@@ -354,7 +353,7 @@ impl<G: Generation> Watcher<G> {
         for row in &page.workers {
             staged
                 .rows
-                .push(worker_wire::told_row(row, now).map_err(unread)?);
+                .push(told_rows::told_row(row, now).map_err(unread)?);
         }
         if !page.last {
             self.stands = Stands::Inside(staged);

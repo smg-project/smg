@@ -1541,7 +1541,7 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
 /// either end of its range. They go under one id, as a pair's two sides
 /// do: a second completion under it reads as the first. None is refused,
 /// so no such frame ends its session by its form, and none finds a lease.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[test]
 fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
     use crate::{service::client::wire, tracking::lease::Said};
