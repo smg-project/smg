@@ -252,8 +252,10 @@ impl WorkerSelectionStage {
     /// requests that waited minutes to workers that are not overloaded at all,
     /// so neither the overload shed nor the admission queue ever answers.
     /// Checked again after the prefill admission wait of a PD or EPD request,
-    /// which can outlast the bound. Terminal for the retry layer, like every
-    /// shed, with the same back-off hint as the admission queue's refusals.
+    /// which can outlast the bound, and after a regular request's wait for
+    /// its controller's answer, which can carry it past the bound. Terminal
+    /// for the retry layer, like every shed, with the same back-off hint as
+    /// the admission queue's refusals.
     fn refuse_if_expired(&self, ctx: &RequestContext, accepted: Instant) -> Option<Response> {
         let timeout = self.queue_timeout?;
         let waited = waited_past_timeout(accepted, AcceptedAt::clock_now(), timeout)?;
@@ -693,7 +695,15 @@ impl WorkerSelectionStage {
                                 &inputs.placement(None),
                                 placement::Stated::of_limit(context_requirements.output_tokens()),
                             );
-                            Some(ask.await)
+                            let answer = ask.await;
+                            // The wait can carry the request past the queue
+                            // bound: it is refused as one held past it. An
+                            // answer falls here, and its lease is given up.
+                            let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
+                            if let Some(refused) = expired {
+                                return Err(refused);
+                            }
+                            Some(answer)
                         }
                         // Under no controller, and for a request pinned to
                         // a wire (`select_regular` says why), nobody is
@@ -5269,6 +5279,8 @@ mod tests {
     /// entry, so the read of who decides a request is the stage's.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod under_controller {
+        use std::sync::mpsc;
+
         use smg_grand_central::{
             engine::{Role, WireModes},
             service::controller::{Controller, Scope, State},
@@ -5643,6 +5655,105 @@ mod tests {
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        /// The wait for a controller's answer counts against the queue
+        /// bound. The controller here hangs, so a request waits the whole
+        /// wait, and the bound ends half-way through it: the request
+        /// reaches the stage inside the bound and leaves the wait past it.
+        /// The stage refuses it as one held past the bound, 503 under the
+        /// bound's own code, and selects no worker. With no check behind
+        /// the wait the gateway's own engine would place it on the
+        /// followed worker.
+        ///
+        /// The controller is served on a thread of its own, which the case
+        /// holds still while it asks. A turn refused in less than the wait
+        /// was refused at the stage's entry, its thread kept from the
+        /// entry for longer than the bound: the case asks again.
+        #[tokio::test]
+        async fn a_request_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
+            const URL: &str = "grpc://127.0.0.1:8395";
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the controller's runtime");
+            let its_thread = runtime.handle().clone();
+            let (bound, told) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let serving = std::thread::spawn(move || {
+                runtime.block_on(async {
+                    let (controller, _spec) = controller_with_a_spec().await;
+                    let address = controller
+                        .addresses()
+                        .of(Scope::Gateway)
+                        .expect("the gateway scope is mounted");
+                    let parts = (
+                        address,
+                        controller.readiness(),
+                        controller.store(),
+                        controller.workers(),
+                    );
+                    assert!(
+                        bound.send(parts).is_ok(),
+                        "the case waits for the controller"
+                    );
+                    let served = controller.serve(async {
+                        let _ = stopped.await;
+                    });
+                    served.await.expect("the controller stops clean");
+                });
+            });
+            let (address, mut readiness, store, holder) =
+                told.await.expect("the controller is bound");
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+            let app = gateway_following(address, URL).await;
+            let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+
+            // The controller's one thread is held still: its session
+            // stands, and it answers nothing until the case lets it go.
+            let (held, holding) = oneshot::channel::<()>();
+            let (let_go, gone) = mpsc::channel::<()>();
+            drop(its_thread.spawn(async move {
+                assert!(held.send(()).is_ok(), "the case waits for the hold");
+                let _ = gone.recv();
+            }));
+            holding.await.expect("the controller's thread is held");
+            assert!(link(&app).stands());
+
+            let held_past = async {
+                loop {
+                    let accepted = Some(AcceptedAt::clock_now());
+                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
+                    ctx.input.model_id = MODEL.to_string();
+                    let began = Instant::now();
+                    let refused = stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect_err("a request held past the queue bound is refused");
+                    assert!(ctx.state.workers.is_none());
+                    if began.elapsed() >= placement::CONTROLLER_WAIT {
+                        break refused;
+                    }
+                }
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
+                .await
+                .expect("a request the stage's entry lets in");
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+
+            let_go.send(()).expect("the controller's thread waits");
+            stop.send(()).expect("the controller still serves");
+            // Joined off this thread: the gateway's side of the session's
+            // end runs here.
+            let joined = tokio::task::spawn_blocking(move || serving.join());
+            let ended = joined.await.expect("the join is waited for");
+            ended.expect("the controller's thread ends");
         }
     }
 
