@@ -4611,6 +4611,9 @@ mod tests {
             // Spaces, escapes and number forms that a second writing changes.
             "{ \"text\" : \"\\u00e9\\/\\\"\" , \"meta_info\" : { \"t\" : 1.0 , \
              \"input_token_logprobs\" : [ [ -5e-1 , 3 , null ] ] } }",
+            // A member name that needs an escape, at each of the two levels above
+            // the array.
+            r#"{"q\"\u00e9\n":1,"meta_info":{"b\\s":2,"input_token_logprobs":[[-0.5,3,"b"]]}}"#,
             // No array of the frame to merge into.
             r#"{"meta_info":{"input_token_logprobs":null}}"#,
             r#"{"meta_info":{"input_token_logprobs":"text"}}"#,
