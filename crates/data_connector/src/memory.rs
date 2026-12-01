@@ -1075,8 +1075,9 @@ impl ResponseStorage for MemoryResponseStorage {
 
         // Single lock acquisition: walk the chain and collect responses atomically
         // to prevent concurrent writers from causing silent data loss between reads.
+        // Each hop reads the next id in the record the lock holds: no id is copied.
         let store = self.store.read();
-        let mut current_id = Some(response_id.clone());
+        let mut current_id = Some(response_id);
         let mut depth = 0;
 
         while let Some(id) = current_id {
@@ -1084,14 +1085,8 @@ impl ResponseStorage for MemoryResponseStorage {
                 break;
             }
 
-            if let Some(response) = store.responses.get(&id) {
-                #[expect(
-                    clippy::assigning_clones,
-                    reason = "false positive: while-let moves out of current_id, making clone_from invalid"
-                )]
-                {
-                    current_id = response.previous_response_id.clone();
-                }
+            if let Some(response) = store.responses.get(id) {
+                current_id = response.previous_response_id.as_ref();
                 chain.add_shared(Arc::clone(response));
                 depth += 1;
             } else {
