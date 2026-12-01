@@ -2831,21 +2831,44 @@ async fn decode_video_with_ffmpeg(
     let Some((probed, selection)) = metadata.and_then(|probed| {
         FrameSelection::from_metadata(probed, cfg).map(|selection| (probed, selection))
     }) else {
-        return decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, metadata, None)
-            .await;
+        return Box::pin(decode_video_with_ffmpeg_runners(
+            input_path,
+            input_bytes,
+            cfg,
+            metadata,
+            None,
+        ))
+        .await;
     };
-    let rate_assumed = selection.rate_assumed;
-    match decode_selected_video(input_path, input_bytes, cfg, probed, selection).await {
-        // A budget that refuses the selection of a clip whose rate was assumed
-        // leaves the clip to the decode without one, which reads the stream
-        // as it comes. A refused reservation ends the decode by rule.
-        Err(error)
-            if rate_assumed && is_video_budget_error(&error) && !is_out_of_memory(&error) =>
-        {
-            decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, metadata, None).await
-        }
-        decoded => decoded,
+    // Boxed, as the decode above: the two decodes are this driver's weight,
+    // and every caller above carries the driver's future in its own.
+    Box::pin(decode_selected_video(
+        input_path,
+        input_bytes,
+        cfg,
+        probed,
+        selection,
+    ))
+    .await
+}
+
+/// What a budget that refuses a selection leaves of the clip. Where the
+/// selection's rate was assumed, the decode without a selection, which reads
+/// the stream as it comes; it runs once, for its own refusal does not come
+/// back here. For a stated rate the refusal stands, and a refused reservation
+/// ends the decode by rule.
+async fn refused_by_a_budget(
+    refusal: MediaConnectorError,
+    selection: &FrameSelection,
+    input_path: &Path,
+    input_bytes: usize,
+    cfg: VideoFetchConfig,
+    probed: VideoMetadata,
+) -> Result<DecodedVideoFrames, MediaConnectorError> {
+    if !selection.rate_assumed || !is_video_budget_error(&refusal) || is_out_of_memory(&refusal) {
+        return Err(refusal);
     }
+    decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, Some(probed), None).await
 }
 
 /// The decode of the frames of `selection`: by seeks where that is a clear
@@ -2874,13 +2897,29 @@ async fn decode_selected_video(
     if probed.is_unsized() {
         // No seeks.
     } else if let Some(plan) = seek_plan_for(input_path, &selection).await {
-        probed = decode_work_limit_on_the_decoders_size(
+        // Bound first: a future in the place a match reads lives to the end
+        // of that match, across the decode an arm starts.
+        let sized = decode_work_limit_on_the_decoders_size(
             plan.decoded_frames(),
             &selection,
             probed,
             input_path,
         )
-        .await?;
+        .await;
+        probed = match sized {
+            Ok(sized) => sized,
+            Err(refusal) => {
+                return refused_by_a_budget(
+                    refusal,
+                    &selection,
+                    input_path,
+                    input_bytes,
+                    cfg,
+                    probed,
+                )
+                .await;
+            }
+        };
         let started = Instant::now();
         match decode_video_with_ffmpeg_seek(input_path, probed, &selection, &plan).await {
             Ok(video) => {
@@ -2906,12 +2945,17 @@ async fn decode_selected_video(
                     Some(&error),
                 );
                 if is_video_command_timeout(&error) {
-                    return Err(decode_budget_exceeded(
-                        error,
+                    let refusal =
+                        decode_budget_exceeded(error, &selection, probed, plan.decoded_frames());
+                    return refused_by_a_budget(
+                        refusal,
                         &selection,
+                        input_path,
+                        input_bytes,
+                        cfg,
                         probed,
-                        plan.decoded_frames(),
-                    ));
+                    )
+                    .await;
                 }
                 if is_out_of_memory(&error) {
                     return Err(error);
@@ -2919,13 +2963,20 @@ async fn decode_selected_video(
             }
         }
     }
-    probed = decode_work_limit_on_the_decoders_size(
+    let sized = decode_work_limit_on_the_decoders_size(
         selection.sequential_frames(),
         &selection,
         probed,
         input_path,
     )
-    .await?;
+    .await;
+    probed = match sized {
+        Ok(sized) => sized,
+        Err(refusal) => {
+            return refused_by_a_budget(refusal, &selection, input_path, input_bytes, cfg, probed)
+                .await;
+        }
+    };
     let selected_error = match decode_video_with_ffmpeg_runners(
         input_path,
         input_bytes,
@@ -2941,15 +2992,25 @@ async fn decode_selected_video(
     // A decode refused for its size or ended for its time ends here: the
     // resampling fallback decodes the same stream to as many frames.
     if is_video_command_timeout(&selected_error) {
-        return Err(decode_budget_exceeded(
+        let refusal = decode_budget_exceeded(
             selected_error,
             &selection,
             probed,
             selection.sequential_frames(),
-        ));
+        );
+        return refused_by_a_budget(refusal, &selection, input_path, input_bytes, cfg, probed)
+            .await;
     }
     if is_video_budget_error(&selected_error) {
-        return Err(selected_error);
+        return refused_by_a_budget(
+            selected_error,
+            &selection,
+            input_path,
+            input_bytes,
+            cfg,
+            probed,
+        )
+        .await;
     }
     // A container claiming more frames than its stream holds leaves the
     // selection short. The engine's loader then sizes the clip by the frames
@@ -3030,6 +3091,25 @@ async fn decode_selected_video(
         })
 }
 
+/// Test switches: on this thread the passes of the runners without a
+/// selection are counted, and such a pass answers with a stated refusal
+/// instead of running.
+#[cfg(test)]
+mod unselected_switch {
+    use std::cell::Cell;
+
+    use super::MediaConnectorError;
+
+    thread_local! {
+        /// The passes without a selection on this thread.
+        pub(super) static PASSES: Cell<usize> = const { Cell::new(0) };
+        /// What a pass without a selection answers on this thread, in place
+        /// of running.
+        pub(super) static REFUSAL: Cell<Option<fn() -> MediaConnectorError>> =
+            const { Cell::new(None) };
+    }
+}
+
 /// One pass over the ppm, raw and png runners; `selection` pins the exact source frames.
 async fn decode_video_with_ffmpeg_runners(
     input_path: &Path,
@@ -3038,6 +3118,15 @@ async fn decode_video_with_ffmpeg_runners(
     metadata: Option<VideoMetadata>,
     selection: Option<&FrameSelection>,
 ) -> Result<DecodedVideoFrames, MediaConnectorError> {
+    #[cfg(test)]
+    {
+        if selection.is_none() {
+            unselected_switch::PASSES.with(|passes| passes.set(passes.get() + 1));
+            if let Some(refusal) = unselected_switch::REFUSAL.with(|refusal| refusal.get()) {
+                return Err(refusal());
+            }
+        }
+    }
     let sampling = selection.map(FrameSelection::sampling_info);
     if let Some(mut metadata) = metadata {
         // A probe that states no size frames nothing for the headed and raw

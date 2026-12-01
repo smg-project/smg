@@ -2267,6 +2267,55 @@ async fn a_counted_clip_of_unknown_rate_over_the_decoded_bytes_is_decoded_withou
     .await;
 }
 
+/// A clip that states a frame count and no rate, whose selection fails for no
+/// budget and whose decode without a selection a budget then refuses: that
+/// decode ran once, and its refusal ends the clip. The clip is not there, so
+/// the selection fails with or without the tools; the pass without a
+/// selection answers by the switch.
+#[tokio::test]
+async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_after_one_pass() {
+    let stated = ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps: None,
+        total_frames: Some(24),
+        container_frames: Some(24),
+    };
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..cfg()
+    };
+    let probed = video_metadata_from(stated, false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, cfg).is_some_and(|selection| selection.rate_assumed),
+        "the rounded spread reads the clip at an assumed rate"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    unselected_switch::PASSES.with(|passes| passes.set(0));
+    unselected_switch::REFUSAL.with(|refusal| {
+        refusal.set(Some(|| MediaConnectorError::DecodedTooLarge {
+            media: "video RGB",
+            bytes: 2,
+            limit: 1,
+            knob: VIDEO_DECODED_BYTES_KNOB,
+        }));
+    });
+    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    unselected_switch::REFUSAL.with(|refusal| refusal.set(None));
+    let passes = unselected_switch::PASSES.with(|passes| passes.get());
+    let Err(refusal) = decoded else {
+        panic!("the budget refuses the decode without a selection");
+    };
+    assert!(
+        matches!(refusal, MediaConnectorError::DecodedTooLarge { .. }),
+        "{refusal}"
+    );
+    assert_eq!(passes, 1, "the passes without a selection");
+}
+
 /// Skipped when ffmpeg or ffprobe is not on PATH.
 #[tokio::test]
 async fn ffmpeg_path_decodes_exactly_the_sampled_source_frames() {
