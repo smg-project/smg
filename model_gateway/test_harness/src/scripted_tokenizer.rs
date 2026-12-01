@@ -23,6 +23,8 @@ pub struct ScriptedTokenizer {
     /// The rendered prompt ends inside a `<think>` block the model closes, as the gateway reads
     /// it from a tokenizer ([`Tokenizer::think_in_prefill`]).
     think_in_prefill: bool,
+    /// A text that is one chunk encodes to that chunk's id ([`Self::encoding_chunks`]).
+    encodes_chunks: bool,
 }
 
 impl ScriptedTokenizer {
@@ -43,6 +45,7 @@ impl ScriptedTokenizer {
             rendered: None,
             prompt_tail: String::new(),
             think_in_prefill: false,
+            encodes_chunks: false,
         }
     }
 
@@ -65,6 +68,14 @@ impl ScriptedTokenizer {
     /// vocabulary whose markers stay in the decoded text while its stop tokens end a turn.
     pub fn with_eos_tokens(mut self, stops: &[&str]) -> Self {
         self.eos_ids = self.ids_where(|chunk| stops.contains(&chunk));
+        self
+    }
+
+    /// Encode a text that is one chunk as that chunk's id, the id `token_to_id` answers for
+    /// it: a vocabulary whose markers are one token each for a caller that encodes them. Any
+    /// other text encodes as before.
+    pub fn encoding_chunks(mut self) -> Self {
+        self.encodes_chunks = true;
         self
     }
 
@@ -109,6 +120,13 @@ impl ScriptedTokenizer {
 
 impl Encoder for ScriptedTokenizer {
     fn encode(&self, text: &str, add_special: bool) -> anyhow::Result<Encoding> {
+        let chunk = self
+            .chunks
+            .iter()
+            .position(|chunk| self.encodes_chunks && chunk == text);
+        if let Some(index) = chunk {
+            return Ok(Encoding::Plain(vec![100 + index as u32]));
+        }
         self.base.encode(text, add_special)
     }
 

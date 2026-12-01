@@ -524,3 +524,78 @@ async fn a_loop_turn_ends_at_its_first_call() {
         );
     }
 }
+
+/// A plain chat request of `model`, under `ignore_eos` where asked.
+fn hello(model: &str, ignore_eos: bool) -> Value {
+    json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "ignore_eos": ignore_eos,
+    })
+}
+
+/// The two stop tokens of the family's format as ids of the scripted vocabulary, in the
+/// order its table names them.
+fn stops_of_the_format() -> Vec<u32> {
+    token_ids(&["<|call|><|return|>"]).concat()
+}
+
+/// A request of the family carries the two stop tokens of its format to the worker as stop
+/// token ids, resolved by the tokenizer the worker serves, so the engine ends a turn at a
+/// call whatever end ids the checkpoint's files list. The chat route and the Responses
+/// route, plain and streamed, send the same two under every parser choice: the family's
+/// table reads its requests under either.
+#[tokio::test]
+async fn a_request_of_the_family_sends_the_worker_the_stop_ids_of_its_format() {
+    let stops = [stops_of_the_format()];
+    for parser in [None, Some("legacy"), Some("symphony")] {
+        let setup = Setup {
+            parser,
+            ..Setup::default()
+        };
+        let chat = serve_chat(&[turn(ANSWER)], hello(setup.model, false), &setup).await;
+        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
+        assert_eq!(chat.stop_token_ids, stops, "{parser:?}, the chat route");
+        for stream in [false, true] {
+            let served = serve_request(&[turn(ANSWER)], stream, json!("Hello"), &setup).await;
+            assert_eq!(
+                served.stop_token_ids, stops,
+                "{parser:?}, the Responses route, stream {stream}"
+            );
+        }
+    }
+}
+
+/// A request of the family that sets `ignore_eos` asks the engine to run past its end: it
+/// carries no stop token id of the format.
+#[tokio::test]
+async fn a_request_of_the_family_under_ignore_eos_sends_no_stop_id() {
+    let setup = Setup::default();
+    let chat = serve_chat(&[turn(ANSWER)], hello(setup.model, true), &setup).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.body);
+    assert_eq!(chat.stop_token_ids, [Vec::<u32>::new()]);
+}
+
+/// Another model's request carries none on either route: no table but the family's names
+/// stop tokens for the engine.
+#[tokio::test]
+async fn another_models_request_sends_no_stop_id() {
+    for parser in [None, Some("legacy"), Some("symphony")] {
+        let setup = Setup {
+            model: "qwen3-8b",
+            template: Some(JOINS),
+            tools: &[],
+            parser,
+        };
+        let turns = [turn("The answer.")];
+        let chat = serve_chat(&turns, hello(setup.model, false), &setup).await;
+        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
+        assert_eq!(chat.stop_token_ids, [Vec::<u32>::new()], "{parser:?}");
+        let served = serve_request(&turns, false, json!("Hello"), &setup).await;
+        assert_eq!(
+            served.stop_token_ids,
+            [Vec::<u32>::new()],
+            "{parser:?}, the Responses route"
+        );
+    }
+}

@@ -3776,12 +3776,12 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
 
 /// A long turn of calls is split in one walk of its results: a call finds the
 /// results that name its id without a walk of every result of the turn, so
-/// the task that prepares the request is not held by the square of the turn.
-/// Results that name one id follow its first call in their order, and a later
-/// call of that id stands alone.
+/// the task that prepares the request is not held by the square of the turn:
+/// the split reads each result once, counted. Results that name one id follow
+/// its first call in their order, and a later call of that id stands alone.
 #[test]
 fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
-    const CALLS: usize = 60_000;
+    const CALLS: usize = 2_000;
     let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}});
     let result =
         |id: &str, content: &str| json!({"role": "tool", "tool_call_id": id, "content": content});
@@ -3828,19 +3828,15 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
         ]
     );
 
-    // Many calls with their results in the reverse order: split inside a bound
-    // that a walk of every result for every call misses by far.
+    // Many calls with their results in the reverse order: every result is read
+    // once, where a walk of every result for every call reads the square.
     let id = |at: usize| format!("call_{at:05}");
     let calls: Vec<Value> = (0..CALLS).map(|at| call(&id(at))).collect();
     let mut turns = vec![json!({"role": "assistant", "tool_calls": calls})];
     turns.extend((0..CALLS).rev().map(|at| result(&id(at), "done")));
-    let (done, waits) = mpsc::channel();
-    std::thread::spawn(move || {
-        done.send(split(turns)).ok();
-    });
-    let handed = waits
-        .recv_timeout(Duration::from_secs(10))
-        .expect("a long turn is split inside the bound");
+    let before = results_read();
+    let handed = split(turns);
+    assert_eq!(results_read() - before, CALLS as u64);
     assert_eq!(handed.len(), 2 * CALLS);
     for (at, pair) in handed.chunks(2).enumerate() {
         assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));

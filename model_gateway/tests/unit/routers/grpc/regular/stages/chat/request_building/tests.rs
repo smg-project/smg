@@ -43,6 +43,7 @@ async fn a_fixed_chat_request_builds_the_pinned_plan_and_stamp() {
         FormatSetAside::default(),
         None,
         false,
+        Vec::new(),
         "chatcmpl-",
         PlanSettings {
             inject_pd_metadata: false,
@@ -205,6 +206,7 @@ async fn a_response_format_set_aside_is_not_read_on_the_way_to_the_engine() {
             set_aside,
             None,
             false,
+            Vec::new(),
             "chatcmpl-",
             PlanSettings {
                 inject_pd_metadata: false,

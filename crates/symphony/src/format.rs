@@ -420,6 +420,8 @@ pub struct Format {
     structural_tokens: Vec<String>,
     /// The texts of the tokens the engine stops on that are terminals.
     stop_tokens: Vec<String>,
+    /// The texts of the stop tokens a request under the table sends the engine.
+    engine_stops: Vec<String>,
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
@@ -563,6 +565,7 @@ impl Format {
             unopened: None,
             structural_tokens: Vec::new(),
             stop_tokens: Vec::new(),
+            engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
             addressed_messages: false,
@@ -804,6 +807,25 @@ impl Format {
     /// The stop tokens the table keeps ([`Self::stop_tokens`]), in the order given.
     pub(crate) fn stop_token_texts(&self) -> &[String] {
         &self.stop_tokens
+    }
+
+    /// The stop tokens a request under the table sends the engine as stop token ids, in the
+    /// order given ([`Self::engine_stops`]): the engine ends a turn at them whatever end ids
+    /// the checkpoint's own files list.
+    #[must_use]
+    pub(crate) fn stops_the_engine_at<'t>(
+        mut self,
+        stops: impl IntoIterator<Item = &'t str>,
+    ) -> Self {
+        self.engine_stops = stops.into_iter().map(str::to_string).collect();
+        self
+    }
+
+    /// The texts of the stop tokens a request under the table sends the engine as stop token
+    /// ids ([`Self::stops_the_engine_at`]), in the order given; empty where the table names
+    /// none. A caller resolves each by the tokenizer its worker serves.
+    pub fn engine_stops(&self) -> &[String] {
+        &self.engine_stops
     }
 
     /// The table's shaped calls read their values with `reader`: a tagged value's text by the
@@ -2960,6 +2982,37 @@ mod tests {
             read > 0,
             "the registry lists no other table that takes a tool as declared"
         );
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_names_engine_stops() {
+        // A request under the table carries the two stop tokens of the format, so a turn ends
+        // at a call whatever end ids the checkpoint's files list. The variants answer as the
+        // table; no other table of the registry names any, so no other model's request
+        // gains a stop id.
+        let own = crate::formats::gpt_oss();
+        assert_eq!(own.engine_stops(), ["<|call|>", "<|return|>"]);
+        assert_eq!(
+            own.clone().without_calls().engine_stops(),
+            own.engine_stops()
+        );
+        assert_eq!(
+            own.clone().without_reasoning().engine_stops(),
+            own.engine_stops()
+        );
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                table.format().engine_stops().is_empty(),
+                "{} names engine stops",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "no other table was read");
     }
 
     #[test]

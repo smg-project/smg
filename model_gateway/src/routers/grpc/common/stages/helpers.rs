@@ -1060,6 +1060,18 @@ pub(crate) async fn assemble_prompt_media(
     Ok(Some(data))
 }
 
+/// The ids of the stop tokens a table sends the engine (`Format::engine_stops`
+/// of the Symphony crate), resolved by the tokenizer the worker serves, for the
+/// built request to carry ahead of its finalize step. Empty for a table that
+/// names none and under `ignore_eos`, which asks the engine to run past its end.
+pub(crate) fn table_stop_ids(ctx: &RequestContext, stops: &[String], ignore_eos: bool) -> Vec<u32> {
+    let mut ids = Vec::new();
+    if !ignore_eos && !stops.is_empty() {
+        encode_single_token_stops(stops, &mut ids, ctx.tokenizer_arc().as_ref());
+    }
+    ids
+}
+
 /// What a built generate request gets before it is planned, in the order the
 /// dispatch needs: the string `stop`s its engine cannot match resolved by the
 /// client, which reports the router's residual trim obligations; the PD

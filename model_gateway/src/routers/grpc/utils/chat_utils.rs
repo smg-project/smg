@@ -1307,12 +1307,34 @@ fn one_call_a_message(
             split.push(message);
             // The first call of an id takes every result that names it.
             for place in named.remove(call.id.as_str()).into_iter().flatten() {
+                #[cfg(test)]
+                count_result_read();
                 split.extend(results.get_mut(place).and_then(Option::take));
             }
         }
         split.extend(results.into_iter().flatten());
     }
     split
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The results of a turn of several calls this thread read to seat each
+    /// behind its call: the work a unit test counts, with the harness running
+    /// each test on a thread of its own.
+    static RESULTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one result read on this thread.
+#[cfg(test)]
+fn count_result_read() {
+    RESULTS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The results this thread read to seat each behind its call so far.
+#[cfg(test)]
+fn results_read() -> u64 {
+    RESULTS_READ.with(std::cell::Cell::get)
 }
 
 /// [`process_content_format_keyed`] for a caller that holds no table's answer

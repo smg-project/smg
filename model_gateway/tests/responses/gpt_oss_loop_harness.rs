@@ -119,6 +119,8 @@ pub(super) fn token_ids(texts: &[&str]) -> Vec<Vec<u32>> {
 struct ScriptedTurns {
     turns: Vec<Turn>,
     generations: Arc<AtomicUsize>,
+    /// The stop token ids of every request it received, in order.
+    stop_token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
 }
 
 #[tonic::async_trait]
@@ -127,7 +129,17 @@ impl TokenSpeedAnswers for ScriptedTurns {
         &self,
         request: Request<ts::GenerateRequest>,
     ) -> Result<Response<TokenSpeedGenerateStream>, Status> {
-        let request_id = request.into_inner().request_id;
+        let request = request.into_inner();
+        self.stop_token_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(
+                request
+                    .sampling_params
+                    .map(|params| params.stop_token_ids)
+                    .unwrap_or_default(),
+            );
+        let request_id = request.request_id;
         let generation = self.generations.fetch_add(1, Ordering::SeqCst);
         let Some(turn) = self.turns.get(generation) else {
             return Err(Status::unavailable("no generation is scripted"));
@@ -189,6 +201,8 @@ pub(super) struct Served {
     pub(super) tool_calls: usize,
     /// Every prompt the chat template rendered, in order.
     pub(super) prompts: Vec<String>,
+    /// The stop token ids of every request the worker received, in order.
+    pub(super) stop_token_ids: Vec<Vec<u32>>,
 }
 
 /// One Responses request, plain or streamed, through a router whose one
@@ -248,6 +262,7 @@ pub(super) async fn serve_request(
         context,
         generations,
         prompts,
+        stop_token_ids,
     } = bed(turns, setup).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let mut tools = vec![json!({
@@ -322,6 +337,7 @@ pub(super) async fn serve_request(
         generations: generations.load(Ordering::SeqCst),
         tool_calls: mcp.call_count(),
         prompts,
+        stop_token_ids: sent(&stop_token_ids),
     }
 }
 
@@ -334,6 +350,13 @@ struct Bed {
     generations: Arc<AtomicUsize>,
     /// Every prompt the chat template rendered, in order.
     prompts: Arc<Mutex<Vec<String>>>,
+    /// The stop token ids of every request the worker received, in order.
+    stop_token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
+}
+
+/// What `log` holds now.
+fn sent(log: &Mutex<Vec<Vec<u32>>>) -> Vec<Vec<u32>> {
+    log.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// The bed of `setup` whose worker answers `turns`.
@@ -341,10 +364,12 @@ struct Bed {
 async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
     let generations = Arc::new(AtomicUsize::new(0));
     let prompts = Arc::new(Mutex::new(Vec::new()));
+    let stop_token_ids = Arc::new(Mutex::new(Vec::new()));
     let port = serve_engine(
         ScriptedTurns {
             turns: turns.to_vec(),
             generations: Arc::clone(&generations),
+            stop_token_ids: Arc::clone(&stop_token_ids),
         }
         .into_server(),
     )
@@ -375,6 +400,7 @@ async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
     let tokenizers = Arc::new(TokenizerRegistry::new());
     let scripted = ScriptedTokenizer::from_chunks(vocabulary())
         .with_eos_tokens(&STOPS)
+        .encoding_chunks()
         .recording_prompts(Arc::clone(&prompts));
     let scripted = match setup.template {
         Some(template) => scripted.with_chat_template(template).unwrap(),
@@ -395,6 +421,7 @@ async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
         context,
         generations,
         prompts,
+        stop_token_ids,
     }
 }
 
@@ -418,6 +445,8 @@ pub(super) struct Chat {
     pub(super) generations: usize,
     /// Every prompt the chat template rendered, in order.
     pub(super) prompts: Vec<String>,
+    /// The stop token ids of every request the worker received, in order.
+    pub(super) stop_token_ids: Vec<Vec<u32>>,
 }
 
 /// One plain chat request, `body`, through the router [`serve_request`] builds under `setup`.
@@ -449,5 +478,6 @@ pub(super) async fn serve_chat(turns: &[Turn], body: Value, setup: &Setup<'_>) -
         body: serde_json::from_slice(&bytes).unwrap(),
         generations: bed.generations.load(Ordering::SeqCst),
         prompts,
+        stop_token_ids: sent(&bed.stop_token_ids),
     }
 }
