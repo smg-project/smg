@@ -2687,6 +2687,8 @@ The stage's own ring keys a request by its block hashes. A request that states a
 ring is keyed by none, so the one call hashes no block of it: a single request, under a document
 where no other stage reads the hashes or what the workers hold of a request, and no binding names
 a shadow.
+A pair under such a document carries no block either, where each of its sides states a place. A
+side that states none is keyed by its blocks on its stage's own ring, so that pair is hashed.
 The items of an encode request are placed on that one ring too, each by its own text, where the
 encode profile's ring stage reads it.
 
