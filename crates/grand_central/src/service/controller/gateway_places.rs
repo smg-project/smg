@@ -58,6 +58,7 @@ use crate::{
         decision::{SUBSET_HINT, WIRES},
         view::{WireModes, WorkerId},
     },
+    service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
         GatewayId, Reachability,
@@ -295,12 +296,12 @@ const JOINS: usize = 4_096;
 /// The most vetoes one thread's table holds, in the runs it holds and in
 /// its joins: the runs of 4,096 gateways that hold 64 vetoes each, or of
 /// 64 gateways at their ceiling
-/// ([`VETOES_MAX`](super::gateways::VETOES_MAX)).
+/// ([`VETOES_MAX`]).
 const VETOES: usize = 1 << 18;
 
 /// A gateway's run and a join that keeps every veto of it fit the bound
 /// alone: no join is past it for good.
-const _: () = assert!(2 * super::gateways::VETOES_MAX <= VETOES);
+const _: () = assert!(2 * VETOES_MAX <= VETOES);
 
 /// What names a join in a thread's table: its gateway, and the address of
 /// its list's ids ([`Listed::ids`]).

@@ -1,6 +1,6 @@
 mod admission;
 mod ahead;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod asked;
 mod bare;
 mod encode;

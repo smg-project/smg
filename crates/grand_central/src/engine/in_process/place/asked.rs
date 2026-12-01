@@ -72,8 +72,8 @@ use crate::{
     },
     service::{
         client::{reads_demands, wire, DecisionUnavailable, Link},
-        controller::MAX_REQUEST_ID,
         proto,
+        protocol::frame_ranges::MAX_REQUEST_ID,
     },
     store::EncodeHandoff,
     tracking::{

@@ -507,7 +507,7 @@ fn a_frame_under_an_own_id_that_reads_wrong_is_refused_by_its_fields_name() {
 /// placed itself is what this door counts: five failed ends of one worker,
 /// each the frame the link's writer makes of an outcome, open that
 /// worker's breaker, and no other's.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[test]
 fn the_ends_a_hosts_link_writes_open_the_served_workers_breaker() {
     use crate::{

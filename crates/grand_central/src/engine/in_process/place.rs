@@ -80,10 +80,10 @@
 //! A host that runs under a controller asks the controller for a single
 //! request's worker, for a pair's and for an encode request's over its
 //! link, in two halves around the wait (`InProcess::place_asked`, under
-//! the feature `client`), and this call decides the request where the
+//! the feature `follower`), and this call decides the request where the
 //! controller gives no answer.
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod asked;
 mod decode_again;
 mod encode;
@@ -102,7 +102,7 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
 use super::{
     document::SingleFirst,

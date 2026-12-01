@@ -193,7 +193,7 @@ impl<G: Generation> Objects<G> {
     /// `false`, with the store and the objects as they were, where the
     /// store refuses the snapshot's place.
     #[cfg_attr(
-        not(any(test, feature = "client")),
+        not(any(test, feature = "follower")),
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
     )]
     pub(crate) fn watch_from(&self, store: &MemoryStore, mut cut: StoreCheckpoint) -> bool {

@@ -1480,7 +1480,7 @@ fn a_sides_handles_report_from_two_threads() {
 /// that reports nothing. The placement owes each end until its side ends,
 /// with an outcome or with none: a side dropped with nothing reported
 /// tells nothing, and is owed no more.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[tokio::test(start_paused = true)]
 async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
     use std::pin::pin;

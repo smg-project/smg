@@ -166,7 +166,7 @@ fn an_encode_request_is_decided_for_its_pair_and_for_each_items_encoder() {
 /// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2680-2693`
 /// on main cb9aca544), and its push plan refuses a second encoder
 /// (`model_gateway/src/routers/grpc/common/stages/encode.rs:328-333`).
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[test]
 fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
     use crate::{

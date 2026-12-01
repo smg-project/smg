@@ -1,3 +1,7 @@
+//! These cases follow a controller they start: a build that holds the
+//! controller runs them.
+#![cfg(feature = "controller")]
+
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{

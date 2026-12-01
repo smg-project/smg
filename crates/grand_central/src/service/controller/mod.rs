@@ -92,19 +92,10 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
-// The vetoes one gateway holds at most, for a link: it holds the bound at
-// its own door, so no hello of its lists more.
-#[cfg(feature = "client")]
-pub(crate) use self::gateways::VETOES_MAX;
-// The Decide call's two bounds, for the reference client: it holds them at
-// its own door and reads no second copy.
-#[cfg(feature = "client")]
-pub(crate) use self::wire::{MAX_FRAME, MAX_REQUEST_ID};
 pub use self::{
     admin::{Version, VERSION},
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
     election::{ElectionConfig, LeaseError, LeasePlace},
-    principal::ENTRY as PRINCIPAL_ENTRY,
     readiness::{Readiness, State},
     run::run,
     spec_store::StoreRefused,
@@ -119,6 +110,12 @@ use self::{
     spec_store::SpecStore,
     standby::{Lag, LagWriter, Standby},
 };
+// The protocol's two versions and the principal's entry stand in
+// `service::protocol`, where a build with no controller reads them too.
+// A host that names them here keeps its path, and each keeps its page
+// under this module.
+#[doc(inline)]
+pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
@@ -128,20 +125,6 @@ use crate::{
 
 /// The protobuf package of the controller's API.
 pub const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
-
-/// The newest protocol version this build speaks: the top of the range its
-/// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
-/// picks (design 5.2). A change a peer must know its controller reads
-/// raises it, and every other additive change within the package keeps
-/// it. The rule binds from the first shipped release that carries the
-/// contract, as the contract's header says. Version 2 is the first whose
-/// frames state a request's hard demands (`DecideRequest.demands`).
-pub const PROTOCOL_VERSION: u32 = 2;
-
-/// The oldest protocol version this build speaks, the bottom of the same
-/// two ranges: a controller speaks its own version and the one before it,
-/// and upgrades first.
-pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
 /// The gRPC service every scope is a part of (design 8: one service, four
 /// credentialed scopes), as the health service names it. Every listener

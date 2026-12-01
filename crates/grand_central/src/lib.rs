@@ -84,20 +84,27 @@
 //! - The handle ([`tracking`]): one decision held until its request ends.
 //!   A host that holds a [`tracking::DecisionGuard`] says the target it took,
 //!   the dispatch, and the completion or the release. The handle reports to the
-//!   in-process door or, with the `client` feature, over a link.
+//!   in-process door or, with the `follower` feature, over a link.
+//! - Behind the `protocol` feature, the controller's protocol as code: the
+//!   contract as generated (`service::proto`) and what its two sides write
+//!   by hand over it (`service::protocol`). The `controller` and `follower`
+//!   features each turn it on.
 //! - Behind the `controller` feature, the standalone controller
 //!   (`controller`): the listeners with their credentialed scopes, the
 //!   health service on each, the admin endpoints, readiness, the drain and
 //!   the load monitor's task. The feature turns on `in-process`, the
 //!   engine over worker objects, and `worker-host`, so every controller
 //!   keeps its worker objects, probes them and reads cache events.
-//! - Behind the `client` feature, the gateway's side of the controller's
+//! - Behind the `follower` feature, the gateway's side of the controller's
 //!   protocol (`client`). `service::client::apply_pushes` has each policy
 //!   document a controller pushes put in force on the host's own engine.
 //!   The reference client (`service::client::Client`) asks
 //!   one request at a time, reports its lifecycle and watches workers'
 //!   rows, with a blocking form. A host's requests share `service::client::Link`
 //!   for concurrent asks on one decide stream and reports on one session.
+//!   The feature builds no part of the controller: a host that follows a
+//!   controller and starts none names it alone. `client` turns on
+//!   `follower` and `controller` together.
 //! - Behind the same feature, a host's one call for a request under a
 //!   controller (`engine::InProcess::place_asked`, then
 //!   `engine::Asked::place`): a single request, a pair or an encode
@@ -151,6 +158,8 @@
 //! (`plugins::wasm::Plugin`), a part of the service
 //! (`service::controller::Config`). So does a file whose names read only
 //! with its own: `store::pairing::key`, `service::controller::metrics::STATE`.
+//! Three constants of the protocol have a second path: `service::protocol`
+//! is their home, and `service::controller` names them where they stood.
 //!
 //! [`RequestFacts`]: engine::RequestFacts
 //! [`Candidate`]: engine::Candidate

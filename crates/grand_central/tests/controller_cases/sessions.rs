@@ -307,7 +307,7 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
 /// pushed behind it. The file's next document is pushed while the session
 /// stands. The link's answers end nothing, and the spec read call lists the
 /// last one.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_next_document() {
     use smg_grand_central::service::{
@@ -415,7 +415,7 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
 /// its generation by another road than its file. The welcome states that
 /// generation and no push follows it. When the file shows that document,
 /// the door keeps its bytes and the session that stands is pushed them.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_file_shows_them() {
     use smg_grand_central::{

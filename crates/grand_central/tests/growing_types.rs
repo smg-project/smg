@@ -693,7 +693,7 @@ mod a_controllers_start {
 }
 
 /// What a gateway starts its worker follower with.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod a_followers_start {
     use smg_grand_central::service::worker_follower::{
         ClientIdentity, PemFile, Tls, WorkerFollowerSettings,

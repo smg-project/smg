@@ -19,7 +19,7 @@
 //! No host makes one itself. The call places a single request, a pair
 //! over its two lists and an encode request over its three today. A host
 //! under a controller makes one of the controller's answer by the same
-//! call's two halves (`Asked::place`, under the feature `client`). Where
+//! call's two halves (`Asked::place`, under the feature `follower`). Where
 //! that host's own engine decides the request, its placement tells the
 //! controller each side's end too, best effort.
 //!
@@ -47,21 +47,21 @@
 //! taken later. With no lease it takes a worker's id from the worker when
 //! asked: a request that is never asked again pays nothing for it.
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use std::{fmt, future::Future, time::Duration};
 use std::{num::NonZeroU16, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use super::lease::{LeaseId, Said};
 use super::{
     decision_guard::DecisionGuard,
     lease::{EventKind, Outcome, Side},
 };
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::{
     engine::{decision::CONTROLLER, DecodeAsked},
     service::client::{wire, Link},
@@ -79,7 +79,7 @@ use crate::{
 };
 
 /// [`Placement::decode_parts`].
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub(crate) type DecodeParts<'p> = (
     &'p Arc<dyn Worker>,
     &'p mut Option<Arc<dyn Worker>>,
@@ -103,12 +103,12 @@ pub struct Encoders(Option<Box<Named>>);
 /// What a placement keeps behind its one pointer: what an encode request's
 /// placement names of its encoders, and the tell of a placement its
 /// controller did not place (`Placement::tells`, under the feature
-/// `client`).
+/// `follower`).
 #[derive(Debug)]
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     tell: Option<Box<Tell>>,
 }
 
@@ -121,14 +121,14 @@ impl Encoders {
         Self(Some(Box::new(Named {
             workers: workers.into_boxed_slice(),
             one,
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             tell: None,
         })))
     }
 
     /// The tell behind the pointer, for a placement that tells: one test
     /// for a placement that names nothing here.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     #[inline]
     fn tell(&mut self) -> Option<&mut Tell> {
         self.0.as_deref_mut()?.tell.as_deref_mut()
@@ -136,7 +136,7 @@ impl Encoders {
 
     /// Whether a side's end is still to tell: a row its tell has not taken
     /// out. One test for a placement that names nothing here.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     #[inline]
     pub(super) fn owes_tell(&self) -> bool {
         let tell = self.0.as_deref().and_then(|named| named.tell.as_deref());
@@ -226,7 +226,7 @@ fn let_go(guard: Box<DecisionGuard<&'static InProcess>>) {
 /// each side's end, said once over the host's link as a completion under
 /// an id of the host's own ([`Link::tell`]). It rides the pointer of the
 /// placement's encoders ([`Encoders`]).
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 struct Tell {
     link: Link,
     /// The id every side is told under: the placement's own lease's, or
@@ -242,7 +242,7 @@ struct Tell {
     pair: bool,
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl fmt::Debug for Tell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut tell = f.debug_struct("Tell");
@@ -251,7 +251,7 @@ impl fmt::Debug for Tell {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl Tell {
     /// The end of `side`, with the `outcome` its host said or with none.
     /// An outcome is told the controller, once: a completion that names
@@ -478,7 +478,7 @@ impl Placement<'_> {
     /// `None` where the decision picked no target at `index`. A lease the
     /// answer carried is then given up as a guard gives one up at its
     /// drop.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     #[must_use]
     pub(crate) fn linked(
         held: Box<DecisionGuard<&'static InProcess>>,
@@ -517,7 +517,7 @@ impl Placement<'_> {
     /// While a row's end is still to tell, the placement owes it
     /// ([`Self::owes_events`]), and its sides report an outcome as under a
     /// document that takes an end ([`Self::sides`]).
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub(crate) fn tells(
         &mut self,
         link: &Link,
@@ -551,7 +551,7 @@ impl Placement<'_> {
     /// ([`Self::decode_placed`]); the placement's own call reads no row
     /// ([`Self::decode_again`]). A placement that tells nothing pays one
     /// test: no row is read for it.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub(crate) fn tells_decode(&mut self, row: impl FnOnce() -> Option<WorkerId>) {
         if let Some(tell) = self.encoders.tell() {
             tell.rows[1] = row();
@@ -562,7 +562,7 @@ impl Placement<'_> {
     /// `outcome` its host said or with none: an outcome is told the
     /// controller, and an end with none ends what the placement owes of
     /// the side. One test for a placement that tells nothing.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     #[inline]
     pub(super) fn tell(&mut self, side: Side, outcome: Option<&Outcome>) {
         if let Some(tell) = self.encoders.tell() {
@@ -597,7 +597,7 @@ impl Placement<'_> {
     #[must_use]
     pub fn id(&self) -> WorkerId {
         match self.held.guard() {
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             Some(held) if held.door().is_none() => worker_id(self.worker.as_ref()),
             Some(held) => held.target().id,
             None => worker_id(self.worker.as_ref()),
@@ -611,7 +611,7 @@ impl Placement<'_> {
         let decode = self.decode.as_deref()?;
         let held = self.held.guard();
         // A controller's target names its decode by its record's id.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         let held = held.filter(|held| held.door().is_some());
         let pair = held.and_then(|held| held.target().pair);
         Some(pair.map_or_else(|| worker_id(decode), |pair| pair.decode_id))
@@ -634,7 +634,7 @@ impl Placement<'_> {
     #[must_use]
     pub fn owes_events(&self) -> bool {
         let owed = self.held.guard().is_some_and(DecisionGuard::owes);
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         let owed = owed || self.encoders.owes_tell();
         owed
     }
@@ -712,7 +712,7 @@ impl Placement<'_> {
     /// (`Asked::place`) tells nothing of the decode this call took: the
     /// tell read the first decode's row, and the call reads no other. The
     /// decode call's second half reads the row of the decode it took
-    /// (`Placement::decode_placed`, under the feature `client`): a host
+    /// (`Placement::decode_placed`, under the feature `follower`): a host
     /// under a controller asks its decode by the two halves.
     ///
     /// # Errors
@@ -767,7 +767,7 @@ impl Placement<'_> {
         // The tell read the first decode's row, and nothing here reads the
         // row of the decode taken: its end is told nobody, unless the
         // call's holder reads that row behind this (`Self::tells_decode`).
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         if let Some(tell) = self.encoders.tell() {
             tell.rows[1] = None;
         }
@@ -800,7 +800,7 @@ impl Placement<'_> {
     /// second half behind it gives back what the answer issued and refuses
     /// the call ([`DecodeRefused::DecodeStands`]), as
     /// [`Self::decode_again`] refuses one behind the decode's send.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub fn decode_asked<'k, G: Generation>(
         &mut self,
         objects: &'k Objects<G>,
@@ -812,7 +812,7 @@ impl Placement<'_> {
 
     /// What a decode call's second half reads and writes of the placement:
     /// the prefill that was sent, the decode's room, and the guard.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub(crate) fn decode_parts(&mut self) -> DecodeParts<'_> {
         (&self.worker, &mut self.decode, self.held.guard_mut())
     }
@@ -866,7 +866,7 @@ impl Placement<'_> {
     /// placement's call is refused too ([`DecodeRefused::NoLease`]), and
     /// is then one dropped unplaced. For a placement the host's own engine
     /// made, what [`Self::decode_again`] answers.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub fn decode_placed<G: Generation>(
         &mut self,
         asked: DecodeAsked<'_, G>,
@@ -939,7 +939,7 @@ impl Placement<'_> {
         let Some(held) = self.held.guard() else {
             // No lease times the side: its controller is told the outcome
             // as the handle's holder wrote it.
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             self.tell(side, Some(&outcome));
             return;
         };
@@ -960,7 +960,7 @@ impl Placement<'_> {
         // it names the controller's row. So the outcome of a placement that
         // tells nothing is written out once, for its lease's word, as it
         // was, and what its host wrote as the served worker is read nowhere.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         if let Some(tell) = self.encoders.tell() {
             let told = Outcome {
                 side,

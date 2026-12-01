@@ -25,16 +25,13 @@ use super::{
 use crate::{
     engine::view::{Phase, WorkerId},
     service::{
-        controller::{
-            wire::{self, Refusal},
-            VETOES_MAX,
-        },
         proto::{
             busy, controller_frame, decide_answer, gateway_frame, gateway_veto, released, Busy,
             ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
             GatewayFrame, GatewayVeto, Released, Side, SpecAck, SpecPush, VetoAssertion,
             WatchWorkersRequest, Welcome,
         },
+        protocol::frame_ranges::{self, Refusal, VETOES_MAX},
     },
 };
 
@@ -513,15 +510,15 @@ impl Link {
 /// with no facts reads as one that leaves every field of them unset, a
 /// single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
-    let checked = wire::asked_decode(request.decode_of).and_then(|decode_of| {
+    let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
-            Some(facts) => wire::ranges(facts)?.0,
+            Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
-        wire::stated_items(request.encode.as_ref(), phase, decode_of)?;
+        frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         match &request.demands {
             None => Ok(()),
-            Some(stated) => wire::stated_demands(stated).map(|_| ()),
+            Some(stated) => frame_ranges::stated_demands(stated).map(|_| ()),
         }
     });
     match checked {

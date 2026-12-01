@@ -850,8 +850,8 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             ": the constant HAS_CAPACITY spells \"has-capacity\"",
         ),
         (
-            "src/service/controller/principal.rs:",
-            ": the constant ENTRY spells \"x-smg-principal\"",
+            "src/service/protocol.rs:",
+            ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
         ),
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -44,7 +44,7 @@ use crate::{
             floor::{FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH},
             gateways::{
                 tests::{lease, PATIENT},
-                Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX, VETOES_MAX,
+                Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX,
             },
             generations::{tests::switched, Format},
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
@@ -57,6 +57,7 @@ use crate::{
         proto::{
             self, controller_frame, gateway_frame::Frame, grand_central_client::GrandCentralClient,
         },
+        protocol::frame_ranges::VETOES_MAX,
     },
     store::{LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,

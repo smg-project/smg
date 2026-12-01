@@ -1,4 +1,4 @@
-//! Clients for the controller's gateway protocol, behind the `client`
+//! Clients for the controller's gateway protocol, behind the `follower`
 //! feature.
 //!
 //! Both clients dial a gateway listener, ask who leads and send a `Hello`
@@ -70,14 +70,15 @@ use tonic::{
 };
 
 use crate::service::{
-    controller::{
-        MAX_FRAME, MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION, VETOES_MAX,
-    },
     proto::{
         controller_frame, decide_answer, gateway_frame, grand_central_client::GrandCentralClient,
         Busy, Completed, ControllerFrame, DecideAnswer, DecideRequest, Decision, Dispatched,
         EncodePlaced, GatewayFrame, Hello, LeaderInfo, LeaderRequest, Released, VetoAssertion,
         WatchWorkersRequest, Welcome, WorkerEvent,
+    },
+    protocol::{
+        frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
+        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
     },
 };
 
