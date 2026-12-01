@@ -4050,10 +4050,11 @@ too, over the registry's two lists of its model. Its answer carries a lease a si
 prefill side's alone where its frame stated the later decode.
 
 A frame's model is read as the worker crate's registry reads a request's. A host states the
-wildcard `unknown` for a request that names no model, or whose body it does not read. A frame that
-states it is decided over the registry's lists of every worker: a single request's, a pair's and
-a decode call's alike. Any other name is read as written, an alias with it. A frame whose name
-nobody serves is decided over no list, and shed `NoEndpoints`.
+wildcard `unknown` for a request that names no model. For a body it streams through unread, an
+SMG gateway states the one model its workers name, and the wildcard where they name none. A frame
+that states the wildcard is decided over the registry's lists of every worker: a single
+request's, a pair's and a decode call's alike. Any other name is read as written, an alias with
+it. A frame whose name nobody serves is decided over no list, and shed `NoEndpoints`.
 
 A decode call that names a lease
 goes to the thread that keeps that lease's file. One that names the
