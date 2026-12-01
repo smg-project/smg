@@ -8,8 +8,10 @@
 //! (the assembler's own copy of the call's bytes still grows by doubling as the value lengthens,
 //! the one cost that remains, outside the pin); and a tagged syntax's streamed string argument
 //! allocates nothing per delta either, on each of the four tagged assemblers, its fragment
-//! borrowing the delta as the JSON syntax's does. A separate executable, so it can declare the
-//! counting allocator the pins need.
+//! borrowing the delta as the JSON syntax's does. And a run of call objects in one delta costs in
+//! step with its length: an object copies about twice its own bytes at most, however much of the
+//! delta stands behind its close. A separate executable, so it can declare the counting allocator
+//! the pins need.
 
 #![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
@@ -32,19 +34,26 @@ thread_local! {
     /// The allocations the thread made: each test counts its own, whichever run beside it. A
     /// constant without a destructor, so the count is reached from the allocator without one.
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    /// The bytes those allocations asked for; a block that grows counts its new size.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
 }
 
-fn count_one() {
+fn count_one(size: usize) {
     ALLOCATIONS.with(|count| count.set(count.get() + 1));
+    ALLOCATED.with(|bytes| bytes.set(bytes.get() + size));
 }
 
 fn allocations() -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
+fn allocated() -> usize {
+    ALLOCATED.with(Cell::get)
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_one();
+        count_one(layout.size());
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
     }
@@ -55,7 +64,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count_one();
+        count_one(new_size);
         // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -461,6 +470,58 @@ fn an_xml_calls_string_argument_streams_borrowed() {
             "k7-1",
         ],
         &["</key>", "</invoke>\n", "</tool_call>"],
+    );
+}
+
+/// A run of call objects in one delta costs in step with its length: an object takes the delta a
+/// piece at a time, each piece at most as long as the larger of 1,024 bytes and what the object
+/// holds, and stops at the piece that holds its close, so four times the calls allocate about
+/// four times the bytes. Every object appending the rest of the delta to its own copy allocated
+/// sixteen times the bytes.
+#[test]
+fn a_run_of_call_objects_in_one_delta_allocates_in_step_with_its_length() {
+    let allocated_for = |calls: usize| {
+        let call = r#"{"name": "lookup_0", "arguments": {"key": "k7-1", "limit": 10}}"#;
+        let text = vec![call; calls].join("; ");
+        let mut engine = Engine::new(
+            Table::named("json").expect("the table").format(),
+            Declared::shared(tools()),
+        );
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: "",
+                },
+                &mut out,
+            )
+            .expect("prompt");
+        black_box(out.drain());
+        let before = allocated();
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[],
+                    text: &text,
+                    spans: &[],
+                },
+                &mut out,
+            )
+            .expect("delta");
+        let bytes = allocated() - before;
+        let ends = out
+            .as_slice()
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCallEnd { .. }))
+            .count();
+        assert_eq!(ends, calls, "every object of the run is a call");
+        bytes
+    };
+    let (run, longer) = (allocated_for(256), allocated_for(1024));
+    assert!(
+        longer <= 5 * run,
+        "four times the calls allocated {longer} bytes where the run allocated {run}"
     );
 }
 

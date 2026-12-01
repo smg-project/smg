@@ -181,11 +181,11 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for its decisions.
+- An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. A multipart transcription and the pair router's token count are not asked either. Its regular HTTP router asks for a single request, typed or streamed through.
 - A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a `consistent-hash` scorer.
+- A match on a prompt size, a header, a tenant or a priority beside five things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
-- A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
+- A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` on a pair or in the standalone service. A `canary` by `tenants` in an SMG gateway too: the gateway states no request's tenant yet.

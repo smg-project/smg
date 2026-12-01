@@ -4275,6 +4275,27 @@ const DRAWS_BY_ITS_TEST: [&str; 6] = [
 #[cfg(feature = "in-process")]
 const PICKS_BY_NO_COUNT: [&str; 3] = ["passthrough", "random", "round-robin"];
 
+/// The crate's own scorer, by name, that reads no count a worker object
+/// alone holds where it places a keyed request by itself
+/// ([`Scorer::owns`]): the hash ring with no load bound. It orders the rows
+/// by the ring's walk from the request's key and reads a row's id, and it
+/// ranks no row for a request with no key. The ring bounded by load reads
+/// every survivor's requests in flight, and says that it owns no pool. On
+/// an encode side the ring's profile reads a count whatever its scorer
+/// says: the encode pass holds a key to the encoders under a load bound of
+/// its own where an encoder takes a prepared input. A scorer of this name
+/// is the crate's, as a picker of [`PICKS_BY_NO_COUNT`] is.
+#[cfg(feature = "in-process")]
+const SCORES_BY_NO_COUNT: &str = "consistent-hash";
+
+/// The crate's own picker, by name, that takes the best score and draws
+/// among equal ones: it reads the scores it is handed and nothing of a
+/// row. A profile of the engine's own filters, the one scorer of
+/// [`SCORES_BY_NO_COUNT`] and this picker reads no count where no binding
+/// runs it as its encode side ([`Engine::rows_stand_under`]).
+#[cfg(feature = "in-process")]
+const PICKS_THE_BEST_SCORE: &str = "best";
+
 /// The crate's own pickers that draw two rows and compare them, by name.
 /// Such a picker's draw and its whole pass place a request by one rule at
 /// every pool size: two distinct uniform rows among the rows every filter
@@ -5412,6 +5433,12 @@ pub struct Engine {
     /// this question ([`Self::turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Whether a binding lets a request name its profile
+    /// ([`Self::allow_override`]). Under a document where none does, a
+    /// request that names a profile has no binding looked up for the name
+    /// ([`Self::names_any`]).
+    #[cfg(feature = "in-process")]
+    names_any: bool,
     /// Per profile, whether no stage of it reads a fact of a request
     /// beside its seed and the decision's instant: every scorer and the
     /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
@@ -6375,12 +6402,13 @@ enum ByBinding {
 
 /// Whether rows read by these profiles and placed by these assignments may
 /// be written with no read of a worker object: each profile's own word
-/// (`reads_no_count`, by position: the engine's own filters, no scorer and
-/// a picker that reads no count) and no assignment that places by one
-/// ([`placed_by`]). The one predicate of rest, asked in two scopes: of
-/// every profile and every binding's placing for the document's word, and
-/// of a binding's own profiles and its own placing for the binding's
-/// ([`Engine::rows_stand_under`]).
+/// (`reads_no_count`, by position: the engine's own filters, and no scorer
+/// under a picker that reads no count, or the hash ring with no load bound
+/// under the picker of the best score on no encode side) and no assignment
+/// that places by one ([`placed_by`]). The one predicate of rest, asked in
+/// two scopes: of every profile and every binding's placing for the
+/// document's word, and of a binding's own profiles and its own placing
+/// for the binding's ([`Engine::rows_stand_under`]).
 #[cfg(feature = "in-process")]
 fn rest_under(
     reads_no_count: &[bool],
@@ -6957,25 +6985,53 @@ impl Engine {
         // assignment that places its request reads ([`placed_by`]): no
         // count under a random one, the requests in flight under
         // `delegate` and under no rule. One such profile holds every
-        // binding of its document to that reading.
+        // binding of its document to that reading: a picker of any name
+        // that says it places by the assignment, a host's own too.
         #[cfg(feature = "in-process")]
         let by_rule = |profile: &Profile| {
             profile.picker.by_assignment() && profile.picker.name() == PLACES_BY_ITS_RULE
         };
         #[cfg(feature = "in-process")]
-        let ruled = profiles.iter().any(by_rule);
-        // Each profile's own word: the engine's filters, no scorer, and a
-        // picker that reads no count or leaves its placement to the rule.
-        // The document stands whole where every profile says yes. A
-        // binding answers for the profiles its own decision runs, below.
+        let ruled = profiles
+            .iter()
+            .any(|profile| profile.picker.by_assignment());
+        // Each profile's own word: the engine's filters, and no scorer
+        // under a picker that reads no count or leaves its placement to
+        // the rule, or the one scorer of the hash ring with no load bound
+        // under the picker that takes the best score. The ring orders the
+        // rows by their ids, and that picker draws among equal scores:
+        // neither reads a count. Not so where a binding runs the ring's
+        // profile as its encode side: an encode request's pass holds a
+        // key to the encoders under a load bound of its own where an
+        // encoder takes a prepared input, and that bound reads their
+        // requests in flight. The document stands whole where every
+        // profile says yes. A binding answers for the profiles its own
+        // decision runs, below.
+        #[cfg(feature = "in-process")]
+        let encodes = |at: usize| {
+            bindings.iter().any(|binding| match binding.plan {
+                Plan::Epd { encode } => usize::from(encode) == at,
+                Plan::Single | Plan::PdPair => false,
+            })
+        };
         #[cfg(feature = "in-process")]
         let reads_no_count: Box<[bool]> = profiles
             .iter()
             .zip(&row_tests)
-            .map(|(profile, tests)| {
-                tests.is_some()
-                    && profile.scorers.is_empty()
-                    && (by_rule(profile) || PICKS_BY_NO_COUNT.contains(&profile.picker.name()))
+            .enumerate()
+            .map(|(at, (profile, tests))| {
+                let picker = profile.picker.name();
+                let by_no_count = match &*profile.scorers {
+                    [] => by_rule(profile) || PICKS_BY_NO_COUNT.contains(&picker),
+                    [ring] => {
+                        ring.scorer.name() == SCORES_BY_NO_COUNT
+                            && ring.scorer.owns()
+                            && picker == PICKS_THE_BEST_SCORE
+                            && !encodes(at)
+                    }
+                    _ => false,
+                };
+                tests.is_some() && by_no_count
             })
             .collect();
         #[cfg(feature = "in-process")]
@@ -7249,6 +7305,8 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            #[cfg(feature = "in-process")]
+            names_any: false,
             reads_no_request,
             orders,
             #[cfg(feature = "in-process")]
@@ -7702,12 +7760,17 @@ impl Engine {
     /// ([`EncodeItems::lays_a_pass`]). No stage of a profile the decision
     /// runs, live or shadow, and no sessions rule reads a row's requests
     /// in flight or a count of its sessions. Each such profile holds the
-    /// engine's own filters alone, no scorer, and a picker that reads no
-    /// count ([`PICKS_BY_NO_COUNT`]); a plugin's stage and a host's own
-    /// are taken as reading one. The binding's rule places no new key on
-    /// the worker with the fewest requests or the fewest keys, and no rule
-    /// of the document caps a key's requests. A profile whose picker
-    /// leaves the placement to its binding's rule
+    /// engine's own filters alone, and either no scorer under a picker
+    /// that reads no count ([`PICKS_BY_NO_COUNT`]), or the hash ring with
+    /// no load bound as its one scorer ([`SCORES_BY_NO_COUNT`]) under the
+    /// picker that takes the best score ([`PICKS_THE_BEST_SCORE`]). A
+    /// plugin's stage and a host's own are taken as reading a count, and
+    /// the ring bounded by load reads one. So does the ring's profile on
+    /// an encode side, by the encode pass's own load bound over the
+    /// encoders of a prepared input. The binding's rule places no
+    /// new key on the worker with the fewest requests or the fewest keys,
+    /// and no rule of the document caps a key's requests. A profile whose
+    /// picker leaves the placement to its binding's rule
     /// ([`PLACES_BY_ITS_RULE`]) reads no count where that rule assigns at
     /// random: under `delegate` and under no rule its request is placed by
     /// the fewest requests in flight ([`placed_by`]). The engine's own

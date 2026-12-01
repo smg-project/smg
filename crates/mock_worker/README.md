@@ -661,7 +661,7 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   ```json
   {"input_ids": [151644, 872, 198], "output_ids": [9707, 11, 1879], "output_text": ["Hello", ",", " world"],
    "finish_reason": "stop", "matched_stop": 151645, "cached_tokens": 0, "prompt_tokens": 3,
-   "logprobs": [-0.1, -0.2, -0.3], "delay_ms": 0, "chunk_tokens": 1}
+   "logprobs": [-0.1, -0.2, -0.3], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1}
   ```
 
   `key` may stand in for `input_ids`: `<len>:<fold>`, the prompt's length and
@@ -676,8 +676,12 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   of each token id a scoring request asks for (`token_ids_logprob` on the
   SGLang wire), in the request's order, on an answer of no tokens
   (`"output_text": ""`), for a request that asks for logprobs, as the engine
-  computes the row only then; `delay_ms` is the pause before every
-  frame but the first; `chunk_tokens` the tokens per frame (1 by default).
+  computes the row only then; `stall_ms` holds the call that long before
+  it is answered (its first frame comes behind the hold, with the head of
+  the response on the gRPC and HTTP wires, and so does the `status` of a
+  line that states one; a call of several choices is held for the longest
+  of its answers); `delay_ms` is the pause before every frame but the
+  first; `chunk_tokens` the tokens per frame (1 by default).
 - `POST /admin/script/{worker}` on the admin API, with one such answer or an
   array of them: the answers the worker's next requests get, in order
   (`all`: whichever worker gets the request). An answer with a `key` or
@@ -685,12 +689,14 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   with a `prompt_contains` text is filed for the first request whose prompt
   holds the text, served once, whatever order the requests arrive in: what
   a test states when its requests run concurrently, or when the gateway
-  picks the worker. `GET /admin/script/{worker}` reads `queued`, `marked`
+  picks the worker. A post is one JSON body of at most 2 MiB (the HTTP
+  framework's default; this crate sets none): a larger one reads 413 and
+  queues nothing. `GET /admin/script/{worker}` reads `queued`, `marked`
   (the answers filed under a text), `hits`, `misses` and the `keyed` count;
   `DELETE` drops the queue and the answers filed under a text; a name no
-  worker of the process has is a 404. This is the form a test wants: it
-  states the model's answer right before it sends the request, no tokenizer
-  prediction needed.
+  worker of the process has is a 404 for a request that is otherwise
+  valid. This is the form a test wants: it states the model's answer right
+  before it sends the request, no tokenizer prediction needed.
 
 For a request a worker looks in this order: its own queue, the shared queue,
 the answers filed under a text its prompt holds (its own, then the shared
@@ -737,6 +743,21 @@ without `output_ids` is encoded on the token wires with the worker's
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
 canned answer; one without `output_text` has no frames on the HTTP wire.
+
+A worker that stalls is scripted with the same fields:
+
+| The worker | The answer states |
+|------------|-------------------|
+| answers late: nothing of the call for M ms, then the answer | `"stall_ms": M` |
+| holds a gRPC call M ms and fails it | `"stall_ms": M` and a `status` |
+| goes silent for M ms between two frames | `chunks` of two cuts and `"delay_ms": M` |
+| sends a long run of one token in one frame | `output_ids` of N copies and `"chunk_tokens": N` |
+
+A `stall_ms` longer than the caller waits is a worker that never answers.
+A prefill worker answers ahead of the script, so its line's `stall_ms` is not
+read: hold a gRPC or HTTP prefill side with the `fail` hook's `stall_ms`
+(realistic mode) or `--gen-ms` (canned mode); a ZMQ prefill rank takes
+neither and answers at once.
 
 ```bash
 cargo run --release -p mock-worker -- \
@@ -788,15 +809,14 @@ what the engine says; the file replays later with no engine behind it.
   not read as a request of its wire: a replay holds nothing of such a
   call, and where its request reaches the script it finds what other
   calls of its key left, or nothing), as lines
-  `--script` reads: `input_ids` (for a decode request of the SGLang wire's
-  prepared-input road that a decode worker takes, the prompt ids of its
-  layout), `output_ids`
-  (`"output_text": ""` for an
-  answer of no tokens), `chunks` (the tokens of each frame in turn, as the
-  engine cut a streamed answer; a frame may hold none, and where no frame
-  held a token the output is the one of the completion: its cuts hold none
-  of it, an empty list for a streamed call answered by its completion
-  alone), `finish_reason`
+  `--script` reads: `input_ids` (for a request of the SGLang wire's
+  prepared-input path that has its control and a layout bound to it, as
+  a decode worker reads them, the prompt ids of that layout), `output_ids`
+  (`"output_text": ""` for an answer of no tokens), `chunks` (the tokens of
+  each frame in turn, as the engine cut a streamed answer; a frame may hold
+  none, and where no frame held a token the output is the one of the
+  completion: its cuts hold none of it, an empty list for a streamed call
+  answered by its completion alone), `finish_reason`
   (`error` where the call ended with a status ahead of the choice's
   completion, `abort` when the caller let go ahead of it), `matched_stop`,
   `prompt_tokens`, `cached_tokens` (where no completion came, the two the

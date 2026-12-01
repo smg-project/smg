@@ -520,6 +520,10 @@ impl StageRegistry {
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
     ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the tenant its
+    /// client's frame states, and a frame that states none is of no tenant.
+    ///
     /// [`RequestFacts::tenant`]: crate::engine::RequestFacts::tenant
     #[must_use]
     pub fn stating_tenants(mut self) -> Self {
@@ -542,6 +546,10 @@ impl StageRegistry {
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
     /// zero.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the band its
+    /// client's frame states, and a frame that states none is in band zero.
     ///
     /// [`RequestFacts::priority`]: crate::engine::RequestFacts::priority
     #[must_use]

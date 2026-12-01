@@ -574,6 +574,61 @@ fn a_stated_loader_rate_leaves_a_clip_of_unknown_rate_its_first_frame() {
     }
 }
 
+/// A probe that states no frame rate: the budget rule reads the clip as the
+/// engine's loader does, zero seconds long, so a stated loader rate leaves
+/// its first frame alone and the bare budget spreads as over a clip that
+/// states a rate; every other rule builds no selection of it, the other
+/// loader rules included, and the clip takes the generic filter as before.
+#[test]
+fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
+    let no_rate = metadata(None, Some(300));
+    let stated = VideoFetchConfig {
+        loader_fps: Some(1.0),
+        ..up_to_cfg(32)
+    };
+    let first = FrameSelection::from_metadata(no_rate, stated)
+        .expect("the budget rule reads a clip of unknown rate");
+    assert_eq!(first.frame_indices, vec![0]);
+    let spread = FrameSelection::from_metadata(no_rate, up_to_cfg(32))
+        .expect("the budget rule reads a clip of unknown rate");
+    assert_eq!(
+        spread.frame_indices,
+        loader_frames(300, 300, 30.0, up_to_cfg(32)).1
+    );
+    assert_eq!(spread.frame_indices.len(), 32);
+    for sampling in [
+        FrameSampling::UpToThenRate {
+            max_frames: 32,
+            rate_max_frames: 32,
+        },
+        FrameSampling::RateWalk {
+            max_frames: 32,
+            temporal_patch_size: 2,
+        },
+        FrameSampling::SteppedGroups {
+            temporal_patch_size: 2,
+            max_frames: 32,
+        },
+        FrameSampling::EvenRounded,
+        FrameSampling::TemporalGroups {
+            frame_factor: 2,
+            max_frames: 32,
+        },
+        FrameSampling::Interval,
+        FrameSampling::Even,
+    ] {
+        let cfg = VideoFetchConfig {
+            sampling,
+            ..VideoFetchConfig::default()
+        };
+        assert_eq!(
+            FrameSelection::from_metadata(no_rate, cfg),
+            None,
+            "{sampling:?}"
+        );
+    }
+}
+
 /// The loader reads a rate only above zero: a rate of zero or below, or one
 /// that is no number, states none and the budget stands alone.
 #[test]
@@ -826,9 +881,15 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
             frame_indices: vec![0],
         }
     );
+    // No frame rate either, and still no frame claimed: no loader rate stands here, so
+    // the length is never read; the pick over no frames is the loader's one frame at
+    // least, the first, as above. The prompt side is handed the rate as zero.
     assert_eq!(
-        FrameSelection::from_metadata(metadata(None, None), cfg),
-        None
+        FrameSelection::from_metadata(metadata(None, None), cfg).map(|bare| bare.sampling_info()),
+        Some(VideoSamplingInfo {
+            source_fps: 0.0,
+            frame_indices: vec![0],
+        })
     );
     // The container runs longer than the stream (an audio tail): sized by the stream.
     let selection = FrameSelection::from_metadata(

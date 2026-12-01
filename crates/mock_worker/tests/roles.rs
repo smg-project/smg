@@ -202,6 +202,83 @@ async fn a_prefill_worker_answers_the_prompt_side_alone_and_leaves_the_script_to
     );
 }
 
+/// The `stall_ms` of a scripted line is the decode side's as well: a prefill
+/// worker never takes the line, so on either wire its completion comes long
+/// before the hold would end and the line stays queued.
+#[tokio::test]
+async fn a_prefill_worker_answers_ahead_of_the_stall_its_scripted_line_states() {
+    // A minute of hold that no prefill worker reads: each answer is awaited
+    // a third of it at most.
+    let bound = Duration::from_secs(20);
+
+    let (client, name) = start(Role::Prefill, None, None)
+        .await
+        .expect("the gRPC worker starts");
+    let stalled = script::Answer::parse(&json!({"output_ids": [7, 8, 9], "stall_ms": 60_000}))
+        .expect("an answer");
+    script::enqueue(&name, vec![stalled]).expect("a known worker");
+    let frames = tokio::time::timeout(
+        bound,
+        generate(
+            &client,
+            rendezvous(request("pd-stall", &[1, 2, 3], true), 8998),
+        ),
+    )
+    .await
+    .expect("a gRPC prefill worker answers ahead of the stalled line")
+    .expect("the worker answers");
+    assert_eq!(
+        frames.len(),
+        1,
+        "the prompt side's completion alone: {frames:?}"
+    );
+    let Some(GenResp::Complete(complete)) = &frames[0].response else {
+        panic!("a Complete, not {:?}", frames[0]);
+    };
+    assert!(complete.output_ids.is_empty(), "no output: {complete:?}");
+    assert_eq!(complete.finish_reason, "stop");
+    let state = script::status(&name).expect("a known worker");
+    assert_eq!(
+        state["queued"].as_u64(),
+        Some(1),
+        "the stalled line is not taken: {state}"
+    );
+
+    let bootstrap_port = free_port().expect("a free port");
+    let (http_client, base, http_name) = start_http(Config {
+        role: Some(Role::Prefill),
+        bootstrap_base_port: Some(bootstrap_port),
+        ..Config::default()
+    })
+    .await
+    .expect("the HTTP worker starts");
+    let stalled = script::Answer::parse(&json!({"output_text": "apricot", "stall_ms": 60_000}))
+        .expect("an answer");
+    script::enqueue(&http_name, vec![stalled]).expect("a known worker");
+    let response = tokio::time::timeout(
+        bound,
+        chat(
+            &http_client,
+            &base,
+            &disaggregated_chat(Some(7), Some(bootstrap_port), false),
+        ),
+    )
+    .await
+    .expect("an HTTP prefill worker answers ahead of the stalled line")
+    .expect("the worker answers");
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.expect("the body");
+    let body: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(body["choices"][0]["message"]["content"], "");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    let state = script::status(&http_name).expect("a known worker");
+    assert_eq!(
+        state["queued"].as_u64(),
+        Some(1),
+        "the stalled line is not taken: {state}"
+    );
+}
+
 #[tokio::test]
 async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
     let bootstrap_port = free_port().expect("a free port");

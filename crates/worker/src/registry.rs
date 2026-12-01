@@ -2539,6 +2539,19 @@ impl<G: Generation> WorkerRegistry<G> {
             .clone();
         let _guard = lock.lock();
 
+        // The id was read before this lock was held. A removal that ended
+        // in between gave the URL up, and a worker laid under that id would
+        // be one no URL reaches: the registration binds the URL again.
+        if self
+            .url_to_id
+            .get(worker.url())
+            .is_none_or(|bound| *bound != worker_id)
+        {
+            drop(_guard);
+            self.forget_lock_of_missing(&worker_id, lock);
+            return self.register_inner(worker, origin);
+        }
+
         // Under the lock, reject if the URL already has an active
         // worker. A pre-reserved ID (from `reserve_id_for_url`) or a
         // same-ID re-entry from a racing caller both hit this check.

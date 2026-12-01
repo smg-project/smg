@@ -908,11 +908,12 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
 
 /// The prompt ids a recorded `Generate` request is filed under: the ones a
 /// replaying worker looks it up under. A decode request of the
-/// prepared-input road comes with its input ids cleared and its prompt in
-/// the layout its prefill side exported: where a decode worker takes the
-/// request ([`prepared`]), they are the ids of that layout. Every other
-/// request holds its own: one with no control (no worker reads a layout
-/// beside it), a prefill worker's, and one a decode worker refuses.
+/// prepared-input path comes with its input ids cleared and its prompt in
+/// the layout its prefill side exported: where the request has its
+/// control and a layout bound to it, as a decode worker reads them
+/// ([`prepared`]), they are the ids of that layout. Every other request
+/// holds its own: one with no control (no worker reads a layout beside
+/// it), a prefill worker's, and one [`prepared`] refuses.
 pub(super) fn recorded_prompt(request: sg::GenerateRequest) -> Vec<u32> {
     match prepared(Some(Role::Decode), &request) {
         Ok(Prepared::Import(prompt_ids)) => prompt_ids,
