@@ -1353,6 +1353,53 @@ impl RedisResponseStorage {
         }
         Ok((out, gone))
     }
+
+    /// Takes `ids` out of the identifier index under `index`, each only while
+    /// its record is gone ([`TAKE_OUT_GONE_SCRIPT`]). The caller read or
+    /// deleted the records by an earlier command: a response stored again
+    /// under one of the ids since then keeps its place in the index.
+    ///
+    /// A server that answers the script with an error ([`server_answered`])
+    /// gets the plain `ZREM` behind it, which takes the ids out whatever
+    /// stands under their records: there alone a response stored again since
+    /// the earlier command still loses its place. A failure without an
+    /// answer is returned as it is.
+    async fn take_out_gone<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        self.take_out_gone_by(conn, TAKE_OUT_GONE_SCRIPT, index, ids)
+            .await
+    }
+
+    /// [`Self::take_out_gone`] with the script given by its text.
+    async fn take_out_gone_by<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        script: &str,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        let script = redis::Script::new(script);
+        let mut invocation = script.key(index);
+        for id in ids {
+            invocation
+                .key(self.response_key(id.as_ref()))
+                .arg(id.as_ref());
+        }
+        let outcome: redis::RedisResult<()> = invocation.invoke_async(conn).await;
+        match outcome {
+            Err(answer) if server_answered(&answer) => {
+                let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+                conn.zrem::<_, _, ()>(index, ids)
+                    .await
+                    .map_err(ResponseStorageError::from_redis)
+            }
+            outcome => outcome.map_err(ResponseStorageError::from_redis),
+        }
+    }
 }
 
 #[async_trait]
@@ -1556,10 +1603,12 @@ impl ResponseStorage for RedisResponseStorage {
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
 
+            // The id leaves its identifier's index only while the record is
+            // still gone: a response stored again under it meanwhile keeps
+            // its place.
             if let Some(s) = safety {
-                conn.zrem::<_, _, ()>(self.safety_key(&s), id)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
+                self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
+                    .await?;
             }
         }
 
@@ -1623,11 +1672,10 @@ impl ResponseStorage for RedisResponseStorage {
         let (mut out, gone) = self
             .visible_responses(&mut conn, &response_ids, tenant)
             .await?;
-        // The ids whose hash the retention took leave the index here.
+        // The ids whose hash the retention took leave the index here, each
+        // only while its record is still gone.
         if !gone.is_empty() {
-            conn.zrem::<_, _, ()>(&key, &gone)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
+            self.take_out_gone(&mut conn, &key, &gone).await?;
         }
         if let Some(limit) = limit {
             out.truncate(limit);
@@ -1657,18 +1705,17 @@ impl ResponseStorage for RedisResponseStorage {
         }
 
         // Only the records the caller may see go; the others keep their
-        // place in the index; the ids whose hash is already gone leave it too.
+        // place in the index; the ids whose hash is already gone leave it too,
+        // each only while its record is still gone.
         let (visible, gone) = self
             .visible_responses(&mut conn, &response_ids, tenant)
             .await?;
+        if !gone.is_empty() {
+            self.take_out_gone(&mut conn, &key, &gone).await?;
+        }
         let visible_ids: Vec<String> = visible.into_iter().map(|response| response.id.0).collect();
         let count = visible_ids.len();
         if count == 0 {
-            if !gone.is_empty() {
-                conn.zrem::<_, _, ()>(&key, &gone)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
-            }
             return Ok(0);
         }
 
@@ -1686,9 +1733,7 @@ impl ResponseStorage for RedisResponseStorage {
             pipe.del(item_key);
         }
         // An index left empty goes with its last member.
-        let mut leaving = visible_ids;
-        leaving.extend(gone);
-        pipe.zrem(&key, &leaving);
+        pipe.zrem(&key, &visible_ids);
 
         pipe.query_async::<()>(&mut conn)
             .await
@@ -1696,6 +1741,24 @@ impl ResponseStorage for RedisResponseStorage {
 
         Ok(count)
     }
+}
+
+/// The take-out of ids from an identifier's index, one run on the server:
+/// `KEYS[1]` the index, `KEYS[2..]` the record keys of the ids `ARGV[1..]`, in
+/// the same order. An id leaves the index only while no key stands under its
+/// record: the caller found the record gone by an earlier command, and a
+/// response stored again under the id since then keeps its place in the index.
+const TAKE_OUT_GONE_SCRIPT: &str = "
+for i = 1, #ARGV do if redis.call('EXISTS', KEYS[i + 1]) == 0 then redis.call('ZREM', KEYS[1], ARGV[i]) end end
+";
+
+/// Whether `error` is an error the server answered, of any code: one the
+/// client knows by kind or one it does not ([`redis::ErrorKind::Extension`]).
+/// A failure without an answer (a lost connection, a timeout, an error of the
+/// client itself) is none.
+fn server_answered(error: &redis::RedisError) -> bool {
+    use redis::ErrorKind;
+    matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
 
 /// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is

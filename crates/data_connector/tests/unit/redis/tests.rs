@@ -97,6 +97,203 @@ fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fiel
 }
 
 #[test]
+fn take_out_gone_script_takes_an_id_out_only_while_its_record_is_gone() {
+    let script = TAKE_OUT_GONE_SCRIPT;
+    let check = "if redis.call('EXISTS', KEYS[i + 1]) == 0 then";
+    let take = "redis.call('ZREM', KEYS[1], ARGV[i])";
+    let checked = script
+        .find(check)
+        .expect("the record of each id is looked for");
+    let taken = script.find(take).expect("an id is taken out of the index");
+    assert!(
+        taken > checked,
+        "taken out only past the check of its record"
+    );
+    assert!(
+        script.contains(&format!("for i = 1, #ARGV do {check} {take} end end")),
+        "the check guards the take-out of every id: {script}"
+    );
+    assert_eq!(
+        script.matches("'ZREM'").count(),
+        1,
+        "one take-out, the guarded one"
+    );
+}
+
+/// Both sides of the take-out's check on a live server: an id whose record
+/// stands (a response stored again under it since the read that found it
+/// gone) stays in the index, an id whose record is gone leaves it. The plain
+/// `ZREM` takes the id of a standing record out: the control.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn the_take_out_keeps_an_id_whose_record_stands_and_takes_one_whose_record_is_gone() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+    let mut conn = storage.conn().await.expect("connect");
+
+    // Names of this run alone: an index that holds two ids, one record stands.
+    let run = StoredResponse::new(None).id.0;
+    let index = storage.safety_key(&format!("sid_take_out_{run}"));
+    let (stands, gone) = (format!("{run}_stands"), format!("{run}_gone"));
+    let record = storage.response_key(&stands);
+    redis::pipe()
+        .zadd(&index, &stands, 1)
+        .zadd(&index, &gone, 2)
+        .hset(&record, "id", &stands)
+        .query_async::<()>(&mut conn)
+        .await
+        .expect("the layout");
+
+    storage
+        .take_out_gone(&mut conn, &index, &[&stands, &gone])
+        .await
+        .expect("the take-out");
+    let left: Vec<String> = conn.zrange(&index, 0, -1).await.expect("the index");
+    assert_eq!(
+        left,
+        [stands.as_str()],
+        "the id whose record stands stays, the id whose record is gone leaves"
+    );
+
+    conn.zrem::<_, _, ()>(&index, &stands)
+        .await
+        .expect("the plain take-out");
+    let left: Vec<String> = conn.zrange(&index, 0, -1).await.expect("the index");
+    assert!(
+        left.is_empty(),
+        "the plain take-out loses the id of a record that stands: {left:?}"
+    );
+    conn.del::<_, ()>(&record).await.expect("the record leaves");
+}
+
+/// A server error as the client reads it off the wire.
+fn server_error(line: &str) -> redis::RedisError {
+    redis::parse_redis_value(format!("-{line}\r\n").as_bytes())
+        .and_then(redis::Value::extract_error)
+        .expect_err("an error line")
+}
+
+#[test]
+fn an_error_counts_as_answered_by_the_server_whatever_its_code() {
+    for answer in [
+        "CROSSSLOT Keys in request don't hash to the same slot",
+        "NOPERM this user has no permissions to run the 'evalsha' command",
+        "ERR unknown command 'EVALSHA', with args beginning with: 'abc' '2'",
+        "ERR value is not an integer or out of range",
+        "READONLY You can't write against a read only replica.",
+    ] {
+        assert!(
+            server_answered(&server_error(answer)),
+            "an answer: {answer}"
+        );
+    }
+    // Codes the client has no kind for.
+    for answer in [
+        "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+        "WRONGTYPE Operation against a key holding the wrong kind of value",
+    ] {
+        let answer = server_error(answer);
+        assert_eq!(answer.kind(), redis::ErrorKind::Extension);
+        assert!(server_answered(&answer), "an answer: {answer}");
+    }
+}
+
+#[test]
+fn a_failure_without_an_answer_does_not_count_as_answered_by_the_server() {
+    for kind in [std::io::ErrorKind::BrokenPipe, std::io::ErrorKind::TimedOut] {
+        let lost = redis::RedisError::from(std::io::Error::new(kind, "no answer came"));
+        assert!(!server_answered(&lost), "no answer: {kind:?}");
+    }
+    let client = redis::RedisError::from((redis::ErrorKind::Client, "an error of the client"));
+    assert!(
+        !server_answered(&client),
+        "no answer: an error of the client"
+    );
+}
+
+/// A server that answers the take-out's script with an error gets the plain
+/// `ZREM` behind it: handed a script that answers what a slot-checking server
+/// answers, one that answers a plain error and one that answers a code the
+/// client has no kind for, the helper takes the id out behind each. Handed a
+/// script that runs and takes nothing out, it leaves the id: the control.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn an_error_answer_to_the_take_out_script_is_followed_by_the_plain_take_out() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+    let mut conn = storage.conn().await.expect("connect");
+
+    // Names of this run alone: an index that holds one id whose record is gone.
+    let run = StoredResponse::new(None).id.0;
+    let index = storage.safety_key(&format!("sid_answered_{run}"));
+    let gone = format!("{run}_gone");
+    redis::pipe()
+        .zadd(&index, &gone, 1)
+        .query_async::<()>(&mut conn)
+        .await
+        .expect("the layout");
+
+    storage
+        .take_out_gone_by(&mut conn, "return 0", &index, &[&gone])
+        .await
+        .expect("a script that runs");
+    let left: Vec<String> = conn.zrange(&index, 0, -1).await.expect("the index");
+    assert_eq!(
+        left,
+        [gone.as_str()],
+        "no plain take-out behind a script that ran"
+    );
+
+    for answer in [
+        "CROSSSLOT Keys in request do not hash to the same slot",
+        "ERR this case fails the script",
+        "BUSY this case answers a code the client has no kind for",
+    ] {
+        redis::pipe()
+            .zadd(&index, &gone, 1)
+            .query_async::<()>(&mut conn)
+            .await
+            .expect("the layout");
+        storage
+            .take_out_gone_by(
+                &mut conn,
+                &format!("return redis.error_reply('{answer}')"),
+                &index,
+                &[&gone],
+            )
+            .await
+            .expect("the plain take-out behind the error answer");
+        let left: Vec<String> = conn.zrange(&index, 0, -1).await.expect("the index");
+        assert!(
+            left.is_empty(),
+            "the plain take-out follows the answer {answer}: {left:?}"
+        );
+    }
+}
+
+#[test]
 fn the_object_field_argument_is_empty_when_the_schema_skips_the_column() {
     let storage = |schema: Option<SchemaConfig>| {
         RedisResponseStorage::new(
