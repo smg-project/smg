@@ -3724,6 +3724,7 @@ mod tests {
         for (flag, sticky) in [
             ("off", GroupedDpSticky::Off),
             ("hash", GroupedDpSticky::Hash),
+            ("balanced", GroupedDpSticky::Balanced),
         ] {
             let config = cli_args_from(&["--grouped-dp-sticky", flag])
                 .to_router_config(vec![], vec![])

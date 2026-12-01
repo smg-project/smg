@@ -1667,7 +1667,7 @@ class RouterArgs:
         routing_group.add_argument(
             f"--{prefix}grouped-dp-sticky",
             type=str,
-            choices=["off", "hash"],
+            choices=["off", "hash", "balanced"],
             default=RouterArgs.grouped_dp_sticky,
             help=(
                 "Whether, and how, a request that carries a routing key is pinned to one"
