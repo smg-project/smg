@@ -56,27 +56,29 @@ impl DecisionInput {
         match self {
             Self::Text(text) => text.clone(),
             Self::Messages(messages) => {
-                // The joined length is known before a byte is copied: every
-                // text that is not empty, and one space ahead of each but the
-                // first. The buffer takes that size once.
+                // Sized before a byte is copied; a text that stands alone is its own copy.
                 let mut len = 0_usize;
+                let mut first = "";
                 for_each_text(messages, |content| {
                     if !content.is_empty() {
+                        if len == 0 {
+                            first = content;
+                        }
                         len += content.len() + usize::from(len != 0);
                     }
                 });
-                let mut text = String::with_capacity(len);
-                if len != 0 {
+                if len == first.len() {
+                    first.to_owned()
+                } else {
+                    let mut text = String::with_capacity(len);
                     for_each_text(messages, |content| append_text(&mut text, content));
+                    text
                 }
-                text
             }
         }
     }
 }
 
-/// Hands every text of `messages` to `visit` in evidence order, skipping
-/// image data.
 fn for_each_text<'a>(messages: &'a [DecisionInputMessage], mut visit: impl FnMut(&'a str)) {
     for message in messages {
         match &message.content {

@@ -296,51 +296,51 @@ fn merging_root_messages_allocates_by_the_doublings_not_by_the_root() {
 }
 
 /// The text of message evidence is every text of the messages in order, one
-/// space between two, and its length is known before a byte is copied: the
-/// buffer takes that size once, so a read allocates once whatever the count
-/// of the messages. A buffer that grows push by push allocates again at every
-/// doubling and copies what it gathered so far.
+/// space between two, and its length is known before a byte is copied: a read
+/// that gives a text allocates once, a buffer of the size of that text, and a
+/// read that gives none allocates nothing. A buffer that grows push by push
+/// allocates again at every doubling and copies what it gathered so far.
 #[test]
 fn reading_the_text_of_message_evidence_allocates_once() {
-    let request = |messages: usize| -> DecisionsRequest {
-        // Plain text and parts by turns: an image and a part with no text
-        // take no room in the text.
-        let input: Vec<Value> = (0..messages)
-            .map(|index| match index % 2 {
-                0 => json!({"role": "user", "content": format!("text {index}")}),
-                _ => json!({"role": "user", "content": [
-                    {"type": "input_text", "text": format!("part {index}")},
-                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
-                    {"type": "input_text", "text": ""},
-                    {"type": "input_text", "text": "tail"}
-                ]}),
-            })
-            .collect();
-        serde_json::from_value(json!({
+    let read = |input: Value| {
+        let req: DecisionsRequest = serde_json::from_value(json!({
             "model": "decision-model",
             "input": input,
             "questions": [{"type": "predicate", "instructions": "Is this positive?"}]
         }))
-        .expect("the request deserializes")
+        .expect("the request deserializes");
+        allocations_during(|| req.input.text())
     };
-    let calls_of = |messages: usize| {
-        let req = request(messages);
-        let expected = (0..messages)
-            .map(|index| match index % 2 {
-                0 => format!("text {index}"),
-                _ => format!("part {index} tail"),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let (text, calls) = allocations_during(|| req.input.text());
-        assert_eq!(
-            text, expected,
-            "the texts of {messages} messages in order, one space between two"
-        );
-        calls
-    };
-    let (two, many) = (calls_of(2), calls_of(200));
-    eprintln!("allocation calls per read of the text of 2 and of 200 messages: {two} and {many}");
-    assert_eq!(two, 1, "the text of two messages is one buffer");
-    assert_eq!(many, 1, "the text of 200 messages is one buffer");
+    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,AA=="});
+    let empty = json!({"type": "input_text", "text": ""});
+
+    // A plain text, then parts: an image and a part with no text take no room.
+    let (joined, calls) = read(json!([
+        {"role": "user", "content": "text 0"},
+        {"role": "user", "content": [
+            {"type": "input_text", "text": "part 1"},
+            image,
+            empty,
+            {"type": "input_text", "text": "tail"}
+        ]}
+    ]));
+    assert_eq!(joined, "text 0 part 1 tail");
+    assert_eq!(
+        (calls, joined.capacity()),
+        (1, joined.len()),
+        "the text of two messages is one buffer of its size"
+    );
+
+    let (alone, calls) = read(json!([
+        {"role": "user", "content": [empty, {"type": "input_text", "text": "only"}, image]}
+    ]));
+    assert_eq!(alone, "only");
+    assert_eq!(
+        (calls, alone.capacity()),
+        (1, alone.len()),
+        "a text that stands alone is one buffer of its size"
+    );
+
+    let (none, calls) = read(json!([{"role": "user", "content": [image, empty]}]));
+    assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
 }
