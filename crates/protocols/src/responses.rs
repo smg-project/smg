@@ -4785,6 +4785,62 @@ fn all_declared_tools(
     top_level.chain(inline)
 }
 
+/// The length from which an allowed list gathers the declared names once
+/// instead of searching the declarations for each of its references.
+const GATHER_DECLARED_NAMES_FROM: usize = 16;
+
+/// The names a bare function reference of an allowed list can name: every
+/// declared function and every function member of an inline `functions`
+/// namespace.
+fn bare_function_names<'a>(
+    tools: impl Iterator<Item = (&'a ResponseTool, bool)>,
+) -> impl Iterator<Item = &'a str> {
+    tools
+        .flat_map(|(tool, from_inline)| {
+            let (function, members) = match tool {
+                ResponseTool::Function(function) => {
+                    (Some(function.function.name.as_str()), &[][..])
+                }
+                ResponseTool::Namespace(namespace)
+                    if from_inline && namespace.name == "functions" =>
+                {
+                    (None, namespace.tools.as_slice())
+                }
+                _ => (None, &[][..]),
+            };
+            function
+                .into_iter()
+                .chain(members.iter().filter_map(|member| match member {
+                    NamespaceTool::Function(function) => Some(function.function.name.as_str()),
+                    NamespaceTool::Custom(_) => None,
+                }))
+        })
+        .inspect(|_| {
+            #[cfg(test)]
+            count_declared_name_read();
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The declared names this thread read to check an allowed list: the work
+    /// a unit test counts, with the harness running each test on a thread of
+    /// its own.
+    static DECLARED_NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one declared name read on this thread.
+#[cfg(test)]
+fn count_declared_name_read() {
+    DECLARED_NAMES_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The declared names this thread read so far.
+#[cfg(test)]
+fn declared_names_read() -> u64 {
+    DECLARED_NAMES_READ.with(std::cell::Cell::get)
+}
+
 /// Validates tool_choice requires tools and references exist
 fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), ValidationError> {
     let Some(tool_choice) = &request.tool_choice else {
@@ -4865,18 +4921,32 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
                 ));
             }
 
-            // Validate that all function tool references exist
+            // Validate that all function tool references exist. A short list
+            // searches the declarations for each reference; a longer one
+            // gathers the declared names once, so its work grows with the
+            // references plus the declarations.
+            let declared = (allowed_tools.len() >= GATHER_DECLARED_NAMES_FROM)
+                .then(|| bare_function_names(tools()).collect::<HashSet<&str>>());
             for tool_ref in allowed_tools {
                 if let ToolReference::Function { name } = tool_ref {
-                    let found = tools().any(|(tool, from_inline)| match tool {
-                        ResponseTool::Function(function) => function.function.name == *name,
-                        ResponseTool::Namespace(namespace) if from_inline && namespace.name == "functions" => {
-                            namespace.tools.iter().any(|member| {
-                                matches!(member, NamespaceTool::Function(function) if function.function.name == *name)
-                            })
-                        }
-                        _ => false,
-                    });
+                    let found = match &declared {
+                        Some(declared) => declared.contains(name.as_str()),
+                        None => tools().any(|(tool, from_inline)| match tool {
+                            ResponseTool::Function(function) => {
+                                #[cfg(test)]
+                                count_declared_name_read();
+                                function.function.name == *name
+                            }
+                            ResponseTool::Namespace(namespace) if from_inline && namespace.name == "functions" => {
+                                namespace.tools.iter().any(|member| {
+                                    #[cfg(test)]
+                                    count_declared_name_read();
+                                    matches!(member, NamespaceTool::Function(function) if function.function.name == *name)
+                                })
+                            }
+                            _ => false,
+                        }),
+                    };
                     if !found {
                         return Err(invalid(
                             "tool_choice_tool_not_found",
@@ -7144,5 +7214,192 @@ mod tests {
             before,
             "an item that is not a bare message is returned as it came"
         );
+    }
+
+    fn function_tool(name: &str) -> Value {
+        serde_json::json!({"type": "function", "name": name, "parameters": {"type": "object"}})
+    }
+
+    fn namespace_tool(name: &str, members: &[String]) -> Value {
+        let members: Vec<Value> = members.iter().map(|member| function_tool(member)).collect();
+        serde_json::json!({"type": "namespace", "name": name, "description": "", "tools": members})
+    }
+
+    /// A request with top-level `tools`, the `inline` declarations of one
+    /// input item and an allowed list of the function names `asked`.
+    fn allowed_list_request(
+        tools: Vec<Value>,
+        inline: Vec<Value>,
+        asked: &[String],
+    ) -> ResponsesRequest {
+        let allowed: Vec<Value> = asked
+            .iter()
+            .map(|name| serde_json::json!({"type": "function", "name": name}))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "tools": tools,
+            "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": allowed},
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": inline},
+                {
+                    "type": "message",
+                    "id": "msg_user",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}]
+                }
+            ]
+        }))
+        .expect("the request deserializes")
+    }
+
+    /// What the validation of a request answers about its tool choice: the
+    /// code and the message of the refusal, or `None` where it has none.
+    fn tool_choice_refusal(request: &ResponsesRequest) -> Option<(String, String)> {
+        request.validate().err().and_then(|errors| {
+            errors
+                .field_errors()
+                .values()
+                .flat_map(|errors| errors.iter())
+                .find(|error| error.code.starts_with("tool_choice"))
+                .map(|error| {
+                    (
+                        error.code.to_string(),
+                        error.message.as_deref().unwrap_or_default().to_owned(),
+                    )
+                })
+        })
+    }
+
+    /// Validating a request whose allowed list names many functions reads the
+    /// declared names a number of times that grows with the request, not with
+    /// the list times the declarations: each declared name once.
+    #[test]
+    fn an_allowed_list_reads_the_declared_names_once() {
+        const COUNT: usize = 1_024;
+        // The 1,024 functions and the 1,024 inline members, each once.
+        const READS: u64 = 2 * 1_024;
+        let top: Vec<String> = (0..COUNT).map(|index| format!("top_{index:04}")).collect();
+        let members: Vec<String> = (0..COUNT)
+            .map(|index| format!("member_{index:04}"))
+            .collect();
+        let request = allowed_list_request(
+            top.iter().map(|name| function_tool(name)).collect(),
+            vec![namespace_tool("functions", &members)],
+            &members,
+        );
+
+        let before = declared_names_read();
+        let refusal = tool_choice_refusal(&request);
+        let read = declared_names_read() - before;
+
+        assert_eq!(refusal, None);
+        assert!(
+            read <= READS,
+            "{read} declared names read for {COUNT} functions, {COUNT} inline members and \
+             {COUNT} references"
+        );
+    }
+
+    /// The declared names the validation reads to check an allowed list of the
+    /// first `names` of 64 inline members, declared behind 8 functions.
+    fn declared_names_read_for_a_list_of(names: usize) -> u64 {
+        let top: Vec<String> = (0..8).map(|index| format!("top_{index}")).collect();
+        let members: Vec<String> = (0..64).map(|index| format!("member_{index:02}")).collect();
+        let request = allowed_list_request(
+            top.iter().map(|name| function_tool(name)).collect(),
+            vec![namespace_tool("functions", &members)],
+            &members[..names],
+        );
+
+        let before = declared_names_read();
+        let refusal = tool_choice_refusal(&request);
+        let read = declared_names_read() - before;
+
+        assert_eq!(refusal, None);
+        read
+    }
+
+    /// An allowed list under 16 names searches the declarations for each
+    /// reference: the n-th of 15 reads the 8 functions and n members.
+    #[test]
+    fn an_allowed_list_under_sixteen_names_searches_the_declarations() {
+        assert_eq!(declared_names_read_for_a_list_of(15), 15 * 8 + 120);
+    }
+
+    /// An allowed list of 16 names reads each declared name once: the 8
+    /// functions and the 64 members.
+    #[test]
+    fn an_allowed_list_of_sixteen_names_reads_each_declared_name_once() {
+        assert_eq!(declared_names_read_for_a_list_of(16), 8 + 64);
+    }
+
+    /// An allowed list is accepted where every reference names a declared
+    /// function or a function member of an inline `functions` namespace, and
+    /// refused for the first reference that names neither, alike where the
+    /// declarations are searched and where their names are gathered.
+    #[test]
+    fn an_allowed_list_is_refused_for_its_first_reference_that_is_not_declared() {
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let request = |asked: &[String]| {
+            allowed_list_request(
+                vec![
+                    function_tool("top"),
+                    namespace_tool("functions", &names(&["top_member"])),
+                ],
+                vec![
+                    function_tool("inline"),
+                    namespace_tool("functions", &names(&["inline_member"])),
+                    namespace_tool("other", &names(&["elsewhere"])),
+                ],
+                asked,
+            )
+        };
+        let not_found = |name: &str| {
+            Some((
+                "tool_choice_tool_not_found".to_owned(),
+                format!(
+                    "Invalid value for 'tool_choice.tools': tool '{name}' not found in 'tools'."
+                ),
+            ))
+        };
+        for length in [GATHER_DECLARED_NAMES_FROM - 1, GATHER_DECLARED_NAMES_FROM] {
+            let declared: Vec<String> = ["top", "inline", "inline_member"]
+                .iter()
+                .cycle()
+                .take(length)
+                .map(|name| (*name).to_owned())
+                .collect();
+            assert_eq!(
+                tool_choice_refusal(&request(&declared)),
+                None,
+                "a list of {length} declared names"
+            );
+
+            // A member of a top-level namespace, a member of another inline
+            // namespace and a name nothing declares.
+            for missing in ["top_member", "elsewhere", "undeclared"] {
+                for at in [0, length - 1] {
+                    let mut asked = declared.clone();
+                    asked[at] = missing.to_owned();
+                    assert_eq!(
+                        tool_choice_refusal(&request(&asked)),
+                        not_found(missing),
+                        "a list of {length} with {missing} at {at}"
+                    );
+                }
+            }
+
+            let mut asked = declared.clone();
+            asked[1] = "first_missing".to_owned();
+            asked[length - 1] = "later_missing".to_owned();
+            assert_eq!(
+                tool_choice_refusal(&request(&asked)),
+                not_found("first_missing"),
+                "a list of {length} with two names nothing declares"
+            );
+        }
     }
 }
