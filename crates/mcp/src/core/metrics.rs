@@ -115,16 +115,33 @@ impl McpMetrics {
     }
 
     /// Get latency stats for a specific tool.
+    ///
+    /// A dynamic server's tool has stats only while a connection to that
+    /// server is pooled.
     pub fn tool_latency(&self, tool: &QualifiedToolName) -> Option<LatencySnapshot> {
         self.tool_latencies.get(tool).map(|stats| stats.snapshot())
     }
 
     /// Get latency stats for all tools.
+    ///
+    /// A dynamic server's tools are listed only while a connection to that
+    /// server is pooled.
     pub fn all_tool_latencies(&self) -> Vec<(QualifiedToolName, LatencySnapshot)> {
         self.tool_latencies
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().snapshot()))
             .collect()
+    }
+
+    /// Drops the latency stats of every tool of `server_key`.
+    pub(crate) fn forget_server_latencies(&self, server_key: &str) {
+        self.tool_latencies
+            .retain(|tool, _| tool.server_key() != server_key);
+    }
+
+    /// Drops the latency stats of `tool`.
+    pub(crate) fn forget_tool_latency(&self, tool: &QualifiedToolName) {
+        self.tool_latencies.remove(tool);
     }
 
     /// Reset all metrics to zero.
