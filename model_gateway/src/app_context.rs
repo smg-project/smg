@@ -1418,9 +1418,9 @@ impl AppContextBuilder {
     /// writes the controller's worker list into this process's own
     /// registry, through the crate's holder of worker objects over that
     /// registry. Each object is handed this context's connector, as a
-    /// worker this gateway registers is. The engine decides over that list
-    /// as over one this gateway registered, and under the spec the
-    /// controller pushes over the link.
+    /// worker this gateway registers is, and its card the gateway's model
+    /// aliases. The engine decides over that list as over one this gateway
+    /// registered, and under the spec the controller pushes over the link.
     ///
     /// The keeper reads those pushes too ([`LinkKeeper::read_pushes`]),
     /// over `stages`, the table the start was handed, or the stock one, and
@@ -1470,8 +1470,11 @@ impl AppContextBuilder {
                 .policy_registry
                 .as_ref()
                 .ok_or_else(|| unset("policy_registry"))?;
+            // The gateway's own names for models reach each followed worker's
+            // card, as its registration settings reach a registered one's.
             let objects = Objects::new(Arc::clone(registry))
-                .with_connector(Arc::clone(&self.engine_connector));
+                .with_connector(Arc::clone(&self.engine_connector))
+                .with_model_aliases(config.model_aliases.clone());
             let objects = Arc::new(objects);
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             info!(

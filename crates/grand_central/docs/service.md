@@ -278,6 +278,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - `--grand-central-address HOST:PORT` puts the SMG gateway under the service. It needs `--grand-central on`.
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
+- Its `--model-alias` names a followed worker's model as it names a registered worker's: a request that names an alias finds the worker.
+- It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. It waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
