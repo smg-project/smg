@@ -6,8 +6,9 @@
 //! one) fails the test; it is lowered on purpose when a copy goes.
 //!
 //! The counts are exact for the stages the crate owns outright (the copy, the preprocess
-//! and the move) and run with every task inline on the test thread, so no pool thread
-//! allocates into the window. The decode's own calls depend on which decoder is loaded
+//! and the move). Every task runs inline on the test thread, because a window counts
+//! what its own thread allocates: work handed to a pool thread would allocate there
+//! and the pin would read low. The decode's own calls depend on which decoder is loaded
 //! (TurboJPEG and libwebp are runtime bindings; their C allocations never reach this
 //! allocator), so the decode pin counts the large buffers only, per decoder: the TurboJPEG
 //! binding decodes a frame of 256 KiB or more into a buffer from the pool, and the fallback
@@ -31,11 +32,11 @@ mod common;
 use std::{
     io::Cursor,
     path::Path,
-    sync::{atomic::Ordering, Arc, Mutex, MutexGuard},
+    sync::{Arc, Barrier, Mutex, MutexGuard},
 };
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, BYTES, CALLS, LARGE, LARGE_CALLS};
+use common::counting_alloc::{Counting, LARGE, OWN};
 use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
@@ -55,8 +56,9 @@ use llm_multimodal::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The counters are process-wide and libtest runs tests on parallel threads: every
-/// measured window holds this lock.
+/// A window counts its own thread alone, but what a path allocates depends on what the
+/// process holds (its buffer pool, its parallelism mode) and libtest runs tests on
+/// parallel threads: every measured window holds this lock.
 static WINDOW: Mutex<()> = Mutex::new(());
 
 fn window() -> MutexGuard<'static, ()> {
@@ -73,16 +75,45 @@ struct Count {
 }
 
 fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
-    let calls = CALLS.load(Ordering::Relaxed);
-    let bytes = BYTES.load(Ordering::Relaxed);
-    let large = LARGE_CALLS.load(Ordering::Relaxed);
+    let [calls, bytes, large] = OWN.get();
     let value = work();
+    let [calls_after, bytes_after, large_after] = OWN.get();
     let count = Count {
-        calls: CALLS.load(Ordering::Relaxed) - calls,
-        bytes: BYTES.load(Ordering::Relaxed) - bytes,
-        large: LARGE_CALLS.load(Ordering::Relaxed) - large,
+        calls: calls_after - calls,
+        bytes: bytes_after - bytes,
+        large: large_after - large,
     };
     (value, count)
+}
+
+/// A window reads what its own thread allocates: a thread that allocates beside it, as
+/// the test harness and a test that starts or ends do, adds nothing to it.
+#[test]
+fn a_counted_window_reads_its_own_thread_alone() {
+    let _window = window();
+    let (start, done) = (Barrier::new(2), Barrier::new(2));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..1000 {
+                drop(std::hint::black_box(Vec::<u8>::with_capacity(64)));
+            }
+            done.wait();
+        });
+        let ((), count) = counted(|| {
+            start.wait();
+            done.wait();
+        });
+        assert_eq!(
+            count,
+            Count {
+                calls: 0,
+                bytes: 0,
+                large: 0
+            },
+            "a thread beside the window allocated 1,000 times"
+        );
+    });
 }
 
 /// The Qwen3-VL family's image preprocessing settings (its checkpoint's
@@ -445,7 +476,8 @@ const PINS: &[Pin] = &[
 #[test]
 fn every_stage_allocates_what_it_allocates_today() {
     let _window = window();
-    // Every task on this thread: no pool thread allocates into a measured window.
+    // Every task on this thread: a window counts its own thread alone, so work handed to a
+    // pool thread would go uncounted and the pin would read low.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
@@ -766,7 +798,8 @@ fn a_pillow_resize_copies_no_rgb8_image() {
 #[test]
 fn a_jpeg_s_header_read_copies_no_file() {
     let _window = window();
-    // Every task on this thread: no pool thread allocates into a measured window.
+    // Every task on this thread: a window counts its own thread alone, so work handed to a
+    // pool thread would go uncounted and the pin would read low.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
