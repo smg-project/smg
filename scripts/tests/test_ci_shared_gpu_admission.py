@@ -10,6 +10,27 @@ import pytest
 import yaml
 
 
+def test_shared_admission_remains_opt_in_on_a_separate_runner():
+    root = Path(__file__).resolve().parents[2]
+    reusable = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())
+    # PyYAML's YAML 1.1 loader represents the unquoted workflow `on` key as True.
+    trigger = reusable.get("on", reusable.get(True))
+    assert trigger["workflow_call"]["inputs"]["gpu_lease"]["default"] is False
+    workflow = yaml.safe_load((root / ".github/workflows/pr-test-rust.yml").read_text())
+    callers = [
+        job["with"] for job in workflow["jobs"].values() if "gpu_lease" in job.get("with", {})
+    ]
+    assert callers
+    for inputs in callers:
+        tier = inputs["gpu_tier"]
+        assert inputs["gpu_lease"] == "${{ vars.SMG_AMD_SHARED_GPUS == 'true' }}"
+        assert inputs["runner"] == (
+            "${{ vars.SMG_AMD_SHARED_GPUS == 'true' && "
+            f"(vars.SMG_RUNNER_AMD_SHARED_GPU_{tier} || '{tier}-gpu-mi300x-shared') || "
+            f"vars.SMG_RUNNER_AMD_GPU_{tier} || '{tier}-gpu-mi300x' " + "}}"
+        )
+
+
 @pytest.mark.parametrize("optimized", [False, True])
 @pytest.mark.parametrize("actual", [0, 1, 2])
 def test_shared_device_count_guard(optimized, actual):

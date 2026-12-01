@@ -140,7 +140,7 @@ on:
         type: string
         default: ""
       gpu_lease:
-        description: "Use a pre-admitted shared AMD runner; requires the operator-installed container hook"
+        description: "Use a dedicated shared AMD runner; requires qualified host admission and the installed container hook"
         required: false
         type: boolean
         default: false

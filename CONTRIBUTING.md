@@ -218,6 +218,20 @@ must match that tier. Test paths and filters remain normal workflow inputs;
 adding a caller requires no new admission implementation. The chat row is the
 first opt-in consumer, not an allowlist in the lease mechanism.
 
+Infra may deploy first with sharing disabled. SMG does not need to wait for the
+Router workflow PR to merge; each consumer enables and rolls back independently
+after its own qualification.
+
+The existing mixed AMD runner uses an independent preclaim service: it takes
+an exclusive host lease before its Listener starts, and the job-start hook verifies
+that same lease. Preserve its registrations, labels, services and recovery logic.
+Before enabling sharing, every exclusive admission path must reject retained
+shared claims while holding the host lock. The inspected MI300 preclaim package
+needs the [infra compatibility patch](https://github.com/andyluo7/vllm-router-ci/pull/11)
+and renewed exact-source qualification; merging this workflow does not provide it.
+A workflow-step check is too late to protect admission because its container
+already exists. Keep `SMG_AMD_SHARED_GPUS` off until that host-side work is qualified.
+
 Enable only after deploying and qualifying shared admission from
 [vllm-router-ci](https://github.com/andyluo7/vllm-router-ci). The dedicated runner
 must acquire its GPU lease **before accepting the job**, then use the installed
@@ -230,7 +244,8 @@ or allocate devices in a workflow step: the job container already exists then.
 The shared container has private PID, IPC and network namespaces. Before enabling,
 run concurrent jobs and cancel one to verify the other's resources are unaffected.
 CPU workflow checks do not establish that live-runtime result. Roll back by
-disabling the flag, then draining the dedicated shared runners.
+disabling the flag, then draining the dedicated shared runners. Retain host-side
+claim guards until all shared claims have been resolved.
 
 ### Benchmark workflows
 
