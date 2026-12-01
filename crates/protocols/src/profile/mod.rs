@@ -1384,4 +1384,46 @@ mod tests {
         });
         assert_eq!(reads, [8_256, 258, 2_000, 16_000]);
     }
+    /// The set of a long turn ends with its turn, as the list does: a result
+    /// behind another role, or behind a later assistant turn that issued
+    /// other calls, is not answered from the set of the turn before.
+    #[test]
+    fn the_calls_of_a_long_turn_end_with_the_turn() {
+        let history = |between: serde_json::Value| -> ChatCompletionRequest {
+            let issued: Vec<serde_json::Value> = (0..129)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("call_{index:05}"), "type": "function",
+                        "function": {"name": "add_integers", "arguments": "{}"}
+                    })
+                })
+                .collect();
+            serde_json::from_value(serde_json::json!({"model": "local-model", "messages": [
+                {"role": "user", "content": "Add them."},
+                {"role": "assistant", "content": null, "tool_calls": issued},
+                between,
+                {"role": "tool", "tool_call_id": "call_00000", "content": "42"}
+            ]}))
+            .expect("a chat request")
+        };
+        let profile = ProviderProfile::OpenAi;
+        let user_between = history(serde_json::json!({"role": "user", "content": "Never mind."}));
+        assert_eq!(
+            profile.unanswerable_tool_result(&user_between.messages),
+            Some("call_00000"),
+            "another role spoke since the turn of 129 calls"
+        );
+        let short_turn_between = history(serde_json::json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{
+                "id": "call_other", "type": "function",
+                "function": {"name": "add_integers", "arguments": "{}"}
+            }]
+        }));
+        assert_eq!(
+            profile.unanswerable_tool_result(&short_turn_between.messages),
+            Some("call_00000"),
+            "a later turn of one call issued another id"
+        );
+    }
 }
