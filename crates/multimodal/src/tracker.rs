@@ -321,7 +321,9 @@ impl AsyncMultiModalTracker {
     /// model's reference default) instead of the connector default. Under
     /// [`FrameSampling::UpTo`] it is also the rate stated for the engine's
     /// loader: a clip gives at most `floor(duration x rate)` frames, one at
-    /// least.
+    /// least. The loader holds its rate to no range: under that rule a finite
+    /// rate above zero outside the range of a part's `fps` is the loader's
+    /// alone, and the sampling rate stays the connector default.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
