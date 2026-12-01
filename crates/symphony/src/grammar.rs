@@ -1029,10 +1029,11 @@ impl Format {
             // derives nothing of its own.
             CallSyntax::ForcedArguments | CallSyntax::ForcedList => return None,
         };
-        // Inside the answer the prompt opened, the model is past its thought. A block's one way in
-        // closes the answer itself. A tag that starts in the turn's own state follows the
-        // answer's close: the rows back to that state, or, where the close lands there, the
-        // turn's text, which a template writes between two messages.
+        // Inside the answer the prompt opened, the model is past its thought. XTML's block closes
+        // the answer on its way in for one call; for several calls the answer's close stands once
+        // ahead of the ways in that close nothing. A tag that starts in the turn's own state
+        // follows the answer's close: the rows back to that state, or, where the close lands
+        // there, the turn's text, which a template writes between two messages.
         if let Some(answer) = opened {
             let block = markers.is_some_and(|markers| markers.block.is_some());
             let tag = match self.call_syntax()? {
