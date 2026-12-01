@@ -369,7 +369,7 @@ impl Engine {
     /// from the first to the first that asks nothing. None under a
     /// document that states no request field, and for a model no binding
     /// names.
-    fn takers<'a, 'm>(
+    pub(super) fn takers<'a, 'm>(
         &'a self,
         model: &'m str,
         phase: Phase,

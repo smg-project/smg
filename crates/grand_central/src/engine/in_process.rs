@@ -51,6 +51,7 @@
 //! that read who holds a prompt, the record of the prefixes it sent
 //! ([`overlap`]).
 
+mod binding_labels;
 mod budget;
 mod by_canary;
 mod document;
@@ -364,13 +365,15 @@ pub(crate) struct PoolMembers {
     /// them at its first whole decision.
     records: OnceLock<PoolRecords>,
     /// The model and the phase the list was first asked for under a
-    /// document a stage of which reads a named signal, and whether a
-    /// decision of that model at that phase reads one
-    /// ([`Self::reads_signal`]): such a decision reads the list's signal
-    /// cells beside its records. A single request's list is asked for the
+    /// document that asks a word ahead of a decision, and the list's two
+    /// words for a decision of that model at that phase. The first says
+    /// whether it reads a named signal ([`Self::reads_signal`]): such a
+    /// decision reads the list's signal cells beside its records. The
+    /// second says whether a made single request is asked a word ahead
+    /// ([`Self::asks_ahead`]). A single request's list is asked for the
     /// single phase, a pair's prefills for the prefill phase and its
     /// decodes for the decode phase.
-    signal: OnceLock<(Box<str>, Phase, bool)>,
+    ahead: OnceLock<(Box<str>, Phase, (bool, bool))>,
     /// The wires the list's workers are dialed on ([`Self::wires`]): read
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
@@ -870,7 +873,7 @@ impl InProcess {
             // membership keeps changing does not lean on its first one.
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
             records: OnceLock::new(),
-            signal: OnceLock::new(),
+            ahead: OnceLock::new(),
             wires: OnceLock::new(),
             alone: OnceLock::new(),
             shadow: OnceLock::new(),
@@ -1457,8 +1460,13 @@ impl Loaded<'_, '_> {
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
-    /// ([`signals::decide`]). A document none of whose stages reads one
-    /// pays one test.
+    /// ([`signals::decide`]). A request whose binding holds its workers to
+    /// labels is held to the workers that carry them, ahead of every way
+    /// its decision can run ([`binding_labels::decide`]). One word of the
+    /// document and one of the list stand ahead of both
+    /// ([`PoolMembers::asks_ahead`]), and one call out of line, which
+    /// takes either road. A document none of whose stages reads a signal
+    /// and none of whose bindings lists a label pays one test.
     #[inline]
     fn decide_made<'a>(
         self,
@@ -1471,12 +1479,15 @@ impl Loaded<'_, '_> {
     ) -> super::decision::Decision {
         let read = self.loads_read(maker);
         let loads = read.snapshot();
-        // Under a document a stage of which reads a named signal the
-        // list's word says whether this request's profile reads one, at
-        // the request's own phase.
+        // Under a document that asks a word ahead the list's word says
+        // whether this request is asked one, at the request's own phase.
+        // The labels' word is folded into the list's and tested behind the
+        // call, not here: a test of it here, a second way to the call, cost
+        // a request that is asked no word four instructions, counted with
+        // Callgrind.
         let spec = &self.document.spec;
         let (model, phase) = (request.facts.model, request.facts.phase);
-        if self.document.signals && members.reads_signal(spec, model, phase) {
+        if self.document.asks_ahead && members.asks_ahead(spec, model, phase) {
             return signals::decide(self, request, members, maker, late, loads, now, said);
         }
         self.decide_with_loads(request, members, maker, late, loads, now, said)
@@ -1487,7 +1498,9 @@ impl Loaded<'_, '_> {
     /// live profile of its phase's binding and, where the binding names
     /// one, its shadow behind
     /// it. A request that is lent its list's signal cells is decided here
-    /// too, as the copy that carries them ([`signals::decide`]).
+    /// too, as the copy that carries them ([`signals::lend`]), and so is
+    /// one held to the workers that carry its binding's labels
+    /// ([`binding_labels::decide`]).
     ///
     /// `maker` is the request's own, handed on for its entry in a token
     /// tree or a placement map its host lends. A copy that carries signal
@@ -1601,6 +1614,10 @@ impl Loaded<'_, '_> {
                 .shadow_for(request.facts.model, plain.phase)
                 .is_none(),
             "a shadow decides behind a request made"
+        );
+        debug_assert!(
+            engine.labels_of(&request.facts, plain.phase) == 0,
+            "a labelled binding's request is held to its workers as a request made"
         );
         let read = self.loads_read(made);
         let (loads, late) = (read.snapshot(), Some(made));

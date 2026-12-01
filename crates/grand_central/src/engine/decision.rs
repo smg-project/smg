@@ -1280,6 +1280,13 @@ pub(crate) const ADMITS: &str = "admits";
 /// none of its budget (`PlaceRequest::budget_micros`).
 pub(crate) const BUDGET: &str = "budget";
 
+/// What a request is shed under where its binding holds its workers to
+/// labels (`match.labels`) and none of the workers its host lets it take
+/// carries them: with no endpoint, as under a route's rule that takes no
+/// worker ([`ADMITS`]). A worker that registers with the labels answers
+/// the next request.
+pub(crate) const BINDING_LABELS: &str = "binding-labels";
+
 /// What a shed reads under at a gateway that asks a controller, where the
 /// name the controller answered under is no stage of a demand and none of
 /// [`BINDING`], [`TARGET_WORKER`] and [`DECODE_LATER`]: the client's door
@@ -1302,7 +1309,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 30] = [
+pub(crate) const KEPT: [&str; 31] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1332,6 +1339,7 @@ pub(crate) const KEPT: [&str; 30] = [
     ENCODE_ITEMS,
     ADMITS,
     BUDGET,
+    BINDING_LABELS,
     CONTROLLER,
 ];
 

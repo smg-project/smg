@@ -138,6 +138,46 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     }
 }
 
+/// A binding that takes some requests of its models alone, by a fact of
+/// the request, does not end the walk: a request it leaves is the next
+/// binding's. One that lists labels and no fact of a request ends it: its
+/// labels choose no request, so it takes them all. Here a binding of the
+/// single plan stands ahead of a pair's. Narrowed by a tenant, the
+/// document binds pairs. With labels in the tenant's place it binds none,
+/// as with neither, and the engine of a host that holds a binding's labels
+/// declines its pair. The narrowed document is held on its own text: this
+/// build's check refuses a plan of several sides beside a match on a fact
+/// of the request.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
+    use crate::stages::registry::StageRegistry;
+
+    let ahead_of_a_pair = |narrowed: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1",
+                "view":{{"labels":["tier=gold"]}},
+                "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "bindings":[
+                  {{"match":{{"model":"*"{narrowed}}},"profile":"turns"}},
+                  {{"match":{{"model":"*"}},"plan":"pd-pair",
+                    "profiles":{{"prefill":"turns","decode":"turns"}}}}]}}"#
+        );
+        serde_json::from_str(&text).expect("a well-formed document")
+    };
+    let by_tenant = ahead_of_a_pair(r#","tenant":"acme""#);
+    assert_eq!(document_binds(&by_tenant), [true, true, false]);
+    let catalog = StageRegistry::builtin().holding_labels();
+    for narrowed in ["", r#","labels":["tier=gold"]"#] {
+        let document = ahead_of_a_pair(narrowed);
+        let binds = document_binds(&document);
+        assert_eq!(binds, [true, false, false], "{narrowed}");
+        let engine = document.validate_in(&catalog, &[]);
+        let pair = Bed::new().pair(&engine.expect("the document validates"));
+        assert!(unbound(&pair), "{narrowed}: {pair:?}");
+    }
+}
+
 /// A pair mode with the hash ring on both sides.
 fn unnamed_hashed() -> ModeSettings {
     ModeSettings::PrefillDecode {

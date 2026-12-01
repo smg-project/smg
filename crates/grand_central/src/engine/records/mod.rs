@@ -728,6 +728,11 @@ pub struct PoolRecords {
     /// ([`Self::place_of`]). Empty where two rows of the list carry one
     /// id.
     places: Box<[(WorkerId, u32)]>,
+    /// The positions of the rows that carry each mask of label selectors a
+    /// binding of the records' document holds its workers to, ascending
+    /// ([`Self::carrying_among`]): cut once a list, here. Empty under a
+    /// document that holds no binding to labels.
+    carrying: Box<[(u64, Box<[u32]>)]>,
     /// The positions of the pool's rows engine after engine, and each
     /// engine's end among them ([`Engines::new`]). Both empty where no
     /// engine of the pool holds several rows.
@@ -896,6 +901,14 @@ impl PoolRecords {
             places.clear();
         }
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
+        // The rows that carry each mask a binding of the document holds
+        // its workers to, by position.
+        let carrying = spec.engine().label_masks().into_iter().map(|mask| {
+            let carries = |row: &&Candidate| row.labels & mask == mask;
+            let rows = fixed.iter().filter(carries).map(|row| row.position);
+            (mask, rows.collect())
+        });
+        let carrying = carrying.collect();
         let number = clock.next_pool();
         Self {
             whole_key: RoundRobin::whole_key(&fixed),
@@ -904,6 +917,7 @@ impl PoolRecords {
             ids,
             demand_facts,
             places: places.into(),
+            carrying,
             engine_rows,
             engine_ends,
             number: number as u32,
@@ -1167,6 +1181,35 @@ impl PoolRecords {
             Some(places) => places.iter().copied().for_each(&mut judge),
         }
         unmet
+    }
+
+    /// The places of the list whose worker carries every label selector of
+    /// `mask`, a mask a binding of the records' document holds its workers
+    /// to ([`Engine::hold_to_labels`]): the list's own cut, ascending,
+    /// where the request is held to no place yet (`among`), and else the
+    /// places of `among` that are of the cut, in its order, written into
+    /// `kept`. A worker is judged by the bits its record holds
+    /// ([`Candidate::labels`]), cut once a list from its registration's
+    /// labels: no row is read here.
+    ///
+    /// No place for a mask the document holds no binding to: a list's
+    /// records are made under one document, with the engine's value of the
+    /// list under that document, and read under it alone.
+    pub(crate) fn carrying_among<'a>(
+        &'a self,
+        mask: u64,
+        among: Option<&[u32]>,
+        kept: &'a mut Vec<u32>,
+    ) -> &'a [u32] {
+        let cut = self.carrying.iter().find(|(held, _)| *held == mask);
+        let cut: &[u32] = cut.map_or(&[], |(_, places)| places);
+        let Some(among) = among else {
+            return cut;
+        };
+        kept.clear();
+        let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
+        kept.extend(among.iter().copied().filter(of_the_cut));
+        kept
     }
 
     /// The generation of the document the records were read under. Records

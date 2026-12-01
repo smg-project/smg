@@ -76,7 +76,7 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{place::Made, Loaded, PoolMembers};
+use super::{binding_labels, place::Made, Loaded, PoolMembers};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -100,14 +100,92 @@ impl PoolMembers {
     ///
     /// [`needs_for`]: crate::engine::framework::Engine::needs_for
     pub(super) fn reads_signal(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> bool {
-        let find = || spec.engine().needs_for(model, phase).signal_cells;
-        let (named, asked, reads) = self.signal.get_or_init(|| (model.into(), phase, find()));
+        self.ahead_of(spec, model, phase).0
+    }
+
+    /// Whether a made single request of `phase` for `model` is asked a
+    /// word ahead of its decision ([`decide`]): its profile reads a named
+    /// signal ([`Self::reads_signal`]), or a binding the model's requests
+    /// can take holds its workers to labels
+    /// ([`Engine::holds_labels_for`]). Where a fact of the request chooses
+    /// among the model's bindings, every request of the model is asked:
+    /// which binding is the request's own is the labels' road's to find
+    /// ([`binding_labels::decide`]). A model no labelled binding can take
+    /// is asked nothing, under a labelled document too. Found once a list
+    /// beside the signal's word, and read as that word is.
+    ///
+    /// [`Engine::holds_labels_for`]: crate::engine::Engine::holds_labels_for
+    pub(super) fn asks_ahead(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> bool {
+        self.ahead_of(spec, model, phase).1
+    }
+
+    /// The list's two words for a decision of `phase` for `model`:
+    /// [`Self::reads_signal`], then [`Self::asks_ahead`]. The list's cell
+    /// keeps both for the model and the phase it was first asked for.
+    #[inline]
+    fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+        let find = || {
+            let engine = spec.engine();
+            let reads = engine.needs_for(model, phase).signal_cells;
+            (reads, reads || engine.holds_labels_for(model, phase))
+        };
+        let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
-            *reads
+            *words
         } else {
             find()
         }
     }
+}
+
+/// A request's maker as the road of a request asked a word ahead takes it
+/// ([`decide`]): every maker, under a trait object's name of its own. The
+/// decision that road makes for a request it lends cells is so compiled
+/// for this name alone and stays in line there. The labels' road takes its
+/// maker by [`RequestMaker`] itself ([`binding_labels::decide`]): as a
+/// second caller of that one decision it put it out of line, and a request
+/// that reads a signal ran 43 instructions more, counted with Callgrind.
+pub(super) trait Maker: RequestMaker {}
+
+impl<M: RequestMaker> Maker for M {}
+
+/// One made single request's decision where it is asked a word ahead
+/// ([`PoolMembers::asks_ahead`]). Under a document a binding of which
+/// holds its workers to labels it is the labels' road's
+/// ([`binding_labels::decide`]). Under any other the request's profile
+/// reads a named signal, and it is decided with its list's signal cells in
+/// its facts ([`lend`]).
+///
+/// Out of line: a document that reads no signal and holds no binding to
+/// labels pays one test for the two, in the function that decides a made
+/// single request. Under a document that holds no binding to labels, a
+/// request whose profile reads no signal is not decided here
+/// ([`PoolMembers::reads_signal`]): it is decided as its maker made it,
+/// and no stage of it holds a signal's column. One whose profile reads a
+/// signal pays the labels' test, this function's first.
+///
+/// `maker` is the request's own, taken as a trait object, so this function
+/// is compiled once ([`Maker`]). `late` is handed on with it
+/// ([`Loaded::decide_into`]).
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a request with no cells takes, and the word its shadow said"
+)]
+pub(super) fn decide(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &dyn Maker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    if own.document.holds_labels {
+        return binding_labels::decide(own, request, members, maker, late, loads, now, said);
+    }
+    lend(own, request, members, maker, late, loads, now, said)
 }
 
 /// One made single request's decision where its profile reads a named
@@ -124,29 +202,23 @@ impl PoolMembers {
 /// pin's worker, reads them, and so does a shadow profile behind the live
 /// one. A request the decision declines was lent them all the same.
 ///
-/// Out of line: a document that reads no signal pays one test for it, in
-/// the function that decides a made single request. A request whose
-/// profile reads none is not decided here ([`PoolMembers::reads_signal`]):
-/// it is decided as its maker made it, and no stage of it holds a signal's
-/// column.
-///
 /// `maker` is the request's own, handed on with the copy: where the
 /// request's host lends a tree or a placement map, the copy's decision asks
-/// it for the request's entry there. It is taken as a trait object, so this
-/// function is compiled once, and the copy's decision is no second caller
-/// of the decision a request with no cells takes: as one, it put that
-/// decision out of line for every request. `late` is handed on with it
-/// ([`Loaded::decide_into`]).
-#[inline(never)]
+/// it for the request's entry there. It is a trait object at both callers,
+/// so the copy's decision is no second caller of the decision a request
+/// with no cells takes: as one, it put that decision out of line for every
+/// request. In line at its two callers, each under its own name for the
+/// maker ([`Maker`]).
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "what the decision of a request with no cells takes, and the word its shadow said"
 )]
-pub(super) fn decide(
+pub(super) fn lend<M: RequestMaker + ?Sized>(
     own: Loaded<'_, '_>,
     request: &mut Request<'_>,
     members: &PoolMembers,
-    maker: &dyn RequestMaker,
+    maker: &M,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -290,7 +362,7 @@ pub(super) fn three(
 /// A decision writes one fact today, its instant
 /// ([`RequestFacts::now_micros`]), which the issue reads as the lease's. A
 /// decision that comes to write another fact hands it back here.
-fn hand_back(request: &mut Request<'_>, lent: &Request<'_>) {
+pub(super) fn hand_back(request: &mut Request<'_>, lent: &Request<'_>) {
     request.facts.now_micros = lent.facts.now_micros;
 }
 

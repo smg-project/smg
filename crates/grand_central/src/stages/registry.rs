@@ -439,6 +439,10 @@ pub struct StageRegistry {
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels (`Self::holding_labels`, in a build with the
+    /// `in-process` feature).
+    holds_labels: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -496,6 +500,7 @@ impl StageRegistry {
             states_priorities: false,
             lends_rings: false,
             names_profiles: false,
+            holds_labels: false,
             judge: None,
             own: 0,
         }
@@ -667,6 +672,36 @@ impl StageRegistry {
     /// Whether the host hands the engine the profile a request names.
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
+    }
+
+    /// The catalog of a host that holds a labelled binding's requests to
+    /// the workers that carry its labels. The host owes one thing for the
+    /// word: it decides every request through the engine over worker
+    /// lists (`InProcess`), which holds each such request to those workers
+    /// itself. A host that hands the engine rows of its own has no door
+    /// to a binding's labels in this build, and does not say the word.
+    ///
+    /// The validator takes a binding that states `match.labels` over this
+    /// catalog. Over any other it refuses the field as not in this build:
+    /// under a host that does not hold it, such a binding's requests would
+    /// be placed on workers the binding leaves out. A build without the
+    /// `in-process` feature has no engine over worker lists, and no
+    /// catalog that says so.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: it decides each frame through that
+    /// engine.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_labels(mut self) -> Self {
+        self.holds_labels = true;
+        self
+    }
+
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels.
+    pub(crate) fn holds_labels(&self) -> bool {
+        self.holds_labels
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -958,8 +993,9 @@ fn find<'a, T: ?Sized, B, F>(
 
 /// The names by kind, the plugins' names, what the host says of itself, and
 /// the table's number. The host says whether it states a request's tenant
-/// and its priority band, whether it lends its ring and whether it hands
-/// the engine a profile's name. A factory has nothing to print.
+/// and its priority band, whether it lends its ring, whether it hands the
+/// engine a profile's name and whether it holds a binding's labels. A
+/// factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -971,6 +1007,7 @@ impl fmt::Debug for StageRegistry {
             .field("states_priorities", &self.states_priorities)
             .field("lends_rings", &self.lends_rings)
             .field("names_profiles", &self.names_profiles)
+            .field("holds_labels", &self.holds_labels)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

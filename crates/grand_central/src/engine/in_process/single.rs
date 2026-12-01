@@ -644,6 +644,9 @@ pub(super) fn decide(
 ) -> Decision {
     let spec = &own.document.spec;
     let cx = request.constraints;
+    // These two declines are stated a second time where a labelled
+    // binding's request is left no place (`names_the_shed`, in
+    // `binding_labels`): a decline added here is stated there too.
     if cx.subset_hint.is_some() {
         return declined(own, request, SUBSET_HINT);
     }
@@ -1073,7 +1076,7 @@ pub(super) fn declined(
     shed(own, request, ShedReason::PolicyDeclined, stage)
 }
 
-fn shed(
+pub(super) fn shed(
     own: Loaded<'_, '_>,
     request: &Request<'_>,
     reason: ShedReason,

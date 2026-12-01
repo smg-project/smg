@@ -894,14 +894,26 @@ impl Default for Match {
 
 impl Match {
     /// Whether the binding takes every request of the phases it covers: it
-    /// names every model, and states no fact of the request and no label.
+    /// names every model and states no fact of the request. Its labels
+    /// choose no request: they hold the binding's workers, and a request
+    /// the binding takes is handed to no binding behind it.
     fn takes_every_request(&self) -> bool {
-        self.model == "*"
-            && self.tenant.is_none()
-            && self.priority.is_none()
-            && self.header.is_none()
-            && self.prompt_tokens.is_none()
-            && self.labels.is_empty()
+        // Every field by its name and no rest: a field added later does
+        // not build until this test reads it.
+        let Self {
+            model,
+            phase: _,
+            tenant,
+            priority,
+            header,
+            prompt_tokens,
+            labels: _,
+        } = self;
+        model == "*"
+            && tenant.is_none()
+            && priority.is_none()
+            && header.is_none()
+            && prompt_tokens.is_none()
     }
 }
 
@@ -1796,6 +1808,8 @@ pub enum SpecError {
     DeniedHeader { path: String, name: String },
     #[error("{path}: header {name:?} is not in view.headers")]
     HeaderNotAllowed { path: String, name: String },
+    #[error("{path}: label {name:?} is not in view.labels")]
+    LabelNotListed { path: String, name: String },
     #[error("{path}: {name:?} appears twice")]
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
@@ -1870,6 +1884,7 @@ impl SpecError {
             | Self::NotInBuild { path, .. }
             | Self::DeniedHeader { path, .. }
             | Self::HeaderNotAllowed { path, .. }
+            | Self::LabelNotListed { path, .. }
             | Self::Duplicate { path, .. }
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
