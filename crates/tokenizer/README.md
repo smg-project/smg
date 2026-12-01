@@ -194,6 +194,71 @@ gateway's request schema.
 - The tokenizer wrapper stores both the template string and its detected content format so callers
   can pre-transform message content correctly.
 
+### Python chat renderer fallback
+
+For text requests to `/v1/chat/completions`, SMG selects the renderer when
+it registers the tokenizer. Existing native selection rules take precedence,
+including the Rust renderer for DeepSeek V4.1. Otherwise SMG uses the explicit
+chat template or discovers Jinja in the checkpoint. Jinja load and render
+errors are reported through the existing error paths.
+
+Python fallback is disabled by default. Pass `--trust-remote-code` at SMG
+startup to authorize the tokenizer source specified by `--tokenizer-path` or,
+when it is unset, `--model-path`. A registration must use that same source
+value to enable Python. When there is no Jinja, SMG loads that checkpoint
+with Transformers `AutoTokenizer` and `trust_remote_code=True`. Put
+`python3`, Transformers, and the tokenizer's Python dependencies in the
+gateway environment. A Hub registration uses one resolved commit for its
+tokenizer files and Python modules. SMG stages symlinked Python modules with
+their relative paths intact before loading them. A local registration uses
+the supplied directory or the directory beside the tokenizer file. An
+existing snapshot directory can pin a specific revision. Clients send
+messages and template kwargs through the existing API.
+
+The gateway reuses one Python process per loaded tokenizer and renders one
+conversation at a time with `tokenize=False`. It passes text strings, parsed
+history tool arguments, and tool definitions. SMG encodes the returned prompt
+with its tokenizer and `add_special_tokens=false`. If there is no custom
+override, chat reports the missing renderer while the tokenizer remains
+available for plain text encoding. On a trusted registration, SMG logs a
+warning if the checkpoint advertises Jinja that SMG cannot select.
+
+Symphony uses the selected format table to read the initial reasoning state
+from the Python-rendered assistant prefix. The prefix must use framing and
+reasoning markers the table recognizes, such as `<|im_start|>assistant`
+followed by `<think>` for `qwen3_tagged`. When legacy parsing handles the
+response, including when Symphony falls back because no table matches,
+reasoning opened by the Python prompt can appear in `content` with its closing
+marker.
+
+A request has 30 seconds to queue and receive its render reply. Once the
+request reaches the subprocess, the exchange has its own 30-second budget.
+SMG drains the reply even after the caller times out. An exchange timeout
+or pipe failure stops the child. The next render starts a replacement from
+the same checkpoint after a one-second backoff. A later tokenizer
+registration retries a failed Python startup.
+
+This release covers text tokenizers that return one prompt string and have a
+vocabulary SMG can load. Worker-only bundles lack the Python modules. Support
+for `AutoProcessor`, multimodal inputs and outputs, standalone encoder scripts
+such as `encoding/encoding.py::encode_messages()`, and Python token IDs or
+segment boundaries is deferred.
+
+Run the process and template argument tests with standard `python3`.
+
+```sh
+cargo test -p llm-tokenizer --lib python_chat
+```
+
+Run the portable offline regression with Transformers installed.
+
+```sh
+cargo test -p smg --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+```
+
+Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip
+to run the same token-ID comparison with that checkpoint.
+
 ## Streaming and Stateful Helpers
 ### `DecodeStream` (`stream.rs`)
 - Maintains a sliding window (`prefix_offset`, `read_offset`) over accumulated token IDs.
