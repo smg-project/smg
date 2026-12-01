@@ -1711,6 +1711,24 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
             "<｜tool▁calls▁end｜>",
         ],
     ),
+    (
+        "hy_v3",
+        "\n",
+        [
+            "<tool_calls>\n",
+            "<tool_call>get_weather<tool_sep>\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+            "\n</tool_calls>",
+        ],
+    ),
+    (
+        "hy4",
+        "",
+        [
+            "<tool_calls:opensource>",
+            "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>",
+            "</tool_calls:opensource>",
+        ],
+    ),
 ];
 
 /// Each of those tables, by the acceptor above: its layout says the text of the list between two
