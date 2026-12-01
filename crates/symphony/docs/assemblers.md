@@ -100,6 +100,10 @@ with no word.
 `feed` takes one piece and returns how many of its bytes the object took: all of them before the
 close, and up to the closing brace in the piece that carries it, so the format routes whatever
 follows the object (a closing marker, more text) itself. Bytes fed after the close are not taken.
+An object that ends where its outline stopped (text where a member should be, for example) may take
+less of a long piece than all of it: it reads a long piece in parts, stops at the end of the part
+in which its outline stopped, and hands back what it took past the stop, so the rest of the piece
+stays with the caller.
 
 What the assembler does not decide: the call's index and id (the format mints them and passes them
 to `Assembler::new`), whether the name is a declared tool, and whether a string-valued arguments
