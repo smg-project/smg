@@ -1950,7 +1950,12 @@ scorer and under another picker.
    Where the rule refuses no worker, the request takes the road a request with no rule takes,
    and the list's turn. The rule is asked of its pick all the same. Under a picker that keeps
    no order the rule is asked of the worker picked. Where it refuses that worker, the call
-   decides again among the workers the rule takes.
+   decides again among the workers the rule takes. Under the crate's own `passthrough`, which
+   picks in the list's order, the call decides no second time there: the rule is asked on of
+   the list in that order, from the worker behind the pick, and the first eligible worker it
+   takes is the request's place. A document that keeps a sample of its decisions or takes a
+   word on a lease, a host's own picker and a call that holds places already keep the second
+   decision.
 
    The picker's word is read by the request's model alone. A model whose first binding states
    a fact of the request (section 3.1) has no one profile, so the rule of its request is asked
@@ -2950,7 +2955,11 @@ Behind the first decision of a single request or of a pair none of whose targets
 or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later
 decisions are held to the workers it takes. A single request that was held ahead of its first
 decision (a picker that takes turns, section 5.6) keeps those workers, and its rule is not asked
-of the list a second time. A pair's rule is asked of each of its two lists, among
+of the list a second time. Under the crate's own `passthrough` a single request whose pick the
+rule refused takes no later decision where the rule takes an eligible worker behind the pick:
+the rule is asked on of the list in its order, and that worker is the request's place (section
+5.6). Where the rule takes none there, its answers are the hold, and the call decides again as
+above. A pair's rule is asked of each of its two lists, among
 the places its host states for that side, and its later decisions are held to the workers it takes
 on each.
 

@@ -4318,13 +4318,28 @@ fn run_drawn(
 /// its pickers ([`Engine::made_by_a_catalog`]).
 const TURNS_ITS_SET: &str = "round-robin";
 
+/// The crate's own picker that picks in a list's order, by name: its pick
+/// over a pool is the first worker of the pool's order that its caller's
+/// test keeps ([`Picker::pick_alone`]), and its whole decision names the
+/// first rows its filters keep, in that order. So the next worker of the
+/// order that a test keeps is the one its next decision would name, with
+/// the workers ahead left out. No word a picker says of itself tells as
+/// much: one that asks every worker ([`Picker::asks_every_worker`]) may ask
+/// them in another order. The name is read as the rotation's is
+/// ([`TURNS_ITS_SET`]): only for an engine whose builder says a catalog
+/// made its pickers ([`Engine::made_by_a_catalog`]).
+#[cfg(feature = "in-process")]
+const PICKS_IN_ORDER: &str = "passthrough";
+
 impl Engine {
     /// States that a catalog made this engine's every picker, as the
     /// document road does: a picker of the rotation's name is then the
     /// crate's own ([`TURNS_ITS_SET`]), and a whole pass that kept every
     /// row of a list its front wrote whole turns the set by the key the
-    /// list made once ([`turn_whole`]). An engine built in code states
-    /// nothing: its picker of that name is asked for its `pick`, as ever.
+    /// list made once ([`turn_whole`]). So is a picker of the name that
+    /// picks in a list's order ([`PICKS_IN_ORDER`]). An engine built in
+    /// code states nothing: its picker of either name is asked for its
+    /// `pick`, as ever.
     pub(crate) fn made_by_a_catalog(&mut self) {
         for (turns, profile) in self.set_turns.iter_mut().zip(&self.profiles) {
             *turns = profile.picker.name() == TURNS_ITS_SET;
@@ -4332,7 +4347,24 @@ impl Engine {
         #[cfg(feature = "in-process")]
         {
             self.turns_a_set = self.set_turns.contains(&true);
+            for (in_order, profile) in self.picks_in_order.iter_mut().zip(&self.profiles) {
+                *in_order = profile.picker.name() == PICKS_IN_ORDER;
+            }
         }
+    }
+
+    /// Whether the picker of the profile at `position` is the crate's own
+    /// that picks in a list's order ([`PICKS_IN_ORDER`]), by its builder's
+    /// word ([`Self::made_by_a_catalog`]). No for a position past this
+    /// document's profiles. The call that places a request asks it behind
+    /// a pick its route's rule refused, and nowhere else: under such a
+    /// picker the rule is asked on of the list in its order.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn picks_in_order(&self, position: u16) -> bool {
+        self.picks_in_order
+            .get(usize::from(position))
+            .is_some_and(|in_order| *in_order)
     }
 
     /// Whether a profile's picker is the crate's own rotation by its
@@ -5639,6 +5671,12 @@ pub struct Engine {
     /// Whether any profile's is ([`Self::turns_a_set`]).
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
+    /// Per profile, whether its picker is the crate's own that picks in a
+    /// list's order ([`PICKS_IN_ORDER`]), by the same builder's word
+    /// ([`Self::picks_in_order`]). No profile's is in an engine built in
+    /// code.
+    #[cfg(feature = "in-process")]
+    picks_in_order: Box<[bool]>,
     /// Per profile, whether its picker takes turns
     /// ([`Picker::takes_turns`]), as the build read it of that picker. A
     /// request is answered from this table, and its picker is not asked
@@ -7215,6 +7253,8 @@ impl Engine {
         // may be a host's, whatever name it answers.
         let set_turns: Box<[bool]> = profiles.iter().map(|_| false).collect();
         #[cfg(feature = "in-process")]
+        let picks_in_order = set_turns.clone();
+        #[cfg(feature = "in-process")]
         let takes_turns: Box<[bool]> = profiles
             .iter()
             .map(|profile| profile.picker.takes_turns())
@@ -7557,6 +7597,8 @@ impl Engine {
             set_turns,
             #[cfg(feature = "in-process")]
             turns_a_set: false,
+            #[cfg(feature = "in-process")]
+            picks_in_order,
             #[cfg(feature = "in-process")]
             takes_turns,
             #[cfg(feature = "in-process")]
