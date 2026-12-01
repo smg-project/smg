@@ -2986,6 +2986,242 @@ fn chunking_goes_on_past_a_stretch_without_candidates() {
     assert_eq!(pooled, reference, "against the reference");
 }
 
+/// A text has the takers of its size: one, the calling thread, under two
+/// takers' bytes; from there one for each `TAKER_MIN_BYTES`, never fewer
+/// than `POOL_MIN_TAKERS`, never more than `MAX_TAKERS` or than the threads
+/// of the pool; an encode asked onto the pool has two at the least. So for a
+/// text of a few large units, which the takers read as their own, and for
+/// one its added tokens cut into many small units, read a run of neighbours
+/// a taker. The ids are those of one thread.
+#[test]
+fn a_text_has_the_takers_of_its_size() {
+    let mut state = 0x0BAD_CAFE_F00D_0002u64;
+    let (shape, tokenizer, native) = shapes()
+        .into_iter()
+        .map(|shape| {
+            let tokenizer = tokenizer_of(&shape, &mut state);
+            let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+            (shape, tokenizer, native)
+        })
+        .find(|(shape, _, native)| {
+            !native.end_anchored && native.mapped_from.is_none() && !shape.special.is_empty()
+        })
+        .expect("a shape with added tokens whose long text is cut");
+    let model = Some(tokenizer.get_model());
+    // The takers a text of `bytes` bytes has on a pool of `threads`, by the
+    // road `asked` names: the encode of a caller, or one asked onto the
+    // pool. With `added` tokens in it the text is one of many small units.
+    let mut takers_of = |threads: usize, bytes: usize, added: &[&str], asked: bool| {
+        let text = long_text(&mut state, added, bytes);
+        let units = native.units(&text, true, true).as_slice().len();
+        assert_eq!(
+            units * OWN_UNIT_MIN_BYTES > text.len(),
+            !added.is_empty(),
+            "{units} units for {} bytes",
+            text.len()
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool");
+        let (ids, takers) = pool.install(|| {
+            let ids = if asked {
+                native.encode_with(model, &text, true, false)
+            } else {
+                native.encode(model, &text, false)
+            };
+            (
+                ids.expect("pooled"),
+                TAKERS_OF_LAST_TEXT.with(std::cell::Cell::get),
+            )
+        });
+        let alone = native
+            .encode_with(model, &text, false, false)
+            .expect("serial");
+        assert_eq!(ids, alone, "the takers changed the ids of {bytes} bytes");
+        takers
+    };
+    let half = TAKER_MIN_BYTES / 2;
+    assert_eq!(
+        takers_of(8, PARALLEL_MIN_BYTES / 2, &[], false),
+        1,
+        "a short text"
+    );
+    for added in [&[][..], shape.special] {
+        let units = if added.is_empty() { "large" } else { "small" };
+        assert_eq!(
+            takers_of(8, 3 * half, added, false),
+            1,
+            "{units} units: under two takers' bytes"
+        );
+        assert_eq!(
+            takers_of(8, 5 * half, added, false),
+            POOL_MIN_TAKERS,
+            "{units} units: two takers' bytes, never fewer"
+        );
+        assert_eq!(
+            takers_of(2, 5 * half, added, false),
+            2,
+            "{units} units: two takers' bytes on a pool of two"
+        );
+        assert_eq!(takers_of(8, 7 * half, added, false), 3, "{units} units");
+        assert_eq!(takers_of(8, 9 * half, added, false), 4, "{units} units");
+        assert_eq!(
+            takers_of(8, 18 * half, added, false),
+            MAX_TAKERS,
+            "{units} units: never more"
+        );
+        assert_eq!(
+            takers_of(2, 18 * half, added, false),
+            2,
+            "{units} units: the threads of the pool"
+        );
+        assert_eq!(
+            takers_of(1, 18 * half, added, false),
+            1,
+            "{units} units: a pool of one thread"
+        );
+        assert_eq!(
+            takers_of(8, 3 * half, added, true),
+            2,
+            "{units} units: asked onto the pool"
+        );
+        assert_eq!(
+            takers_of(8, 18 * half, added, true),
+            MAX_TAKERS,
+            "{units} units: asked, never more"
+        );
+    }
+}
+
+/// A text of many small units is cut into runs of neighbours by their bytes,
+/// not by their count, `RUNS_A_TAKER` for each taker: with one long message
+/// among short turns, a few long units side by side, no run holds more than
+/// an even share of the bytes and one unit. Cut by count, the long message
+/// stood whole in one run. The ids are those of one thread.
+#[test]
+fn the_runs_of_neighbours_hold_even_shares_of_the_bytes() {
+    let mut state = 0x0BAD_CAFE_F00D_0003u64;
+    let (shape, tokenizer, native) = shapes()
+        .into_iter()
+        .map(|shape| {
+            let tokenizer = tokenizer_of(&shape, &mut state);
+            let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+            (shape, tokenizer, native)
+        })
+        .find(|(shape, _, native)| {
+            !native.end_anchored && native.mapped_from.is_none() && !shape.special.is_empty()
+        })
+        .expect("a shape with added tokens whose long text is cut");
+    let model = Some(tokenizer.get_model());
+    // One long message, half of the text, then short turns between added
+    // tokens: the bytes of five takers, so the most takers.
+    let half = 5 * TAKER_MIN_BYTES / 2;
+    let text = long_text(&mut state, &[], half) + &long_text(&mut state, shape.special, half);
+    let units = native.units(&text, true, true);
+    let units = units.as_slice();
+    assert!(
+        units.len() * OWN_UNIT_MIN_BYTES > text.len(),
+        "{} units for {} bytes",
+        units.len(),
+        text.len()
+    );
+    let longest = units
+        .iter()
+        .map(NativeEncoder::unit_bytes)
+        .max()
+        .expect("units");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("pool");
+    let (ids, runs) = pool.install(|| {
+        let ids = native.encode(model, &text, false).expect("pooled");
+        (
+            ids,
+            RUN_BYTES_OF_LAST_TEXT.with(|last| last.borrow().clone()),
+        )
+    });
+    let alone = native
+        .encode_with(model, &text, false, false)
+        .expect("serial");
+    assert_eq!(ids, alone, "the runs changed the ids");
+    assert!(
+        runs.len() > MAX_TAKERS,
+        "{} runs of {} bytes",
+        runs.len(),
+        text.len()
+    );
+    let share = runs.iter().sum::<usize>() / (MAX_TAKERS * RUNS_A_TAKER);
+    let heaviest = runs.iter().copied().max().expect("runs");
+    assert!(
+        heaviest <= share + longest + 2,
+        "the heaviest of {} runs holds {heaviest} bytes: an even share is {share}, the longest unit {longest}",
+        runs.len()
+    );
+}
+
+/// A long text with a piece the model declines is declined on the pool as on
+/// one thread, wherever the piece stands, in both roads of the pool (many
+/// small units, a few large ones): a taker that stops at another's decline
+/// hands no text short of its units to the join.
+#[test]
+fn a_piece_the_model_declines_declines_a_long_text_on_the_pool() {
+    let mut state = 0x4444_3333_2222_0002u64;
+    let shape = shapes()
+        .into_iter()
+        .find(|shape| !shape.special.is_empty())
+        .expect("a shape with added tokens");
+    let mut tokenizer = tokenizer_of(&shape, &mut state);
+    // The model of `a_piece_the_model_declines_is_reported_after_the_work`:
+    // no character for byte 0x7F and no `unk_token` in the vocabulary.
+    let table = bytes_char();
+    let mut vocab = Vocab::default();
+    for ch in table.iter().filter(|&&ch| ch != table[0x7F]) {
+        let id = vocab.len() as u32;
+        vocab.insert(ch.to_string(), id);
+    }
+    let mut bpe = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .build()
+        .expect("bpe");
+    bpe.unk_token = Some("<unk>".to_owned());
+    tokenizer.with_model(bpe);
+    let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+    let model = Some(tokenizer.get_model());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    // Text the model takes: ASCII words, and for the road of many small
+    // units an added token behind every pair of them.
+    for token in ["", shape.special[0]] {
+        let piece = format!("plain text {token}");
+        let text = piece.repeat(5 * TAKER_MIN_BYTES / 2 / piece.len() + 1);
+        let units = native.units(&text, true, true).as_slice().len();
+        assert_eq!(
+            units * OWN_UNIT_MIN_BYTES > text.len(),
+            !token.is_empty(),
+            "{units} units for {} bytes",
+            text.len()
+        );
+        let pooled = pool.install(|| native.encode(model, &text, false));
+        assert_eq!(pooled, native.encode_with(model, &text, false, false));
+        assert!(pooled.is_ok(), "{units} units: {pooled:?}");
+        for at in [0, text.len() / 2, text.len()] {
+            let at = (at..=text.len())
+                .find(|&at| text.is_char_boundary(at))
+                .expect("the end is a boundary");
+            let declined = format!("{}\u{7F}{}", &text[..at], &text[at..]);
+            assert_eq!(
+                pool.install(|| native.encode(model, &declined, false)),
+                Err(Fallback::PieceDeclined),
+                "{units} units, the piece at byte {at}"
+            );
+        }
+    }
+}
+
 #[test]
 fn stable_cuts_leave_the_pieces_as_they_are() {
     let mut state = 0x0BAD_CAFE_F00D_0001u64;
