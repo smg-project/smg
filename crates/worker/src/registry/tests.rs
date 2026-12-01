@@ -3195,6 +3195,242 @@ fn remove_if_removes_the_worker_only_while_its_condition_holds() {
     );
 }
 
+/// A worker at `url` with no health check.
+fn worker_at(url: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    )
+}
+
+/// Runs `calls` beside a removal of `id`, in the order they take where they
+/// meet: the removal stands under the lock of the id with its worker in
+/// place (`remove_if` reads its condition there), each call reads the id its
+/// URL is bound to and reaches that lock, and the removal goes on with
+/// `take` as the answer of its condition. Returns what the calls returned,
+/// in their order.
+fn calls_beside_a_removal<'a, T: Send + 'a>(
+    registry: &'a WorkerRegistry,
+    id: &WorkerId,
+    take: bool,
+    calls: Vec<Box<dyn FnOnce() -> T + Send + 'a>>,
+) -> Vec<T> {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let lock = Arc::clone(
+        registry
+            .worker_mutation_locks
+            .get(id)
+            .expect("a registered id holds its lock")
+            .value(),
+    );
+    let (reached, parked) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(move || {
+            registry.remove_if(id, |_| {
+                reached.send(()).expect("the case listens");
+                resumed
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the case lets the removal go on");
+                take
+            })
+        });
+        parked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the removal reads its condition");
+        // A registration clones the lock behind its read of the id: one
+        // more reference a call says those reads are done.
+        let held = Arc::strong_count(&lock) + calls.len();
+        let calls: Vec<_> = calls.into_iter().map(|call| scope.spawn(call)).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&lock) < held {
+            assert!(Instant::now() < deadline, "the calls reach the lock");
+            std::thread::yield_now();
+        }
+        resume.send(()).expect("the removal waits");
+        assert_eq!(
+            removal.join().expect("the removal ends").is_some(),
+            take,
+            "the removal takes the worker where its condition holds"
+        );
+        calls
+            .into_iter()
+            .map(|call| call.join().expect("the call ends"))
+            .collect()
+    })
+}
+
+/// [`calls_beside_a_removal`] for one registration of `worker`.
+fn register_beside_a_removal(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    worker: Arc<dyn Worker>,
+    take: bool,
+) -> Option<WorkerId> {
+    calls_beside_a_removal(
+        registry,
+        id,
+        take,
+        vec![Box::new(move || registry.register(worker))
+            as Box<dyn FnOnce() -> Option<WorkerId> + Send + '_>],
+    )
+    .pop()
+    .expect("one call returns one answer")
+}
+
+/// A registration reads the id its URL is bound to before it holds the lock
+/// of that id. Where a removal of the URL ends in between, the registration
+/// binds the URL again, as one that arrives behind the removal does: its
+/// worker stands under a new id and the URL reaches it.
+#[test]
+fn a_registration_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
+    let url = "http://w1:8080";
+    let registry = WorkerRegistry::new();
+    let first = registry
+        .register(worker_at(url))
+        .expect("the first worker registers");
+    let second = worker_at(url);
+
+    let id = register_beside_a_removal(&registry, &first, Arc::clone(&second), true)
+        .expect("the registration lays its worker");
+
+    let reached = registry
+        .get_by_url(url)
+        .expect("the URL reaches the worker");
+    assert!(
+        Arc::ptr_eq(&reached, &second),
+        "the worker the URL reaches is the one registered"
+    );
+    assert_ne!(id, first, "the removed id is not taken again");
+    assert!(
+        registry.register(worker_at(url)).is_none(),
+        "the URL holds a worker: one more registration is refused"
+    );
+    let removed = registry
+        .remove_by_url(url)
+        .expect("a removal by the URL finds the worker");
+    assert!(
+        Arc::ptr_eq(&removed, &second),
+        "the worker removed is the one registered"
+    );
+    assert!(registry.get_all().is_empty(), "no worker is left");
+}
+
+/// The other side: the removal the registration waits behind leaves its
+/// worker (its condition reads false), so the URL is still bound to the id
+/// the registration read. It goes on under that id and is refused, as any
+/// registration of a URL that holds a worker.
+#[test]
+fn a_registration_that_meets_a_removal_that_leaves_its_worker_is_refused() {
+    let url = "http://w1:8080";
+    let registry = WorkerRegistry::new();
+    let standing = worker_at(url);
+    let first = registry
+        .register(Arc::clone(&standing))
+        .expect("the first worker registers");
+
+    assert!(
+        register_beside_a_removal(&registry, &first, worker_at(url), false).is_none(),
+        "the URL holds its worker: the registration is refused"
+    );
+
+    assert_eq!(
+        registry.resolve_url_to_id(url),
+        Some(first),
+        "the URL keeps its id"
+    );
+    let reached = registry
+        .get_by_url(url)
+        .expect("the URL reaches the worker");
+    assert!(
+        Arc::ptr_eq(&reached, &standing),
+        "the worker that stood is the one the URL reaches"
+    );
+    assert_eq!(registry.get_all().len(), 1, "one worker stands");
+}
+
+/// The same meeting through `register_or_replace_clearing_drain`, the upsert
+/// a registration of the URL makes: the worker it hands stands under a new
+/// id and the URL reaches it.
+#[test]
+fn an_upsert_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
+    let url = "http://w1:8080";
+    let registry = WorkerRegistry::new();
+    let first = registry
+        .register(worker_at(url))
+        .expect("the first worker registers");
+    let second = worker_at(url);
+    let handed = Arc::clone(&second);
+
+    let ids = calls_beside_a_removal(
+        &registry,
+        &first,
+        true,
+        vec![
+            Box::new(|| registry.register_or_replace_clearing_drain(handed))
+                as Box<dyn FnOnce() -> WorkerId + Send + '_>,
+        ],
+    );
+
+    let reached = registry
+        .get_by_url(url)
+        .expect("the URL reaches the worker");
+    assert!(
+        Arc::ptr_eq(&reached, &second),
+        "the worker the URL reaches is the one handed"
+    );
+    assert_ne!(ids[0], first, "the removed id is not taken again");
+    assert_eq!(registry.get_all().len(), 1, "one worker stands");
+}
+
+/// Two registrations wait behind one removal of their URL. The first to go
+/// on binds the URL to a new id; the other then finds the URL bound to an id
+/// it did not read and starts over as well, so one of them is accepted and
+/// its worker is the one the URL reaches. The second reads the new binding
+/// only where it wakes behind the first: the usual order, not a certain
+/// one, so the case runs it 20 times.
+#[test]
+fn of_two_registrations_that_meet_a_removal_of_their_url_one_is_accepted() {
+    let url = "http://w1:8080";
+    for round in 0..20 {
+        let registry = WorkerRegistry::new();
+        let first = registry
+            .register(worker_at(url))
+            .expect("the first worker registers");
+        let (one, other) = (worker_at(url), worker_at(url));
+
+        let ids = calls_beside_a_removal(
+            &registry,
+            &first,
+            true,
+            vec![
+                Box::new(|| registry.register(one))
+                    as Box<dyn FnOnce() -> Option<WorkerId> + Send + '_>,
+                Box::new(|| registry.register(other)),
+            ],
+        );
+
+        assert_eq!(
+            ids.iter().flatten().count(),
+            1,
+            "round {round}: one registration is accepted"
+        );
+        let standing = registry.get_all();
+        assert_eq!(standing.len(), 1, "round {round}: one worker stands");
+        let reached = registry.get_by_url(url).expect("the URL reaches a worker");
+        assert!(
+            Arc::ptr_eq(&reached, &standing[0]),
+            "round {round}: the worker that stands is the one the URL reaches"
+        );
+    }
+}
+
 /// A call that names a worker already removed keeps no lock for it: only the
 /// removal that found the worker drops its entry, so a later one would stay.
 #[test]

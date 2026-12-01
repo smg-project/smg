@@ -1642,6 +1642,10 @@ impl HuggingFaceTokenizer {
     /// `tokenizers` decode by the added vocabulary), so it adds nothing to a
     /// window's text wherever it stands in it. A byte-level vocabulary
     /// answers no: its streams do not step through a window.
+    // Inlined by request: with its second caller (the lost-run check) the
+    // compiler stopped inlining it into the window step, a call of 12
+    // instructions for every skipped special token of a run.
+    #[inline]
     fn skipped_in_window(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         if let Some(table) = &self.pieces {
             return table.skips(id, skip_special_tokens);
@@ -2937,22 +2941,33 @@ impl HuggingFaceTokenizer {
             // those for the pending bytes now (the characters already sent
             // stay as sent).
             let pending = ids.len() - *prefix_index;
-            if pending >= LOST_RUN_BYTES {
+            if pending >= LOST_RUN_BYTES && self.byte_fallback_value(token_id).is_some() {
+                // A special token the window skips renders nothing and does
+                // not split the run (the decode drops it first): the pending
+                // bytes are read without it, four of them make the run. A
+                // token that is no byte adds none, so only a byte asks.
                 let bytes: Option<Vec<u8>> = ids[*prefix_index..]
                     .iter()
+                    .filter(|&&id| !self.skipped_in_window(id, skip_special_tokens))
                     .map(|&id| self.byte_fallback_value(id))
                     .collect();
-                let lost = bytes.as_deref().and_then(|bytes| {
-                    let error = std::str::from_utf8(bytes).err()?;
-                    Some((error.valid_up_to(), error.error_len()?))
-                });
-                if let Some((valid_up_to, error_len)) = lost {
+                let lost = bytes
+                    .as_deref()
+                    .filter(|bytes| bytes.len() >= LOST_RUN_BYTES)
+                    .and_then(|bytes| {
+                        let error = std::str::from_utf8(bytes).err()?;
+                        Some((bytes.len(), error.valid_up_to(), error.error_len()?))
+                    });
+                if let Some((pending, valid_up_to, error_len)) = lost {
                     // The batch decode rewrites characters already sent only
                     // when they belong to this run (the emitted text ends in a
-                    // byte token): that rewrite is the recovery the totals
-                    // count, and only the reporting step counts it.
+                    // byte token) and are not its replacement characters
+                    // already (a lost run with a skipped special token behind
+                    // it): that rewrite is the recovery the totals count, and
+                    // only the reporting step counts it.
                     let rewritten = *prefix_index > 0
-                        && self.byte_fallback_value(ids[*prefix_index - 1]).is_some();
+                        && self.byte_fallback_value(ids[*prefix_index - 1]).is_some()
+                        && !self.tainted_run(&ids[..*prefix_index], prefix, *prefix_index);
                     if rewritten {
                         debug!(
                             token_id,
@@ -2964,7 +2979,14 @@ impl HuggingFaceTokenizer {
                     let replacements: String = "\u{FFFD}".repeat(pending);
                     // The window keeps the invalid sequence and the byte that
                     // proved it so (at most four ids): their decode is one
-                    // replacement character per id whatever bytes follow.
+                    // replacement character per id whatever bytes follow. The
+                    // skipped ids among the pending ones leave it first.
+                    let emitted = *prefix_index;
+                    let mut seen = 0;
+                    ids.retain(|&id| {
+                        seen += 1;
+                        seen <= emitted || !self.skipped_in_window(id, skip_special_tokens)
+                    });
                     ids.drain(..*prefix_index + valid_up_to);
                     ids.truncate(error_len + 1);
                     *prefix = "\u{FFFD}".repeat(ids.len());

@@ -225,6 +225,13 @@ call holds for the name. Behind a document whose binding cannot take the name, t
 declined under `profile-override`.
 A named request reads what its profile reads. So for such a binding the engine's `needs_for`,
 `needs_for_phase` and `needs_rows` hold every profile's needs.
+Under a document a binding of which states a fact of the request, the binding a name stands in
+is the one that takes the request. The call asks the model first. Where no one binding answers
+for the model, it makes the request once and finds the binding by the request's facts. It looks
+only under a document a binding of which says the word: under any other the name is ignored, and
+the call decides as it does for a request that names none. The
+decision finds the same binding again under the held document: the two documents differ in that
+binding's profile alone, and no field of a match reads a word a profile makes.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an
 id. Of any other it keeps a table of the ids its bindings name: a request's id finds its own
 bindings there. The engine then reads those bindings and the patterns' alone, in document order,
@@ -1221,7 +1228,12 @@ decided inside its string tree, by classic's own key, under such a profile and w
 model's index holds. Under a tree index a
 single request with token ids of a model whose index holds a block reads the index alone, where
 the table its decision takes read the index as holding one and a prefix stage of its profile
-reads cache events. Under a profile that reads its holders in a tree alone
+reads cache events. Where that stage writes an accounting time (`accounting_ttl_ms`), such a
+request reads the engine's record of sent prefixes beside the index, and its pick is written
+there: a placement names its worker for that many milliseconds after its last send, as the
+classic policy's booked dispatch does beside its index of cache events. A hash index reads no
+such time, as the classic policy's hash index books none. Under a profile that reads its
+holders in a tree alone
 it can be decided inside its token tree beside that index. Under a tree index a single request that
 is named its rows is named no holder where no tree decides it and the index does not name it.
 Under a hash index the gateway lends the model's placement map in the trees' place. Under a
@@ -2025,12 +2037,14 @@ scorer and under another picker.
    lifted the overload veto for the request. The rule lifts nothing harder: a veto the host
    holds (`Constraints::held`), an open breaker, a worker that is not ready or is draining.
    Otherwise the decision is a refusal that names the filter: `Saturated` for the overload filter,
-   `NoEndpoints` for any other. An encode request's encoders enter no such rule. Where the
-   overload filter leaves none of them, the refusal is `Saturated` under a binding that sheds
-   and `NoEndpoints` under `encoders` under one that steers. A gateway answers its client
-   by its own lines behind either (section 9.2). With no shed option classic may send the
-   item to an encoder over its thresholds, which a profile that lists the overload filter
-   does not yet.
+   `NoEndpoints` for any other. An encode request's encoders enter a rule of their own. Where
+   the overload filter leaves none of them, the refusal is `Saturated` under a binding that
+   sheds, and a gateway answers its client by its own lines behind it (section 9.2). Under one
+   that steers the encode pass reads the encoders once more with the overload veto lifted, and
+   places the items among them. An encoder that is open under the veto keeps it standing for
+   every other. So classic may still send an item to an encoder over its thresholds where the
+   engine does not. That is beside an open encoder that serves no pair classic can place
+   (section 9.2).
    A single request with a routing key keeps its key's worker over
    the overload veto, beside free workers too, where its binding does not shed, the plain ring
    alone places its profile and every worker it may take is a single worker. A sessions rule adds
@@ -2183,7 +2197,8 @@ The types the two engines shared stay where they were moved ahead of the deletio
   the answer (`DecisionGuard::holding`).
 - The record of sent prefixes leaves the single decision. Under a tree index that is built: no
   decision that is named its rows reads or writes it there, a request of a side's phase asked
-  alone among them. The two trees a request is then decided in are the host's own, lent
+  alone among them, but one whose prefix stage reads an accounting time, for a model whose
+  index holds a block (section 4.5). The two trees a request is then decided in are the host's own, lent
   (section 4.5). The record has not left a side of a pair, nor a single decision handed its
   column whole: a tree's match fills no column yet. Under a hash index it has left a request
   decided inside a placement map its host lends: that map names it alone, whatever the index
@@ -3767,7 +3782,7 @@ request ──> route (HTTP or gRPC, any family)
 
   The request states a second rule of its route there: a decode of such a runtime is one that an encoder serves, by the classic rule's own test.
 
-  One fleet differs from classic there, and it is **[planned]**: a fleet with no shed option and an encoder over its overload thresholds. Classic may use that encoder where no encoder under them serves a pair it can place. A profile that lists the overload filter steers no item to it (section 5.6, step 8). So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**. The encode pass lifts the veto where it left no encoder open (section 5.6, step 8). One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them. Classic may use the first where the second serves no pair it can place. The engine keeps the veto while an encoder is open. So classic places the request where the engine's reads the 503, or the two place it on two pairs.
 
   Three answers are not the classic lines'. Prefills all at their admission limit make the route wait for a slot, as a pair's do. Where a prefill and a decode can pair and the document binds the model no encode plan, the engine declines the request under `binding`, behind a named worker's answer. That request is refused as a pair with no pair plan is: a 501 under the code `no_policy_plan_for_model`, with no retry hint. And a decision the engine itself refused reads the 500 above, as a pair's does.
 
@@ -4989,11 +5004,11 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key, shadow or `override: allowed`, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
+| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
 | Bindings by labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
 | `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the request's seed; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, a pair's plan, a served controller, and a canary profile that would be named affinity rows or a ring place of its own |
 | An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
-| A request that names its profile (`override: allowed`) | **[partly]** | built under every plan for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept; an SMG gateway and the stock controller hand none yet, and each refuses the document as before |
+| A request that names its profile (`override: allowed`) | **[partly]** | built under every plan, and beside a binding that matches on a fact of the request, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept; an SMG gateway and the stock controller hand none yet, and each refuses the document as before |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |
 | A worker's `policy` label names its model's policy | **[partly]** | section 3.3: built: the builder of the settings' document takes a label and binds its model, the gateway hands it its labels and the engine's table of the labels puts the document in force, a document put in force keeps the stages of a profile that did not change, the trees the engine is lent are made where a label's document first reads sent prefixes, and each labelled model runs a profile of its own; open: the differences from classic that section 3.3 names |

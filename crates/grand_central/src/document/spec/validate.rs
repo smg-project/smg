@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use self::profile::{check_own_rings, check_profile};
+use self::profile::{accounting_of, check_own_rings, check_profile};
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
     IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
@@ -695,8 +695,6 @@ const SESSIONS_BESIDE_A_REQUEST_MATCH: &str =
     "a sessions rule in a document that matches by a fact of the request";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
-const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
-    "a profile a request names in a document that matches by a fact of the request";
 const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
@@ -707,10 +705,13 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
 /// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin, a shadow's word and the binding a named profile stands in.
-/// So each of the five is refused there, by its own path, on every binding
-/// of the document. A canary is taken: the engine asks it of a request
-/// where the decision finds the request's binding.
+/// rule's pin and a shadow's word. So each of the four is refused there, by
+/// its own path, on every binding of the document. A canary is taken: the
+/// engine asks it of a request where the decision finds the request's
+/// binding. The binding a named profile stands in is found by the request
+/// too, where the call that takes a name places it
+/// (`InProcess::place_overriding`), so a binding may let a request name
+/// its profile beside a match.
 fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
     let beside = [
         (
@@ -729,11 +730,6 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
-        (
-            "override",
-            b.profile_override == Override::Allowed,
-            OVERRIDE_BESIDE_A_REQUEST_MATCH,
-        ),
     ];
     for (field, stated, what) in beside {
         if stated {
@@ -1490,6 +1486,9 @@ impl PolicySpec {
         // The built profiles the plain ring alone places by a request's
         // session key, by their place among the built ones.
         let mut keyed = Vec::new();
+        // The built profiles a `prefix-affinity` stage of which writes an
+        // accounting time, each with its longest, by the same place.
+        let mut accounted = Vec::new();
         // A registered stage reads a report through this reading, made of
         // the build's limit. A built-in stage that reads a report is made
         // under the limit it holds, and the build's engine checks a
@@ -1543,6 +1542,10 @@ impl PolicySpec {
                 }
                 if by_key {
                     keyed.push(build.len());
+                }
+                let within = accounting_of(profile);
+                if within != 0 {
+                    accounted.push((build.len(), within));
                 }
                 build.push(built, asked);
             }
@@ -1655,6 +1658,9 @@ impl PolicySpec {
         }
         for at in overridden {
             engine.allow_override(at);
+        }
+        for (at, within) in accounted {
+            engine.accounts_within(at, within);
         }
         // Each built binding stands at its place in the document: the
         // deferred check above passed.

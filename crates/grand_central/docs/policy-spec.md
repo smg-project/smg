@@ -169,6 +169,9 @@ The crate's engine reads `kind`, `max_size` and `ttl_s`, for a pool whose profil
 - Under `tree`, the engine bounds the model's record of sent prefixes at `max_size` divided by the block size, and at one placement at least. The record holds one placement at most for each block a worker was sent by a decision that writes it.
 - At the defaults that is 4,194,304 placements. The record takes about 55 bytes a block, so about 230 MB a model.
 - Under `tree`, a side of a pair can write the record, and so can a single decision that is handed its column whole. A decision that is named its rows writes none.
+- Under `tree`, a `prefix-affinity` stage's `accounting_ttl_ms` above zero makes one more writer. It is a single decision that is named its rows, for a model whose index of cache events holds a block.
+- Such a placement names its worker for that many milliseconds after its last send, though the engines reported none of it. Under `hash` the time is not read. [Stages](stages.md#prefix-affinity) has the rule.
+- A record read under a time takes four bytes a block more: about 59 bytes a block.
 - Under `hash`, the engine keeps the same record under the same bound, keyed at `view.boundaries` alone. For a request of token ids it holds one placement at most for each boundary and each worker sent the request.
 - Under `hash`, the record holds nothing for a request that carries fewer block hashes than the first boundary has whole blocks, or for one hashed by its text.
 - A boundary of more whole blocks than `max_block_hashes` keys nothing. A key ends at the last whole block under its boundary, and a request that holds those blocks reaches it. As a rule every worker sent a head stays its holder until the bound takes the placement.
@@ -365,13 +368,14 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
-| A binding with `override: allowed`. | `bindings[N].override` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice`. | `profiles.NAME`, the second by name |
 
 Such a spec can hold one profile that reads who holds a prompt, under any number of bindings. The engine names a request its holders where that profile decides it. A request that another profile decides is not recorded for it. The profile learns of such a prompt from the workers' cache events alone.
 
 A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profile) says how its requests are drawn there.
+
+A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
 ### Overload
 
@@ -414,11 +418,12 @@ A binding with no block says the defaults.
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
 - A standalone controller's decision reads the verdict its load monitor writes on the worker. Its overload series count that monitor's verdicts.
 
-**When the overload veto refuses every usable worker.** `shed_when_all_vetoed` controls the fallback of the `single` plan, the fallback of a pair's decode pool, and what a plain ring does.
+**When the overload veto refuses every usable worker.** `shed_when_all_vetoed` controls the fallback of the `single` plan, a pair's decode pool and an encode pool, and what a plain ring does.
 
 - A worker under its thresholds that only the liveness check doubts is not refused by this veto.
 - For a decode pool that a pair uses, the binding selected at prefill supplies the overload policy.
-- That binding supplies an encode pool's shed word too, where its plan is `epd`.
+- That binding supplies an encode pool's word too, where its plan is `epd`. Under `false` the items go to encoders over their thresholds where the veto left none open. Under `true` they are shed as saturated there.
+- One encoder open under the veto keeps it standing for every other: no item is steered past an open encoder. A hard filter listed behind the veto that refuses an encoder the veto kept leaves a missing endpoint, under either word.
 
 ### Sessions
 
@@ -791,7 +796,6 @@ A request that names no profile is decided by `chat`.
 - A name the binding cannot take declines the request under `profile-override`. The request takes the profile it names or none.
 - An empty name names no profile, and so does the binding's own profile's name.
 - A placement and a kept decision name the profile that decided.
-- A spec that matches on a fact of the request (`match.prompt_tokens`, `match.header`, `match.tenant`, `match.priority`) refuses the word.
 - For a binding that says the word, the engine tells its host every profile's needs. A named request reads what its profile reads.
 - Such a spec is validated once more for each other profile when it is applied. A spec without the word pays nothing.
 
@@ -804,12 +808,19 @@ A request that names no profile is decided by `chat`.
 - A profile that cannot decide both sides is one the binding cannot take. A `manual` picker is one where the sessions rule's `sides` leaves a side out.
 - A pair's placement keeps the name. Under `plans.pd-pair.decode: after-prefill` the decode decided again is decided by that profile, under the spec in force at that call. The host hands the name once.
 
+**Beside a match on the request.** The binding that takes the request says whether its name counts.
+
+- That binding is the first in the spec's order that names the request's model and phase and whose every request field holds for it.
+- Where it says `allowed`, the named profile decides the request. Where it says `locked`, the name is ignored. A name it cannot take declines the request.
+- Several bindings can take one model's requests there. Where one of them says the word, the engine tells its host every profile's needs for that model.
+
 **Limits.**
 
 - A spec applied between a pair's two decisions may leave the binding unable to take the name. The decode decided again is then declined under `profile-override`.
 - That decline comes with the prefill sent already. The decode that the first decision named still stands, booked nowhere: the host sends to it or answers its client.
 - Behind a spec whose binding says `locked`, the name is ignored: the binding's decode side decides.
 - The engine keeps a pair's name by a number. A process numbers 65,535 distinct profile names that a request may name. A pair that names one past them is declined.
+- Beside a match, the engine builds a named request's facts twice where the model's first binding states a request field: once to find its binding, and once to decide. A request that names no profile pays nothing more.
 
 **Who can name a profile today.**
 

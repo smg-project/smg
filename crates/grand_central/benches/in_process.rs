@@ -382,6 +382,19 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware_indexed` cell under an accounting time: the index
+    // holds a block and none of a turn's prompt, so the engine's record of
+    // sent prefixes names a turn its conversation's worker inside the
+    // time, beside the rows its profile draws.
+    Cell {
+        name: "cache_aware_indexed_accounted",
+        document: accounted,
+        behind: indexed::keeps,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The cache-aware preset under a hash index and a host that lends no
     // tree and no placement map: a turn is named its worker by the
     // engine's record of sent prefixes, and its pick is written there.
@@ -968,6 +981,24 @@ fn affinity_by_requests() -> PolicySpec {
         serde_json::from_str(affinity).expect("a scorer"),
         "least-requests".into(),
     ];
+    document
+}
+
+/// The `cache_aware_indexed_accounted` cell's document: the `cache_aware`
+/// preset whose `prefix-affinity` stage reads an accounting time of a
+/// minute. Every turn of a run then stands inside the time, whatever the
+/// run's pace.
+fn accounted() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the time
+    // joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(r#"{"prefix-affinity":{"weight":4,"accounting_ttl_ms":60000}}"#);
     document
 }
 

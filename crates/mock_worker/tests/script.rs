@@ -506,6 +506,45 @@ async fn the_admin_api_enqueues_answers_in_order_reads_the_counts_and_clears() {
     }
 }
 
+#[tokio::test]
+async fn the_admin_api_takes_a_script_body_of_two_mebibytes_and_refuses_one_byte_more() {
+    // The HTTP framework's default body bound: the crate sets none of its own.
+    const BOUND: usize = 2 * 1024 * 1024;
+    let (_client, worker) = start_grpc(config(None)).await.expect("the worker starts");
+    let admin_port = common::start_admin(config(None))
+        .await
+        .expect("the admin API starts");
+    let http = common::http_client();
+    let url = |worker: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{worker}");
+    // One answer, padded with the whitespace JSON allows to the size asked.
+    let body_of = |len: usize| {
+        let mut body = serde_json::to_vec(&json!({"output_ids": [1]})).expect("json");
+        body.resize(len, b' ');
+        body
+    };
+    let post = |worker: &str, body: Vec<u8>| {
+        http.post(url(worker))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let at_the_bound = post(&worker, body_of(BOUND)).await.expect("post");
+    assert_eq!(at_the_bound.status(), 200, "a body of 2 MiB is read");
+    let state: Value = at_the_bound.json().await.expect("state json");
+    assert_eq!(state["queued"].as_u64(), Some(1), "{state}");
+
+    let above = post(&worker, body_of(BOUND + 1)).await.expect("post");
+    assert_eq!(above.status(), 413, "one byte above the bound");
+    assert_eq!(
+        script::status(&worker).expect("a started worker")["queued"],
+        1,
+        "the refused post queued nothing"
+    );
+    // The body is read before the name is looked up.
+    let unknown = post("grpc:1", body_of(BOUND + 1)).await.expect("post");
+    assert_eq!(unknown.status(), 413, "an oversized post to no worker");
+}
+
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
 /// Serve `cfg` as an HTTP worker on a free port: its base URL and name.

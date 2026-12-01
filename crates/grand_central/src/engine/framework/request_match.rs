@@ -396,19 +396,31 @@ impl Engine {
     /// that writes its rows for one of them writes them for each. Nothing
     /// under a document that states no request field, and for a model no
     /// binding names.
+    ///
+    /// Where one of those bindings lets a request name its profile
+    /// ([`Self::allow_override`]), the answer holds every profile's needs
+    /// and marks, as the answer for one such binding does
+    /// ([`Self::reads_for`]): a request of the model that names a profile
+    /// reads what that profile reads.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_reads(&self, model: &str, phase: Phase) -> (Needs, Marks) {
         let mut reads = (Needs::default(), Marks::default());
+        let mut named = false;
         for (entry, asks) in self.takers(model, phase) {
             if let Some(index) = profile_index(&entry.binding, phase) {
                 let own = self.place_reads(entry, index, phase);
                 let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), own);
                 let asked = asks.map_or(Needs::NONE, RequestMatch::needs);
                 reads = (reads.0.or(needs).or(asked), Marks(reads.1 .0 | marks.0));
+                named |= entry.override_allowed;
             }
         }
-        reads
+        if named {
+            self.with_every_profile(reads)
+        } else {
+            reads
+        }
     }
 
     /// The place the holders' questions asked of a model alone answer for,

@@ -299,7 +299,7 @@ const OTHERS: &[(&str, Verdict)] = &[
 /// corpus test.
 const NOT_IN_BUILD: &[(&str, &str)] = &[(
     "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity accounting",
+    "the prefix-affinity uncached credit",
 )];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
@@ -564,11 +564,7 @@ const ROUTING_FLAGS: &[Row] = &[
         &["cache-aware-default"],
         "the one selection policy is the default, and the preset decides as it does",
     ),
-    deferred(
-        "selection-accounting-ttl-ms",
-        &["200"],
-        "the prefix-affinity accounting",
-    ),
+    lands("selection-accounting-ttl-ms", &[], &["200"]),
     lands("eviction-interval", &[], &["60"]),
     lands("max-tree-size", &[], &["1024"]),
     lands("block-size", &[], &["256"]),
@@ -825,24 +821,19 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
 
     // A document this build's controller does not run yet: it prints, with
     // the controller's word for the part.
-    let accounted = printed(&[
-        "smg",
-        "--selection-accounting-ttl-ms",
-        "200",
-        "--print-policy-spec",
-    ]);
+    let credited = printed(&["smg", "--balance-uncached-credit", "--print-policy-spec"]);
     assert_ne!(
-        read_back(&accounted),
+        read_back(&credited),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
     assert!(
-        accounted
+        credited
             .refusal()
             .is_some_and(|sentence| is_one_sentence_headed(
                 sentence,
                 "profiles.cache_aware.score[1].prefix-affinity: "
             )),
-        "{accounted:?}"
+        "{credited:?}"
     );
 }
 

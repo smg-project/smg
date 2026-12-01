@@ -1709,7 +1709,7 @@ mod tests {
             (
                 "an accounting time",
                 cached("selection_accounting_ttl_ms"),
-                1,
+                2,
             ),
             ("the uncached credit", cached("balance_uncached_credit"), 1),
             ("a cache-aware main policy that sets none", cached(""), 2),
