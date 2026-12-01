@@ -523,7 +523,7 @@ impl Session {
     }
 
     /// A session from the scoped value a lease carries on the wire.
-    #[cfg(any(test, feature = "client"))]
+    #[cfg(any(test, feature = "follower"))]
     pub(crate) const fn from_raw(value: u64) -> Self {
         Self(value)
     }

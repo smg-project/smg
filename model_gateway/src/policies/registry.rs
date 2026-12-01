@@ -297,26 +297,6 @@ impl TextNeeds {
     }
 }
 
-/// A pairing mode as the cell of a registry under a controller keeps it
-/// ([`PolicyRegistry::pd_pairing_mode`]).
-const fn pairing_word(mode: PdPairingMode) -> u8 {
-    match mode {
-        PdPairingMode::Off => 0,
-        PdPairingMode::Lenient => 1,
-        PdPairingMode::Strict => 2,
-    }
-}
-
-/// The pairing mode a cell's word says ([`pairing_word`]). The cell is
-/// written with those three words alone.
-const fn pairing_of(word: u8) -> PdPairingMode {
-    match word {
-        0 => PdPairingMode::Off,
-        2 => PdPairingMode::Strict,
-        _ => PdPairingMode::Lenient,
-    }
-}
-
 /// Registry for managing model-to-policy mappings
 #[derive(Clone)]
 pub struct PolicyRegistry {
@@ -347,13 +327,6 @@ pub struct PolicyRegistry {
     /// where the engine is set ([`Self::set_engine`]). A classic registry
     /// never reads it: its two side policies answer for themselves.
     pair_text_needs: Arc<AtomicU8>,
-
-    /// Whether the spec in force under Grand Central keeps a sample of its
-    /// decisions (`explain.sample`): stored where the engine is set and
-    /// behind each later spec ([`Self::read_spec_again`]). Under a
-    /// controller the write of a request's own id reads it at each request
-    /// ([`Self::sample_word`]). A classic registry never stores it.
-    keeps_sample: Arc<AtomicBool>,
 
     /// Default policy instance (cached, immutable after creation)
     default_policy: Arc<dyn LoadBalancingPolicy>,
@@ -409,7 +382,7 @@ pub struct PolicyRegistry {
     /// document put in force first reads sent prefixes, at the start
     /// ([`Self::lend_trees`]) or behind a worker's label
     /// ([`LentTrees::under`]). A worker the registry lost is taken out of
-    /// them by their own task ([`LentTrees::follow_removals`]).
+    /// them by a task their owner starts ([`LentTrees`]).
     lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
 
     /// Shared sticky selector for the routing-key override. `Some` when the
@@ -448,11 +421,11 @@ pub struct PolicyRegistry {
     routing_key_headers: Arc<Vec<HeaderName>>,
     /// How strictly PD placement pairs prefill and decode descriptors.
     pd_pairing_mode: PdPairingMode,
-    /// Under a controller, the pairing word of the spec in force: the
-    /// start's until the first push, then each pushed document's own
-    /// ([`Self::put_pushed`]). A registry under no address holds none and
-    /// reads the field above alone ([`Self::pd_pairing_mode`]).
-    pushed_pairing: Option<Arc<AtomicU8>>,
+    /// Whether the gateway is under a controller's address. The pairing
+    /// word in force is then the engine's own word of its spec in force,
+    /// which each pushed document turns. A registry under no address reads
+    /// the field above alone ([`Self::pd_pairing_mode`]).
+    under_controller: bool,
     /// Grand Central decides under a document the gateway was supplied
     /// ([`Self::runs_supplied_document`]).
     supplied_document: bool,
@@ -604,11 +577,10 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
-        // The pairing word in force is that spec's too: a cell each push
-        // writes stands beside the start's word, which the next line
-        // writes into it. No other registry holds a cell, so a pair under
-        // no address reads the field it always read.
-        registry.pushed_pairing = under_controller.then(Arc::default);
+        // The pairing word in force is that spec's too: the engine answers
+        // it there. A pair under no address reads the field it always
+        // read.
+        registry.under_controller = under_controller;
         registry.with_pd_pairing_mode(config.pd_pairing_in_force())
     }
 
@@ -643,7 +615,6 @@ impl PolicyRegistry {
             text_needs_refresh: Arc::new(Mutex::new(())),
             completion_heard: Arc::new(AtomicBool::new(completion_heard)),
             pair_text_needs: Arc::default(),
-            keeps_sample: Arc::default(),
             default_policy,
             default_policy_config,
             prefill_policy: Arc::new(OnceLock::new()),
@@ -664,7 +635,7 @@ impl PolicyRegistry {
             side_names: Arc::default(),
             routing_key_headers: Arc::new(routing_key_headers),
             pd_pairing_mode: PdPairingMode::default(),
-            pushed_pairing: None,
+            under_controller: false,
             supplied_document: false,
             rings: Arc::new(KeptRings::default()),
             labels: Arc::default(),
@@ -719,31 +690,37 @@ impl PolicyRegistry {
         self.rings.keep_warm(registry, runtime);
     }
 
-    /// Set how strictly PD placement pairs prefill and decode descriptors.
-    /// A registry under a controller takes a cell of its own with the
-    /// mode: the word in force until that controller's first push.
+    /// Set how strictly PD placement pairs prefill and decode descriptors:
+    /// the start's word. A registry under a controller reads it until its
+    /// engine stands, whose spec in force says the word from there on.
     #[must_use]
     pub fn with_pd_pairing_mode(mut self, mode: PdPairingMode) -> Self {
         self.pd_pairing_mode = mode;
-        if self.pushed_pairing.is_some() {
-            self.pushed_pairing = Some(Arc::new(AtomicU8::new(pairing_word(mode))));
-        }
         self
     }
 
     /// How strictly PD placement pairs prefill and decode descriptors.
     ///
-    /// Under a controller it is the word of the spec in force: the start's
-    /// until the first push, then the pushed document's own
-    /// (`put_pushed`). A route reads it here at each request and
-    /// derives the pair's classes under the word it read: a membership
-    /// keeps the classes of each mode apart, so none derived under the
-    /// word before is read under the next. Under no address it is the
-    /// start's word, read off its field as before.
+    /// Under a controller it is the word of the spec in force, which the
+    /// gateway's engine answers by one load (`InProcess::pairing`): the
+    /// start's own spec until the first push, then each pushed document's.
+    /// The start's spec states the gateway's setting where its settings
+    /// plan a pair. A regular gateway of one router plans none, and its
+    /// spec says the plan's default there, whatever the setting
+    /// (`RouterConfig::pd_pairing_in_force`). A route reads the word here
+    /// at each request and derives the pair's classes under the word it
+    /// read: a membership keeps the classes of each mode apart, so none
+    /// derived under the word before is read under the next. Under no
+    /// address it is the start's word, read off its field as before: that
+    /// test comes first, and no engine is asked. A registry under an
+    /// address whose engine is not made yet answers that field too.
     pub fn pd_pairing_mode(&self) -> PdPairingMode {
-        match &self.pushed_pairing {
+        if !self.under_controller {
+            return self.pd_pairing_mode;
+        }
+        match self.engine() {
+            Some(engine) => RouterConfig::pd_pairing_of(engine.pairing()),
             None => self.pd_pairing_mode,
-            Some(pushed) => pairing_of(pushed.load(Ordering::Relaxed)),
         }
     }
 
@@ -1042,8 +1019,7 @@ impl PolicyRegistry {
     /// written here, and a request reads it as before. What a pair's two
     /// decisions read is stored here too, of the engine that is taken
     /// ([`TextNeeds::of_pairs`]). Both are stored again behind each later
-    /// spec, with whether the spec keeps a sample
-    /// ([`Self::read_spec_again`]).
+    /// spec ([`Self::read_spec_again`]).
     pub(crate) fn set_engine(&self, engine: &'static InProcess) {
         if self.engine.set(engine).is_err() {
             warn!("Grand Central is already set: the second one is not taken");
@@ -1053,34 +1029,17 @@ impl PolicyRegistry {
         }
     }
 
-    /// Stores again the three answers the registry keeps of the spec in
+    /// Stores again the two answers the registry keeps of the spec in
     /// force on `engine`, behind the start and behind each later spec: what
-    /// a pair's two decisions read, whether the spec keeps a sample of its
-    /// decisions, and the text questions' answer. Nothing else of the spec
-    /// is kept here: every other read asks the engine at its call.
+    /// a pair's two decisions read, and the text questions' answer. Nothing
+    /// else of the spec is kept here: every other read asks the engine at
+    /// its call, the pairing word and whether the spec keeps a sample among
+    /// them (`InProcess::pairing`, `InProcess::keeps_sample`).
     fn read_spec_again(&self, engine: &InProcess) {
         let spec = engine.spec();
         let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
-        let samples = spec.engine().explain_sample() != 0;
-        self.keeps_sample.store(samples, Ordering::Release);
         self.refresh_text_needs();
-    }
-
-    /// The word the registry stores whether the spec in force keeps a
-    /// sample in ([`Self::read_spec_again`]), by one counted reference: for
-    /// a reader that asks at each request, and loads the word there with no
-    /// count of the spec or of this registry taken and given back. It reads
-    /// `false` under the classic policies.
-    pub(crate) fn sample_word(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.keeps_sample)
-    }
-
-    /// Whether the spec in force keeps a sample of its decisions, as the
-    /// registry stored it: for a case that reads which answer stands.
-    #[cfg(test)]
-    pub(crate) fn keeps_sample(&self) -> bool {
-        self.keeps_sample.load(Ordering::Acquire)
     }
 
     /// The gateway's side of its controller, where the start set one and
@@ -1143,14 +1102,16 @@ impl PolicyRegistry {
     /// behind the three: a request reads the registry's stored answers
     /// while it runs.
     ///
-    /// Two words a start reads once follow the document that took force,
-    /// and are written behind the apply: its pairing word
-    /// ([`Self::pd_pairing_mode`]), then the shed word `workers`' routes
-    /// read. Each is the document's alone: a document with no pair plan,
-    /// and a binding with no `overload` block, say the document's
-    /// defaults, never this gateway's own settings again. A refused apply
-    /// turns neither. A request decided between the apply and the two
-    /// writes can read this document beside a word of the one before.
+    /// Two words a start reads once follow the document that took force.
+    /// Its pairing word is the engine's to answer, and turns at the apply
+    /// ([`Self::pd_pairing_mode`], over `InProcess::pairing`). The shed
+    /// word `workers`' routes read is the document's own answer
+    /// (`PolicySpec::shed_word`), written here behind the apply. Each is
+    /// the document's alone: a document with no pair plan, and a binding
+    /// with no `overload` block, say the document's defaults, never this
+    /// gateway's own settings again. A refused apply turns neither. A
+    /// request decided between the apply and the write can read this
+    /// document beside the shed word of the one before.
     ///
     /// A document whose bindings differ on the shed word says no one word
     /// to the routes, which read one for the process: they steer, and one
@@ -1170,7 +1131,6 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         // Read here: the lent trees take the document.
-        let pairing = RouterConfig::pd_pairing_of(&document);
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
         let (block_size, reads) = (spec.block_size(), spec.needs().sent_prefixes);
@@ -1181,9 +1141,6 @@ impl PolicyRegistry {
         }
         workers.publish_again();
         self.read_spec_again(engine);
-        if let Some(pushed) = &self.pushed_pairing {
-            pushed.store(pairing_word(pairing), Ordering::Relaxed);
-        }
         let shed = shed.unwrap_or_else(|differs| {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false

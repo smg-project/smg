@@ -283,7 +283,9 @@ fn references_in(schema: &Value) -> Vec<&str> {
 /// ([`Format::bounds_answer_whitespace`]) takes the tag for the schema alone as well, since the
 /// bound is written on the schema's node of a tag and the engine's own constraint carries none.
 /// The template's table takes its tag either way and refuses what it cannot constrain
-/// ([`tagged`]). `vocabulary` is the one the worker's grammar compiler takes.
+/// ([`tagged`]). `vocabulary` is the one the worker's grammar compiler takes. With
+/// `answer_opened`, the prompt opened the answer itself and the tag is the schema and the
+/// answer's end alone, whatever `start` ([`Format::opened_answer_grammar`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model, \
@@ -295,11 +297,16 @@ fn answer_tag(
     model: &str,
     schema: &Arc<Value>,
     reasoning_open: bool,
+    answer_opened: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     continues: bool,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
-    let grammar = format.answer_grammar_for(schema, reasoning_open, start);
+    let grammar = if answer_opened {
+        format.opened_answer_grammar(schema)
+    } else {
+        format.answer_grammar_for(schema, reasoning_open, start)
+    };
     // The schema alone is the engine's own constraint only with its whitespace free: a bound is
     // written on the schema's node of a tag, and the engine's schema constraint carries none.
     let engines_own = matches!(
@@ -691,6 +698,16 @@ impl<'a> Asks<'a> {
             Self::Messages { request, .. } => request.output_schema().is_some(),
         }
     }
+
+    /// [`Self::json_answer`] where the turn has a text answer to format and the model starts it:
+    /// no choice forces a call to one of `tools` ([`Self::forced_call`]), and the prompt does not
+    /// continue the assistant's message ([`Self::continues`]), whose tag stays with the worker's
+    /// start and whose thought stays with the thinking switch. The one request whose prompt is
+    /// asked whether it opened the answer
+    /// ([`PromptThought::answer_opened`](super::names::PromptThought::answer_opened)).
+    pub(crate) fn answers_in_json(self, tools: &[Tool]) -> bool {
+        self.json_answer() && self.forced_call(tools).is_none() && !self.continues()
+    }
 }
 
 /// The tools the request's `choice` leaves callable among `declared`: none for a `tool_choice` of
@@ -772,6 +789,7 @@ pub(crate) fn constraint(
         forced_calls(tools).as_deref(),
         reasoning_open,
         thought_closed,
+        false,
         start,
         vocabulary,
     )
@@ -798,7 +816,9 @@ pub(crate) fn constraint(
 /// calls, handed down by the preparation that found or kept that very list ([`ForcedCalls`]): a
 /// forced call reads its tag there where a request of the same parts built it before, and adds
 /// the one it builds. The tests ask through `constraint`, which reads the decision first and
-/// finds the set by its tools.
+/// finds the set by its tools. `answer_opened` says the prompt opened the answer itself
+/// ([`Format::answer_opened`]): a JSON answer then owes the schema and the answer's end alone,
+/// from the first token on every worker.
 #[expect(
     clippy::too_many_arguments,
     reason = "the ask, the tools and their kept set, where prompt and engines leave the model"
@@ -810,6 +830,7 @@ pub(crate) fn constraint_for(
     kept: Option<&ForcedCalls>,
     reasoning_open: bool,
     thought_closed: bool,
+    answer_opened: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
 ) -> PreparedConstraint {
@@ -885,6 +906,7 @@ pub(crate) fn constraint_for(
                 schema: Arc::new(schema.into_owned()),
                 reasoning_open,
                 past_the_thought,
+                answer_opened,
                 continues,
             }))
         }
@@ -1166,6 +1188,9 @@ pub(crate) struct AnswerTag {
     /// The prompt closed the thought in the model's place and its template writes nothing after
     /// the close: the thought is over where the prompt ends.
     past_the_thought: bool,
+    /// The prompt opened the answer itself and leaves the model inside it: the tag is the schema
+    /// and the answer's end alone, with no way in and no thought, whatever the engine's start.
+    answer_opened: bool,
     /// The prompt continues the assistant's message.
     continues: bool,
 }
@@ -1194,6 +1219,7 @@ impl AnswerTag {
             &self.model,
             &self.schema,
             reasoning_open,
+            self.answer_opened,
             start,
             vocabulary,
             self.continues,
@@ -1215,6 +1241,14 @@ impl TagForStart for AnswerTag {
     fn schema(&self) -> Option<&Value> {
         Some(self.schema.as_ref())
     }
+
+    /// A prompt that opened the answer: no thought's close comes for a reasoning parser to hand
+    /// over at, so the grammar starts at once on every engine. A prompt that continues the
+    /// assistant's message is not asked whether it opened the answer
+    /// ([`Asks::answers_in_json`]): it stays with the worker's start, as its tag does.
+    fn starts_at_once(&self) -> bool {
+        self.answer_opened
+    }
 }
 
 impl fmt::Debug for AnswerTag {
@@ -1225,6 +1259,7 @@ impl fmt::Debug for AnswerTag {
             .field("model", &self.model)
             .field("reasoning_open", &self.reasoning_open)
             .field("past_the_thought", &self.past_the_thought)
+            .field("answer_opened", &self.answer_opened)
             .field("continues", &self.continues)
             .finish_non_exhaustive()
     }
@@ -1261,7 +1296,9 @@ pub(crate) struct WorkerConstraint {
     /// where its dialect has a switch for the gate behind a reasoning parser, so an engine that
     /// gates its grammars there starts this one at once; a constraint shaped for another start,
     /// or none, starts where the engine does. Never a constraint no table built: request
-    /// building shapes that one for the worker and says whether it led the tag.
+    /// building shapes that one for the worker and says whether it led the tag. A JSON answer on
+    /// a prompt that opened the answer itself says so on every worker, the engine's own schema
+    /// included ([`TagForStart::starts_at_once`]).
     pub first_token: bool,
     /// The table built the constraint (the whole turn's grammar, the `auto` tag, a JSON
     /// answer's tag, a forced call's), so the table reads the response whatever the
@@ -1456,7 +1493,7 @@ pub(crate) fn worker_constraint(
         }
         Prepared::Answer(answer) => {
             let tag = answer.for_start(start, vocabulary)?;
-            let first_token = derived_for_first_token(&tag);
+            let first_token = answer.starts_at_once() || derived_for_first_token(&tag);
             let table = tag.is_some();
             (
                 tag,

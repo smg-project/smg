@@ -1,3 +1,7 @@
+//! These cases write the rows a controller tells: a build that holds the
+//! controller runs them.
+#![cfg(feature = "controller")]
+
 use std::{
     collections::BTreeMap,
     sync::Arc,

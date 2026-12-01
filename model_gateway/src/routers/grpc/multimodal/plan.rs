@@ -31,7 +31,8 @@ pub(crate) struct MediaPlan {
     /// The rate the request states for sampling its video clips: the default
     /// of this plan's clips in the gateway's own pipeline, ahead of the
     /// model's. It is no part's own rate, so it decides nothing about where
-    /// the media is processed.
+    /// the media is processed. Any finite rate above zero is held; the two
+    /// readers say which placement takes one outside a part's range.
     request_video_fps: Option<f64>,
     /// The count of frames the request states for sampling its video clips:
     /// in the gateway's own pipeline it lowers the frame budget in force for
@@ -134,8 +135,18 @@ impl MediaPlan {
     }
 
     /// The rate the request states for sampling its video clips, if it
-    /// states one in range and the plan holds a clip.
+    /// states one in range and the plan holds a clip: the rate a clip can
+    /// carry as its own.
     pub(crate) fn request_video_fps(&self) -> Option<f64> {
+        self.request_video_fps
+            .filter(|fps| llm_multimodal::sample_fps_in_range(*fps))
+    }
+
+    /// The rate the request states for its video clips whatever its size, if
+    /// it is finite and above zero and the plan holds a clip: what the
+    /// engine's default video loader reads, which holds a rate to no range
+    /// ([`llm_multimodal::FrameSampling::UpTo`]).
+    pub(crate) fn stated_video_fps(&self) -> Option<f64> {
         self.request_video_fps
     }
 

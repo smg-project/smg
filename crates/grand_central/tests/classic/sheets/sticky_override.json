@@ -1,5 +1,5 @@
 {
-  "recorded_from": "26f90083091e4dd791420febd88beda3bef3faac",
+  "recorded_from": "c75b44dee16c6b1d7c1f070be1494e96923ec12b",
   "policy": "sticky_override",
   "rows": [
     {
@@ -175,9 +175,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2073,
-            1965,
-            1962
+            2012,
+            2006,
+            1982
           ]
         }
       }
@@ -288,9 +288,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2020,
-            1989,
-            1991
+            1992,
+            1995,
+            2013
           ]
         }
       }
@@ -514,9 +514,9 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            2033,
-            1980,
-            1987
+            1994,
+            2047,
+            1959
           ]
         }
       }
@@ -1123,11 +1123,270 @@
         "counts": {
           "draws": 6000,
           "counts": [
-            1959,
-            2013,
-            2028
+            2081,
+            1935,
+            1984
           ]
         }
+      }
+    },
+    {
+      "name": "sticky-delegate-round-robin-turns-one-rotation-for-no-key-and-for-a-new-key",
+      "policy": "round_robin",
+      "assignment": "delegate",
+      "workers": [
+        {
+          "in_flight": 0,
+          "keys": 0
+        },
+        {
+          "in_flight": 0,
+          "keys": 0
+        },
+        {
+          "in_flight": 0,
+          "keys": 0
+        }
+      ],
+      "steps": [
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": "k2",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": "k3",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          0,
+          1,
+          2,
+          0,
+          1,
+          2,
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "name": "sticky-delegate-a-request-with-no-key-is-the-policy-s-draw-beside-a-pinned-key",
+      "policy": "random",
+      "assignment": "delegate",
+      "workers": [
+        {
+          "in_flight": 9,
+          "keys": 0
+        },
+        {
+          "in_flight": 0,
+          "keys": 0
+        },
+        {
+          "in_flight": 3,
+          "keys": 0
+        }
+      ],
+      "steps": [
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "counts": {
+          "draws": 6000,
+          "counts": [
+            2003,
+            2029,
+            1968
+          ]
+        }
+      }
+    },
+    {
+      "name": "sticky-delegate-a-request-with-no-key-is-the-policy-s-pick-beside-a-pinned-key",
+      "policy": "power_of_two",
+      "assignment": "delegate",
+      "workers": [
+        {
+          "in_flight": 5,
+          "keys": 0
+        },
+        {
+          "in_flight": 0,
+          "keys": 0
+        }
+      ],
+      "steps": [
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            0,
+            5
+          ]
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            5,
+            0
+          ]
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          0,
+          1,
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "name": "sticky-delegate-cache-aware-places-a-request-with-no-key-beside-a-pinned-key",
+      "policy": "cache_aware",
+      "assignment": "delegate",
+      "workers": [
+        {
+          "in_flight": 5,
+          "keys": 0
+        },
+        {
+          "in_flight": 0,
+          "keys": 0
+        },
+        {
+          "in_flight": 3,
+          "keys": 0
+        }
+      ],
+      "steps": [
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "loads": [
+            0,
+            5,
+            3
+          ]
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": "k1",
+            "model": "m"
+          }
+        },
+        {
+          "pick": {
+            "key": null,
+            "model": "m"
+          }
+        }
+      ],
+      "outcome": {
+        "sequence": [
+          1,
+          0,
+          1,
+          0
+        ]
       }
     }
   ]

@@ -71,9 +71,9 @@ Key env knobs for `launch_arm.sh`: `BFCL_GPU` (CUDA_VISIBLE_DEVICES, e.g. `0,1`)
 | MiniMax-M3 MXFP8 (`minimax-m3-amd`) | `8-gpu-mi300x` | 8 (seq) | `minimax_m3` / `minimax_m3` (+`--trust-remote-code --block-size 128 --attention-backend TRITON_ATTN --language-model-only --async-scheduling --max-num-batched-tokens 16384`; vLLM ROCm nightly image) | `minimax_m3` / `minimax_m3` |
 | GLM-5.3-Flash (`glm-5.3-flash-amd`) | `8-gpu-mi300x` | 4 | `glm47` / `glm45` (+`--trust-remote-code --attention-backend ROCM_AITER_MLA_SPARSE --max-num-seqs 512`; vLLM ROCm nightly image) | `glm47_moe` / `glm45` |
 
-> **gpt-oss has no SMG tool-call-parser.** SMG handles gpt-oss through its harmony
-> pipeline (`model_gateway/src/routers/grpc/harmony/`), auto-activated by
-> `HarmonyDetector` on a `gpt-oss` model id / `GptOssForCausalLM` architecture. So
+> **gpt-oss needs no SMG tool-call-parser.** SMG reads gpt-oss with its `gpt_oss`
+> table (`crates/symphony/src/formats/gpt_oss.rs`), selected by the model card: a
+> `gpt-oss` model id / `GptOssForCausalLM` architecture. So
 > the SMG arm passes **no** `--tool-call-parser` (`BFCL_SMG_TOOL_PARSER=""`). The
 > `—` in **both** reasoning-parser columns for gpt-oss is likewise intentional:
 > harmony carries its own reasoning channel, so neither arm sets a reasoning parser.

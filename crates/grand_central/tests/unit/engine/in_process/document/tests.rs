@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -400,6 +400,43 @@ fn a_handle_shows_the_document_it_was_asked_under() {
     applied.expect("a number above the standing one");
     assert_eq!((first.generation(), copy.generation()), (1, 1));
     assert_eq!(engine.spec().generation(), 2);
+}
+
+/// The `random` preset under the generation `number`, pairing by
+/// `pairing` and keeping every `sample`th decision.
+fn worded(number: u64, pairing: Pairing, sample: u32) -> AppliedSpec {
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    document.generation = number;
+    document.plans.pd_pair.pairing = pairing;
+    document.explain.sample = sample;
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The two words of the document in force that a host reads by one load:
+/// the engine's doors answer the document it was made with, then each
+/// document an apply puts in force, as that document's own handle says
+/// them. A refused apply turns neither word.
+#[test]
+fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force() {
+    let said = |engine: &InProcess| (engine.pairing(), engine.keeps_sample());
+    let engine = InProcess::new(worded(1, Pairing::Strict, 0));
+    assert_eq!(said(&engine), (Pairing::Strict, false), "as it was made");
+    let turns = [
+        (2, Pairing::Off, 1),
+        (3, Pairing::Lenient, 0),
+        (4, Pairing::Strict, 7),
+    ];
+    for (number, pairing, sample) in turns {
+        let applied = engine.apply(worded(number, pairing, sample));
+        applied.expect("a number above the standing one");
+        assert_eq!(said(&engine), (pairing, sample != 0), "document {number}");
+        let standing = engine.spec();
+        let handle = (standing.pairing(), standing.engine().explain_sample() != 0);
+        assert_eq!(said(&engine), handle, "as the document's handle says them");
+    }
+    let refused = engine.apply(worded(4, Pairing::Off, 0));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
 }
 
 /// A word of a lease issued under a document that was replaced since is

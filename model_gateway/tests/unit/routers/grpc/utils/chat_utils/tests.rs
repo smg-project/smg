@@ -3532,6 +3532,318 @@ fn a_root_message_reaches_the_template_with_its_date_and_location() {
     }
 }
 
+/// The thought of an assistant turn with calls is handed to the template under
+/// the key the model's table names for it, and only where the turn hands no
+/// content: the empty text a turn without content is handed, or an empty
+/// text of its own. A content the template's own test takes for one (a text
+/// of blanks alone, a text) keeps the thought under the key every template
+/// is handed, since such a template refuses a content beside its key. The
+/// message's own fields are read first: a turn without calls, a turn without
+/// a thought and a turn with a content never ask for the key, and a walk asks
+/// once, however many such turns it holds.
+#[test]
+fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_content() {
+    let turn = |content: Value, thought: Option<&str>, calls: bool| {
+        let mut message = json!({"role": "assistant"});
+        if !content.is_null() {
+            message["content"] = content;
+        }
+        if let Some(thought) = thought {
+            message["reasoning_content"] = json!(thought);
+        }
+        if calls {
+            message["tool_calls"] = json!([{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"a\"}"}
+            }]);
+        }
+        serde_json::from_value::<ChatMessage>(message).expect("an assistant message")
+    };
+    let asked = std::cell::Cell::new(0_usize);
+    let handed = |message: ChatMessage, named: Option<&'static str>| {
+        let key = || {
+            asked.set(asked.get() + 1);
+            CallTurns {
+                thought_key: named,
+                ..CallTurns::default()
+            }
+        };
+        process_content_format_keyed(
+            &[message],
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &key,
+        )
+        .expect("the message as a template value")
+        .remove(0)
+    };
+    let thought = "I will look it up.";
+
+    // No content, and an empty text: the thought moves under the key.
+    for content in [Value::Null, json!("")] {
+        let value = handed(turn(content, Some(thought), true), Some("thinking"));
+        assert_eq!(value["thinking"], thought);
+        assert!(value.get("reasoning_content").is_none(), "{value}");
+        assert_eq!(value["content"], "");
+    }
+    assert_eq!(asked.get(), 2);
+
+    // A content by the template's own test: the thought stays where it was,
+    // and the content is read before the key is asked.
+    for content in [json!("  "), json!("Let me check.")] {
+        let value = handed(turn(content, Some(thought), true), Some("thinking"));
+        assert_eq!(value["reasoning_content"], thought);
+        assert!(value.get("thinking").is_none(), "{value}");
+    }
+    assert_eq!(asked.get(), 2);
+
+    // A table that names no key: the message every other model is handed.
+    let value = handed(turn(Value::Null, Some(thought), true), None);
+    assert_eq!(value["reasoning_content"], thought);
+    assert!(value.get("thinking").is_none(), "{value}");
+    assert_eq!(asked.get(), 3);
+
+    // A turn without calls and a turn without a thought ask for no key.
+    let value = handed(
+        turn(json!("Paris."), Some("Easy."), false),
+        Some("thinking"),
+    );
+    assert_eq!(value["reasoning_content"], "Easy.");
+    let value = handed(turn(Value::Null, None, true), Some("thinking"));
+    assert!(value.get("thinking").is_none(), "{value}");
+    assert_eq!(asked.get(), 3);
+
+    // Two such turns in one walk: the table is asked once for both.
+    let asked = std::cell::Cell::new(0_usize);
+    let key = || {
+        asked.set(asked.get() + 1);
+        CallTurns {
+            thought_key: Some("thinking"),
+            ..CallTurns::default()
+        }
+    };
+    let values = process_content_format_keyed(
+        &[
+            turn(Value::Null, Some(thought), true),
+            turn(Value::Null, Some(thought), true),
+        ],
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+        &key,
+    )
+    .expect("the messages as template values");
+    assert!(
+        values.iter().all(|value| value["thinking"] == thought),
+        "{values:?}"
+    );
+    assert_eq!(asked.get(), 1);
+}
+
+/// A turn of several calls is handed as one message a call where the model's
+/// table says its template writes the first call of a message and no other:
+/// the first message keeps the thought and the content, each later one holds
+/// its call and the empty content, and each tool message right behind the
+/// turn follows the message of the call it names. A result that names no call
+/// of the turn follows them all, and a call with no result stands alone. A
+/// table that does not say so keeps the turn as one message. The walk asks
+/// once, and only where a turn holds several calls.
+#[test]
+fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so() {
+    let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": id});
+    let messages =
+        |turns: Value| serde_json::from_value::<Vec<ChatMessage>>(turns).expect("chat messages");
+    let asked = std::cell::Cell::new(0_usize);
+    let handed = |messages: &[ChatMessage], format, one_call_a_message| {
+        let table = || {
+            asked.set(asked.get() + 1);
+            CallTurns {
+                thought_key: Some("thinking"),
+                one_call_a_message,
+            }
+        };
+        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
+            .expect("the messages as template values")
+    };
+    // A message in short: its role, its thought, the ids of its calls, the id a result names.
+    let read = |values: &[Value]| -> Vec<String> {
+        values
+            .iter()
+            .map(|value| {
+                let mut short = value["role"].as_str().unwrap_or_default().to_string();
+                if let Some(thought) = value["thinking"].as_str() {
+                    short.push_str(&format!(" thinking={thought}"));
+                }
+                for call in value["tool_calls"].as_array().into_iter().flatten() {
+                    short.push_str(&format!(
+                        " call={}",
+                        call["id"].as_str().unwrap_or_default()
+                    ));
+                }
+                if let Some(id) = value["tool_call_id"].as_str() {
+                    short.push_str(&format!(" result={id}"));
+                }
+                short
+            })
+            .collect()
+    };
+    let text = ChatTemplateContentFormat::String;
+
+    // Three calls and a thought; the results stand out of order, one names no
+    // call of the turn, and one stands behind a later message.
+    let history = messages(json!([
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "reasoning_content": "THOUGHT",
+         "tool_calls": [call("a", "lookup"), call("b", "fetch"), call("c", "lookup")]},
+        result("b"),
+        result("x"),
+        result("a"),
+        {"role": "user", "content": "Go on"},
+        result("c"),
+    ]));
+    let split = handed(&history, text, true);
+    assert_eq!(
+        read(&split),
+        [
+            "user",
+            "assistant thinking=THOUGHT call=a",
+            "tool result=a",
+            "assistant call=b",
+            "tool result=b",
+            "assistant call=c",
+            "tool result=x",
+            "user",
+            "tool result=c",
+        ]
+    );
+    assert_eq!(
+        split[3],
+        json!({"role": "assistant", "content": "", "tool_calls": [call("b", "fetch")]})
+    );
+    assert_eq!(asked.get(), 1);
+
+    // A table that does not say so: the turn stays one message, where it stood.
+    assert_eq!(
+        read(&handed(&history, text, false)),
+        [
+            "user",
+            "assistant thinking=THOUGHT call=a call=b call=c",
+            "tool result=b",
+            "tool result=x",
+            "tool result=a",
+            "user",
+            "tool result=c",
+        ]
+    );
+    assert_eq!(asked.get(), 2);
+
+    // A turn of one call asks nothing. A content stays on the first message,
+    // calls with no result yet stand alone, and a later message holds the
+    // empty content of the template's format.
+    let pending = messages(json!([
+        {"role": "assistant", "content": "One.", "tool_calls": [call("a", "lookup")]},
+        result("a"),
+        {"role": "assistant", "content": "Two.",
+         "tool_calls": [call("b", "lookup"), call("c", "fetch")]},
+    ]));
+    assert_eq!(
+        read(&handed(&pending[..2], text, true)),
+        ["assistant call=a", "tool result=a"]
+    );
+    assert_eq!(asked.get(), 2);
+    for (format, empty) in [
+        (text, json!("")),
+        (ChatTemplateContentFormat::OpenAI, json!([])),
+    ] {
+        let split = handed(&pending, format, true);
+        assert_eq!(
+            read(&split),
+            [
+                "assistant call=a",
+                "tool result=a",
+                "assistant call=b",
+                "assistant call=c"
+            ],
+            "{format:?}"
+        );
+        assert_eq!(split[2]["content"], "Two.", "{format:?}");
+        assert_eq!(split[3]["content"], empty, "{format:?}");
+    }
+    assert_eq!(asked.get(), 4);
+}
+
+/// A long turn of calls is split in one walk of its results: a call finds the
+/// results that name its id without a walk of every result of the turn, so
+/// the task that prepares the request is not held by the square of the turn:
+/// the split reads each result once, counted. Results that name one id follow
+/// its first call in their order, and a later call of that id stands alone.
+#[test]
+fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
+    const CALLS: usize = 2_000;
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}});
+    let result =
+        |id: &str, content: &str| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let split = |turns: Vec<Value>| {
+        let messages =
+            serde_json::from_value::<Vec<ChatMessage>>(Value::Array(turns)).expect("chat messages");
+        let table = || CallTurns {
+            thought_key: None,
+            one_call_a_message: true,
+        };
+        process_content_format_keyed(
+            &messages,
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+        )
+        .expect("the messages as template values")
+    };
+
+    // One id named by two calls and by two results.
+    let handed = split(vec![
+        json!({"role": "assistant", "tool_calls": [call("a"), call("b"), call("a")]}),
+        result("a", "first"),
+        result("b", "second"),
+        result("a", "third"),
+    ]);
+    let read: Vec<String> = handed
+        .iter()
+        .map(|value| match value["tool_calls"][0]["id"].as_str() {
+            Some(id) => format!("call {id}"),
+            None => format!("result {}", value["content"].as_str().unwrap_or_default()),
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "call a",
+            "result first",
+            "result third",
+            "call b",
+            "result second",
+            "call a",
+        ]
+    );
+
+    // Many calls with their results in the reverse order: every result is read
+    // once, where a walk of every result for every call reads the square.
+    let id = |at: usize| format!("call_{at:05}");
+    let calls: Vec<Value> = (0..CALLS).map(|at| call(&id(at))).collect();
+    let mut turns = vec![json!({"role": "assistant", "tool_calls": calls})];
+    turns.extend((0..CALLS).rev().map(|at| result(&id(at), "done")));
+    let before = results_read();
+    let handed = split(turns);
+    assert_eq!(results_read() - before, CALLS as u64);
+    assert_eq!(handed.len(), 2 * CALLS);
+    for (at, pair) in handed.chunks(2).enumerate() {
+        assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));
+        assert_eq!(pair[1]["tool_call_id"], id(at));
+    }
+}
+
 /// The arguments of an assistant turn's tool calls are parsed wherever the
 /// turn's fields stand, and nothing else is touched: a turn of another role
 /// that carries calls, a turn whose calls are no list and a value that is no
@@ -3883,6 +4195,9 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -3891,6 +4206,8 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            &CallTurns::default,
+            &|| false,
         )
         .unwrap();
         assert!(
@@ -3937,6 +4254,9 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            &CallTurns::default,
+            &|| false,
+            || (CallTurns::default, || false),
         ))
         .unwrap();
     assert_ne!(
@@ -3957,6 +4277,8 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            &CallTurns::default,
+            &|| false,
         )
         .unwrap()
         .0
@@ -4000,6 +4322,9 @@ fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_boun
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    &CallTurns::default,
+                    &|| false,
+                    || (CallTurns::default, || false),
                 ))
                 .is_ok()
         }))
@@ -4050,6 +4375,9 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
             )
             .await
         })
@@ -4118,6 +4446,9 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4126,6 +4457,8 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            &CallTurns::default,
+            &|| false,
         )
         .unwrap();
         assert!(
@@ -4267,6 +4600,9 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    &CallTurns::default,
+                    &|| false,
+                    || (CallTurns::default, || false),
                 ))
                 .unwrap();
         }
@@ -4385,6 +4721,9 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
             )
             .await
             .unwrap();
@@ -4421,6 +4760,9 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
             ));
             for _ in 0..2 {
                 assert!(
@@ -4462,6 +4804,9 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
             ));
             // The polls take the last permit and hand the render to the
             // blocking pool, where it parks.
@@ -4489,4 +4834,219 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
             "the permit came back before the render ended"
         );
     });
+}
+
+/// A template that tells both answers of the table: the thought of a turn
+/// under the key `thinking`, and whether a declared tool holds a description.
+const TELLS_BOTH_ANSWERS: &str = "{% for message in messages %}<{{ message.role }}>\
+     {% if message.thinking is defined %}[thinking {{ message.thinking }}]{% endif %}{% endfor %}\
+     {% for tool in tools %}[{{ tool.function.name }}\
+     {% if tool.function.description is defined and tool.function.description is not none %} described\
+     {% endif %}]{% endfor %}";
+
+/// A chat of `bytes` of message text that declares one tool, with
+/// `description` where it holds one; `thought_beside_call` adds a turn that
+/// holds a thought beside a call and no content, followed by its result.
+fn chat_with_a_tool(
+    bytes: usize,
+    thought_beside_call: bool,
+    description: Option<&str>,
+) -> Arc<ChatCompletionRequest> {
+    let chat = |text: String| -> Arc<ChatCompletionRequest> {
+        let mut messages = vec![json!({"role": "user", "content": text})];
+        if thought_beside_call {
+            messages.push(json!({
+                "role": "assistant", "content": null, "reasoning_content": "Think.",
+                "tool_calls": [{
+                    "id": "a", "type": "function",
+                    "function": {"name": "get_time", "arguments": "{}"}
+                }]
+            }));
+            messages.push(json!({"role": "tool", "tool_call_id": "a", "content": "noon"}));
+        }
+        let mut function =
+            json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
+        if let Some(description) = description {
+            function["description"] = json!(description);
+        }
+        Arc::new(
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": messages,
+                "tools": [{"type": "function", "function": function}]
+            }))
+            .unwrap(),
+        )
+    };
+    let fixed = message_text_bytes(&chat(String::new()).messages);
+    let request = chat("a".repeat(bytes - fixed));
+    assert_eq!(message_text_bytes(&request.messages), bytes);
+    request
+}
+
+/// The prompt of `request` rendered in place with the two answers given.
+fn rendered_in_place(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    thought_key: Option<&'static str>,
+    descriptions: bool,
+) -> String {
+    let (in_place, _, _) = process_chat_messages_with_kept_calls(
+        request,
+        tokenizer,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model("m"),
+        &|| CallTurns {
+            thought_key,
+            ..CallTurns::default()
+        },
+        &|| descriptions,
+    )
+    .unwrap();
+    in_place.text
+}
+
+/// The prompt of `request` through [`render_chat_blocking`] with askers that
+/// answer `thought_key` and `descriptions`, and every asking in its order:
+/// which asker (one of the borrowed two, one of the two `owned_askers` made,
+/// or the making itself) and whether it ran on the thread that drives the
+/// render.
+fn rendered_with_told_askers(
+    request: &Arc<ChatCompletionRequest>,
+    tokenizer: &Arc<dyn Tokenizer>,
+    thought_key: Option<&'static str>,
+    descriptions: bool,
+) -> (String, Vec<(&'static str, bool)>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let here = std::thread::current().id();
+    let told: Arc<parking_lot::Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+    let tell = move |told: &parking_lot::Mutex<Vec<(&'static str, bool)>>, asker: &'static str| {
+        told.lock()
+            .push((asker, std::thread::current().id() == here));
+    };
+    let turns = move || CallTurns {
+        thought_key,
+        ..CallTurns::default()
+    };
+    let mut rendered = request_as_rendered(request);
+    let (through, _, _) = runtime
+        .block_on(render_chat_blocking(
+            request,
+            &mut rendered,
+            tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::for_model("m"),
+            &|| {
+                tell(&told, "borrowed call turns");
+                turns()
+            },
+            &|| {
+                tell(&told, "borrowed descriptions");
+                descriptions
+            },
+            || {
+                tell(&told, "made");
+                let (of_turns, of_descriptions) = (Arc::clone(&told), Arc::clone(&told));
+                (
+                    move || {
+                        tell(&of_turns, "owned call turns");
+                        turns()
+                    },
+                    move || {
+                        tell(&of_descriptions, "owned descriptions");
+                        descriptions
+                    },
+                )
+            },
+        ))
+        .unwrap();
+    let told = std::mem::take(&mut *told.lock());
+    (through.text, told)
+}
+
+/// The prompt of a request whose history asks for the call turns of its
+/// table, through [`render_chat_blocking`] at `bytes` of message text: the
+/// prompt the render in place gives for the same answer, with the thought
+/// under the key of the table, and `asked` as its askings. Its tool holds a
+/// description, so nothing is asked about descriptions.
+fn call_turns_reach_a_render_of(bytes: usize, asked: &[(&str, bool)]) {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsRenders::with_template(TELLS_BOTH_ANSWERS));
+    let request = chat_with_a_tool(bytes, true, Some("The time of day."));
+    let (through, told) = rendered_with_told_askers(&request, &tokenizer, Some("thinking"), false);
+    assert!(
+        through == rendered_in_place(&request, &*tokenizer, Some("thinking"), false),
+        "the prompt differs from the render in place"
+    );
+    assert!(
+        through != rendered_in_place(&request, &*tokenizer, None, false),
+        "the prompt holds the thought under no key of the table"
+    );
+    assert_eq!(told, asked);
+}
+
+/// Under [`RENDER_OFFLOAD_MIN_BYTES`] the borrowed asker of the call turns is
+/// asked once, in place, and no owned asker is made.
+#[test]
+fn the_call_turns_reach_a_render_in_place_by_the_borrowed_asker() {
+    call_turns_reach_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES - 1,
+        &[("borrowed call turns", true)],
+    );
+}
+
+/// From [`RENDER_OFFLOAD_MIN_BYTES`] on the owned asker of the call turns is
+/// made on the thread of the request and asked once, on the pool; the
+/// borrowed one is not asked.
+#[test]
+fn the_call_turns_reach_a_render_on_the_pool_by_the_owned_asker() {
+    call_turns_reach_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES,
+        &[("made", true), ("owned call turns", false)],
+    );
+}
+
+/// The prompt of a request that declares a tool with no description, through
+/// [`render_chat_blocking`] at `bytes` of message text: the prompt the render
+/// in place gives where the template needs every description, the tool handed
+/// with the empty text, and `asked` as its askings. Its history holds no turn
+/// of calls, so nothing is asked about such turns.
+fn the_need_of_descriptions_reaches_a_render_of(bytes: usize, asked: &[(&str, bool)]) {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsRenders::with_template(TELLS_BOTH_ANSWERS));
+    let request = chat_with_a_tool(bytes, false, None);
+    let (through, told) = rendered_with_told_askers(&request, &tokenizer, None, true);
+    assert!(
+        through == rendered_in_place(&request, &*tokenizer, None, true),
+        "the prompt differs from the render in place"
+    );
+    assert!(
+        through != rendered_in_place(&request, &*tokenizer, None, false),
+        "the prompt holds the tool as it was declared"
+    );
+    assert_eq!(told, asked);
+}
+
+/// Under [`RENDER_OFFLOAD_MIN_BYTES`] the borrowed asker of the tool
+/// descriptions is asked once, in place, and no owned asker is made.
+#[test]
+fn the_need_of_tool_descriptions_reaches_a_render_in_place_by_the_borrowed_asker() {
+    the_need_of_descriptions_reaches_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES - 1,
+        &[("borrowed descriptions", true)],
+    );
+}
+
+/// From [`RENDER_OFFLOAD_MIN_BYTES`] on the owned asker of the tool
+/// descriptions is made on the thread of the request and asked once, on the
+/// pool; the borrowed one is not asked.
+#[test]
+fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker() {
+    the_need_of_descriptions_reaches_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES,
+        &[("made", true), ("owned descriptions", false)],
+    );
 }

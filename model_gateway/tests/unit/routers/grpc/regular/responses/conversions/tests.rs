@@ -293,6 +293,40 @@ fn a_matching_call_and_result_convert_under_the_deepseek_contract() {
     assert_eq!(answered_call_id(&chat, 2), "call_a");
 }
 
+/// A custom tool's output that holds an image or a file part converts for a
+/// model whose cards mark a table as it does for every other model: the
+/// text parts reach the tool message joined, the other parts are left out,
+/// and the request is not refused.
+#[test]
+fn a_custom_tool_output_with_media_converts_with_its_text_parts_alone() {
+    for model in ["acme/gpt-oss-test", "local-model"] {
+        let chat = responses_to_chat(&items_request(
+            model,
+            serde_json::json!([
+                {"type": "message", "role": "user", "content": "Read the page."},
+                {"type": "custom_tool_call", "call_id": "call_a", "name": "reader",
+                 "input": "page 1"},
+                {"type": "custom_tool_call_output", "call_id": "call_a", "output": [
+                    {"type": "input_text", "text": "first"},
+                    {"type": "input_image", "image_url": "https://example.com/page.png"},
+                    {"type": "input_file", "file_id": "file_1"},
+                    {"type": "input_text", "text": "second"}
+                ]}
+            ]),
+        ))
+        .expect("a custom tool output with media converts");
+        assert_eq!(answered_call_id(&chat, 2), "call_a", "{model}");
+        match &chat.messages[2] {
+            ChatMessage::Tool { content, .. } => assert_eq!(
+                serde_json::to_value(content).expect("a tool message's content"),
+                serde_json::json!("first\nsecond"),
+                "{model}"
+            ),
+            other => panic!("expected a tool message, got {other:?}"),
+        }
+    }
+}
+
 /// Two calls in one turn and a result for one of them: the result answers
 /// a call the turn issued, so it converts, both calls in the one assistant
 /// turn (the call still without a result is the model's to answer, not

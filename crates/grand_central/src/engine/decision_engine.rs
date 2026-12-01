@@ -55,6 +55,13 @@ use crate::{
 /// sources of its routing key for one ([`AppliedSpec::key_sources_for`]),
 /// is then of the same generation as the engine that decides.
 ///
+/// Under a document that matches by a fact of the request, a maker asks
+/// [`AppliedSpec::key_sources_of`] with the request's facts:
+/// [`AppliedSpec::key_sources_for`] answers none there for a model whose
+/// first binding asks such a fact. A host whose maker asks so says it on
+/// its catalog
+/// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
+///
 /// A request its host stated ahead is its own maker ([`Request`]).
 ///
 /// The wire contract's `SnapshotRequest` is another thing: the operator's
@@ -140,9 +147,10 @@ pub trait RequestMaker {
     /// An engine that decides over its host's lists asks this ahead of
     /// [`RequestMaker::make`], with the document, for a plain single
     /// request of a place whose sessions rule's assignment decides a
-    /// request with no key by one pick. It asks it of a place whose one
-    /// scorer is the hash ring keyed by a key's own text too
-    /// ([`RequestMaker::states_client_key`]), and nowhere else. A request
+    /// request with no key by one pick, and of a place one pick decides
+    /// under a rule that places no request without a key. It asks it of a
+    /// place whose one scorer is the hash ring keyed by a key's own text
+    /// too ([`RequestMaker::states_client_key`]), and nowhere else. A request
     /// that states no key is then decided by that pick where the pick
     /// finds its worker, with none made, as a plain request of a place one
     /// pick of a picker decides is: a pick that finds none leaves the

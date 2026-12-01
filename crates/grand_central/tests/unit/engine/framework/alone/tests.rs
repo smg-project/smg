@@ -342,10 +342,9 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
 /// alone. Under `min_load` and `min_group` the assignment reads every row
 /// the filters keep, and under `delegate` and under a binding that states
 /// no rule such a picker's profile reads them too. A shadow runs beside a
-/// whole decision, a profile that leaves a health test out is no one
-/// pick's, and a picker that decides alone stays behind a rule that pins a
-/// keyed request. The short path is answered no place under any of these,
-/// and a caller is named what stands in the way of each as before.
+/// whole decision, and a profile that leaves a health test out is no one
+/// pick's. The short path is answered no place under any of these, and a
+/// caller is named what stands in the way of each as before.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_under_a_sessions_rule_is_one_picks() {
@@ -366,12 +365,6 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
             unfiltered,
             InTheWay::NoFilter("not-overloaded"),
         ),
-        (
-            "round robin's rule",
-            ruled("round_robin"),
-            InTheWay::Sessions,
-        ),
-        ("random's rule", ruled("random"), InTheWay::Sessions),
     ];
     for (what, document, in_the_way) in &places {
         assert_eq!(short_path(document), None, "{what}");
@@ -382,6 +375,136 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
             _ => None,
         };
         assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
+}
+
+/// `live`'s preset under the `manual` preset's rule with `assignment`.
+#[cfg(feature = "in-process")]
+fn ruled_by(live: &str, assignment: Assignment) -> PolicySpec {
+    let mut document = ruled(live);
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the preset's rule").assignment = assignment;
+    document
+}
+
+/// A place that one pick of its picker decides under no rule is one pick's
+/// under a sessions rule too, for a request that states no key of the
+/// rule: the rule places no such request, whatever its assignment. The
+/// short path is answered the place's profile and the word it asks the
+/// request's maker. A caller that asks for picks of a picker alone cannot
+/// say whether a request states a key: its answers name the rule, as they
+/// did, and the document's single places are not every request's.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_sessions_rule_leaves_a_request_with_no_key_to_its_profiles_one_pick() {
+    let asked = Some((AloneProfile(0), AloneAsks::SessionKeyByPicker));
+    let assignments = [
+        Assignment::Delegate,
+        Assignment::Random,
+        Assignment::MinLoad,
+        Assignment::MinGroup,
+    ];
+    for profile in ["round_robin", "random", "passthrough"] {
+        for assignment in assignments {
+            let document = ruled_by(profile, assignment);
+            let case = format!("{profile} under {assignment:?}");
+            assert_eq!(short_path(&document), asked, "{case}");
+            let engine = engine_of(&document);
+            let in_the_way = InTheWay::Sessions;
+            let place = engine.place_for(MODEL, Phase::Single);
+            assert_eq!(
+                place,
+                Place::NotAlone {
+                    profile,
+                    in_the_way
+                },
+                "{case}"
+            );
+            assert!(!engine.singles_alone(), "{case}");
+        }
+    }
+}
+
+/// What asks more of a request with no key keeps a ruled place off the
+/// short path: a shadow runs beside a whole decision, and a canary
+/// decides the requests a fact of each draws. A profile whose stages ask
+/// more than one pick is named by its stage, under the rule as under
+/// none. A caller is named the rule or the stage, as before. A binding
+/// that matches by a fact of the request stands beside a rule over a
+/// catalog that says its host keys a request by its own binding. The
+/// short path is answered nothing for a model whose first binding asks
+/// such a fact. Its answer under a rule stands for a model whose first
+/// binding asks none: that place is every request's of the model.
+#[cfg(feature = "in-process")]
+#[test]
+fn no_ruled_place_that_asks_more_is_one_picks() {
+    let delegate = Assignment::Delegate;
+    let mut shadowed = ruled_by("round_robin", delegate);
+    shadowed
+        .profiles
+        .insert("twin".into(), profile_of("random"));
+    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    let mut canaried = ruled_by("round_robin", delegate);
+    canaried
+        .profiles
+        .insert("z_next".into(), profile_of("random"));
+    let canary = serde_json::json!({ "profile": "z_next", "percent": 5 });
+    canaried.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
+    let named = |document: &PolicySpec, model: &str| {
+        let engine = engine_of(document);
+        match engine.place_for(model, Phase::Single) {
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            _ => None,
+        }
+    };
+    for (what, document) in [("a shadow", &shadowed), ("a canary", &canaried)] {
+        assert_eq!(short_path(document), None, "{what}");
+        assert_eq!(named(document, MODEL), Some(InTheWay::Sessions), "{what}");
+    }
+    // A binding ahead that asks a fact of the request, with the rule on
+    // both. The stock table refuses the document. A catalog that says its
+    // host keys a request by its own binding takes it. There the short
+    // path is answered nothing for a model the asking binding names: each
+    // request of it is found its binding by its facts. A model that
+    // binding does not name is the ruled binding's whole, and the short
+    // path's answer under a rule stands for it.
+    let mut sized = ruled_by("round_robin", delegate);
+    let mut first = sized.bindings[0].clone();
+    first.matcher.model = "chat-*".to_owned();
+    first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
+    assert!(first.matcher.prompt_tokens.is_some());
+    sized.bindings.insert(0, first);
+    let refused = sized
+        .validate()
+        .map(|_| ())
+        .map_err(|refused| format!("{refused:?}"));
+    let beside = "a sessions rule in a document that matches by a fact of the request";
+    assert!(
+        refused.as_ref().is_err_and(|why| why.contains(beside)),
+        "{refused:?}"
+    );
+    let by_binding = crate::stages::StageRegistry::builtin().keying_by_binding();
+    let taken = sized.validate_in(&by_binding, &[]);
+    let engine = taken.expect("the catalog takes a rule beside a match");
+    assert_eq!(engine.alone_for("chat-a", Phase::Single), None);
+    assert_eq!(
+        engine.place_for("chat-a", Phase::Single),
+        Place::NotAlone {
+            profile: "round_robin",
+            in_the_way: InTheWay::RequestMatch
+        }
+    );
+    let asked = Some((AloneProfile(0), AloneAsks::SessionKeyByPicker));
+    assert_eq!(engine.alone_for(MODEL, Phase::Single), asked);
+    // A profile whose stages ask more is named by its stage.
+    for stage in ["power_of_two", "least_load"] {
+        let ruled = ruled_by(stage, delegate);
+        assert_eq!(short_path(&ruled), None, "{stage}");
+        let unruled = named(&preset(stage), MODEL);
+        let staged = unruled.is_some_and(|in_the_way| in_the_way != InTheWay::Sessions);
+        assert!(staged, "{stage}: {unruled:?}");
+        assert_eq!(named(&ruled, MODEL), unruled, "{stage}");
     }
 }
 

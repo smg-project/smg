@@ -122,6 +122,21 @@ impl Budget {
         )
     }
 
+    /// Takes a frame of `frame_micros` whole, for a step that is no call
+    /// and is not to be cut short: whether what is left holds the frame,
+    /// which is drawn where it does. The WebAssembly kind asks before it
+    /// makes an instance again at the close of a shadow profile's run,
+    /// where the request waits for an answer that is only counted.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn take_whole(&mut self, frame_micros: u32) -> bool {
+        let frame = u64::from(frame_micros);
+        let holds = self.remaining_micros >= frame;
+        if holds {
+            self.draw(frame);
+        }
+        holds
+    }
+
     /// What a frame of the gRPC kind is sent with, for a plugin whose
     /// frame budget is `frame`. First what the frame may spend: the
     /// plugin's own frame, or what is left where that is less. Then what

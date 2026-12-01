@@ -16,19 +16,20 @@ pub(crate) mod tonic_ext;
 pub use aliases::{answering_to, gives_way, ALIASES, UNANSWERED};
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_ids_blocking, encode_blocking, encode_blocking_in_batch,
-    encode_prompt_blocking, encode_texts_blocking, filter_chat_request_by_tool_choice,
-    filter_tools_by_tool_choice, generate_tool_call_id, keep_first_tool_call,
+    encode_prompt_blocking, encode_texts_blocking, generate_tool_call_id, keep_first_tool_call,
     keep_first_tool_call_items, missing_tokenizer_response, parse_finish_reason,
     parse_json_schema_response, render_chat_blocking, resolve_tokenizer, send_error_sse,
-    validate_chat_content_parts, validate_chat_template_content_parts, CallIdFamily, InPlaceBudget,
-    MediaListing, PromptError,
+    validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget, MediaListing,
+    PromptError,
 };
 pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,
     request_as_rendered, stop_rules,
 };
+#[cfg(test)]
+pub(crate) use logprobs::convert_proto_logprobs;
 pub(crate) use logprobs::{
-    convert_generate_input_logprobs, convert_generate_output_logprobs, convert_proto_logprobs,
+    convert_generate_input_logprobs, convert_generate_output_logprobs,
     convert_proto_to_completion_logprobs, convert_proto_to_openai_logprobs, has_entries,
     requested_alternatives, token_decoder,
 };

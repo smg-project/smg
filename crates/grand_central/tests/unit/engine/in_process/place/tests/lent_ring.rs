@@ -350,37 +350,11 @@ fn a_request_a_lent_ring_places_is_made_with_no_block_hashed() {
     }
 }
 
-/// A pair's request is hashed at its making under such a document, on a
-/// lent ring that places its heads: the making leaves the blocks out for a
-/// request over one list alone. A pair's sides read the list in their
-/// columns.
-#[test]
-fn a_pair_a_lent_ring_places_is_hashed_at_its_making() {
-    let list = pool(2);
-    let ring = Lent(vec![list[1].url().to_owned(), list[0].url().to_owned()]);
-    let document = PolicySpec::pair_presets("prefix_hash", "prefix_hash");
-    let engine = hosted(engine_of(&document.expect("the pair presets")));
-    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
-    let members = PublishedList::new(Arc::clone(&list));
-    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
-    let ids: Vec<u32> = (500..800).collect();
-    let request = PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids),
-            ..Prompt::NONE
-        },
-        ring: Some(&ring),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair_of(&members, &classes)))
-    };
-    let (hashed, _, places) = stated_of(engine, &request);
-    assert!(places > 0, "the ring places the pair's heads");
-    assert!(hashed > 0, "a pair is hashed at its making");
-}
-
 /// What a call's request states under `engine`: how many blocks it is made
 /// with, its size (its three lengths and its count of blocks), and how
-/// many places it states on a lent ring.
-fn stated_of(
+/// many places it states on a lent ring. A pair's cases read it too
+/// (`pair::no_block`), and an encode request's.
+pub(super) fn stated_of(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
 ) -> (usize, (u32, u32, u32, u32), usize) {

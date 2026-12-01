@@ -75,9 +75,7 @@ impl MuseSparkVisionSettings {
     pub(crate) fn for_images(config: &PreProcessorConfig) -> Self {
         Self::read(
             config,
-            config
-                .get_extra::<usize>("max_image_tokens")
-                .unwrap_or(DEFAULT_MAX_IMAGE_TOKENS),
+            Self::cap(config, "max_image_tokens").unwrap_or(DEFAULT_MAX_IMAGE_TOKENS),
         )
     }
 
@@ -86,10 +84,17 @@ impl MuseSparkVisionSettings {
     pub(crate) fn for_video(config: &PreProcessorConfig) -> Self {
         Self::read(
             config,
-            config
-                .get_extra::<usize>("max_video_frame_tokens")
-                .unwrap_or(DEFAULT_MAX_VIDEO_FRAME_TOKENS),
+            Self::cap(config, "max_video_frame_tokens").unwrap_or(DEFAULT_MAX_VIDEO_FRAME_TOKENS),
         )
+    }
+
+    /// A cap of `config`, read by the rule of
+    /// [`PreProcessorConfig::extra_usize`]: a non-negative integer, also one
+    /// written as an integral float (`256.0`), which the reference classes
+    /// take as the number. A value the rule cannot read reads as an absent
+    /// key does: the class default applies.
+    fn cap(config: &PreProcessorConfig, key: &str) -> Option<usize> {
+        config.extra_usize(key).ok().flatten()
     }
 
     fn read(config: &PreProcessorConfig, max_tokens: usize) -> Self {
@@ -856,6 +861,51 @@ mod tests {
             MuseSparkVisionSettings::for_images(&PreProcessorConfig::default()).max_tokens,
             DEFAULT_MAX_IMAGE_TOKENS
         );
+    }
+
+    /// The reference classes take a cap written as an integral float as the
+    /// number. Their patch grids: a 1000 x 700 image under `256.0` gets 26 x 38
+    /// as under `256` (50 x 72 under the default cap); a 640 x 480 frame under
+    /// `64.0` gets 14 x 18 as under `64` (20 x 26 under the default cap).
+    #[test]
+    fn a_cap_written_as_an_integral_float_reads_as_the_number() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"max_image_tokens": 256.0, "max_video_frame_tokens": 64.0}"#,
+        )
+        .unwrap();
+        let images = MuseSparkVisionSettings::for_images(&config);
+        assert_eq!(images.max_tokens, 256);
+        let plan = images.plan(700, 1000).unwrap();
+        assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (26, 38, 247));
+        let video = MuseSparkVisionSettings::for_video(&config);
+        assert_eq!(video.max_tokens, 64);
+        let plan = video.plan(480, 640).unwrap();
+        assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (14, 18, 63));
+        // The processor a request builds from that config counts the same grid.
+        let processor = MuseSparkVisionProcessor::from_preprocessor_config(&config);
+        assert_eq!(processor.calculate_num_tokens(1000, 700).unwrap(), 247);
+    }
+
+    /// A cap the rule cannot read keeps the class default, as an absent key
+    /// does: a fractional float, a string, a negative, a null.
+    #[test]
+    fn a_cap_that_is_no_whole_number_keeps_the_class_default() {
+        for value in ["256.5", r#""256""#, "-1", "null"] {
+            let config = PreProcessorConfig::from_json(&format!(
+                r#"{{"max_image_tokens": {value}, "max_video_frame_tokens": {value}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                MuseSparkVisionSettings::for_images(&config).max_tokens,
+                DEFAULT_MAX_IMAGE_TOKENS,
+                "{value}"
+            );
+            assert_eq!(
+                MuseSparkVisionSettings::for_video(&config).max_tokens,
+                DEFAULT_MAX_VIDEO_FRAME_TOKENS,
+                "{value}"
+            );
+        }
     }
 
     /// Grids from the reference `smart_resize` (patch 28, cap 4096): inputs

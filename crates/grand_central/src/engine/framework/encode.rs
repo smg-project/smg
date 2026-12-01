@@ -282,7 +282,7 @@ impl EncodePlaced {
     /// what that answer says of the one key. Its reader empties it first
     /// ([`Self::clear`]) and writes them in the keys' order, as a decision
     /// in process does.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub(crate) fn room(&mut self, one: bool) -> &mut Vec<Target> {
         self.one = one;
         &mut self.encoders
@@ -653,6 +653,24 @@ impl EncoderClasses {
         any_member
     }
 
+    /// [`Self::read`] once more, for a fleet the overload veto left no
+    /// encoder open in: `open` is asked with that veto lifted. The answer
+    /// is whether an encoder is open now. Cold and out of line: a request
+    /// an encoder is open for under the veto never comes here.
+    #[cold]
+    #[inline(never)]
+    fn read_lifted(
+        &mut self,
+        encoders: &[Candidate],
+        facts: &[EncoderFacts],
+        places: Option<&[u32]>,
+        takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
+        open: impl Fn(&Candidate) -> bool,
+    ) -> bool {
+        self.read(encoders, facts, places, takes, open);
+        self.any_open()
+    }
+
     /// Holds the opened encoders to `places`, the places of the encode pool
     /// the request's host holds it to: an encoder outside them takes no key
     /// and opens no class. The places are numbered over the opened
@@ -995,8 +1013,9 @@ fn reached<'a>(
 /// neither is one behind it that refuses an encoder the veto kept. Of a
 /// request held to places they are the encoders at its places
 /// ([`reached`]): one outside them is none of the request's. The entry
-/// asks it under a binding that sheds a pool the veto empties, and under
-/// no other.
+/// asks it where no encoder is open. Under a binding that sheds a pool the
+/// veto empties the stage names the shed, and under one that steers it
+/// says the veto is the one to lift.
 ///
 /// Cold and out of line: a request an encoder is open for never comes here.
 #[cold]
@@ -1171,13 +1190,16 @@ impl Engine {
     /// no decode of a served pair takes the images asked of it
     /// (`decode-vision`). With an encoder registered and none open the stage
     /// is `encoders`. Where the overload veto is the stage that left none
-    /// open, the binding's word for a pool the veto empties names the shed
-    /// (the document's `overload.shed_when_all_vetoed`). Under a binding
-    /// that sheds the encoders are saturated: the shed names
-    /// `not-overloaded` and its reason is saturation. Under one that steers
-    /// no encoder is steered to, and the stage is `encoders`, as for
-    /// encoders that are not ready. No encoder enters the all-vetoed rule
-    /// here.
+    /// open, the binding's word for a pool the veto empties answers (the
+    /// document's `overload.shed_when_all_vetoed`). Under a binding that
+    /// sheds the encoders are saturated: the shed names `not-overloaded`
+    /// and its reason is saturation. Under one that steers the items go to
+    /// those encoders: they are read once more with the veto lifted, and
+    /// the encode profile places each key among them with the veto lifted
+    /// in its run. A stage behind the veto that then leaves none open is
+    /// `encoders`, as for encoders that are not ready. One encoder that is
+    /// open under the veto keeps it standing for every other: no item is
+    /// steered past an open encoder to one over its thresholds.
     ///
     /// The items are placed by the binding's encode profile over the open
     /// encoders of the chosen prefill's class that take the media, each
@@ -1465,16 +1487,18 @@ impl Engine {
         // where the request is held to some. The encoders offered to a key
         // stand at the request's places already.
         let unplaced;
+        // The same with the overload veto lifted, for a fleet the veto left
+        // no encoder open in under a binding that steers (below).
+        let steered;
         let mut key_cx = encode_cx;
         // Whether the encoders' places hold the request off every encoder
         // that takes it. The word waits behind the gaps of the pairs'
         // membership below: such a gap stands whatever the places are,
         // and no other place closes it.
         let mut held_off = false;
-        let open = |row: &Candidate| {
+        let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.filters.iter().filter(|f| !f.soft());
-            hard.into_iter()
-                .all(|f| f.keep(&encode_facts, row, encode_cx))
+            hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
         if needs {
             // The encoders' classes, read by one pass ([`EncoderClasses`]).
@@ -1483,7 +1507,7 @@ impl Engine {
                 encode.facts,
                 encode_cx.places,
                 |at, row, of| wanted.takes(at, row, of),
-                open,
+                |row| open(encode_cx, row),
             );
             // A request held to places of the encode pool takes no encoder
             // outside them, and the pass kept the opened encoders at them
@@ -1507,23 +1531,46 @@ impl Engine {
             // A request the places hold off has no open encoder at them, and
             // its answer waits: the gap of no open encoder is not its own.
             if !side.encoders.any_open() && !held_off {
+                // Any stage but the overload veto's that left none open is
+                // the gap of encoders that are not ready.
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted);
+                let Some(stage) = veto else {
+                    return gap(encode_gap(&encode, &wanted, any_member));
+                };
                 // Encoders the overload veto left none of are a saturated
                 // fleet where the binding sheds a pool the veto empties, and
-                // the shed says so. Where it steers no encoder is steered
-                // to: the gap below names them with those that are not
-                // ready. The binding's word is read here alone, off every
-                // decision that places an item.
-                let sheds = !self.steers_all_vetoed(facts.model);
-                let saturated = sheds
-                    .then(|| saturation(profile, &encode_facts, encode_cx, &encode, &wanted))
-                    .flatten();
-                if let Some(stage) = saturated {
+                // the shed says so. The binding's word is read here alone,
+                // off every decision that places an item.
+                if !self.steers_all_vetoed(facts.model) {
                     // The pair is not decided, and the decision says so to
                     // its caller.
                     scratch.shed_over = Some(ShedOver::Encoders);
                     return turned_away(ShedReason::Saturated, stage, bare);
                 }
-                return gap(encode_gap(&encode, &wanted, any_member));
+                // Where it steers, the items go to those encoders: they are
+                // read once more with the veto lifted, and each key's run
+                // lifts it too. A stage behind the veto that then leaves
+                // none open is the gap all the same.
+                let lifted = Constraints {
+                    overload_lifted: true,
+                    ..*encode_cx
+                };
+                let opened = side.encoders.read_lifted(
+                    encode.encoders,
+                    encode.facts,
+                    encode_cx.places,
+                    |at, row, of| wanted.takes(at, row, of),
+                    |row| open(&lifted, row),
+                );
+                if !opened {
+                    return gap(encode_gap(&encode, &wanted, any_member));
+                }
+                // A key's run reads no place, as above.
+                steered = Constraints {
+                    places: None,
+                    ..lifted
+                };
+                key_cx = &steered;
             }
             // A side of the pair that a hard demand left nobody, as this
             // call's caller judged it: said behind the encoders' own
@@ -1719,9 +1766,9 @@ impl Engine {
         // A host that fills its rows with no read of a worker object never
         // does so under such a profile. It holds a scorer, and the
         // engine's word of a profile that reads no count takes one scorer
-        // alone, the ring with no load bound, and that on no encode side
-        // ([`Engine::rows_stand_under`]). So the counts the bound reads
-        // are the objects' own.
+        // alone, the ring with no load bound or `bucket`, and either on
+        // no encode side ([`Engine::rows_stand_under`]). So the counts
+        // the bound reads are the objects' own.
         let bounded = prepared && self.key_place_of((Some(usize::from(index)), None));
         let limit = |at: usize| {
             let stated = encode.limit?;

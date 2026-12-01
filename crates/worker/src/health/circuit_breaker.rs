@@ -315,6 +315,83 @@ impl CircuitBreaker {
         }
     }
 
+    /// Record the outcome of a request where the circuit stands closed, and
+    /// nowhere else: the record of a caller whose word must move no circuit
+    /// that is open or on trial. Returns whether the circuit stood closed
+    /// where the call read it; `false` records nothing.
+    ///
+    /// A failure counts into the closed circuit's streak as
+    /// [`Self::record_failure`] counts one, and opens the circuit at the
+    /// threshold by a swap from closed alone. Where another thread moved
+    /// the circuit behind the call's read, that swap fails: a circuit on
+    /// trial is never reopened here. A success forgets the streak. Neither
+    /// outcome writes the successes in a row, which are a trial's count
+    /// toward its close.
+    ///
+    /// The state is read as it is stored ([`Self::peek_state`]): the
+    /// timeout's move to a trial stays a routing decision's read.
+    pub fn record_outcome_while_closed(&self, success: bool) -> bool {
+        if self.peek_state() != CircuitState::Closed {
+            return false;
+        }
+        if success {
+            self.total_successes.fetch_add(1, Ordering::Relaxed);
+            self.failure_streak.store(0, Ordering::Release);
+        } else {
+            self.total_failures.fetch_add(1, Ordering::Relaxed);
+            // The streak takes the failure as `record_failure` counts one
+            // on a closed circuit: one swap commits the count with the
+            // time, and every round reads the clock after the word it
+            // builds on.
+            let mut streak = self.failure_streak.load(Ordering::Acquire);
+            let (now, failures) = loop {
+                let now = now_ms();
+                let gap =
+                    now.wrapping_sub(streak >> STREAK_COUNT_BITS) & (u64::MAX >> STREAK_COUNT_BITS);
+                let count = if !self.config.window_duration.is_zero()
+                    && Duration::from_millis(gap) > self.config.window_duration
+                {
+                    1
+                } else {
+                    ((streak & STREAK_COUNT_MAX) + 1).min(STREAK_COUNT_MAX)
+                };
+                match self.failure_streak.compare_exchange_weak(
+                    streak,
+                    (now << STREAK_COUNT_BITS) | count,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break (now, count),
+                    Err(seen) => streak = seen,
+                }
+            };
+            self.last_failure_time_ms.fetch_max(now, Ordering::AcqRel);
+            // From closed alone: a circuit another thread put on trial
+            // behind the read above is not this call's to reopen.
+            if failures >= u64::from(self.config.failure_threshold)
+                && self
+                    .state
+                    .compare_exchange(
+                        STATE_CLOSED,
+                        STATE_OPEN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                self.entered(CircuitState::Closed, CircuitState::Open, None);
+            }
+        }
+        let outcome = if success {
+            metrics_labels::CB_SUCCESS
+        } else {
+            metrics_labels::CB_FAILURE
+        };
+        Metrics::record_worker_cb_outcome(&self.metrics, outcome);
+        self.publish_gauge_metrics();
+        true
+    }
+
     /// Move to `new_state` by a swap: the counters' own moves (a trip, a
     /// close, a reset). A swap onto the same state is no transition and
     /// leaves no trace.
@@ -1012,5 +1089,127 @@ mod tests {
             (0, 0)
         );
         assert!(cb.last_state_change_ms.load(Ordering::Acquire) > trial_ms);
+    }
+
+    /// A record held to a closed circuit counts there as the circuit's own
+    /// record does: failures in a row open it at the threshold, and a
+    /// success forgets the streak. An open circuit takes nothing of it.
+    #[test]
+    fn a_record_while_closed_counts_on_a_closed_circuit_alone() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 3,
+            timeout_duration: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_config_and_label(config, String::new());
+
+        assert!(cb.record_outcome_while_closed(false));
+        assert!(cb.record_outcome_while_closed(false));
+        assert_eq!(cb.consecutive_failures(), 2);
+        assert!(cb.record_outcome_while_closed(true));
+        assert_eq!((cb.consecutive_failures(), cb.total_successes()), (0, 1));
+
+        (0..3).for_each(|_| assert!(cb.record_outcome_while_closed(false)));
+        assert_eq!(cb.peek_state(), CircuitState::Open, "three in a row");
+        assert_eq!(cb.total_failures(), 5);
+
+        assert!(!cb.record_outcome_while_closed(false));
+        assert!(!cb.record_outcome_while_closed(true));
+        assert_eq!(cb.peek_state(), CircuitState::Open);
+        assert_eq!(
+            (cb.total_failures(), cb.total_successes()),
+            (5, 1),
+            "an open circuit takes nothing"
+        );
+    }
+
+    /// A circuit on trial takes nothing of a record held to a closed
+    /// circuit: a failure does not reopen it, and a success counts toward
+    /// no close. The trial's own successes then close it.
+    #[test]
+    fn a_record_while_closed_moves_no_circuit_on_trial() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 2,
+            timeout_duration: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_config_and_label(config, String::new());
+        cb.record_failure();
+        assert!(cb.try_half_open());
+        cb.record_success();
+
+        assert!(!cb.record_outcome_while_closed(false));
+        assert!(!cb.record_outcome_while_closed(true));
+        assert_eq!(cb.peek_state(), CircuitState::HalfOpen);
+        assert_eq!(cb.consecutive_successes(), 1, "the trial's count stands");
+
+        cb.record_success();
+        assert_eq!(
+            cb.peek_state(),
+            CircuitState::Closed,
+            "the trial's second success closes it"
+        );
+    }
+
+    /// A record held to a closed circuit reads the state as it is stored:
+    /// an open circuit past its timeout stays open behind it, and a routing
+    /// decision's read then puts that circuit on trial.
+    #[test]
+    fn a_record_while_closed_puts_no_open_circuit_on_trial() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_config_and_label(config, String::new());
+        cb.record_failure();
+
+        assert!(!cb.record_outcome_while_closed(true));
+        assert!(!cb.record_outcome_while_closed(false));
+        assert_eq!(
+            cb.peek_state(),
+            CircuitState::Open,
+            "its timeout ran out, and no record moved it"
+        );
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+    }
+
+    /// A record held to a closed circuit never reopens a trial, however it
+    /// races the thread that moves the circuit. One thread keeps recording
+    /// failures held to a closed circuit. The other opens the circuit, puts
+    /// it on trial and reads it there: the trial stands until that thread
+    /// closes it.
+    #[test]
+    fn a_record_while_closed_never_reopens_a_trial_it_races() {
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let cb = Arc::new(CircuitBreaker::with_config_and_label(config, String::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let racer = {
+            let (cb, done) = (Arc::clone(&cb), Arc::clone(&done));
+            thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    cb.record_outcome_while_closed(false);
+                }
+            })
+        };
+        for _ in 0..2_000 {
+            // Opened by this thread's failure or by the racer's.
+            cb.record_failure();
+            assert!(cb.try_half_open());
+            for _ in 0..50 {
+                assert_eq!(cb.peek_state(), CircuitState::HalfOpen, "the trial stands");
+            }
+            cb.record_success();
+        }
+        done.store(true, Ordering::Relaxed);
+        racer.join().unwrap();
     }
 }

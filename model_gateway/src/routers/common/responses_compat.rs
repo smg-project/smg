@@ -2,8 +2,8 @@
 //!
 //! OpenAI's Responses API and Codex clients (including Codex Responses Lite and
 //! native multi-agent `spawn_agent`) emit input items that OpenAI's hosted API
-//! accepts natively but self-hosted engines (SGLang `/v1/responses`, gRPC chat
-//! and Harmony pipelines) do not implement directly:
+//! accepts natively but self-hosted engines (SGLang `/v1/responses`, the gRPC
+//! chat pipeline) do not implement directly:
 //!
 //! - `additional_tools`: declares tools inline at a point in `input` instead of
 //!   at the top-level `tools` field. Codex Lite also wraps default top-level
@@ -28,6 +28,8 @@
 //!
 //! External OpenAI-compatible cloud providers bypass this lowering so the
 //! original wire items pass through untouched.
+
+use std::collections::HashMap;
 
 use axum::response::Response;
 use openai_protocol::{
@@ -186,6 +188,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
 
     let mut lowered_items = Vec::with_capacity(original_items.len());
     let mut lifted_tools: Vec<ResponseTool> = Vec::new();
+    let mut lifted_positions = ToolPositions::default();
     let mut unwrapped_default_namespace = false;
     let mut unwrapped_custom_names: Vec<String> = Vec::new();
 
@@ -205,7 +208,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                                 ResponseTool::Custom(ct)
                             }
                         };
-                        push_or_replace_tool(&mut lifted_tools, lifted);
+                        push_or_replace_tool(&mut lifted_tools, &mut lifted_positions, lifted);
                     }
                 }
                 other => {
@@ -214,7 +217,7 @@ pub(crate) fn lower_responses_request_for_local_backend(
                     {
                         has_literal_custom_choice = true;
                     }
-                    push_or_replace_tool(&mut lifted_tools, other);
+                    push_or_replace_tool(&mut lifted_tools, &mut lifted_positions, other);
                 }
             }
         }
@@ -316,8 +319,9 @@ pub(crate) fn lower_responses_request_for_local_backend(
 
     if !lifted_tools.is_empty() {
         let target = request.tools.get_or_insert_with(Vec::new);
+        let mut positions = ToolPositions::of(target);
         for tool in lifted_tools {
-            push_or_replace_tool(target, tool);
+            push_or_replace_tool(target, &mut positions, tool);
         }
         if has_explicit_functions_namespace {
             // Codex permits bare names for inline functions. A real bare
@@ -410,49 +414,130 @@ fn namespace_member_name(member: &NamespaceTool) -> &str {
 
 /// Append `tool` to `dest`, coalescing same-named `ResponseTool::Namespace`
 /// declarations and replacing duplicate callable tool names in-place so the
-/// latest inline declaration wins.
-fn push_or_replace_tool(dest: &mut Vec<ResponseTool>, tool: ResponseTool) {
+/// latest inline declaration wins. `positions` is the record of `dest` and
+/// is kept with it, so no declaration reads the list to find its entry.
+fn push_or_replace_tool(
+    dest: &mut Vec<ResponseTool>,
+    positions: &mut ToolPositions,
+    tool: ResponseTool,
+) {
     match tool {
         ResponseTool::Namespace(incoming) => {
-            if let Some(existing) = dest.iter_mut().find_map(|entry| match entry {
-                ResponseTool::Namespace(ns) if ns.name == incoming.name => Some(ns),
-                _ => None,
-            }) {
-                if existing.description.is_empty() && !incoming.description.is_empty() {
-                    existing.description = incoming.description;
+            let known = positions.namespaces.get(incoming.name.as_str()).copied();
+            let standing = known.and_then(|at| dest.get_mut(at).map(|tool| (at, tool)));
+            let (at, existing) = match standing {
+                Some((at, ResponseTool::Namespace(existing))) => (at, existing),
+                _ => {
+                    positions
+                        .namespaces
+                        .insert(incoming.name.clone(), dest.len());
+                    dest.push(ResponseTool::Namespace(incoming));
+                    return;
                 }
-                if incoming.defer_loading.is_some() {
-                    existing.defer_loading = incoming.defer_loading;
+            };
+            if existing.description.is_empty() && !incoming.description.is_empty() {
+                existing.description = incoming.description;
+            }
+            if incoming.defer_loading.is_some() {
+                existing.defer_loading = incoming.defer_loading;
+            }
+            let members = positions.members.entry(at).or_insert_with(|| {
+                let mut first = HashMap::with_capacity(existing.tools.len());
+                for (at, member) in existing.tools.iter().enumerate() {
+                    #[cfg(test)]
+                    count_tool_read();
+                    first
+                        .entry(namespace_member_name(member).to_owned())
+                        .or_insert(at);
                 }
-                for member in incoming.tools {
-                    let name = namespace_member_name(&member);
-                    if let Some(slot) = existing
-                        .tools
-                        .iter_mut()
-                        .find(|existing_member| namespace_member_name(existing_member) == name)
-                    {
-                        *slot = member;
-                    } else {
+                first
+            });
+            for member in incoming.tools {
+                let known = members.get(namespace_member_name(&member)).copied();
+                match known.and_then(|at| existing.tools.get_mut(at)) {
+                    Some(slot) => *slot = member,
+                    None => {
+                        members.insert(
+                            namespace_member_name(&member).to_owned(),
+                            existing.tools.len(),
+                        );
                         existing.tools.push(member);
                     }
                 }
-                return;
             }
-            dest.push(ResponseTool::Namespace(incoming));
         }
         incoming => {
             if let Some(name) = callable_tool_name(&incoming) {
-                if let Some(slot) = dest
-                    .iter_mut()
-                    .find(|existing| callable_tool_name(existing) == Some(name))
-                {
+                let known = positions.callable.get(name).copied();
+                if let Some(slot) = known.and_then(|at| dest.get_mut(at)) {
                     *slot = incoming;
                     return;
                 }
+                positions.callable.insert(name.to_owned(), dest.len());
             }
             dest.push(incoming);
         }
     }
+}
+
+/// Where the tools of a list stand, by name, so that a declaration finds the
+/// entry it replaces without reading the list again. The record stays true
+/// because [`push_or_replace_tool`] only appends and replaces in place: an
+/// entry never moves and never changes its name.
+#[derive(Default)]
+struct ToolPositions {
+    /// The first callable tool of each name.
+    callable: HashMap<String, usize>,
+    /// The first namespace of each name.
+    namespaces: HashMap<String, usize>,
+    /// The first member of each name, for a namespace declared again, by the
+    /// position of that namespace.
+    members: HashMap<usize, HashMap<String, usize>>,
+}
+
+impl ToolPositions {
+    /// The record of a list that already holds tools, read once.
+    fn of(tools: &[ResponseTool]) -> Self {
+        let mut positions = Self::default();
+        for (at, tool) in tools.iter().enumerate() {
+            #[cfg(test)]
+            count_tool_read();
+            match tool {
+                ResponseTool::Namespace(namespace) => {
+                    positions
+                        .namespaces
+                        .entry(namespace.name.clone())
+                        .or_insert(at);
+                }
+                other => {
+                    if let Some(name) = callable_tool_name(other) {
+                        positions.callable.entry(name.to_owned()).or_insert(at);
+                    }
+                }
+            }
+        }
+        positions
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The standing tools and namespace members this thread read in search of
+    /// a name: the work a unit test counts, with the harness running each
+    /// test on a thread of its own.
+    static TOOLS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one standing tool or namespace member read on this thread.
+#[cfg(test)]
+fn count_tool_read() {
+    TOOLS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The standing tools and namespace members this thread read so far.
+#[cfg(test)]
+fn tools_read() -> u64 {
+    TOOLS_READ.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

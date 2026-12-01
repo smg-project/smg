@@ -42,6 +42,7 @@ mod sessions;
 mod shadow_decisions;
 mod shadow_reads;
 mod sheds;
+mod side_traces;
 
 impl Binding {
     /// [`Self::matches_as`], of a binding no engine holds.

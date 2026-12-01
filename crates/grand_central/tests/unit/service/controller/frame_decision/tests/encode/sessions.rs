@@ -77,7 +77,7 @@ fn ruled_encode_plan_in(
 /// each side among the workers its health filter keeps. The rule places a
 /// new key by `assignment` under the in-flight cap `cap`, 65535 for none.
 fn ruled_encode_plan(assignment: Assignment, cap: u16) -> AppliedSpec {
-    let catalog = StageRegistry::builtin().without_lifecycle();
+    let catalog = StageRegistry::builtin();
     ruled_encode_plan_in(&catalog, r#"["healthy"]"#, |rule| {
         (rule.assignment, rule.inflight_cap) = (assignment, cap);
     })
@@ -223,7 +223,6 @@ fn a_served_encode_request_hands_each_sides_key_on_at_its_rules_cap() {
             Box::new(ReadsCounts(Arc::clone(&kept)))
         })
         .expect("a free filter name");
-    let catalog = catalog.without_lifecycle();
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     // The rule places a key on the worker with the fewest requests: a
@@ -404,7 +403,6 @@ fn a_served_encode_request_an_item_turns_away_gives_its_keys_claims_back() {
     catalog
         .filter("refuses-the-second-item", || Box::new(RefusesTheSecondItem))
         .expect("a free filter name");
-    let catalog = catalog.without_lifecycle();
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let filters = r#"["healthy", "refuses-the-second-item"]"#;

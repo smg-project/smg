@@ -165,8 +165,10 @@ pub struct PrefixAffinityParams {
     /// Where placements come from (default `merged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AffinitySource>,
-    /// How long an optimistic dispatch booking lives before the engine
-    /// reports it, in milliseconds (default 0, off).
+    /// How long a request the profile sent names its worker as a holder
+    /// of the request's prefix before the engine reports the blocks, in
+    /// milliseconds (default 0, off). Read under `source: merged` and a
+    /// tree index, for a model whose index of cache events holds a block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting_ttl_ms: Option<u64>,
     /// The spill gate.
@@ -184,6 +186,19 @@ impl Default for PrefixAffinityParams {
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+        }
+    }
+}
+
+impl PrefixAffinityParams {
+    /// The accounting time the stage reads, in milliseconds: the one it
+    /// writes, where its source reads sent prefixes beside cache events
+    /// (`merged`). Zero under any other source: a stage that reads one of
+    /// the two alone has no use of a time.
+    pub(crate) fn accounting_time(&self) -> u64 {
+        match self.source.unwrap_or_default() {
+            AffinitySource::Merged => self.accounting_ttl_ms.unwrap_or(0),
+            AffinitySource::Index | AffinitySource::Predictor => 0,
         }
     }
 }

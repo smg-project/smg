@@ -139,20 +139,56 @@ mod neon {
 /// none is. No `unsafe`: the words move through `bytemuck` casts of
 /// exact-size arrays. The detection is the crate's for its other x86-64
 /// paths; the shuffles themselves need SSSE3, which every AVX2 core has.
+///
+/// A build with AVX2 on for all of its code runs the plain loop and calls no
+/// kernel: `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
 pub(crate) mod avx2 {
     use core::arch::x86_64::{__m128i, _mm_or_si128, _mm_shuffle_epi8};
 
-    use multiversion::{multiversion, target::match_target};
+    use multiversion::multiversion;
+
+    /// The body of an entry that `multiversion` compiles with AVX2 and
+    /// without: `$kernel` in the clone with AVX2, `$plain` in the other.
+    ///
+    /// A build with AVX2 on for all of its code (a `target-cpu` that has it)
+    /// takes `$plain` in both clones. `multiversion` does not dispatch in
+    /// such a build: it runs the clone that carries no `target_feature`
+    /// attribute, where `match_target!` takes the AVX2 arm all the same, and
+    /// a function without the attribute may not call a kernel. `$plain` is
+    /// compiled with the features of the build there.
+    macro_rules! kernel_or_plain {
+        ($kernel:expr, $plain:expr $(,)?) => {{
+            #[cfg(target_feature = "avx2")]
+            {
+                $plain
+            }
+            #[cfg(not(target_feature = "avx2"))]
+            {
+                multiversion::target::match_target! {
+                    "x86_64+avx2" => $kernel,
+                    _ => $plain,
+                }
+            }
+        }};
+    }
+    pub(crate) use kernel_or_plain;
 
     /// `pixels` (`3 * n` bytes, interleaved) into `r`, `g` and `b` (`n`
     /// bytes each).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
-        match_target! {
-            "x86_64+avx2" => split_avx2(pixels, r, g, b),
-            _ => super::split_scalar(pixels, r, g, b),
-        }
+        kernel_or_plain!(
+            split_avx2(pixels, r, g, b),
+            super::split_scalar(pixels, r, g, b)
+        );
     }
 
     /// The shuffle-mask byte that takes source byte `src` of a run when it

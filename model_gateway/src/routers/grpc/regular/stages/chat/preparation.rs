@@ -179,6 +179,52 @@ pub(crate) async fn prepare_chat_like(
                 media.placeholders(),
                 media_order,
                 provider,
+                // Asked once at most, and only for a history that holds a
+                // thought beside calls or a turn of several calls: the table
+                // that reads the model is decided for it as
+                // `reading::prepare` decides it below.
+                &|| {
+                    reading::call_turns(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // Asked only for a request that declares a tool with no
+                // description: the same table, by the same rule.
+                &|| {
+                    reading::needs_tool_descriptions(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // The same two for a render that takes the blocking pool,
+                // which borrows nothing of this task: made from the bound on
+                // alone, over handles of their own.
+                || {
+                    let (components, parser) = (Arc::clone(&ctx.components), ctx.state.parser);
+                    let (model_id, asked) = (ctx.input.model_id.clone(), Arc::clone(request));
+                    let call_turns = {
+                        let (components, model_id, asked) = (
+                            Arc::clone(&components),
+                            model_id.clone(),
+                            Arc::clone(&asked),
+                        );
+                        move || reading::call_turns(&components, parser, &model_id, &asked.model)
+                    };
+                    let needs_tool_descriptions = move || {
+                        reading::needs_tool_descriptions(
+                            &components,
+                            parser,
+                            &model_id,
+                            &asked.model,
+                        )
+                    };
+                    (call_turns, needs_tool_descriptions)
+                },
             )
             .await
             {
@@ -237,8 +283,8 @@ pub(crate) async fn prepare_chat_like(
         // All of it, and whether the decoder keeps the special tokens the
         // reader needs, is decided as for a Messages request
         // (`reading::prepare`). Only the chat stage chooses a parser:
-        // transcription, which shares this preparation, keeps the legacy
-        // parsers.
+        // transcription, which shares this preparation, takes the legacy
+        // choice (the legacy parsers, or the table a model's cards mark).
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,

@@ -171,3 +171,121 @@ fn a_decision_asked_inside_a_decision_leaves_its_rows_alone() {
         assert_eq!(*stands, named);
     });
 }
+
+/// The rows a pair's front hands its decision: `rows` as their write left
+/// them, stamped with a pair class and two admission bits of the
+/// decision's own, as the front stamps every row behind its write.
+#[cfg(feature = "in-process")]
+fn stamped(rows: &mut [Candidate], class: u32) -> Vec<String> {
+    for row in rows.iter_mut() {
+        row.pair_class = class;
+        row.has_capacity = class.is_multiple_of(2);
+        row.has_room = class.is_multiple_of(3);
+    }
+    rows.iter().map(text).collect()
+}
+
+/// The rows a thread keeps for a list of a pair read, behind the pair's
+/// stamp, as a whole write into a fresh buffer reads behind the same
+/// stamp: at rest behind a write at rest, read whole behind a write read
+/// whole, at every turn from one to the other, under a snapshot of
+/// reports and under none. Rows stand where the write before was of the
+/// same kind over the same rows, and a write at rest over rows that stand
+/// reads no worker object. A key a request counts names no count at rest.
+#[cfg(feature = "in-process")]
+#[test]
+fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
+    let clock = DecisionClock::new();
+    let spec = applied("least_load");
+    let workers = fleet(3);
+    workers[1].increment_load();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
+    // Each write in turn: whether it is at rest, under the snapshot and
+    // for a request whose key is counted, and whether its rows stood.
+    let turns = [
+        (true, true, false, false),
+        (true, true, false, true),
+        (true, true, true, true),
+        (false, true, false, false),
+        (false, true, false, true),
+        (false, true, true, false),
+        (false, true, true, true),
+        (true, true, false, false),
+        (true, false, false, false),
+        (true, false, false, true),
+        (false, false, false, false),
+        (false, false, false, true),
+        (true, true, false, false),
+    ];
+    let mut at = Instant::now();
+    let mut kept = KeptRows::default();
+    for (turn, (rest, reported, keyed, stands)) in turns.into_iter().enumerate() {
+        // Each decision is later than the one before: a report's age moves.
+        at += Duration::from_millis(1);
+        let live = Live {
+            rest,
+            counted_key: keyed.then_some("key-a"),
+            ..Live::at(spec.engine(), &clock, at, reported.then_some(&loads), None)
+        };
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let (written, _) = pool.write_kept(&workers, &live, &mut kept);
+        let read = RECORDS_WRITTEN.with(Cell::get);
+        // Each write is marked in a field no write changes: where the
+        // mark is read again the rows stood, and none was copied.
+        let stood = mem::replace(&mut written[0].zone, 0) == 9;
+        assert_eq!(stood, stands, "turn {turn}");
+        assert_eq!(read, if rest && stands { 0 } else { 3 }, "turn {turn}");
+        let class = turn as u32 + 1;
+        let mut fresh = Vec::new();
+        let (fresh, _) = pool.write(&workers, &live, &mut fresh);
+        assert_eq!(
+            stamped(written, class),
+            stamped(fresh, class),
+            "turn {turn}"
+        );
+        written[0].zone = 9;
+        // What a decision read whole writes behind its write: a veto of
+        // its host, shown to a plugin in the row.
+        if !rest {
+            written[1].health.stalled = true;
+            written[1].health.breaker_open = true;
+        }
+        // A worker's count moves between two decisions.
+        workers[turn % 3].increment_load();
+    }
+}
+
+/// A writer that takes a kept buffer itself leaves no rows standing in it,
+/// whatever it leaves there: the next write into it is a whole one. So is
+/// the write of another list, of as many rows.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
+    let clock = DecisionClock::new();
+    let spec = applied("round_robin");
+    let lists = [fleet(3), fleet(3)];
+    let pools = [&lists[0], &lists[1]].map(|list| PoolRecords::new(list, &spec, &clock));
+    let live = Live {
+        rest: true,
+        ..Live::at(spec.engine(), &clock, Instant::now(), None, None)
+    };
+    let stood = |list: usize, kept: &mut KeptRows| {
+        let (written, _) = pools[list].write_kept(&lists[list], &live, kept);
+        let stood = mem::replace(&mut written[0].zone, 0) == 9;
+        let texts: Vec<_> = written.iter().map(text).collect();
+        assert_eq!(texts, fresh(&pools[list], &lists[list], &live));
+        written[0].zone = 9;
+        stood
+    };
+    let mut kept = KeptRows::default();
+    assert_eq!([stood(0, &mut kept), stood(0, &mut kept)], [false, true]);
+    // A draw's rows, as many as the list's: it leaves no word of them.
+    for row in kept.taken().iter_mut() {
+        row.in_flight = 99;
+        row.health.stalled = true;
+    }
+    assert_eq!([stood(0, &mut kept), stood(0, &mut kept)], [false, true]);
+    let turns = [1, 1, 0].map(|list| stood(list, &mut kept));
+    assert_eq!(turns, [false, true, false], "another list's rows");
+}

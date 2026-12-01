@@ -630,21 +630,24 @@ mod tests {
         // `required` with parallel calls allowed: one or more calls to any of the tools, nothing
         // between them, the block closed after the last, and more blocks may follow back to
         // back. The layout says what stands between two calls, so the tag takes the blocks
-        // alone: it has no trigger, and no words stand after a block. Each block opens by either
-        // way in, so the one text the tag still takes between two blocks is the thought's close.
+        // alone: it has no trigger, and no words stand after a block. The thought's close may
+        // stand once, before the first block; a later block opens by the block's opener alone.
         let got = payload(
             &[forecast(), artworks()],
             forced(false, false, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
-        let format = &got["format"];
+        assert_eq!(
+            got["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        let format = &got["format"]["elements"][1];
         assert_eq!(format["type"], "tags_with_separator");
         assert_eq!(format["separator"], "");
         assert_eq!(format["at_least_one"], true);
         assert_eq!(format["stop_after_first"], Value::Null);
         assert_eq!(format["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
-        assert_eq!(format["tags"][1]["begin"], "</think><｜tool▁calls▁begin｜>");
-        assert_eq!(format["tags"][2], Value::Null);
+        assert_eq!(format["tags"][1], Value::Null);
         assert_eq!(
             format["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [

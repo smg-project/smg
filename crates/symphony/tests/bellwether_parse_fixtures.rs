@@ -1570,34 +1570,24 @@ fn every_recorded_models_text_between_two_calls_is_one_its_tag_takes() {
         // The recorded turn first: it holds the calls alone, where a rendered prompt shows the
         // tags in its template's instructions too.
         let sets = [
-            (
-                "the recorded two calls",
-                "parse",
-                "/parse/calls-parallel-two",
-            ),
-            (
-                "the rendered history of two calls",
-                "render",
-                "/render/tools-history-parallel-calls",
-            ),
+            ("parse", "/parse/calls-parallel-two"),
+            ("render", "/render/tools-history-parallel-calls"),
         ]
-        .map(|(source, kind, suffix)| {
+        .map(|(kind, suffix)| {
             let sets = sets_of(&root, slug, kind).unwrap_or_else(|e| panic!("{e}"));
-            (source, sets, suffix)
+            (sets, suffix)
         });
-        if sets.iter().all(|(_, sets, _)| sets.is_none()) {
+        if sets.iter().all(|(sets, _)| sets.is_none()) {
             continue;
         }
-        let between = sets.into_iter().find_map(|(source, sets, suffix)| {
+        let [recorded, rendered] = sets.map(|(sets, suffix)| {
             let text = fs::read_to_string(sets?.dir.join("common.jsonl")).ok()?;
-            let text = text
-                .lines()
+            text.lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .find(|case| case["id"].as_str().is_some_and(|id| id.ends_with(suffix)))
-                .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))?;
-            let between = between_the_last_two_calls(&text, open, close)?;
-            Some((source, between.to_string()))
+                .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))
         });
+        let between = between_two_calls_of(recorded.as_deref(), rendered.as_deref(), open, close);
         let Some((source, between)) = between else {
             // A measured group the tree records must be read: a rendering that cannot be read
             // as this test reads it would leave its text unchecked without a word.
@@ -1650,6 +1640,55 @@ fn between_the_last_two_calls<'a>(text: &'a str, open: &str, close: &str) -> Opt
     text[..first]
         .contains(open)
         .then(|| &text[first + close.len()..second])
+}
+
+/// The text between two calls of a model and where it stands: in its recorded turn where the
+/// tree holds one, in its rendered history where the tree holds none. A recorded turn that holds
+/// no two calls has them in one block and is not read in the prompt instead: a prompt whose
+/// instructions show the block's tags would give what stands from their close to the turn's
+/// block as a text between two calls.
+fn between_two_calls_of<'a>(
+    recorded: Option<&'a str>,
+    rendered: Option<&'a str>,
+    open: &str,
+    close: &str,
+) -> Option<(&'static str, &'a str)> {
+    let (source, text) = recorded
+        .map(|text| ("the recorded two calls", text))
+        .or_else(|| rendered.map(|text| ("the rendered history of two calls", text)))?;
+    Some((source, between_the_last_two_calls(text, open, close)?))
+}
+
+#[test]
+fn a_recorded_turn_of_one_block_is_not_read_in_the_prompt_instead() {
+    // The tags of a table whose calls stand in one block are the block's: its recorded turn
+    // holds one pair of them, and its prompt shows them in the template's instructions too.
+    let (open, close) = ("<calls>", "</calls>");
+    let recorded = "<calls>\n<call>a</call>\n<call>b</call>\n</calls>";
+    let rendered = format!("Print <calls> first and </calls> last.<user>hi<assistant>{recorded}");
+    assert_eq!(
+        between_the_last_two_calls(&rendered, open, close),
+        Some(" last.<user>hi<assistant>"),
+        "the prompt alone reads as two calls"
+    );
+    assert_eq!(
+        between_two_calls_of(Some(recorded), Some(&rendered), open, close),
+        None
+    );
+    // Where the tree holds no recorded turn the rendered history is the one read, and the
+    // recorded turn where it holds both.
+    let (open, close) = CALL_TAGS;
+    let recorded = "<tool_call>a</tool_call>\n<tool_call>b</tool_call>";
+    let rendered = format!("<assistant>{recorded}<user>hi<assistant>");
+    assert_eq!(
+        between_two_calls_of(None, Some(&rendered), open, close),
+        Some(("the rendered history of two calls", "\n"))
+    );
+    assert_eq!(
+        between_two_calls_of(Some(recorded), Some(&rendered), open, close),
+        Some(("the recorded two calls", "\n"))
+    );
+    assert_eq!(between_two_calls_of(None, None, open, close), None);
 }
 
 #[test]

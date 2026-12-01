@@ -68,6 +68,12 @@
 //! ([`Scorer::orders_at`]), so a single request's place under the preset is
 //! one draw of its picker, and the issue of its lease is booked as any
 //! other.
+//!
+//! Of a row the scorer reads the id and the place alone: its loads are its
+//! own book's tokens, and no count that a worker object holds. So the
+//! engine writes a decision's rows with no read of a worker object under
+//! the preset, where every worker of its lists is available
+//! ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
 
 use std::{
     cmp::Ordering,

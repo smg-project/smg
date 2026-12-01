@@ -648,6 +648,44 @@ fn a_loader_rate_of_zero_or_below_states_none() {
     }
 }
 
+/// The loader holds a stated rate to no range: one outside the range a part's
+/// own rate is held to counts frames all the same, `floor(duration x rate)`
+/// under the budget. A clip of 60 seconds and 1,800 frames at a rate of 0.1
+/// gives 6 frames, and one of 2 seconds and 60 frames at a rate of 10 gives
+/// 20, each spread as the budget rule spreads that count.
+#[test]
+fn a_loader_rate_outside_a_parts_range_counts_frames_all_the_same() {
+    for (total, rate, count) in [(1800, 0.1, 6), (60, 10.0, 20)] {
+        let cfg = VideoFetchConfig {
+            loader_fps: Some(rate),
+            ..up_to_cfg(32)
+        };
+        // No loader rate: the budget alone, the 32 frames such a request got before.
+        let bare = sampled_frame_indices(total, 30.0, up_to_cfg(32));
+        assert_eq!(bare.len(), 32, "{rate}");
+        let picks = sampled_frame_indices(total, 30.0, cfg);
+        assert_eq!(picks.len(), count, "{rate}");
+        assert_eq!(
+            picks,
+            sampled_frame_indices(total, 30.0, up_to_cfg(count)),
+            "{rate}"
+        );
+        assert_eq!(
+            loader_frames(total, total, 30.0, cfg),
+            (total, picks),
+            "{rate}"
+        );
+    }
+    let slow = VideoFetchConfig {
+        loader_fps: Some(0.1),
+        ..up_to_cfg(32)
+    };
+    assert_eq!(
+        sampled_frame_indices(1800, 30.0, slow),
+        vec![0, 359, 719, 1079, 1439, 1799]
+    );
+}
+
 /// The loader's rate is the budget sampler's word alone: the placement that
 /// resamples behind the loader keeps its picks under it.
 #[test]

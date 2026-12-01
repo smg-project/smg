@@ -1456,6 +1456,84 @@ async fn the_loop_leaves_a_stream_once_the_lease_names_another_leader_or_this_re
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
 }
 
+/// What the election saw: nobody named, under `term`.
+fn nobody(term: u64) -> ElectionObservation {
+    ElectionObservation {
+        holder: String::new(),
+        term,
+        looked: true,
+    }
+}
+
+/// A lease that names nobody under the stream's own term ends no stream:
+/// the leader does. The election's standing reads four sights so: the
+/// leader's release, a record gone, a look of this replica that failed and
+/// a term read under the highest. A frame of the leader lands behind the
+/// sight. The name of the successor it left for is read at the stream's
+/// end: a step of the election can read the release ahead of that end.
+///
+/// The election's own cases hold the other half: a real thread leaves
+/// that standing at each sight. They are
+/// `a_look_that_fails_names_nobody_until_one_lands`,
+/// `a_lease_whose_term_fell_names_nobody_under_the_highest_term_seen` and
+/// `a_record_lost_under_a_live_holder_is_taken_only_after_its_duration`.
+#[tokio::test]
+async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_its_leaders_end() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    // The standby stands past a leader's first writes, under term 1.
+    let leader = led();
+    follow(&standby.follower, &leader.1, Instant::now());
+    let place = standby.follower.place();
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(bed.holds("leader-1", 1));
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    let mut opened = bed.opened().await;
+    assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+    standing.send_replace(nobody(1));
+    // The stream stands: an event of the leader lands behind that sight
+    // and is acknowledged.
+    leader.0.upsert(facts("http://b:8000", 1));
+    let written = entries(&leader.1, place);
+    opened.says(batch(&written[0])).await;
+    let seq = written[0].at.seq;
+    let ack = Frame::Ack(proto::ReplicationAck { seq });
+    assert_eq!(opened.frame().await, Some(ack));
+    // The leader ends the stream behind its release's write, with the
+    // name: the election is told.
+    let left = Status::aborted("this replica no longer leads term 1");
+    let end = names_successor(&left, "standby-0".to_owned());
+    opened.refuses(end).await;
+    assert_eq!(opened.frame().await, None, "the leader's end is read");
+    assert_eq!(said.names(), [true]);
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
+/// Nobody named under another term is no sight of the stream's leader
+/// under its own: a release a candidate raised, or a term said above the
+/// record. The stream is left at once, as at another holder's name.
+#[tokio::test]
+async fn a_lease_that_names_nobody_under_another_term_ends_the_stream() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(bed.holds("leader-1", 1));
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    let mut opened = bed.opened().await;
+    assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+    standing.send_replace(nobody(2));
+    assert_eq!(opened.frame().await, None, "the stream is left");
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
 /// The sync is with one leader's term: once the lease names another
 /// leader, or the same one's next term, the frame applied before is
 /// forgotten, and the replica is synced again at that leader's first.

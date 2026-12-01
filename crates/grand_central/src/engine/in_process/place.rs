@@ -11,7 +11,10 @@
 //!   document's binding names, read in the caller's headers and in the
 //!   request's own id ([`AppliedSpec::key_sources_for`]), with where the
 //!   value stands on the hash ring the caller lends
-//!   ([`PlaceRequest::ring`]);
+//!   ([`PlaceRequest::ring`]). Under a document a binding of which matches
+//!   by a fact of the request, the binding is the request's own, found by
+//!   what a match reads of it ahead of its keys
+//!   ([`AppliedSpec::key_sources_of`]);
 //! - the seed is one no other request of the thread was given
 //!   ([`fresh_seed`]);
 //! - the prompt's blocks are hashed under its cache partition, at the first
@@ -25,6 +28,14 @@
 //! seed and the instant alone is not made either. That decision runs over
 //! the request's bare facts ([`Made::bare`]), under a seed drawn as a
 //! making draws it.
+//!
+//! What a binding's match reads of a request is stated in one more place,
+//! with no request made ([`Made::matched`]). A request that names its
+//! profile, under a document where no one binding answers for its model,
+//! has its binding found by those facts ahead of its decision
+//! ([`InProcess::place_overriding`]). A debug build asserts at each making
+//! that those facts and the facts made find one binding
+//! ([`Made::found_alike`]).
 //!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
@@ -80,10 +91,12 @@
 //! A host that runs under a controller asks the controller for a single
 //! request's worker, for a pair's and for an encode request's over its
 //! link, in two halves around the wait (`InProcess::place_asked`, under
-//! the feature `client`), and this call decides the request where the
-//! controller gives no answer.
+//! the feature `follower`), and this call decides the request where the
+//! controller gives no answer. Such a host places by one call whether it
+//! holds an answer or none ([`InProcess::place_by`]), which every build of
+//! this engine declares.
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod asked;
 mod decode_again;
 mod encode;
@@ -99,10 +112,12 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+#[cfg(not(feature = "follower"))]
+use std::{convert::Infallible, marker::PhantomData};
 
-use smg_worker::{identity::basic::Worker, runtime::RoutingState};
+use smg_worker::{identity::basic::Worker, registry::Generation, runtime::RoutingState};
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
 use super::{
     document::SingleFirst,
@@ -114,7 +129,7 @@ use crate::{
     document::{
         routing_key::{KeptName, SourceRead},
         spec::{AppliedSpec, DecodePick},
-        DerivedKey, DerivedKeys, KeySource,
+        DerivedKey, DerivedKeys, KeySource, KeySources,
     },
     engine::{
         decision::{
@@ -141,7 +156,10 @@ use crate::{
         prefix_hash::HeadRule,
     },
     store::GatewayId,
-    tracking::{lease::ReleaseReason, DecisionGuard, Placement},
+    tracking::{
+        lease::ReleaseReason, placement::Unleased, rank_credit::SendSize, DecisionGuard, Encoders,
+        Placement,
+    },
 };
 
 /// A request's headers, as its caller holds them.
@@ -968,11 +986,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// and reads none of it for a request it decides inside a lent tree's
     /// match or a lent placement map. A request its caller's ring places
     /// is made with no block hashed too, where no stage reads the list
-    /// ([`Self::keyed_by_no_block`]). Every other request is hashed at its
-    /// making: a pair's sides read the list in their columns, and the list
-    /// of a prompt of more token ids, or of more bytes of text, than a
-    /// request's size counts may be what sizes it. The asks of a call
-    /// answer alike: its decisions are one document's.
+    /// ([`Self::keyed_by_no_block`]): one over one list, and a pair on
+    /// both its sides. Every other request is hashed at its making. Under
+    /// a lookup of holders a pair's sides read the list in their columns,
+    /// and the list of a prompt of more token ids, or of more bytes of
+    /// text, than a request's size counts may be what sizes it. The asks
+    /// of a call answer alike: its decisions are one document's.
     ///
     /// A pair's request leaves the list too where each of its two lists
     /// says that its side may be decided inside a token tree its host lends
@@ -1000,14 +1019,19 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// Whether the request's making hashes no block that no stage reads:
-    /// a call's request over one list, `placed` on a ring its caller lends
-    /// (it states a place there) under a document whose hashes a hash
-    /// ring keyed by a prefix alone reads
-    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Such a ring places
-    /// the request where the lender put its heads
+    /// a call's request over one list or over a pair's two, `placed` on a
+    /// ring its caller lends under a document whose hashes a hash ring
+    /// keyed by a prefix alone reads
+    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Placed, it states a
+    /// place there, and a pair one for each of its sides
+    /// ([`RequestFacts::decode_ring_positions`]). Such a ring places the
+    /// request where the lender put its heads
     /// ([`LentRing::head_position`]) and keys it by no block. A request
     /// the lender placed no head of is keyed on the stage's own ring, by
-    /// its blocks: it is hashed at its making.
+    /// its blocks: it is hashed at its making. So is a pair one side of
+    /// which states no place: that side's ring keys it by its blocks. An
+    /// encode request is hashed too: the rule asks nothing of its third
+    /// side.
     ///
     /// The call's first making says it for the call's later asks: what it
     /// states of the blocks is the call's one value ([`Call::hashes`]). The
@@ -1015,13 +1039,24 @@ impl<'r, 'a> Made<'r, 'a> {
     /// call. A call borrows one lender and makes one request, and a lender
     /// answers nothing for a head by its program, not by the head.
     fn keyed_by_no_block(&self, placed: bool) -> bool {
-        placed && self.sized_with_no_list()
+        let lists = &self.request.lists;
+        placed
+            && self.counted_with_no_list()
+            && matches!(lists, WorkerLists::Single(_) | WorkerLists::Pair(_))
     }
 
     /// Whether the engine sizes the request the same with its list of
     /// block hashes and with none: a call's request over one list, of a
     /// prompt whose length a request's size counts.
     fn sized_with_no_list(&self) -> bool {
+        self.counted_with_no_list() && matches!(self.request.lists, WorkerLists::Single(_))
+    }
+
+    /// [`Self::sized_with_no_list`] of whatever lists the request is over:
+    /// a call's request, of a prompt whose length a request's size counts.
+    /// The list of such a prompt is never longer than the count its length
+    /// gives, so the size stands with the list and with none.
+    fn counted_with_no_list(&self) -> bool {
         let prompt = self.request.prompt;
         // Token ids win, as they do where the prompt is hashed.
         let counted = match (prompt.tokens, prompt.text) {
@@ -1029,7 +1064,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (None, Some(text)) => u32::try_from(text.len()).is_ok(),
             (None, None) => false,
         };
-        self.of_call.is_some() && counted && matches!(self.request.lists, WorkerLists::Single(_))
+        self.of_call.is_some() && counted
     }
 
     /// The prompt's block hashes as deep as `spec` reads them, for the
@@ -1046,6 +1081,99 @@ impl<'r, 'a> Made<'r, 'a> {
             .whole
             .get_or_init(|| made.whole(spec, prompt.tokens, prompt.text, prompt.seeds));
         whole.as_ref()
+    }
+
+    /// The sources of the request's key in `spec`, for its making: those
+    /// of the binding the request resolves to. Under a document none of
+    /// whose bindings names a source there are none, and no binding is
+    /// looked up ([`AppliedSpec::names_key_source`]). Else the model's own
+    /// lookup answers first, as [`AppliedSpec::key_sources_for`] asks it,
+    /// and a lookup that finds its binding runs nothing else. Where it
+    /// finds none, under a document that matches on a fact of the request,
+    /// the binding is found by the request ([`Self::sources_by_request`]):
+    /// no one binding answers for a model whose first binding asks such a
+    /// fact.
+    #[inline(always)]
+    fn sources<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
+        if !spec.names_key_source() {
+            return None;
+        }
+        let (engine, request) = (spec.engine(), self.request);
+        match engine.binding_position(request.model, request.phase()) {
+            Some(at) => spec.key_sources_at(at),
+            None if engine.matches_requests() => self.sources_by_request(spec),
+            None => None,
+        }
+    }
+
+    /// [`Self::sources`] where no one binding answers for the request's
+    /// model: the sources of the binding that takes the request, found by
+    /// what a binding's match reads of it ([`Self::matched`],
+    /// [`AppliedSpec::key_sources_of`]). Cold and out of line: a request
+    /// whose model one binding takes whole never comes here.
+    #[cold]
+    #[inline(never)]
+    fn sources_by_request<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
+        spec.key_sources_of(&self.matched(spec))
+    }
+
+    /// What a binding's match reads of the request, in facts that hold
+    /// nothing else: its model, its phase, its tenant, its priority band,
+    /// the headers the view shows and the prompt's size. Each is stated as
+    /// the request's making states it ([`RequestMaker::make`]): the
+    /// headers are the list that making takes, and the size is the count
+    /// of the prompt's token ids, else its text's length in bytes. No
+    /// block is hashed and no character of a text is counted: no match
+    /// reads either. So the binding these facts find is the one the
+    /// request's decision finds by the facts made, with no request made
+    /// for the lookup. A match reads no key and nothing a key changes, so
+    /// the facts are stated ahead of the request's keys too
+    /// ([`Self::sources_by_request`]).
+    fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+        let request = self.request;
+        let prompt = request.prompt;
+        RequestFacts {
+            model: request.model,
+            phase: request.phase(),
+            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            priority: request.priority,
+            headers: self.shown_unkeyed(spec),
+            prompt_tokens: prompt_tokens_of(prompt.tokens),
+            prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
+            ..RequestFacts::default()
+        }
+    }
+
+    /// The headers of `spec`'s view that the request carries, each read
+    /// off the request: the list a making takes where it holds no key's
+    /// text to state a header by ([`shown`]). Made once, and none for a
+    /// view that lists no header.
+    fn shown_unkeyed(&self, spec: &AppliedSpec) -> &[Header<'a>] {
+        if spec.view_headers().next().is_none() {
+            return &[];
+        }
+        let read = self.request.headers;
+        self.headers.get_or_init(|| shown(spec, read, |_| None))
+    }
+
+    /// Whether the binding found with no request made ([`Self::matched`])
+    /// is the one the made `facts` find, under a document that matches on
+    /// a fact of the request: the two statements of one request agree. A
+    /// debug build asserts it at each making, so a fact a match comes to
+    /// read is stated in both places.
+    ///
+    /// The check reads the header list this making built, not a second
+    /// one. Where that list states a header by a key's text, it agrees
+    /// with the list read off the request by the document's own word: the
+    /// text is that header's whole value
+    /// ([`AppliedSpec::hands_keys_whole`]).
+    fn found_alike(&self, spec: &AppliedSpec, facts: &RequestFacts<'_>) -> bool {
+        let engine = spec.engine();
+        if !engine.matches_requests() {
+            return true;
+        }
+        let ahead = engine.binding_position_of(&self.matched(spec), facts.phase);
+        ahead == engine.binding_position_of(facts, facts.phase)
     }
 
     /// The request's routing value and its client's value, by the sources
@@ -1091,7 +1219,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (Some(None), Some(client)) => return DerivedKeys::of_client(client, place),
             _ => {}
         }
-        let sources = spec.key_sources_for(request.model, request.phase());
+        let sources = self.sources(spec);
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
@@ -1486,6 +1614,34 @@ fn plain_of(
     })
 }
 
+/// The send a placement of `request` owes under no lease
+/// ([`Placement::taken`]), behind the pointer of its encoders
+/// ([`Encoders::owing`]): `engine`'s door, the `rank` of the target taken,
+/// and what the request states of the send at `now`, the decision's
+/// instant. That is the size a lease of the request's bare facts states
+/// ([`Made::bare`]: its tokens, and its text's bytes where it states
+/// none), and `now` on the engine's clock, the instant such a lease is
+/// issued at: a count of sends is so handed what the lease's dispatch
+/// would hand it. It reads the request and nothing of its making: the walk
+/// asks it while the call's record of its misses is lent. Out of line, in
+/// one call: the ask of a request whose placement owes no send keeps its
+/// body.
+#[inline(never)]
+fn owing(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    now: Instant,
+    rank: (WorkerId, u16),
+) -> Encoders {
+    let prompt = request.prompt;
+    let tokens = prompt_tokens_of(prompt.tokens);
+    let stated = Unleased {
+        size: SendSize::stating(tokens, prompt_bytes_of(prompt.tokens, prompt.text)),
+        issued_micros: engine.clock.micros(now),
+    };
+    Encoders::owing(engine.object, rank, stated, now)
+}
+
 impl RequestMaker for Made<'_, '_> {
     fn model(&self) -> &str {
         self.request.model
@@ -1571,10 +1727,16 @@ impl RequestMaker for Made<'_, '_> {
             // Whether the request's caller's ring places it, under a
             // document whose prefix rings alone read the hashes. The
             // document's word is asked first: under any other document no
-            // place is read. The answer is one bit, made ahead of the
-            // cell: read by the cell's maker, the ring and its places cost
-            // every made request 23 to 27 instructions.
-            let placed = spec.hashes_keyed_on_rings_alone() && ring.is_some() && !places.is_empty();
+            // place is read. A pair whose sides are stated apart is placed
+            // where each side states a place: a side that states none is
+            // keyed by its blocks, on its stage's own ring. The answer is
+            // one bit, made ahead of the cell: read by the cell's maker,
+            // the ring and its places cost every made request 23 to 27
+            // instructions.
+            let placed = spec.hashes_keyed_on_rings_alone()
+                && ring.is_some()
+                && !places.is_empty()
+                && decode_places.is_none_or(|places| !places.is_empty());
             // Under the decision's own document, as the keys are.
             let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
             let hashes = cell.get_or_init(|| {
@@ -1623,6 +1785,12 @@ impl RequestMaker for Made<'_, '_> {
                 items.holds_decode_to_images(request.media.holds_pixels())
                     || splits(&items, request.demands)
             });
+        // A binding found ahead of a making is found by the facts stated
+        // there, and the decision finds one by the facts made here.
+        debug_assert!(
+            self.found_alike(spec, &facts),
+            "the facts stated with no request made find the binding the made request finds"
+        );
         Request {
             id: request.request_id.map_or(&[], str::as_bytes),
             facts,
@@ -1849,6 +2017,56 @@ impl Made<'_, '_> {
         sent.keep(place, sendable);
         kept.set(sent);
         sendable
+    }
+}
+
+/// Why a placing call gave a controller's answer up
+/// ([`InProcess::place_by`], and `Asked::place_saying` under the feature
+/// `follower`): the answer picked, and the host's own engine decided the
+/// request all the same. More words may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GivenUp {
+    /// The answer was held past its lease's dispatch deadline at the
+    /// call. Its lease was given up as abandoned.
+    PastDeadline,
+    /// None of the answer's targets held at the call, by the rule
+    /// `Asked::place` reads: for a pair, both its workers and what its
+    /// host states beside the lists; for an encode request, its encoders
+    /// too. None holds for an encode request whose tables turned across
+    /// the wait. A lease the answer carried was given up as a commit that
+    /// failed.
+    NoTargetHeld,
+}
+
+/// A controller's answer to one request, on a build with no client of a
+/// controller (the feature `follower` off). No call makes one there, and
+/// the type has no value: it stands so that a host writes its placing
+/// path once ([`InProcess::place_by`]). Where a client is built, this name
+/// is the answer `InProcess::place_asked` waits for, and a build with one
+/// holds everything this one declares.
+#[cfg(not(feature = "follower"))]
+pub struct Asked<'k, G> {
+    /// No value of this type exists.
+    never: Infallible,
+    /// What the built type borrows of its host.
+    borrows: PhantomData<&'k G>,
+}
+
+#[cfg(not(feature = "follower"))]
+impl<G> fmt::Debug for Asked<'_, G> {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.never {}
+    }
+}
+
+#[cfg(not(feature = "follower"))]
+impl<G: Generation> Asked<'_, G> {
+    /// Whether the controller's answer is its own refusal of the request.
+    /// Never called: no answer stands on this build.
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        match self.never {}
     }
 }
 
@@ -2080,6 +2298,13 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// caller: a walk leaves no lease behind. A decision that is not leased
 /// owes nothing, and its targets are asked with nothing between.
 ///
+/// `owes` answers the placement's encoders for the rank of the target
+/// taken ([`Placement::taken`]): the send it owes under no lease
+/// ([`owing`]), and no encoder for a decision of which nothing is owed. It
+/// is asked once, where a target is taken of a decision that is not
+/// leased, and never of one that is: a leased walk pays nothing for it. A
+/// walk that takes no target owes none: nothing was sent.
+///
 /// # Errors
 ///
 /// The decision's shed or its queue ([`picked`]).
@@ -2090,9 +2315,10 @@ pub(super) fn walk<'a>(
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
+    owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    walk_naming_side(engine, decided, later, now, missed, None, sides)
+    walk_naming_side(engine, decided, later, now, missed, None, owes, sides)
 }
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is
@@ -2106,6 +2332,10 @@ pub(super) fn walk<'a>(
 ///
 /// The decision's shed or its queue ([`picked`]).
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decision as its call holds it, the call's records of a miss and what the placement owes under no lease"
+)]
 pub(super) fn walk_naming_side<'a>(
     engine: Loaded<'static, '_>,
     decided: DecideOutcome,
@@ -2113,6 +2343,7 @@ pub(super) fn walk_naming_side<'a>(
     now: Instant,
     missed: &mut Vec<WorkerId>,
     unsent: Option<&mut Option<PairSide>>,
+    owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     let pick = picked(&decided.decision)?;
@@ -2161,7 +2392,7 @@ pub(super) fn walk_naming_side<'a>(
         return Ok(None);
     };
     Ok(Placement::taken(
-        engine, decided, later, now, index, worker, decode,
+        engine, decided, later, now, index, worker, decode, owes,
     ))
 }
 
@@ -2801,7 +3032,19 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
             };
             let (key, sent) = (made.key(), made.sent.get());
             let now = dated.unwrap_or_else(Instant::now);
-            let taken = walk(engine, decided, later, now, &mut call.missed, |target| {
+            // A pick that was issued no lease under a document whose counts
+            // of sends take a lease's dispatch owes them its send. The walk
+            // asks behind its own test of the lease: a leased decision
+            // reads nothing here.
+            let owes = |rank| {
+                if engine.document.owes_sends_alone {
+                    owing(engine, request, now, rank)
+                } else {
+                    Encoders::default()
+                }
+            };
+            let missed = &mut call.missed;
+            let taken = walk(engine, decided, later, now, missed, owes, |target| {
                 let worker = at(target.position);
                 // The lookup's answer stands for a target it asked.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {
@@ -3222,6 +3465,14 @@ impl InProcess {
     /// build fails a request placed on a worker its list's records name
     /// otherwise.
     ///
+    /// A placement holds the lease of its decision where one was issued,
+    /// and says what its host still owes of it
+    /// ([`Placement::owes_events`]). Under a document where a count of
+    /// sends is all that takes a word of a lease, and no sample is kept, a
+    /// plain single request the call decides with no request made is
+    /// issued no lease. Its placement owes its send, and counts it where
+    /// the send is said ([`Placement::sent`]).
+    ///
     /// Every decision of one call runs under the document in force where
     /// the call began. A document put in force during the call decides
     /// the next call ([`InProcess::apply`]).
@@ -3239,6 +3490,44 @@ impl InProcess {
         }
         let document = self.in_force();
         placed_under(self.under(&document), request)
+    }
+
+    /// Places `request` by the controller's answer its host holds for it,
+    /// and by this engine where it holds none: one placing call for a host
+    /// that may run under a controller.
+    ///
+    /// With an answer it is the asked call's second half with its word,
+    /// `Asked::place_saying`, to the letter: the placement by the answer,
+    /// or the engine's own where the answer is given up, and why an answer
+    /// that picked was given up ([`GivenUp`]). An answer keeps the engine
+    /// it was asked of, and that engine decides where the answer is given
+    /// up: a host asks and places by one engine. With `None` it is
+    /// [`Self::place`], and it says no word.
+    ///
+    /// The answer's type is declared on every build of this engine. Where
+    /// no client of a controller is built (the feature `follower` off) it
+    /// has no value, so a host writes its placing path once and hands
+    /// `None` there. A `None` written by hand names the answer's type,
+    /// since the call is generic over the host's lists: a host that holds
+    /// no such type calls [`Self::place`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unplaced`], as [`Self::place`] answers it, or as the asked call's
+    /// second half does where an answer is held.
+    #[inline]
+    pub fn place_by<'a, G: Generation>(
+        &'static self,
+        request: &PlaceRequest<'a>,
+        answer: Option<Asked<'_, G>>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        match answer {
+            #[cfg(feature = "follower")]
+            Some(asked) => asked.place_saying(request),
+            #[cfg(not(feature = "follower"))]
+            Some(asked) => match asked.never {},
+            None => (self.place(request), None),
+        }
     }
 }
 

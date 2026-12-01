@@ -502,9 +502,18 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
             "built for the gate behind the reasoning parser"
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-        let format = &format["format"];
         // One call opens by its trigger in free text; a required turn of more than one holds
-        // its calls one after another, with no trigger and no text between them.
+        // its calls one after another, with no trigger and no text between them, behind the
+        // thought's close, which may stand once.
+        let format = if one_call {
+            &format["format"]
+        } else {
+            assert_eq!(
+                format["format"]["elements"][0],
+                json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+            );
+            &format["format"]["elements"][1]
+        };
         assert_eq!(
             format["type"],
             if one_call {
@@ -597,9 +606,18 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
             "built for the gate behind the reasoning parser"
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-        let format = &format["format"];
         // One call owed: the block behind its triggers. Several: the table says what stands
-        // between two calls, so the tag takes the blocks alone and has no trigger.
+        // between two calls, so the tag takes the blocks alone and has no trigger; the thought's
+        // close may stand once, before the first block.
+        let format = if one_call {
+            &format["format"]
+        } else {
+            assert_eq!(
+                format["format"]["elements"][0],
+                json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+            );
+            &format["format"]["elements"][1]
+        };
         if one_call {
             assert_eq!(format["type"], "triggered_tags");
             assert_eq!(
@@ -657,7 +675,7 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
 /// Several required calls on the DeepSeek V3 table, whose layout says what its template writes
 /// between two calls: the tag takes the blocks alone, with no trigger, so no free text stands
 /// after a block, and the template's newline stands inside the block before every call after
-/// the first.
+/// the first. The thought's close may stand once, before the first block.
 #[test]
 fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_text() {
     let Ok(Prepared::Constraint {
@@ -681,15 +699,57 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
         panic!("the table's tag, not the older registry's schema");
     };
     let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-    let format = &format["format"];
+    assert_eq!(
+        format["format"]["elements"][0],
+        json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+    );
+    let format = &format["format"]["elements"][1];
     assert_eq!(format["type"], "tags_with_separator");
     assert_eq!(format["separator"], "");
     assert_eq!(format["triggers"], Value::Null);
     assert_eq!(format["at_least_one"], true);
     assert_eq!(format["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+    assert_eq!(format["tags"][1], Value::Null);
     assert_eq!(format["tags"][0]["end"], "<｜tool▁calls▁end｜>");
     let more = &format["tags"][0]["content"]["elements"][1]["content"];
     assert_eq!(more["elements"][0]["value"], "\n");
+}
+
+/// Several required calls on the Hy V3 and Hy4 tables, whose layouts say what their templates
+/// write between two calls: the tag takes the blocks alone, back to back, with no trigger, so no
+/// free text stands after a block or between two.
+#[test]
+fn several_required_calls_on_the_hy_tables_take_their_blocks_and_no_free_text() {
+    for (table, begin, end) in [
+        ("hy_v3", "<tool_calls>", "</tool_calls>"),
+        ("hy4", "<tool_calls:opensource>", "</tool_calls:opensource>"),
+    ] {
+        let Ok(Prepared::Constraint {
+            constraint: ToolConstraint::StructuralTag(tag),
+            ..
+        }) = super::constraint(
+            ParserChoice::Symphony,
+            &names(Some(table), Some(table)),
+            Asks::Chat(&request(json!({"tool_choice": "required"}))),
+            &tools(),
+            false,
+            false,
+            symphony::GrammarStart::AfterReasoning,
+            TagVocabulary::Current,
+            &templates(),
+        )
+        else {
+            panic!("{table}: the table's tag, not the older registry's schema");
+        };
+        let format = serde_json::from_str::<Value>(&tag).expect("JSON");
+        let format = &format["format"];
+        assert_eq!(format["type"], "tags_with_separator", "{table}: {tag}");
+        assert_eq!(format["separator"], "", "{table}");
+        assert_eq!(format["triggers"], Value::Null, "{table}");
+        assert_eq!(format["at_least_one"], true, "{table}");
+        assert_eq!(format["tags"][0]["begin"], begin, "{table}");
+        assert_eq!(format["tags"][0]["end"], end, "{table}");
+    }
 }
 
 /// The model's workers name the start when they all carry the same label; none or a missing
@@ -1105,6 +1165,7 @@ fn a_table_that_bounds_the_answers_whitespace_hands_the_tag_for_the_schema_alone
                     "m",
                     &schema,
                     reasoning_open,
+                    false,
                     start,
                     TagVocabulary::Current,
                     false,
@@ -1275,6 +1336,7 @@ fn a_closed_prompt_turns_the_json_answer_of_the_table_that_leaves_the_thought_to
                         None,
                         false,
                         thought_closed,
+                        false,
                         start,
                         TagVocabulary::Current,
                     )
@@ -3354,6 +3416,7 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
                 asks,
                 callable,
                 None,
+                false,
                 false,
                 false,
                 symphony::GrammarStart::Unknown,

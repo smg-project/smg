@@ -496,6 +496,65 @@ mod tests {
         }
     }
 
+    /// The opener written again before any header. Inside the header's hold cap the first one
+    /// opens the call and the others are its header's bytes; past the cap, the openers the cap
+    /// decides are dropped with the block around the call and the first one whose header still
+    /// reaches the name opens it. Fed whole, an opener a delta and a byte a delta, the turn
+    /// reads alike.
+    #[test]
+    fn openers_written_again_before_a_header_read_alike_in_every_chunking() {
+        const OPENER: &str = "<atem:invoke";
+        const BLOCK: &str = " to=get_weather<|message|><atem:function_calls>\n";
+        const CLOSE: &str = "</atem:invoke>\n</atem:function_calls>";
+        // Of 700 openers the header of the nineteenth holds the cap's 8,192 bytes up to the
+        // bracket that ends it, and the headers of the eighteen before it more.
+        for (openers, decided_by_the_cap) in [(3_usize, 0_usize), (700, 18)] {
+            let output = [
+                BLOCK,
+                &OPENER.repeat(openers),
+                " name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+                CLOSE,
+            ]
+            .concat();
+            let (head, rest) = output.split_at(output.find(OPENER).expect("an opener"));
+            let (repeated, tail) = rest.split_at(openers * OPENER.len());
+            let by_opener: Vec<&str> = std::iter::once(head)
+                .chain((0..openers).map(|at| &repeated[at * OPENER.len()..][..OPENER.len()]))
+                .chain([tail])
+                .collect();
+            let by_byte: Vec<&str> = (0..output.len()).map(|at| &output[at..=at]).collect();
+            for (chunking, pieces) in [
+                ("whole", vec![output.as_str()]),
+                ("an opener a delta", by_opener),
+                ("a byte a delta", by_byte),
+            ] {
+                let events = run(PROMPT, &pieces);
+                let said = format!("{openers} openers, {chunking}");
+                assert_eq!(bytes(&events), output, "{said}");
+                assert_eq!(
+                    calls(&events),
+                    [("get_weather".to_string(), value!({"city": "Paris"}))],
+                    "{said}"
+                );
+                assert_eq!(tool_calls_finished(&events), 1, "{said}");
+                // The block's bytes: its opener, each opener that opened no call and the one
+                // that did, the three line ends and its close.
+                assert_eq!(
+                    dropped_bytes(&events),
+                    [
+                        BLOCK,
+                        &OPENER.repeat(decided_by_the_cap + 1),
+                        "\n\n\n</atem:function_calls>"
+                    ]
+                    .concat(),
+                    "{said}"
+                );
+                assert_eq!(content(&events), "", "{said}");
+                assert_eq!(reasoning(&events), "", "{said}");
+            }
+        }
+    }
+
     #[test]
     fn a_call_cut_by_the_end_of_its_message_or_by_the_stop_closes_with_what_arrived() {
         // `<|eom|>` before the invoke's close: the call closes there, and the turn goes on.

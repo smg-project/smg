@@ -174,10 +174,15 @@ type RemovalCondition<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 /// the worker's mutation lock and before the lock is taken: the transition
 /// reports in, then waits to be let go. The interleaving proofs place
 /// another writer's transition in that window.
+///
+/// `upsert_pauses` does the same for an upsert, which holds no lock between
+/// its reads: behind a refused registration, and where its URL then reads
+/// free. Each of the two takes the next pause of the list, if one is left.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct TransitionTestHooks {
     before_lock: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
 /// Worker registry with model-based indexing
@@ -1311,6 +1316,8 @@ impl<G: Generation> WorkerRegistry<G> {
         if let Some(id) = self.register(worker.clone()) {
             return id;
         }
+        #[cfg(any(test, feature = "test-util"))]
+        self.pause_upsert();
 
         // URL exists with an active worker — replace it. This is the "node
         // claims this URL" path (startup workflows, K8s discovery): if a
@@ -1338,16 +1345,31 @@ impl<G: Generation> WorkerRegistry<G> {
             return existing_id;
         }
 
-        // Should not reach here: register() returned None means URL is in url_to_id.
-        // Recover by clearing the stale entry and retrying full registration.
-        tracing::error!(
-            "register_or_replace: inconsistent state for URL {}, clearing stale entry",
-            worker.redacted_url()
-        );
-        self.url_to_id.remove(worker.url());
-        // register() will now succeed since we cleared the entry.
-        // If it still fails, something is deeply wrong — return a default ID.
-        self.register(worker).unwrap_or_default()
+        // The registration was refused and the URL now reads free: a removal
+        // of the worker that stood there ended in between. Another caller
+        // may have bound the URL since, so nothing is cleared here: the
+        // upsert starts over and meets what stands by then. Each start over
+        // takes one more removal by another caller.
+        #[cfg(any(test, feature = "test-util"))]
+        self.pause_upsert();
+        self.upsert(worker, clear_drain)
+    }
+
+    /// Test support for the interleaving proofs of [`Self::upsert`]: takes
+    /// the next pause a test laid, reports in and waits to be let go.
+    #[cfg(any(test, feature = "test-util"))]
+    #[expect(
+        clippy::expect_used,
+        reason = "test support: a hook nobody observes must fail the test that set it"
+    )]
+    fn pause_upsert(&self) {
+        let pause = self.transition_test_hooks.lock().upsert_pauses.pop_front();
+        if let Some((reached, resume)) = pause {
+            reached.send(()).expect("upsert observer is listening");
+            resume
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("test releases the paused upsert");
+        }
     }
 
     /// Replace an existing worker with a new one (overwrite-then-diff).
@@ -2538,6 +2560,19 @@ impl<G: Generation> WorkerRegistry<G> {
             .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
             .clone();
         let _guard = lock.lock();
+
+        // The id was read before this lock was held. A removal that ended
+        // in between gave the URL up, and a worker laid under that id would
+        // be one no URL reaches: the registration binds the URL again.
+        if self
+            .url_to_id
+            .get(worker.url())
+            .is_none_or(|bound| *bound != worker_id)
+        {
+            drop(_guard);
+            self.forget_lock_of_missing(&worker_id, lock);
+            return self.register_inner(worker, origin);
+        }
 
         // Under the lock, reject if the URL already has an active
         // worker. A pre-reserved ID (from `reserve_id_for_url`) or a
