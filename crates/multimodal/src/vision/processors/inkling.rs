@@ -88,8 +88,17 @@ impl InklingImageProcessor {
             processor.rescale_image_frac = value.as_f64();
         }
         if let Some(value) = config.extra.get("rescale_image_max_upscaled_long_edge") {
-            processor.rescale_image_max_upscaled_long_edge =
-                value.as_u64().and_then(|v| u32::try_from(v).ok());
+            // The cap under [`PreProcessorConfig::extra_usize`]'s rule: a whole
+            // number, also one written as an integral float (`1024.0`), which the
+            // reference image processor takes in plain arithmetic. Any other
+            // value sets no cap, as before; so does `0.0`, which is not read as
+            // the `0` that `validate` refuses.
+            processor.rescale_image_max_upscaled_long_edge = config
+                .extra_usize("rescale_image_max_upscaled_long_edge")
+                .ok()
+                .flatten()
+                .filter(|&cap| cap > 0 || value.is_u64())
+                .and_then(|cap| u32::try_from(cap).ok());
         }
         // Only override on a well-formed value; a missing/malformed key keeps the
         // default cap rather than silently disabling the budget.
@@ -784,6 +793,51 @@ mod tests {
         let processor = InklingImageProcessor::from_preprocessor_config(&config).unwrap();
 
         assert_eq!(processor.calculate_num_tokens(640, 480).unwrap(), 792);
+    }
+
+    /// A processor built from a config that doubles the picture under `cap`.
+    fn doubled_under_cap(cap: &str) -> InklingImageProcessor {
+        let json =
+            format!(r#"{{"rescale_image_frac":2.0,"rescale_image_max_upscaled_long_edge":{cap}}}"#);
+        let config = PreProcessorConfig::from_json(&json).unwrap();
+        InklingImageProcessor::from_preprocessor_config(&config).unwrap()
+    }
+
+    #[test]
+    fn a_cap_written_as_an_integral_float_caps_the_upscale_as_the_number() {
+        // Through the config, as a request builds the processor: 800 x 600 at
+        // twice its size stops at a long edge of 1024 (1024 x 768: 20 rows of
+        // 26 patches), where no cap leaves 1600 x 1200 (1,230 patches).
+        for cap in ["1024", "1024.0"] {
+            let processor = doubled_under_cap(cap);
+
+            assert_eq!(
+                processor.scaled_image_dimensions(800, 600),
+                (1024, 768),
+                "cap {cap}"
+            );
+            assert_eq!(
+                processor.calculate_num_tokens(800, 600).unwrap(),
+                520,
+                "cap {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_cap_value_still_sets_no_cap() {
+        // What the strict rule cannot read keeps the reading it had: no cap, so
+        // the picture grows to the full 1600 x 1200. `0.0` is among them: it is
+        // not read as the `0` that `validate` refuses.
+        for cap in ["1024.5", "\"1024\"", "-1", "null", "0.0", "4294967296.0"] {
+            let processor = doubled_under_cap(cap);
+
+            assert_eq!(
+                processor.scaled_image_dimensions(800, 600),
+                (1600, 1200),
+                "cap {cap}"
+            );
+        }
     }
 
     #[test]

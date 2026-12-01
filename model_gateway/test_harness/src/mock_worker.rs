@@ -1205,6 +1205,13 @@ const REVERSED_TURN: &str = "close the second call first";
 /// item and never close it: the turn ends in order.
 const LATE_UNCLOSED_CALL_TURN: &str = "open a second call late and leave it open";
 
+/// A Responses request whose `instructions` hold this text makes the mock's
+/// streamed tool turn call `lookup_order`, a function no mock MCP server
+/// exposes: a request that declares that function itself is the one to run
+/// the call. The turn's terminal event lists the call's closed item, as the
+/// public API lists a turn's items.
+const REQUEST_FUNCTION_TURN: &str = "call the function the request declares";
+
 fn instructions_hold(payload: &serde_json::Value, text: &str) -> bool {
     payload
         .get("instructions")
@@ -1367,6 +1374,11 @@ async fn responses_handler(
             let call_id = format!("call_{}", &Uuid::now_v7().simple().to_string()[..24]);
             let item_id = format!("fc_{}", Uuid::now_v7().simple());
             let rid = request_id.clone();
+            let call_name = if instructions_hold(&payload, REQUEST_FUNCTION_TURN) {
+                "lookup_order"
+            } else {
+                "brave_web_search"
+            };
 
             let mut events = vec![
                 // response.created
@@ -1408,7 +1420,7 @@ async fn responses_handler(
                             "id": item_id.clone(),
                             "type": "function_call",
                             "call_id": call_id.clone(),
-                            "name": "brave_web_search",
+                            "name": call_name,
                             "arguments": "",
                             "status": "in_progress"
                         }
@@ -1480,7 +1492,7 @@ async fn responses_handler(
                             "id": item_id.clone(),
                             "type": "function_call",
                             "call_id": call_id.clone(),
-                            "name": "brave_web_search",
+                            "name": call_name,
                             "arguments": "{\"query\":\"SGLang router MCP integration\"}",
                             "status": "completed"
                         }
@@ -1504,6 +1516,31 @@ async fn responses_handler(
                 // [DONE]
                 Ok(Event::default().data("[DONE]")),
             ];
+            if instructions_hold(&payload, REQUEST_FUNCTION_TURN) {
+                // In place of the bare `response.completed` event.
+                let at = events.len() - 2;
+                events[at] = Ok(Event::default().event("response.completed").data(
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": rid,
+                            "object": "response",
+                            "created_at": timestamp,
+                            "model": "mock-model",
+                            "status": "completed",
+                            "output": [{
+                                "id": item_id,
+                                "type": "function_call",
+                                "call_id": call_id,
+                                "name": call_name,
+                                "arguments": "{\"query\":\"SGLang router MCP integration\"}",
+                                "status": "completed"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ));
+            }
             if instructions_hold(&payload, NO_DELTA_TURN) {
                 // The four argument deltas and their done event stand
                 // behind the three events that open the response and the

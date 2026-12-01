@@ -825,6 +825,73 @@ fn the_embedding_page_names_every_cargo_feature_of_the_manifest() {
     );
 }
 
+/// A build of the gateway's side holds no part of the controller. Through
+/// every feature it names, `follower` turns on neither `controller` nor a
+/// package of the server. So a gateway that follows a controller links no
+/// listener by it. `client` turns on both, as it did before `follower`
+/// stood: a host that names `client` builds what it built.
+///
+/// No gate of the crate's own files names `client`. A gateway names
+/// `follower`, and its test build names `controller` beside it. Neither
+/// names `client`, so neither builds what stands behind such a gate,
+/// though both of its parts are on.
+#[test]
+fn the_follower_feature_turns_on_no_part_of_the_controller() {
+    let entries = feature_entries();
+    let listed = |name: &str| {
+        entries
+            .iter()
+            .find(|(feature, _)| *feature == name)
+            .map_or(&[][..], |(_, words)| words.as_slice())
+    };
+    // Every word `follower` turns on, through the features it names.
+    let mut waiting = vec!["follower"];
+    let mut on: Vec<&str> = Vec::new();
+    while let Some(feature) = waiting.pop() {
+        for &word in listed(feature) {
+            if !on.contains(&word) {
+                on.push(word);
+                waiting.push(word);
+            }
+        }
+    }
+    assert!(
+        on.contains(&"protocol") && on.contains(&"dep:tonic"),
+        "the walk under `follower` lost the shape of the manifest: {on:?}"
+    );
+    assert!(
+        !on.contains(&"controller"),
+        "`follower` turns `controller` on: {on:?}"
+    );
+    assert_eq!(
+        listed("client"),
+        ["follower", "controller"],
+        "`client` no longer turns on `follower` and `controller` alone"
+    );
+    // Three packages of the server: the admin endpoints' framework, the
+    // command line and the gRPC health service. `controller` names each,
+    // and nothing under `follower` does.
+    for package in ["dep:axum", "dep:clap", "dep:tonic-health"] {
+        assert!(
+            listed("controller").contains(&package),
+            "`controller` no longer names {package}: this case reads another package of the server"
+        );
+        assert!(
+            !on.contains(&package),
+            "a feature under `follower` names {package}, a package of the server: {on:?}"
+        );
+    }
+    // The gate's text is joined here, so this file holds no such gate.
+    let gate = ["feature = \"", "client\""].concat();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for folder in ["src", "tests", "benches"] {
+        assert!(
+            !held_under(&root.join(folder), &gate),
+            "a gate under {folder}/ names `client`, which no build of the gateway names"
+        );
+    }
+}
+
 /// A count as a page writes it: its thousands parted by commas.
 fn grouped(count: usize) -> String {
     let digits = count.to_string();

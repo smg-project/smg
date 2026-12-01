@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::DecisionGuard;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::engine::decision_engine::{DecisionRefused, DecodeRefused};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -30,7 +30,7 @@ const MODEL: &str = "model-a";
 
 /// How long a case waits for an answer it expects back. The cases of the
 /// client's link alone read it, so it stands under their feature.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a stage heard of a lease.
@@ -569,7 +569,7 @@ fn a_single_handle_ends_under_a_decode_outcome_and_says_nothing_else_of_a_decode
     assert_eq!(*host.heard.lock(), told, "the drop says nothing more");
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod linked {
     use std::pin::pin;
 
@@ -1376,7 +1376,7 @@ mod linked {
     /// time passes.
     #[tokio::test(start_paused = true)]
     async fn a_request_that_states_a_demand_is_refused_before_anything_is_sent() {
-        use crate::service::controller::PROTOCOL_VERSION;
+        use crate::service::protocol::PROTOCOL_VERSION;
 
         for protocol in [0, 1, PROTOCOL_VERSION + 1] {
             let mut peer = Peer::speaking(1, protocol);

@@ -1,13 +1,17 @@
 //! A request held to places of its pool.
 //!
 //! A request's host can hold it to a part of its pool: the one worker a
-//! request names, the workers that meet its route's rule. A retry's
+//! request names, the workers that meet its route's rule. The engine over
+//! worker lists holds a request so itself, to the workers that carry the
+//! labels its binding lists (`match.labels`). A retry's
 //! history is not stated so: it is the workers the request tried. The
 //! places are the request's own fact
 //! ([`Constraints::places`]) and no veto of a worker. A document chooses
-//! how a worker's health is weighed; it does not choose which workers a
-//! request can be sent to. So the rule is the engine's own, whatever a
-//! profile lists, and no health bit of a record says a narrowing.
+//! how a worker's health is weighed. Of the workers a request can be sent
+//! to it chooses by its binding's labels alone, which the engine states
+//! as places: no stage of a profile widens them. So the rule is the
+//! engine's own, whatever a profile lists, and no health bit of a record
+//! says a narrowing.
 //!
 //! Every way a decision opens a set or reads a row holds the rule, in one
 //! of three forms:

@@ -727,14 +727,12 @@ fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     };
     let hearing = EventSet::of([EventKind::Signal]);
 
-    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
-        let served = document()
-            .validate_in(&catalog, &[])
-            .expect("every host makes the calls");
-        assert!(served.needs_lifecycle());
-    }
+    let served = document()
+        .validate_in(&catalog_of(hearing), &[])
+        .expect("every host makes the calls");
+    assert!(served.needs_lifecycle());
     let unheard = document()
-        .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
+        .validate_in(&catalog_of(EventSet::NONE), &[])
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
 }
@@ -764,8 +762,9 @@ impl Loaded for Loads {
 /// that a host's own adapter meets. Every host builds a hearing plugin's
 /// scorer, one whose leases are on file among them, and the engine built
 /// says it needs the lifecycle's calls. One whose plugin hears nothing
-/// needs none. A shadow profile that names a plugin is refused as not in
-/// this build, by the plugin's name.
+/// needs none. A shadow profile may name a plugin under a binding of one
+/// profile; on a side of a pair it is refused as not in this build, by the
+/// side's path.
 #[test]
 fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let catalog_of = |listed: EventSet| {
@@ -779,27 +778,34 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let scored = r#"{"apiVersion":"smg.policy/v1","plugins":{"told":{}},"profiles":{"p":{"score":["told"],"pick":"best"}}}"#;
     let hearing = EventSet::of([EventKind::Signal]);
 
-    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
-        let served = read(scored)
-            .validate_in(&catalog, &[])
-            .expect("every host makes the calls");
-        assert!(served.needs_lifecycle());
-    }
+    let served = read(scored)
+        .validate_in(&catalog_of(hearing), &[])
+        .expect("every host makes the calls");
+    assert!(served.needs_lifecycle());
     let unheard = read(scored)
-        .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
+        .validate_in(&catalog_of(EventSet::NONE), &[])
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
 
-    // The plugin's profile as the shadow of another.
-    let shadowed = r#"{"apiVersion":"smg.policy/v1","plugins":{"told":{}},"profiles":{"live":{"pick":"best"},"p":{"score":["told"],"pick":"best"}},"bindings":[{"profile":"live","shadow":"p"}]}"#;
-    let refused = read(shadowed)
-        .validate_in(&catalog_of(EventSet::NONE), &[])
-        .err();
+    // The plugin's profile as the shadow of another, under a binding of
+    // one profile and then on a side of a pair.
+    let shadowed = |binding: &str| {
+        let profiles = r#"{"live":{"pick":"best"},"p":{"score":["told"],"pick":"best"}}"#;
+        let document = format!(
+            r#"{{"apiVersion":"smg.policy/v1","plugins":{{"told":{{}}}},"profiles":{profiles},"bindings":[{binding}]}}"#
+        );
+        read(&document).validate_in(&catalog_of(EventSet::NONE), &[])
+    };
+    let single = shadowed(r#"{"profile":"live","shadow":"p"}"#);
+    assert!(single.is_ok(), "{:?}", single.err());
+    let side = shadowed(
+        r#"{"plan":"pd-pair","profiles":{"prefill":"live","decode":"live"},"shadow":{"decode":"p"}}"#,
+    );
     assert_eq!(
-        refused,
+        side.err(),
         Some(SpecError::NotInBuild {
-            path: "bindings[0].shadow".to_string(),
-            what: "told",
+            path: "bindings[0].shadow.decode".to_string(),
+            what: "a pair's shadow profile that holds a plugin stage",
         })
     );
 }

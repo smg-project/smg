@@ -4,6 +4,8 @@
 //! file of its subject, which reads this file's helpers:
 //!
 //! - `single`: a single request's frame, and a frame that stands alone;
+//! - `canary`: a single request's frame under a binding that names a
+//!   canary;
 //! - `pair`: a pair's frame at its prefill;
 //! - `decode_call`: a decode call behind a pair, under no sessions rule;
 //! - `sessions`: a pair's frame and a decode call under a sessions rule;
@@ -79,10 +81,12 @@ use crate::{
     worker_host::{tests::stand, Members, Objects},
 };
 
+mod canary;
 mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod labelled;
 mod leaving;
 mod named;
 mod pair;

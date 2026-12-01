@@ -46,6 +46,17 @@
 //! under a document that names one. `--canary N` names a copy of the
 //! cell's profile as its binding's canary, for `N` in a hundred of the
 //! cell's requests: no request of the cell is then answered by one pick.
+//! `--labels N` has the cell's binding list one label, which the first
+//! worker of each `N` of the list carries: each request is then held to
+//! those workers, and none is answered by one pick. `0`, the default,
+//! lists none, and a run under an `N` over 0 says `N` on its row. A single
+//! request's cell alone takes the switch. `--labels-at K` has the
+//! document's binding at `K`, counted from 0, list that label in the place
+//! of the cell's own: the cell's requests are then held to no label, under
+//! a document that holds one. Under `--other-models 1` the binding at 0 is
+//! the other model's. In the cell `power_of_two_by_size` the binding at 1
+//! is the one behind the binding that asks a prompt's size: a turn could
+//! take it, and none does.
 //! `--other-models N` states `N` other
 //! models ahead of the cell's own, each bound to a copy of the cell's
 //! profile under a name of its own: the document then holds `N` more
@@ -121,6 +132,8 @@
     reason = "a bench binary: it stops on a broken setup and prints its result"
 )]
 
+#[path = "in_process/by_answer.rs"]
+mod by_answer;
 #[path = "in_process/conversations.rs"]
 mod conversations;
 #[path = "../tests/common/counting_alloc.rs"]
@@ -133,6 +146,8 @@ mod handed;
 mod host;
 #[path = "in_process/indexed.rs"]
 mod indexed;
+#[path = "in_process/labelled.rs"]
+mod labelled;
 #[path = "in_process/pair.rs"]
 mod pair;
 #[path = "in_process/place.rs"]
@@ -268,7 +283,7 @@ impl Cell {
         reports: |_| (),
         request: plain,
         stores: |_, _| (),
-        validated: |document| AppliedSpec::validate(document).expect("a valid document"),
+        validated: labelled::applied,
         words: String::new,
     };
 
@@ -376,6 +391,19 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "cache_aware_indexed",
         document: || preset("cache_aware"),
+        behind: indexed::keeps,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_indexed` cell under an accounting time: the index
+    // holds a block and none of a turn's prompt, so the engine's record of
+    // sent prefixes names a turn its conversation's worker inside the
+    // time, beside the rows its profile draws.
+    Cell {
+        name: "cache_aware_indexed_accounted",
+        document: accounted,
         behind: indexed::keeps,
         caller: Some(conversations::caller),
         fits: conversations::fits,
@@ -820,6 +848,15 @@ const CELLS: &[Cell] = &[
         document: || preset("random"),
         ..Cell::PLAIN
     },
+    // `random` under the rule a gateway's routing settings write for the
+    // sticky override, with a request that states no key: the rule places
+    // no such request. Counted against `random`, the same request under
+    // no rule.
+    Cell {
+        name: "random_sessions_no_key",
+        document: || sessions_over("random", RulePlaced::Untold),
+        ..Cell::PLAIN
+    },
     Cell {
         name: "resident_work",
         document: resident_work,
@@ -836,6 +873,27 @@ const CELLS: &[Cell] = &[
         document: || preset("round_robin"),
         behind: states_runtimes,
         request: on_runtime,
+        ..Cell::PLAIN
+    },
+    // Round robin under the sticky override's rule, with a request of a
+    // session that comes back: the rule follows its key's pin. Through
+    // the one call with the key under its header (`--entry place_keyed`)
+    // the engine derives the key itself. What a keyed request pays for a
+    // word asked of its maker ahead of its making is that count on a
+    // change that asks it less the count on one that does not.
+    Cell {
+        name: "round_robin_sessions",
+        document: || sessions_over("round_robin", RulePlaced::Untold),
+        behind: sessions,
+        request: session,
+        ..Cell::PLAIN
+    },
+    // The same document with a request that states no key: the rule
+    // places no such request. Counted against `round_robin`, the same
+    // request under no rule.
+    Cell {
+        name: "round_robin_sessions_no_key",
+        document: || sessions_over("round_robin", RulePlaced::Untold),
         ..Cell::PLAIN
     },
     Cell {
@@ -971,6 +1029,24 @@ fn affinity_by_requests() -> PolicySpec {
     document
 }
 
+/// The `cache_aware_indexed_accounted` cell's document: the `cache_aware`
+/// preset whose `prefix-affinity` stage reads an accounting time of a
+/// minute. Every turn of a run then stands inside the time, whatever the
+/// run's pace.
+fn accounted() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the time
+    // joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(r#"{"prefix-affinity":{"weight":4,"accounting_ttl_ms":60000}}"#);
+    document
+}
+
 /// The `sent_cost` cell's document: the `least_load` preset costed by its
 /// profile's count of sends. Each decision reads every row's count, the
 /// requests the row was sent and their prompt tokens, and each leased
@@ -1030,6 +1106,20 @@ fn session(seed: u64) -> Request<'static> {
     request.facts.session_counted = true;
     prompt.write_to(&mut request.facts);
     request
+}
+
+/// Whether the run's cell made its sessions ([`sessions`]): a cell under
+/// a sessions rule does, behind its engine.
+fn keeps_sessions() -> bool {
+    SESSIONS.get().is_some()
+}
+
+/// The routing key of the session [`session`] makes a request of for
+/// `seed`: what a caller of the one call states under the key's header
+/// (`--entry place_keyed`).
+fn session_key(seed: u64) -> &'static str {
+    let sessions = SESSIONS.get().expect("the cell's sessions");
+    &sessions[(seed % sessions.len() as u64) as usize].0
 }
 
 /// A plain single request of 1,024 prompt tokens: it asks only a worker.
@@ -1182,6 +1272,12 @@ struct Run {
     /// with no conversation stored; `0` stores every conversation, and the
     /// head for every worker: the bench's `conversations` file reads it.
     holders: usize,
+    /// How many workers of the list share one that carries the label the
+    /// cell's binding lists, the first of each so many; `0` lists none.
+    labels: usize,
+    /// The place of the binding that lists that label, where it is not the
+    /// cell's own.
+    labels_at: Option<usize>,
     /// Whether the host of a pair's cell reads each place's worker at every
     /// answer of its gate: the bench's `pair` file reads it.
     live_gates: bool,
@@ -1218,6 +1314,8 @@ fn run() -> Run {
         engines: 1,
         entry: "decide_at".to_owned(),
         holders: 0,
+        labels: 0,
+        labels_at: None,
         live_gates: false,
         no_room: 0,
         other_models: 0,
@@ -1252,6 +1350,8 @@ fn run() -> Run {
             "--engines" => run.engines = number(),
             "--entry" => run.entry = place::named(&value),
             "--holders" => run.holders = number() as usize,
+            "--labels" => run.labels = number() as usize,
+            "--labels-at" => run.labels_at = Some(number() as usize),
             "--live-gates" => run.live_gates = number() != 0,
             "--no-room" => run.no_room = number() as usize,
             "--other-models" => run.other_models = number() as usize,
@@ -1518,7 +1618,10 @@ fn main() {
         run.cell.name
     );
     let workers: Arc<[Arc<dyn Worker>]> = (0..run.workers)
-        .map(|at| ready_worker(&address(at), MODEL))
+        .map(|at| match run.labels {
+            every if every != 0 && at % every == 0 => labelled::worker(at),
+            _ => ready_worker(&address(at), MODEL),
+        })
         .collect();
     lend(&workers);
     if run.overloaded {
@@ -1575,6 +1678,13 @@ fn main() {
         let others: Vec<_> = others.collect();
         document.bindings.splice(0..0, others);
     }
+    if run.labels != 0 {
+        // The cell's own binding stands behind the other models' and the
+        // one a shadow of another model put ahead of it. Another binding
+        // lists the label where the run names its place.
+        let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
+        labelled::held(&mut document, run.labels_at.unwrap_or(own));
+    }
     let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
@@ -1626,13 +1736,27 @@ fn main() {
         if handed::stated(&run) {
             measure(&run, &host, upkeep, publish, converted, |_| {
                 ask(beside);
-                place::one::<true>(&host, rule, ring)
+                place::one::<true, false>(&host, rule, ring)
+            });
+            return;
+        }
+        if by_answer::stated(&run) {
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                place::one::<false, true>(&host, rule, ring)
+            });
+            return;
+        }
+        if run.entry == place::KEYED {
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::keyed(&host, session_key(seed))
             });
             return;
         }
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
-            place::one::<false>(&host, rule, ring)
+            place::one::<false, false>(&host, rule, ring)
         });
         return;
     }
@@ -1778,6 +1902,15 @@ fn measure(
     // document that holds them.
     if run.other_models > 0 {
         print!(" other_models={}", run.other_models);
+    }
+    // And a run whose binding holds its workers to a label: its decisions
+    // are whole, among the workers that carry it. Where another model's
+    // binding lists the label, they are of a document that holds one.
+    if run.labels > 0 {
+        print!(" labels={}", run.labels);
+        if let Some(at) = run.labels_at {
+            print!(" labels_at={at}");
+        }
     }
     // The words a file of its own adds, then the cell's, and the line's end.
     print!("{}", place::word());

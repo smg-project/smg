@@ -35,9 +35,13 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::anyhow;
 use blake3;
 use dashmap::DashMap;
+use rayon::prelude::*;
 
 use super::{activity::L1, sampler::Sampler};
-use crate::traits::{Encoder, Encoding, TokenIdType};
+use crate::{
+    native::NativeEncoder,
+    traits::{Encoder, Encoding, TokenIdType},
+};
 
 /// Hash type for cache keys
 type Blake3Hash = [u8; 32];
@@ -691,29 +695,58 @@ impl L1Cache {
         let mut running_tokens: Vec<TokenIdType> =
             frame.map_or_else(Vec::new, |frame| frame.prepended().to_vec());
         let head = running_tokens.len();
-        let mut last: Option<Seed> = None;
         let mut prefix_lengths = Vec::with_capacity(seeds.len());
-        for &seed in seeds {
-            // The first segment is the start of the input; every later segment
-            // is encoded after the special token that ends the boundary before
-            // it, as it is in the whole text.
-            match last {
-                None => {
-                    let segment = tokenizer.encode(&input[..seed.end], false)?;
-                    running_tokens.extend_from_slice(segment.token_ids());
+        // The first segment is the start of the input; every later segment
+        // is encoded after the special token that ends the boundary before
+        // it, as it is in the whole text.
+        let segment_into =
+            |at: usize, seed: &Seed, out: &mut Vec<TokenIdType>| -> anyhow::Result<()> {
+                match at.checked_sub(1).and_then(|before| seeds.get(before)) {
+                    None => {
+                        let segment = tokenizer.encode(&input[..seed.end], false)?;
+                        out.extend_from_slice(segment.token_ids());
+                        Ok(())
+                    }
+                    Some(before) => {
+                        special_tokens.encode_segment_into(before, input, seed.end, tokenizer, out)
+                    }
                 }
-                Some(before) => special_tokens.encode_segment_into(
-                    &before,
-                    input,
-                    seed.end,
-                    tokenizer,
-                    &mut running_tokens,
-                )?,
+            };
+        // Each segment is encoded by itself, so the order they are encoded in
+        // changes no id: where the plain encoder would take the pool for the
+        // text (its rule: the size, and a pool of more than one thread) the
+        // segments are encoded on the pool and joined in order. One after
+        // the other a miss encodes a long conversation on one thread,
+        // whatever the pool.
+        let on_pool = seeds.len() > 1
+            && seeds
+                .last()
+                .is_some_and(|last| NativeEncoder::worth_the_pool(&input[..last.end]));
+        if on_pool {
+            // Gathered in order first, so that the first segment that fails
+            // is the error returned, as in the loop. Every segment is encoded
+            // before an error is looked at: unlike the loop, a failure saves
+            // none of the work on the segments behind it.
+            let segments = seeds
+                .par_iter()
+                .enumerate()
+                .map(|(at, seed)| {
+                    let mut ids = Vec::new();
+                    segment_into(at, seed, &mut ids).map(|()| ids)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            running_tokens.reserve(segments.iter().map(Vec::len).sum());
+            for ids in &segments {
+                running_tokens.extend_from_slice(ids);
+                prefix_lengths.push(running_tokens.len());
             }
-
-            prefix_lengths.push(running_tokens.len());
-
-            last = Some(seed);
+        } else {
+            for (at, seed) in seeds.iter().enumerate() {
+                segment_into(at, seed, &mut running_tokens)?;
+                prefix_lengths.push(running_tokens.len());
+            }
         }
 
         // Wait for exact segment splicing before admitting any prefix. Copying

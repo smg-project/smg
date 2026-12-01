@@ -368,9 +368,6 @@ fn scorer_of(
         ScoreStage::LeastRequests(_) => built_scorer(LeastRequests),
         ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
         ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
-        ScoreStage::PrefixAffinity(p) if p.accounting_ttl_ms.is_some_and(|ttl| ttl > 0) => {
-            Resolved::NotInBuild("the prefix-affinity accounting")
-        }
         ScoreStage::PrefixAffinity(p)
             if p.spill
                 .as_ref()
@@ -390,10 +387,13 @@ fn scorer_of(
             };
             // A decay or a temperature above zero builds the stage's
             // second type: it ranks its holders by their decayed matches
-            // and draws among them. Without either the stage is the one
-            // it was: its passes hold nothing of them.
+            // and draws among them. So does an accounting time the stage
+            // reads: under it the stage reads every holder too. Without
+            // the three the stage is the one it was: its passes hold
+            // nothing of them.
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
-            Resolved::Built(if above(p.decay) || above(p.temperature) {
+            let timed = p.accounting_time() != 0;
+            Resolved::Built(if above(p.decay) || above(p.temperature) || timed {
                 with_load_report_age_limit(PrefixAffinity::tempered(p, gates), max_age)
             } else {
                 with_load_report_age_limit(PrefixAffinity::new(p, gates), max_age)
@@ -1040,6 +1040,24 @@ fn check_added_weight(value: &serde_json::Value, at: &At) -> Result<f32, SpecErr
         return Err(at.bad("weight", value, "a finite number above zero"));
     }
     Ok(weight)
+}
+
+/// A profile's accounting time, in milliseconds: the longest any
+/// `prefix-affinity` stage of it reads
+/// ([`PrefixAffinityParams::accounting_time`]), and `0` where none reads
+/// one. The engine over worker lists reads its record of sent prefixes
+/// under it ([`Engine::accounting_for`]), and holds a time past its own
+/// longest to that.
+///
+/// [`Engine::accounting_for`]: crate::engine::framework::Engine::accounting_for
+/// [`PrefixAffinityParams::accounting_time`]: crate::document::spec::stages::PrefixAffinityParams::accounting_time
+pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
+    let read = profile.score.iter().filter_map(|stage| match stage {
+        ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) => Some(prefix.accounting_time()),
+        _ => None,
+    });
+    let longest = read.max().unwrap_or(0);
+    u32::try_from(longest).unwrap_or(u32::MAX)
 }
 
 /// A profile as [`check_profile`] built it: the profile, whether it keeps a

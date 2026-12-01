@@ -1711,12 +1711,32 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
             "<｜tool▁calls▁end｜>",
         ],
     ),
+    (
+        "hy_v3",
+        "\n",
+        [
+            "<tool_calls>\n",
+            "<tool_call>get_weather<tool_sep>\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+            "\n</tool_calls>",
+        ],
+    ),
+    (
+        "hy4",
+        "",
+        [
+            "<tool_calls:opensource>",
+            "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>",
+            "</tool_calls:opensource>",
+        ],
+    ),
 ];
 
 /// Each of those tables, by the acceptor above: its layout says the text of the list between two
 /// calls, and the tag of a required turn that may hold several calls takes one call, two with
 /// that text between them, and no words after a call. A block table's tag takes the two calls
-/// in one block, two blocks back to back, and no words after a block.
+/// in one block, two blocks back to back, and no words after a block. Where the tag of one call
+/// takes the thought's close (`</think>`) before its block, this tag takes it before the first
+/// block; no tag takes it behind a call.
 #[test]
 fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
@@ -1763,6 +1783,19 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
         // What stands between two tags: the layout's text, which a block holds inside itself.
         let apart = if open.is_empty() { between } else { "" };
         let one = format!("{open}{call}{close}");
+        // Whether the thought's close may stand before a block of this table: read from the tag
+        // of one call, which holds one tag a way into the block.
+        let closed_first = !open.is_empty()
+            && format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        one_call: true,
+                        ..Options::default()
+                    },
+                )
+                .is_some_and(|one_call| accepts(&one_call, &format!("</think>{one}")));
         for (text, taken, what) in [
             (one.clone(), true, "one call"),
             (
@@ -1772,6 +1805,16 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
             ),
             (format!("{one}{apart}{one}"), true, "two tags"),
             (format!("{one}{apart}Done."), false, "words after a call"),
+            (
+                format!("</think>{one}{one}"),
+                closed_first,
+                "the thought's close, then two blocks",
+            ),
+            (
+                format!("{one}</think>{one}"),
+                false,
+                "the thought's close behind a call",
+            ),
         ] {
             if accepts(&required, &text) != taken {
                 let read = if taken { "refused" } else { "taken" };

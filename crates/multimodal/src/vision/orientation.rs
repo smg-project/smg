@@ -445,26 +445,36 @@ mod neon {
 /// is the plain loop, reached only through a call built without the
 /// detection, which none is. No `unsafe`: the words move through `bytemuck`
 /// casts of exact-size arrays.
+///
+/// A build with AVX2 on for all of its code runs the plain loop and calls no
+/// kernel: `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
 mod avx2 {
     use core::arch::x86_64::{
         __m128i, _mm_or_si128, _mm_shuffle_epi8, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
         _mm_unpacklo_epi32, _mm_unpacklo_epi64,
     };
 
-    use multiversion::{multiversion, target::match_target};
+    use multiversion::multiversion;
 
     use super::Transpose;
-    use crate::vision::rgb_runs::avx2::place;
+    use crate::vision::rgb_runs::avx2::{kernel_or_plain, place};
 
     /// The pixels of `row` in reverse order into `out_row` (cut to `row`'s
     /// length).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn reverse_pixels(row: &[u8], out_row: &mut [u8]) {
-        match_target! {
-            "x86_64+avx2" => reverse_pixels_avx2(row, out_row),
-            _ => super::reverse_pixels_scalar(row, out_row),
-        }
+        kernel_or_plain!(
+            reverse_pixels_avx2(row, out_row),
+            super::reverse_pixels_scalar(row, out_row)
+        );
     }
 
     /// The 16 x 16 pixel tile at (`x0`, `y0`) of `src` (`w` pixels wide)
@@ -479,9 +489,9 @@ mod avx2 {
         y0: usize,
         layout: Transpose,
     ) {
-        match_target! {
-            "x86_64+avx2" => transpose_tile_avx2(src, w, out, out_w, x0, y0, layout),
-            _ => super::transpose_block(
+        kernel_or_plain!(
+            transpose_tile_avx2(src, w, out, out_w, x0, y0, layout),
+            super::transpose_block(
                 src,
                 w,
                 out,
@@ -492,8 +502,8 @@ mod avx2 {
                 16,
                 &|x| layout.row_of(w, x),
                 &|y| layout.col_of(out_w, y),
-            ),
-        }
+            )
+        );
     }
 
     /// The reverse of sixteen pixels: the masks of output word `out_word`,

@@ -227,7 +227,7 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
 /// states no band is in band zero: each passes to the next binding that
 /// takes it. Over the stock table alone, which says neither word, the
 /// same document is refused at the first such field. A canary by tenants
-/// is refused over both, at its tenants there and at the canary here.
+/// is refused there too, at its tenants, and taken here.
 #[tokio::test]
 async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_band() {
     use proto::identity::Form;
@@ -292,29 +292,25 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
         assert_eq!(record.profile_name, profile, "{id}");
     }
 
-    // A canary by tenants finds the tenant's word said there too: it is
-    // refused as every canary through a served controller is, at the
-    // canary's own path, and no longer at its tenants.
+    // A canary by tenants finds the tenant's word said there too: the
+    // stock table refuses it at its tenants, and a controller takes it.
     let canary = "apiVersion: smg.policy/v1\nprofiles:\n  named: {pick: random}\n  \
                   next: {pick: random}\nbindings:\n  - profile: named\n    \
                   canary: {profile: next, tenants: [acme]}";
-    for (service, said) in [
-        (
-            &stock,
-            "bindings[0].canary.tenants: a canary by tenants is not in this build",
-        ),
-        (
-            &control,
-            "bindings[0].canary: a canary through a served controller is not in this build",
-        ),
-    ] {
-        let refused = service
-            .shared
-            .generations
-            .apply(canary.as_bytes().to_vec(), Format::Yaml)
-            .expect_err("no canary is taken through a controller's door");
-        assert_eq!(refused.to_string(), said);
-    }
+    let refused = stock
+        .shared
+        .generations
+        .apply(canary.as_bytes().to_vec(), Format::Yaml)
+        .expect_err("the stock table says no tenant");
+    assert_eq!(
+        refused.to_string(),
+        "bindings[0].canary.tenants: a canary by tenants is not in this build"
+    );
+    control
+        .shared
+        .generations
+        .apply(canary.as_bytes().to_vec(), Format::Yaml)
+        .expect("a controller takes a canary by tenants");
 }
 
 #[tokio::test]

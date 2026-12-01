@@ -880,7 +880,8 @@ impl Format {
     /// follows (the checkpoint's own encoder file, after no system message at all), so such a
     /// conversation leaves the turn unopened, and the model, which thinks unless told not to,
     /// starts inside its thought. Nothing of such a prompt is
-    /// replayed. The state must already be in the table; the table must name a turn opener.
+    /// replayed. The state must already be in the table; the table must name a turn opener, or
+    /// turn anchors, the last of which found in the prompt then stands for the last opener.
     #[must_use]
     pub fn unopened_turn_starts_in(mut self, state: &str, turn_end: &str) -> Self {
         let state = self.state_named(state);
@@ -1172,9 +1173,10 @@ impl Format {
     /// the model the calls are named for and the prompt of the thought's model are each
     /// replayed from the last turn, so a marker of the thought that an earlier message quotes
     /// opens none, and a prompt that holds neither opener is not replayed
-    /// ([`Self::unprompted`] writes the thought's opener for such a pair). Under a thought
-    /// that brings an unopened row this table's opener stays the one opener, and a prompt
-    /// without it starts in the row's state.
+    /// ([`Self::unprompted`] writes the thought's opener for such a pair). An unopened row
+    /// the thought brings stays beside the two and is told by them: a prompt that holds
+    /// neither, or whose last one is followed by the row's turn end, starts in the row's
+    /// state.
     /// The pair takes the thought's word on the prompt as well
     /// ([`Self::thought_is_by_prompt_alone`]).
     #[must_use]
@@ -1302,14 +1304,11 @@ impl Format {
                 .collect();
             // Where both tables name an opener the prompt may be of either model: both start
             // a turn, as anchors into the first state (a table names an opener or anchors),
-            // the thought's first, and the replay starts behind the last one found. A thought
-            // that brings an unopened row needs the one opener the row is told by: this table
-            // keeps its own there, and a prompt without it starts in the row's state.
+            // the thought's first, and the replay starts behind the last one found. An
+            // unopened row the thought brings is told by the two as by one opener: a prompt
+            // of the thought's own model opens its turn by the thought's opener.
             if let Some(own) = own {
-                if other.unopened.is_some() && self.turn_opener.is_some() {
-                    self.turn_opener = Some(own);
-                } else if let Some(thought) =
-                    self.turn_opener.take_if(|thought| thought.text != own.text)
+                if let Some(thought) = self.turn_opener.take_if(|thought| thought.text != own.text)
                 {
                     self.paired_opener = Some(thought.text.clone());
                     self.anchors = [thought.text, own.text]
@@ -1750,17 +1749,22 @@ impl Format {
     /// the turn opener that opens the model's turn (the last one, or the open message's own
     /// where the opener is a terminal the model writes at every message), or the whole prompt
     /// when the table names none or the prompt does not hold it; for a table with turn anchors,
-    /// from the start of the last anchor found, or nothing when the prompt holds none. A prompt
-    /// that ends with the turn's end and opens no turn ([`Self::unopened_turn_starts_in`]) is
-    /// not replayed: that end alone stands for it. A caller that keeps the prompt for a later
-    /// `Input::Prompt` need keep only this: replayed again, it gives itself.
+    /// from the start of the last anchor found, or nothing when the prompt holds none (the whole
+    /// prompt where the table has an unopened row, which a prompt without an anchor starts
+    /// in). A prompt that ends with the turn's end and opens no turn
+    /// ([`Self::unopened_turn_starts_in`]) is not replayed: that end alone stands for it. A
+    /// caller that keeps the prompt for a later `Input::Prompt` need keep only this: replayed
+    /// again, it gives itself.
     pub fn replay<'p>(&self, prompt: &'p str) -> &'p str {
-        if !self.anchors.is_empty() {
-            let from = self.last_anchor(prompt).map_or(prompt.len(), |(at, _)| at);
-            return &prompt[from..];
-        }
         if let Some(unopened) = self.ends_unopened(prompt) {
             return &prompt[prompt.len() - unopened.end.len()..];
+        }
+        if !self.anchors.is_empty() {
+            return match self.last_anchor(prompt) {
+                Some((at, _)) => &prompt[at..],
+                None if self.unopened.is_some() => prompt,
+                None => &prompt[prompt.len()..],
+            };
         }
         match self.turn_opens_at(prompt) {
             Some(at) => &prompt[at..],
@@ -2000,7 +2004,9 @@ impl Format {
     /// The state the unopened row names where `prompt` opens no turn for the model: the prompt is
     /// not empty and holds no turn opener, or the turn's end follows its last opener. `None` for a
     /// table without the row, and for a prompt that opens the turn, whose last opener is followed
-    /// by the template's framing or the model's own text and no turn end.
+    /// by the template's framing or the model's own text and no turn end. Where the table names
+    /// turn anchors in the opener's place (a pair of two tables' openers,
+    /// [`Self::with_thought_of`]), the last anchor found is that last opener.
     fn unopened_turn(&self, prompt: &str) -> Option<usize> {
         let unopened = self.unopened.as_ref()?;
         if prompt.is_empty() {
@@ -2009,20 +2015,27 @@ impl Format {
         if self.ends_unopened(prompt).is_some() {
             return Some(unopened.state);
         }
-        let opener = self.turn_opener.as_ref()?;
-        let opened = opener
-            .rfind(prompt)
-            .is_some_and(|at| !prompt[at + opener.text.len()..].contains(unopened.end.as_str()));
+        let behind = match &self.turn_opener {
+            Some(opener) => opener.rfind(prompt).map(|at| at + opener.text.len()),
+            None if self.anchors.is_empty() => return None,
+            None => self
+                .last_anchor(prompt)
+                .map(|(at, anchor)| at + anchor.text.len()),
+        };
+        let opened = behind.is_some_and(|at| !prompt[at..].contains(unopened.end.as_str()));
         (!opened).then_some(unopened.state)
     }
 
     /// The unopened row, where `prompt` ends with the turn's end and no turn opener starts so
     /// late that it runs into that end: such a prompt opens no turn wherever its last opener
     /// stands, so the answer takes a suffix compare and a search of the last few bytes, not of
-    /// the prompt. A template that writes no opener ends every generation prompt so.
+    /// the prompt. A template that writes no opener ends every generation prompt so. Turn
+    /// anchors in the opener's place are each searched for in those last bytes.
     fn ends_unopened(&self, prompt: &str) -> Option<&Unopened> {
         let unopened = self.unopened.as_ref().filter(|row| !row.end.is_empty())?;
-        let opener = self.turn_opener.as_ref()?;
+        let Some(opener) = self.turn_opener.as_ref() else {
+            return self.ends_unopened_by_anchors(prompt, unopened);
+        };
         let before = prompt.strip_suffix(unopened.end.as_str())?;
         let late = before
             .len()
@@ -2031,6 +2044,30 @@ impl Format {
             .finder
             .rfind(&prompt.as_bytes()[late..])
             .is_none()
+            .then_some(unopened)
+    }
+
+    /// [`Self::ends_unopened`] for a table that names turn anchors and no opener: no anchor
+    /// starts so late that it runs into the turn's end `prompt` ends with. `None` for a table
+    /// without anchors, which tells no turn's start.
+    fn ends_unopened_by_anchors<'a>(
+        &self,
+        prompt: &str,
+        unopened: &'a Unopened,
+    ) -> Option<&'a Unopened> {
+        let mut anchors = self
+            .anchors
+            .iter()
+            .filter(|anchor| !anchor.text.is_empty())
+            .peekable();
+        anchors.peek()?;
+        let before = prompt.strip_suffix(unopened.end.as_str())?.len();
+        let bytes = prompt.as_bytes();
+        anchors
+            .all(|anchor| {
+                let late = before.saturating_sub(anchor.text.len().saturating_sub(1));
+                memchr::memmem::find(&bytes[late..], anchor.text.as_bytes()).is_none()
+            })
             .then_some(unopened)
     }
 
@@ -2397,7 +2434,8 @@ impl Format {
     /// its call opened by the engine), a call syntax when a state emits arguments, a text for
     /// every terminal, a turn opener and turn anchors that are not empty and not both named, a
     /// start row only where a turn's first byte is read from the first state and no opener replays
-    /// it, an unopened row only with a turn opener, a turn end that is not empty and a state that
+    /// it, an unopened row only with a turn opener or turn anchors, a turn end that is not empty
+    /// and a state that
     /// holds no call, a stop row only for an arguments state, a framing row only for a state of
     /// content or wrapping, a trim row only for a state of content or reasoning that is not
     /// framing, a kept row only for a content state that is neither framing nor trimmed, a thought
@@ -2478,10 +2516,10 @@ impl Format {
             }
         }
         if let Some(unopened) = &self.unopened {
-            if self.turn_opener.is_none() {
+            if self.turn_opener.is_none() && self.anchors.is_empty() {
                 return Err(format!(
-                    "format {}: an unopened row needs a turn opener, whose absence leaves the \
-                     turn unopened",
+                    "format {}: an unopened row needs a turn opener or turn anchors, whose \
+                     absence leaves the turn unopened",
                     self.name
                 ));
             }
@@ -3396,14 +3434,125 @@ mod tests {
             with_calls().with_thought_of(&thinks("[THINK]", "[/THINK]", "<|im_start|>assistant"));
         assert_eq!(same.validate(), Ok(()));
         assert_eq!(same.turn_opener(), Some("<|im_start|>assistant"));
-        // A thought that brings an unopened row leaves this table its one opener: a prompt
-        // without it starts in the row's state and is not replayed.
+        // A thought that brings an unopened row keeps both openers as well, the row beside
+        // them.
         let rowed =
             thinks("[THINK]", "[/THINK]", "<|turn|>").unopened_turn_starts_in("content", "<|end|>");
         let kept = with_calls().with_thought_of(&rowed);
         assert_eq!(kept.validate(), Ok(()));
-        assert_eq!(kept.turn_opener(), Some("<|im_start|>assistant"));
+        assert_eq!(kept.turn_opener(), None);
+        assert_eq!(kept.turn_texts(), ["<|turn|>", "<|im_start|>assistant"]);
         assert!(!kept.reasoning_open("<|user|>what is [THINK]?<|turn|>"));
+    }
+
+    #[test]
+    fn with_thought_of_reads_a_turn_the_thoughts_opener_opens_beside_an_unopened_row() {
+        // The thought brings an unopened row. A prompt of the thought's own model that opens
+        // the turn is replayed from that opener: where the template closed the thought the
+        // answer is content, where it opened the thought the answer starts in it. The
+        // receiver's own prompt reads as before.
+        let laid = with_calls().with_thought_of(&crate::formats::deepseek_v4());
+        assert_eq!(laid.validate(), Ok(()));
+        let closed = "<｜User｜>hi<｜Assistant｜></think>";
+        assert!(!laid.reasoning_open(closed));
+        let (content, reasoning, calls) = said(&events(laid.clone(), closed, "a plain answer"));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("a plain answer", "", 0)
+        );
+        assert!(laid.reasoning_open("<｜User｜>hi<｜Assistant｜><think>"));
+        let own = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        assert!(!laid.reasoning_open(own));
+    }
+
+    #[test]
+    fn with_thought_of_tells_the_thoughts_unopened_row_by_both_openers() {
+        // The row's state is the thought. A prompt opens no turn where it holds neither
+        // opener or the row's turn end follows the last one found, whichever table's that
+        // is; a turn either opener opens is replayed from it. Each replay, replayed again,
+        // gives itself.
+        let rowed = thinks("[THINK]", "[/THINK]", "<|turn|>")
+            .unopened_turn_starts_in("reasoning", "<|end|>");
+        let laid = with_calls().with_thought_of(&rowed);
+        assert_eq!(laid.validate(), Ok(()));
+        let own = "<|im_start|>assistant\nan answer<|end|><|user|>hi";
+        let rows = [
+            // The prompt, its replay, and whether the turn is unopened.
+            ("<|user|>hi", "<|user|>hi", true),
+            ("<|user|>hi<|turn|>an answer<|end|>", "<|end|>", true),
+            (
+                "<|user|>hi<|turn|>an answer<|end|>\n",
+                "<|turn|>an answer<|end|>\n",
+                true,
+            ),
+            (own, own, true),
+            ("<|user|>hi<|turn|>", "<|turn|>", false),
+            (
+                "<|user|>hi<|turn|>an answer<|end|><|user|>more<|turn|>",
+                "<|turn|>",
+                false,
+            ),
+            (
+                "<|user|>hi<|end|><|im_start|>assistant\n",
+                "<|im_start|>assistant\n",
+                false,
+            ),
+        ];
+        for (prompt, replay, unopened) in rows {
+            assert_eq!(laid.replay(prompt), replay, "{prompt:?}");
+            assert_eq!(laid.reasoning_open(prompt), unopened, "{prompt:?}");
+            assert_eq!(laid.replay(replay), replay, "{prompt:?}");
+            assert_eq!(
+                laid.prompt_state(replay),
+                laid.prompt_state(prompt),
+                "{prompt:?}"
+            );
+        }
+        assert!(laid.reasoning_open("<|user|>hi<|turn|>[THINK]"));
+    }
+
+    #[test]
+    fn an_unopened_row_told_by_one_opener_reads_as_it_did_before_anchors_told_one() {
+        // A table with the row and one opener: what each prompt replays to, where the output
+        // starts and what the output reads are what they were before a row could stand
+        // beside turn anchors.
+        let table = thinks("[THINK]", "[/THINK]", "<|turn|>")
+            .unopened_turn_starts_in("reasoning", "<|end|>");
+        assert_eq!(table.validate(), Ok(()));
+        let rows = [
+            // The prompt, its replay, and whether the output starts in the thought.
+            ("<|user|>hi<|turn|>", "<|turn|>", false),
+            ("<|user|>hi<|turn|>[THINK]", "<|turn|>[THINK]", true),
+            ("<|user|>hi", "<|user|>hi", true),
+            ("<|user|>hi<|turn|>an answer<|end|>", "<|end|>", true),
+            (
+                "<|user|>hi<|turn|>an answer<|end|>\n",
+                "<|turn|>an answer<|end|>\n",
+                true,
+            ),
+        ];
+        for (prompt, replay, open) in rows {
+            assert_eq!(table.replay(prompt), replay, "{prompt:?}");
+            assert_eq!(table.reasoning_open(prompt), open, "{prompt:?}");
+            assert_eq!(table.replay(replay), replay, "{prompt:?}");
+            assert_eq!(
+                table.prompt_state(replay),
+                table.prompt_state(prompt),
+                "{prompt:?}"
+            );
+        }
+        let opened = events(table.clone(), "<|user|>hi<|turn|>", "a plain answer");
+        let (content, reasoning, _) = said(&opened);
+        assert_eq!(
+            (content.as_str(), reasoning.as_str()),
+            ("a plain answer", "")
+        );
+        let unopened = events(table, "<|user|>hi", "a plan[/THINK]an answer");
+        let (content, reasoning, _) = said(&unopened);
+        assert_eq!(
+            (content.as_str(), reasoning.as_str()),
+            ("an answer", "a plan")
+        );
     }
 
     #[test]
@@ -4033,8 +4182,8 @@ mod tests {
                 .unopened_turn_starts_in("inside", "<|end|>")
                 .validate(),
             Err(
-                "format t: an unopened row needs a turn opener, whose absence leaves the turn \
-                 unopened"
+                "format t: an unopened row needs a turn opener or turn anchors, whose absence \
+                 leaves the turn unopened"
                     .to_string()
             )
         );

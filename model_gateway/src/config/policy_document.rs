@@ -151,24 +151,28 @@ impl RouterConfig {
     /// `plans.pd-pair.pairing`: the engine pairs within the classes the
     /// gateway derives and derives none itself, so the document's word is
     /// the mode they are derived under. Everywhere else it is the
-    /// configuration's own mode, which the document the routing settings
-    /// mean states too.
+    /// configuration's own mode. The document the routing settings mean
+    /// states that mode too where its bindings plan a pair. A regular
+    /// gateway of one router plans none, and its document says the plan's
+    /// default.
     pub(crate) fn pd_pairing_in_force(&self) -> PdPairingMode {
         match &self.policy_spec {
-            Some(document) if self.engine_decides() => Self::pd_pairing_of(document),
+            Some(document) if self.engine_decides() => {
+                Self::pd_pairing_of(document.plans.pd_pair.pairing)
+            }
             _ => self.pd_pairing_mode,
         }
     }
 
-    /// How strictly `document` pairs a prefill with a decode, in this
-    /// gateway's form: its `plans.pd-pair.pairing`, which a document with
-    /// no pair plan says by the plan's default. No setting of a
-    /// configuration is read. A start reads its supplied document's word
-    /// here ([`Self::pd_pairing_in_force`]), and a gateway under a
-    /// controller the word of each document that controller pushes, where
-    /// the document takes force.
-    pub(crate) fn pd_pairing_of(document: &PolicySpec) -> PdPairingMode {
-        match document.plans.pd_pair.pairing {
+    /// A document's pairing word in this gateway's form: `pairing` is its
+    /// `plans.pd-pair.pairing`, which a document with no pair plan says by
+    /// the plan's default. No setting of a configuration is read. A start
+    /// reads its supplied document's word here
+    /// ([`Self::pd_pairing_in_force`]). A gateway under a controller reads
+    /// here the word its engine answers of the spec in force
+    /// (`InProcess::pairing`), which each pushed document turns.
+    pub(crate) fn pd_pairing_of(pairing: Pairing) -> PdPairingMode {
+        match pairing {
             Pairing::Off => PdPairingMode::Off,
             Pairing::Lenient => PdPairingMode::Lenient,
             Pairing::Strict => PdPairingMode::Strict,
@@ -176,9 +180,10 @@ impl RouterConfig {
     }
 
     /// The shed word `document`'s `overload` blocks say to this gateway's
-    /// routes, which read one word for the process. A binding with no
-    /// block says the block's default, and so does a document with no
-    /// binding. No setting of a configuration is read.
+    /// routes, which read one word for the process: the document's own
+    /// answer (`PolicySpec::shed_word`). A binding with no block says the
+    /// block's default, and so does a document with no binding. No setting
+    /// of a configuration is read.
     ///
     /// A document whose bindings differ on the word says no one word. It
     /// is answered in the words a start refuses it with
@@ -191,23 +196,14 @@ impl RouterConfig {
     /// supplied document's word beside the switch, in one pass.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
-        let stock = OverloadSpec::default().shed_when_all_vetoed;
-        let mut words = document.bindings.iter().map(|binding| {
-            binding
-                .overload
-                .as_ref()
-                .map_or(stock, |block| block.shed_when_all_vetoed)
-        });
-        let first = words.next().unwrap_or(stock);
-        match (1..).zip(words).find(|(_, word)| *word != first) {
-            Some((at, word)) => Err(overload_word_differs(
-                at,
+        document.shed_word().map_err(|differs| {
+            overload_word_differs(
+                differs.at,
                 "shed_when_all_vetoed",
-                word,
+                differs.word,
                 ONE_SHED_WORD,
-            )),
-            None => Ok(first),
-        }
+            )
+        })
     }
 
     /// The overload veto's two words in force: whether this gateway's
@@ -242,6 +238,10 @@ impl RouterConfig {
     /// switch nothing on. The Grand Central crate's comparison lets the two
     /// thresholds stand beside a document whatever they are, so the rule
     /// is this host's.
+    ///
+    /// The pass walks the bindings once for both words, and names a
+    /// binding that differs on both by its switch. A pushed document's shed
+    /// word alone is asked of the document (`Self::shed_word_of`).
     pub(crate) fn supplied_overload_words(&self) -> Result<Option<OverloadWords>, String> {
         let document = match &self.policy_spec {
             Some(document) if self.grand_central => document,
@@ -1037,6 +1037,76 @@ mod tests {
         );
     }
 
+    /// The walk this gateway made of a pushed document's shed word before
+    /// the document answered the question itself: the reference of the
+    /// case below.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn walked(document: &PolicySpec) -> Result<bool, String> {
+        let stock = OverloadSpec::default().shed_when_all_vetoed;
+        let mut words = document.bindings.iter().map(|binding| {
+            binding
+                .overload
+                .as_ref()
+                .map_or(stock, |block| block.shed_when_all_vetoed)
+        });
+        let first = words.next().unwrap_or(stock);
+        match (1..).zip(words).find(|(_, word)| *word != first) {
+            Some((at, word)) => Err(overload_word_differs(
+                at,
+                "shed_when_all_vetoed",
+                word,
+                ONE_SHED_WORD,
+            )),
+            None => Ok(first),
+        }
+    }
+
+    /// A pushed document's shed word is the document's own answer
+    /// (`PolicySpec::shed_word`), said in this gateway's words where the
+    /// bindings differ. It is the answer this gateway's own walk gave: over
+    /// the documents of the two cases above, bindings that differ on the
+    /// shed word alone, and a document with no binding.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_pushed_documents_shed_word_is_the_one_the_gateways_walk_gave() {
+        let mut bare = preset("round_robin");
+        bare.bindings.clear();
+        let documents = [
+            bound(&[None]),
+            bound(&[Some(block(false, false))]),
+            bound(&[Some(block(true, true))]),
+            bound(&[Some(block(false, true)), Some(block(false, true))]),
+            bound(&[None, Some(block(true, false)), None]),
+            bound(&[None, Some(block(true, true)), Some(block(false, true))]),
+            bound(&[Some(block(false, false)), Some(block(false, false)), None]),
+            bound(&[Some(block(true, true)), None]),
+            bound(&[None, Some(block(false, true))]),
+            bound(&[Some(block(false, false)), None]),
+            bound(&[Some(block(true, true)), Some(block(true, true)), None]),
+            bare,
+        ];
+        let answers: Vec<_> = documents.iter().map(walked).collect();
+        for (document, answer) in documents.iter().zip(&answers) {
+            let blocks: Vec<_> = document
+                .bindings
+                .iter()
+                .map(|binding| &binding.overload)
+                .collect();
+            assert_eq!(&RouterConfig::shed_word_of(document), answer, "{blocks:?}");
+        }
+        // Every answer is among them: each word, and a refusal by its path.
+        assert!(answers.contains(&Ok(false)) && answers.contains(&Ok(true)));
+        let refused: Vec<_> = answers
+            .iter()
+            .filter_map(|answer| answer.clone().err())
+            .collect();
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert_eq!(
+            refused.last().map(String::as_str),
+            Some("bindings[2].overload.shed_when_all_vetoed = false is not the true bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word")
+        );
+    }
+
     /// Both thresholds at none leave a gateway no default threshold to veto
     /// by, and a worker's own thresholds veto either way. They stand
     /// beside a supplied document as every threshold does, so the comparison
@@ -1709,7 +1779,7 @@ mod tests {
             (
                 "an accounting time",
                 cached("selection_accounting_ttl_ms"),
-                1,
+                2,
             ),
             ("the uncached credit", cached("balance_uncached_credit"), 1),
             ("a cache-aware main policy that sets none", cached(""), 2),

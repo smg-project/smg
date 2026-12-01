@@ -3,13 +3,15 @@
 
 use super::*;
 use crate::{
-    document::spec::{Override, SpecError},
+    document::spec::Override,
     engine::{
         decision::PROFILE_OVERRIDE,
         in_process::{document::SingleFirst, single::ID_RUN},
     },
     tracking::lease::LeaseId,
 };
+
+mod matched;
 
 /// The decline of a request that names a profile its binding cannot take.
 const DECLINED: Unplaced = Unplaced::Shed {
@@ -54,7 +56,7 @@ fn engine(binding: &str) -> &'static InProcess {
 
 /// The place in `list` of the worker a call placed its request on, with
 /// the label of the profile that decided.
-fn went(
+pub(super) fn went(
     list: &[Arc<dyn Worker>],
     placed: Result<Placement<'_>, Unplaced>,
 ) -> (usize, &'static str) {
@@ -541,37 +543,6 @@ fn the_spec_in_force_says_what_a_named_request_reads() {
 
     let (answers, own, _) = said(&document(Override::Locked));
     assert_eq!(answers, [own; 3], "the binding's own profile alone");
-}
-
-/// A spec that matches by a prompt's size refuses the word, by the word's
-/// own path, on whichever binding says it. The engine finds the binding a
-/// named profile stands in by the request's model alone, and under such a
-/// spec a request's size chooses its binding. The same binding in a spec
-/// that states no request field is taken.
-#[test]
-fn a_spec_that_matches_by_a_prompts_size_refuses_the_word() {
-    let catalog = StageRegistry::builtin().naming_profiles();
-    let validated = |bindings: &str| AppliedSpec::validate_in(&spec(bindings), &catalog, &[]);
-    let sized = r#""match": { "model": "m", "prompt_tokens": { "min": 1 } }, "profile": "first""#;
-    let allowed = r#"{ "profile": "turns", "override": "allowed" }"#;
-    for (bindings, path) in [
-        (format!("{{ {sized} }}, {allowed}"), "bindings[1].override"),
-        (
-            format!(r#"{{ {sized}, "override": "allowed" }}"#),
-            "bindings[0].override",
-        ),
-    ] {
-        assert_eq!(
-            validated(&bindings).err(),
-            Some(SpecError::NotInBuild {
-                path: path.to_owned(),
-                what:
-                    "a profile a request names in a document that matches by a fact of the request",
-            }),
-            "{bindings}"
-        );
-    }
-    assert!(validated(allowed).is_ok());
 }
 
 /// A request that names another profile is not the canary's to draw. Here

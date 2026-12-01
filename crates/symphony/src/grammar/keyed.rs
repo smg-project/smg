@@ -460,8 +460,11 @@ mod tests {
                 "value": "</think:opensource>",
             }})
         );
+        // The layout says the text between two calls, so the blocks stand back to back with no
+        // trigger and no free text between them.
         let block = &payload["format"]["elements"][2];
-        assert_eq!(block["triggers"], value!(["<tool_calls:opensource>"]));
+        assert_eq!(block["type"], "tags_with_separator");
+        assert_eq!(block["separator"], "");
         assert_eq!(block["tags"][0]["begin"], "<tool_calls:opensource>");
         assert_eq!(block["at_least_one"], true);
     }
@@ -549,14 +552,16 @@ mod tests {
     #[test]
     fn hy4_writes_its_block_and_its_suffixed_tags_with_nothing_between() {
         // Hy4's template writes the block, each call and each pair back to back, every tag
-        // suffixed; the block is entered from content alone, so it has one way in.
+        // suffixed; the block is entered from content alone, so it has one way in. Its layout
+        // says the text between two calls, so a required turn takes the blocks alone, back to
+        // back: the tag has no trigger, and no words stand after a block.
         let payload = formats::hy4()
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
         let format = &payload["format"];
-        assert_eq!(format["type"], "triggered_tags");
-        assert_eq!(format["triggers"], value!(["<tool_calls:opensource>"]));
+        assert_eq!(format["type"], "tags_with_separator");
+        assert_eq!(format["separator"], "");
         let tags = format["tags"].as_array().expect("one way in");
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0]["begin"], "<tool_calls:opensource>");

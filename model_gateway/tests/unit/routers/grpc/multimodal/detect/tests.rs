@@ -433,8 +433,10 @@ fn a_media_type_with_a_comma_keeps_the_data_url_form() {
 
 /// A plan that holds a video part carries the rate the request states,
 /// beside its parts and not in them: the parts stay as written, so the
-/// request is routed as it is without the key. A value that is no rate
-/// in range is no rate, and a plan without a video part reads no key.
+/// request is routed as it is without the key. A value that is no finite
+/// number above zero is no rate; one outside the range a part's own rate is
+/// held to is the stated rate alone, which no clip carries as its own; and a
+/// plan without a video part reads no key.
 #[test]
 fn a_requests_video_rate_is_carried_beside_the_parts() {
     let plan = |part: Value, media_io_kwargs: Value| {
@@ -454,22 +456,39 @@ fn a_requests_video_rate_is_carried_beside_the_parts() {
     let stated = plan(video(), serde_json::json!({"video": {"fps": 2}}));
     assert_eq!(stated.request_video_fps(), Some(2.0));
     assert!(stated.is_forwardable(), "the rate is no hint of a part");
+    // Both ends of the range are the rate a clip can carry; a finite rate
+    // above zero outside it is the stated rate and rides no clip.
+    for (word, rate, in_range) in [
+        (serde_json::json!(0.2), 0.2, true),
+        (serde_json::json!(5), 5.0, true),
+        (serde_json::json!(5.0), 5.0, true),
+        (serde_json::json!(0.19), 0.19, false),
+        (serde_json::json!(5.1), 5.1, false),
+        (serde_json::json!(9), 9.0, false),
+    ] {
+        let read = plan(video(), serde_json::json!({"video": {"fps": word}}));
+        assert_eq!(read.stated_video_fps(), Some(rate), "{rate}");
+        assert_eq!(read.request_video_fps(), in_range.then_some(rate), "{rate}");
+    }
     for no_rate in [
-        serde_json::json!({"video": {"fps": 9}}),
+        serde_json::json!({"video": {"fps": 0}}),
+        serde_json::json!({"video": {"fps": -1}}),
         serde_json::json!({"video": {"fps": "2"}}),
         serde_json::json!({"video": {"num_frames": 8}}),
         serde_json::json!({"image": {"fps": 2}}),
         serde_json::json!("fps"),
     ] {
+        let read = plan(video(), no_rate.clone());
         assert_eq!(
-            plan(video(), no_rate.clone()).request_video_fps(),
-            None,
+            (read.stated_video_fps(), read.request_video_fps()),
+            (None, None),
             "{no_rate}"
         );
     }
+    let read = plan(image, serde_json::json!({"video": {"fps": 2}}));
     assert_eq!(
-        plan(image, serde_json::json!({"video": {"fps": 2}})).request_video_fps(),
-        None
+        (read.stated_video_fps(), read.request_video_fps()),
+        (None, None)
     );
 }
 

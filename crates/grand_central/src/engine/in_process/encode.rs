@@ -460,6 +460,11 @@ impl EncodeLists<'_> {
             None => facts,
         };
         let decide = |buffers: &mut Buffers| {
+            // An encode request's trace names its best rows. The thread's
+            // scratch keeps the word of its last decision, which a pair's
+            // may have been ([`PairLists::decide_sides`]): this one states
+            // its own.
+            buffers.scratch.unread(false);
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));

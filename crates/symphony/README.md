@@ -245,7 +245,7 @@ reads the calls with its own table, and a reasoning name no table answers to sel
 the table that reads the model hands the calls, or the thought, on in the content as written); a
 reasoning name whose thought a table reads (`deepseek_r1`, `qwen3_thinking`, `base`, `glm45`,
 `nano_v3`), and `step3` as a reasoning name, selects nothing alone either, and where nothing else reads the model it is read by a
-table: the one a part of the served name marks for the whole output, else its own table without
+table: the one a part of the served name marks for the whole output, with the name's thought laid on it, else its own table without
 its calls, so the thought is read and the calls stay in the content as written (a served name whose
 longest part marks no row reads the calls with the table of `sarashina`). The gateway lists each name no table answers
 to with the reason (`utils::UNANSWERED`); its test over both legacy registries holds every legacy

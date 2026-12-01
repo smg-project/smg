@@ -436,16 +436,13 @@ pub struct StageRegistry {
     /// Whether the host lends its hash ring to every request a ring
     /// places ([`Self::lending_rings`]).
     lends_rings: bool,
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand. The standalone controller does not: it tells a lease's
-    /// words off a file of leases, at its gateways' word. Such a file
-    /// keeps a word for each side of a pair, so a sessions rule that keeps
-    /// a request from its profile runs there. A canary needs the decision
-    /// in a host's own hand, and is in no build of that host.
-    lifecycle: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels (`Self::holding_labels`, in a build with the
+    /// `in-process` feature).
+    holds_labels: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -502,8 +499,8 @@ impl StageRegistry {
             states_tenants: false,
             states_priorities: false,
             lends_rings: false,
-            lifecycle: true,
             names_profiles: false,
+            holds_labels: false,
             judge: None,
             own: 0,
         }
@@ -655,23 +652,6 @@ impl StageRegistry {
         self
     }
 
-    /// The catalog of a host that tells a lease's words off a file of
-    /// leases, as the standalone controller does: the validator refuses a
-    /// canary through it, by the field's name. A sessions rule that keeps
-    /// a request from its profile and a stage that needs the lifecycle's
-    /// calls are in its build, as in any host's.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn without_lifecycle(mut self) -> Self {
-        self.lifecycle = false;
-        self
-    }
-
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand, and not off a file of leases.
-    pub(crate) fn makes_lifecycle_calls(&self) -> bool {
-        self.lifecycle
-    }
-
     /// The catalog of a host that hands the engine the profile a request
     /// names. The host owes one thing for the word: it places a request
     /// that names a profile with `InProcess::place_overriding`, and hands
@@ -692,6 +672,36 @@ impl StageRegistry {
     /// Whether the host hands the engine the profile a request names.
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
+    }
+
+    /// The catalog of a host that holds a labelled binding's requests to
+    /// the workers that carry its labels. The host owes one thing for the
+    /// word: it decides every request through the engine over worker
+    /// lists (`InProcess`), which holds each such request to those workers
+    /// itself. A host that hands the engine rows of its own has no door
+    /// to a binding's labels in this build, and does not say the word.
+    ///
+    /// The validator takes a binding that states `match.labels` over this
+    /// catalog. Over any other it refuses the field as not in this build:
+    /// under a host that does not hold it, such a binding's requests would
+    /// be placed on workers the binding leaves out. A build without the
+    /// `in-process` feature has no engine over worker lists, and no
+    /// catalog that says so.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: it decides each frame through that
+    /// engine.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_labels(mut self) -> Self {
+        self.holds_labels = true;
+        self
+    }
+
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels.
+    pub(crate) fn holds_labels(&self) -> bool {
+        self.holds_labels
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -983,8 +993,8 @@ fn find<'a, T: ?Sized, B, F>(
 
 /// The names by kind, the plugins' names, what the host says of itself, and
 /// the table's number. The host says whether it states a request's tenant
-/// and its priority band, whether it lends its ring, whether it makes the
-/// lifecycle's calls and whether it hands the engine a profile's name. A
+/// and its priority band, whether it lends its ring, whether it hands the
+/// engine a profile's name and whether it holds a binding's labels. A
 /// factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -996,8 +1006,8 @@ impl fmt::Debug for StageRegistry {
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
             .field("lends_rings", &self.lends_rings)
-            .field("lifecycle", &self.lifecycle)
             .field("names_profiles", &self.names_profiles)
+            .field("holds_labels", &self.holds_labels)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

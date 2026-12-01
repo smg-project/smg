@@ -49,7 +49,16 @@ messages (a role is `disaggregation_mode` in the server args on the TokenSpeed
 and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
-moves no KV cache and names Mooncake as its transport on every wire). The
+moves no KV cache and names Mooncake as its transport on every wire). On the
+TokenSpeed wire a `shm_namespace_id` or `cache_trace_epochs` the info patch
+states is answered in the scheduler map of the server info too, and a
+`constrained_decoding` text in the field of that name, spelled as the patch
+spells it (`requested` and `always` are the policies a gateway accepts),
+where the gateway reads the three; each stays in the server args. Epochs
+stated as a text (an entry of the library's `Config::server_args` is always
+one) enter the scheduler map as a list where the text is a JSON array of
+strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
+text stays a text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the three gRPC wires'. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
@@ -689,12 +698,14 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   with a `prompt_contains` text is filed for the first request whose prompt
   holds the text, served once, whatever order the requests arrive in: what
   a test states when its requests run concurrently, or when the gateway
-  picks the worker. `GET /admin/script/{worker}` reads `queued`, `marked`
+  picks the worker. A post is one JSON body of at most 2 MiB (the HTTP
+  framework's default; this crate sets none): a larger one reads 413 and
+  queues nothing. `GET /admin/script/{worker}` reads `queued`, `marked`
   (the answers filed under a text), `hits`, `misses` and the `keyed` count;
   `DELETE` drops the queue and the answers filed under a text; a name no
-  worker of the process has is a 404. This is the form a test wants: it
-  states the model's answer right before it sends the request, no tokenizer
-  prediction needed.
+  worker of the process has is a 404 for a request that is otherwise
+  valid. This is the form a test wants: it states the model's answer right
+  before it sends the request, no tokenizer prediction needed.
 
 For a request a worker looks in this order: its own queue, the shared queue,
 the answers filed under a text its prompt holds (its own, then the shared

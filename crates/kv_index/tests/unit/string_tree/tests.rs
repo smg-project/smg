@@ -2957,3 +2957,36 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         tree.tenant_char_size(&purged)
     );
 }
+
+/// An insert that diverges inside an edge splits it at the byte index its
+/// compare found: the edge is not walked a second time, char by char, under
+/// the parent's entry guard. Both texts read back whole behind the split, in
+/// one-byte and in three-byte characters.
+#[test]
+fn an_insert_splits_an_edge_without_walking_it() {
+    for unit in ["a", "\u{4e2d}"] {
+        let tree = Tree::new();
+        let long = unit.repeat(4096);
+        tree.insert_text(&long, "tenant1");
+        let mut fork = unit.repeat(2048);
+        fork.push('b');
+
+        SPLIT_WALK_CHARS.set(0);
+        let found = tree.match_and_insert(&fork, "tenant2");
+        assert_eq!(found.matched_char_count, 2048, "unit {unit:?}");
+        assert_eq!(
+            SPLIT_WALK_CHARS.get(),
+            0,
+            "the split of a {unit:?} edge walked its chars to find the cut"
+        );
+
+        assert_eq!(
+            tree.match_prefix_with_counts(&long).matched_char_count,
+            4096
+        );
+        assert_eq!(
+            tree.match_prefix_with_counts(&fork).matched_char_count,
+            2049
+        );
+    }
+}

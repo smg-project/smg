@@ -1,8 +1,10 @@
 mod admission;
 mod ahead;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod asked;
 mod bare;
+mod binding_labels;
+mod by_answer;
 mod encode;
 mod first_ask;
 mod kept_names;

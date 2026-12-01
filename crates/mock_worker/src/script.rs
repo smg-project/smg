@@ -2257,6 +2257,55 @@ mod tests {
             .contains("needs key or input_ids"));
     }
 
+    /// Per-piece logprobs align with the ids of an encoded text only where
+    /// the pieces were tokens: more logprobs than the encode gives ids are
+    /// refused with both counts, as fewer are (the case below).
+    #[test]
+    fn more_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        let pieces: Vec<String> = "hello world".chars().map(|c| format!("\"{c}\"")).collect();
+        let (count, pieces) = (pieces.len(), pieces.join(","));
+        assert!(ids < count, "fewer ids than characters");
+        let logprobs = vec!["-0.5"; count].join(",");
+        let line = format!(r#"{{"output_text": [{pieces}], "logprobs": [{logprobs}]}}"#);
+        let refused = parse(&line)
+            .expect("an answer of a piece a character")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that outnumber the encoded ids are refused");
+        let counts = format!("{count} logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
+    /// Fewer logprobs than the encode gives ids are refused the same way: a
+    /// text of one piece that encodes to two ids holds one logprob.
+    #[test]
+    fn fewer_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("Hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        assert!(ids > 1, "more ids than the one logprob");
+        let refused = parse(r#"{"output_text": "Hello world", "logprobs": [-0.5]}"#)
+            .expect("an answer of one piece")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that fall short of the encoded ids are refused");
+        let counts = format!("1 logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
     #[test]
     fn sampled_logprobs_are_made_up_once_the_ids_are_known() {
         use llm_tokenizer::MockTokenizer;

@@ -68,8 +68,22 @@
 //! ([`Scorer::orders_at`]), so a single request's place under the preset is
 //! one draw of its picker, and the issue of its lease is booked as any
 //! other.
+//!
+//! Of a row the scorer reads the id and the place alone: its loads are its
+//! own book's tokens, and no count that a worker object holds. So the
+//! engine writes a decision's rows with no read of a worker object under
+//! the preset, where every worker of its lists is available
+//! ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
 
-use std::{cmp::Ordering, collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    cmp::Ordering,
+    collections::VecDeque,
+    sync::{
+        atomic::{self, AtomicBool},
+        Arc,
+    },
+    time::Instant,
+};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -156,6 +170,13 @@ pub struct Bucket {
     /// The partitions that list a worker, by its id: where a booking finds
     /// them. Replaced whole when a partition's listing changes.
     listed: ArcSwap<FxHashMap<WorkerId, Vec<Partition>>>,
+    /// Whether `listed` lists a worker. A booking at an issue reads it
+    /// first: a stage that lists nobody books nothing, and the stage of a
+    /// profile that places no prefill never lists. The index's one writer
+    /// sets it ahead of an index that lists a worker and clears it behind
+    /// one that lists nobody, so a booking that reads no worker listed
+    /// reads what the index held at that instant.
+    lists: AtomicBool,
     /// One writer of `listed` at a time. It is taken under a partition's
     /// guard and takes none itself.
     relisting: Mutex<()>,
@@ -262,6 +283,7 @@ impl Bucket {
             ) * 1_000_000,
             partitions: ArcSwap::from_pointee(FxHashMap::default()),
             listed: ArcSwap::from_pointee(FxHashMap::default()),
+            lists: AtomicBool::new(false),
             relisting: Mutex::new(()),
             fence: Mutex::new(RetiredWorkers::default()),
         }
@@ -325,7 +347,17 @@ impl Bucket {
         for id in pool.workers() {
             listed.entry(id).or_default().push(Arc::clone(partition));
         }
+        // The word stands true around an index that lists a worker: set
+        // ahead of its store, cleared behind the store of one that lists
+        // nobody.
+        let lists = !listed.is_empty();
+        if lists {
+            self.lists.store(true, atomic::Ordering::SeqCst);
+        }
         self.listed.store(Arc::new(listed));
+        if !lists {
+            self.lists.store(false, atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -778,6 +810,11 @@ impl Lifecycle for Bucket {
     /// partition that lists it, at the lease's instant: a decode-side lease
     /// names its pair's decode, any other the target itself.
     fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+        // Every issue of the engine is told to the stage. One that lists
+        // nobody returns ahead of the index's read.
+        if !self.lists.load(atomic::Ordering::SeqCst) {
+            return;
+        }
         let Some(target) = decision
             .pick()
             .and_then(|pick| pick.targets.as_slice().get(usize::from(lease.target_index)))

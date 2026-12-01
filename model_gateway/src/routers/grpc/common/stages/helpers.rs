@@ -485,6 +485,14 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
     /// engine's own, serialized only when a request takes it; `None` where
     /// no tag leaves the request unconstrained (the `auto` tag).
     fn schema(&self) -> Option<&serde_json::Value>;
+
+    /// Whether the tag starts at the first generated token whatever the
+    /// worker's start: a JSON answer's on a prompt that opened the answer
+    /// itself, where no thought's close comes for an engine's reasoning
+    /// parser to hand over at. `false` where the start decides.
+    fn starts_at_once(&self) -> bool {
+        false
+    }
 }
 
 /// A request's tool constraint as each attempt's worker must take it. Request
@@ -623,7 +631,8 @@ impl ToolConstraintStamp {
                 let shaped = tag
                     .tag_for(decoding.start, decoding.vocabulary)
                     .map_err(failed)?;
-                let first_token = shaped.is_some() && decoding.start == GrammarStart::FirstToken;
+                let first_token = tag.starts_at_once()
+                    || (shaped.is_some() && decoding.start == GrammarStart::FirstToken);
                 match (shaped, tag.schema()) {
                     // A JSON answer's: the tag, or the request's own schema
                     // where the table gives this worker none, the one in the

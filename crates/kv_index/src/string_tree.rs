@@ -172,6 +172,14 @@ fn take_chars(s: &str, n: usize) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Characters [`NodeText::split_at_char`] walked on this thread to find a
+    /// byte index. A test reads it to pin that an insert splits an edge
+    /// without that walk.
+    static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Node text with cached character count to avoid repeated O(n) chars().count() calls.
 #[derive(Debug)]
 struct NodeText {
@@ -223,6 +231,8 @@ impl NodeText {
         }
 
         // Find byte index for the character boundary
+        #[cfg(test)]
+        SPLIT_WALK_CHARS.set(SPLIT_WALK_CHARS.get() + char_idx);
         let byte_idx = self
             .text
             .char_indices()
@@ -230,6 +240,16 @@ impl NodeText {
             .map(|(i, _)| i)
             .unwrap_or(self.text.len());
 
+        self.split_at(char_idx, byte_idx)
+    }
+
+    /// Split the text at a boundary the caller already located: `char_idx`
+    /// characters and `byte_idx` bytes from the start, as
+    /// [`shared_prefix_len`] reports them for this text, with `char_idx` at
+    /// most the text's character count. Both halves are copied by the byte
+    /// index: nothing walks the text to find it again.
+    #[inline]
+    fn split_at(&self, char_idx: usize, byte_idx: usize) -> (NodeText, NodeText) {
         let prefix = NodeText {
             text: self.text[..byte_idx].to_string(),
             char_count: char_idx,
@@ -795,7 +815,7 @@ impl Tree {
                     if shared_count < matched_node_text_count {
                         // Split the matched node
                         let (matched_text, contracted_text) =
-                            matched_node_text.split_at_char(shared_count);
+                            matched_node_text.split_at(shared_count, shared_bytes);
                         let matched_text_count = shared_count;
 
                         // Drop read lock before creating new node

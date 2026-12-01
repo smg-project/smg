@@ -446,3 +446,56 @@ async fn another_task_runs_while_the_tokens_of_a_long_whole_chat_answer_are_repl
         "the replay of a long answer held the thread to its end"
     );
 }
+
+/// A long whole message is read a chunk of tokens at a time under the
+/// isolation, as a long whole chat answer is: on the test's one thread
+/// another task finds the output partly decoded, which it cannot while the
+/// read holds the thread to its end.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_a_long_whole_message_is_read() {
+    const TOKENS: usize = 2_000;
+    let counting = Arc::new(CountsDecodedTokens::default());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..TOKENS).contains(&watched.decoded.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&"a".repeat(TOKENS))], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting;
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let result = whole_reader()
+        .process_non_streaming_messages_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (message, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&message).expect("a message");
+    assert_eq!(
+        answer["content"][0]["text"].as_str().map(str::len),
+        Some(TOKENS)
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the read of a long message held the thread to its end"
+    );
+}

@@ -250,7 +250,8 @@ pub(super) enum Decision {
 /// nothing here: the table reads the model whole, so what a request asks of the table (its
 /// constraint, its whole turn's grammar, the decoder's special tokens) is answered as without
 /// the name, and the assignment alone hands the thought on unread ([`thought_left_unread`]).
-/// Beside a reasoning name in force that a table reads the thought alone for (`deepseek_r1`), a
+/// Beside a reasoning name in force that a table reads the thought alone for ([`thought_alone`]:
+/// `deepseek_r1`, and `step3`, whose table answers to the tool-call name), a
 /// `passthrough` tool-call name gives that name's table without its calls for every model: the
 /// calls are handed on as written and the thought is read by the name. Every model has a
 /// reader: one nothing else reads is read by the plain table ([`by_name_part`]).
@@ -262,7 +263,7 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
     if unread.thought {
         return Decision::Table(Table::Plain.shared());
     }
-    if let Some(table) = reasoning_in_force(names).and_then(thought_only) {
+    if let Some(table) = reasoning_in_force(names).and_then(thought_alone) {
         return Decision::Table(asked(table.shared(), true, false));
     }
     match decided(names, model) {
@@ -742,14 +743,23 @@ pub(crate) fn reasoning_open(
     prompt: &str,
 ) -> Option<PromptThought> {
     match reading(parser, names, model, templates) {
-        Ok(read) => reasoning_open_for(&read, prompt),
+        // No JSON answer's tag is built from this replay, so the answer's state is not asked.
+        Ok(read) => reasoning_open_for(&read, prompt, false),
         Err(_) => None,
     }
 }
 
 /// [`reasoning_open`] over the table decision already read for the request (`read`): the
 /// thought's state in `prompt` where a table reads the response, `None` where none does.
-pub(crate) fn reasoning_open_for(read: &Reading, prompt: &str) -> Option<PromptThought> {
+/// `json_answer` says the table's tag holds the request's answer to a JSON schema
+/// ([`Asks::answers_in_json`](super::constraint::Asks::answers_in_json)): only then is the
+/// prompt asked whether it opened the answer ([`PromptThought::answer_opened`]), so a request
+/// with no such answer pays nothing for the question.
+pub(crate) fn reasoning_open_for(
+    read: &Reading,
+    prompt: &str,
+    json_answer: bool,
+) -> Option<PromptThought> {
     match read {
         // The registry's Gemma 4 table carries the rule; a Gemma 4 model read through its own
         // response template (a table named for the template) is left to the switch beside the
@@ -757,11 +767,16 @@ pub(crate) fn reasoning_open_for(read: &Reading, prompt: &str) -> Option<PromptT
         // registry's pattern match, which it offers only by building the parser, and no Gemma 4
         // tokenizer ships a response template today.
         // A pair takes the rule with the thought laid on it: it goes with the thought read.
-        Reading::Table(format, _) => Some(PromptThought {
-            open: format.reasoning_open(prompt),
-            closed: format.thought_closed(prompt),
-            alone: format.thought_is_by_prompt_alone(),
-        }),
+        Reading::Table(format, _) => {
+            let open = format.reasoning_open(prompt);
+            Some(PromptThought {
+                open,
+                closed: format.thought_closed(prompt),
+                alone: format.thought_is_by_prompt_alone(),
+                // The prompt ends in one state: inside its thought, it is not inside the answer.
+                answer_opened: json_answer && !open && format.answer_opened(prompt),
+            })
+        }
         Reading::Legacy => None,
     }
 }
@@ -781,6 +796,13 @@ pub(crate) struct PromptThought {
     /// about the prompt. The rule its legacy reasoning parser applied in place of the switch,
     /// kept here without building one.
     pub alone: bool,
+    /// The prompt opened the answer itself and leaves the model inside it (a template that writes
+    /// the opener of the answer's region, thinking switched off: [`Format::answer_opened`]): the
+    /// model is past the thought whatever the request's thinking switch says, and a JSON answer
+    /// owes the schema and the answer's end alone, from the first token. Asked only for a
+    /// request whose answer the table's tag holds to a JSON schema ([`reasoning_open_for`]);
+    /// `false` for every other request, which keeps the switch's answer.
+    pub answer_opened: bool,
 }
 
 /// A table's replay of a rendered prompt ([`reasoning_open`]'s answer): the thought's state where
@@ -793,9 +815,9 @@ impl PromptThought {
     /// the replay's answer, or the request's thinking `switch` where the replay does not decide
     /// alone. A prompt that closed the thought is past it whatever the switch says: a template
     /// may close the thought for a request that names no switch while the switch's default says
-    /// thinking.
+    /// thinking. So is a prompt that opened the answer: no thought follows inside it.
     pub fn or_switch(self, switch: impl FnOnce() -> bool) -> bool {
-        !self.closed && (self.open || (!self.alone && switch()))
+        !self.closed && !self.answer_opened && (self.open || (!self.alone && switch()))
     }
 }
 

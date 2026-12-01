@@ -807,9 +807,9 @@ impl crate::engine::Scorer for Kept {
 }
 
 /// A dry run answers by the host's own catalog, as an apply does. In the
-/// build of a host whose leases are on file both refuse a canary, by its
-/// path. Both take a stage in need of the lifecycle's calls, under one
-/// number.
+/// build of a host that states no request's tenant both refuse a canary
+/// by tenants, by its path. Both take a stage in need of the lifecycle's
+/// calls, under one number.
 #[test]
 fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
@@ -817,15 +817,19 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
         .scorer("kept", || Box::new(Kept))
         .expect("a free name");
     let store = Arc::new(MemoryStore::new());
-    let on_file = Arc::new(stages.without_lifecycle());
+    let on_file = Arc::new(stages);
     let generations = DocumentManager::new(store, on_file, Vec::new());
-    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      percent: 5\n";
+    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      tenants: [acme]\n";
     let refused = generations
         .dry_run("", canary, Format::Yaml)
         .expect("no guard")
         .would_run
         .expect_err("refused");
-    assert_eq!(refused.field_path(), "bindings[0].canary", "{refused}");
+    assert_eq!(
+        refused.field_path(),
+        "bindings[0].canary.tenants",
+        "{refused}"
+    );
     assert_eq!(yaml(&generations, canary), Err(refused));
     let kept: &[u8] =
         b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";

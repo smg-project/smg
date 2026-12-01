@@ -1,11 +1,14 @@
-//! A gateway's worker follower: one task that follows the worker list of a
-//! standalone controller, over that controller's worker watch, into a
-//! [`MemoryStore`] and its owner's worker objects. It is no part of the
+//! A host's link keeper: one task that keeps the host's one [`Link`] to a
+//! standalone controller dialed and, on that link's channel, follows the
+//! controller's worker list into a [`MemoryStore`] and its owner's worker
+//! objects. The controller holds one session under a gateway's name, and
+//! the keeper's link says the host's only hello. The task is no part of the
 //! election, where a follower is a replica that does not lead.
 //!
 //! The task keeps the store as the watch tells it ([`Watcher`]). A watch may
-//! reopen or a connection may fail. The same watcher keeps its place, and
-//! the store keeps its last fleet until a new snapshot replaces it.
+//! reopen, a session may end or a dial may fail. The same watcher keeps its
+//! place, and the store keeps its last fleet until a new snapshot replaces
+//! it.
 //!
 //! The watcher writes through the holder of the owner's worker objects
 //! ([`Objects`]), so the object of each row stands when the event that
@@ -19,12 +22,6 @@
 //! The watch and a decision travel apart. A decision the controller
 //! answers can name a row whose event the watch has not told yet. The
 //! owner passes that target over and asks again.
-//!
-//! A host that asks the controller for its decisions starts a
-//! [`LinkKeeper`] in the follower's place. The controller holds one
-//! session under a gateway's name, and a follower's client opens one of
-//! its own. The keeper opens none beside its link's: it keeps the host's
-//! one [`Link`] dialed and follows the same watch on that link's channel.
 
 use std::{future::Future, io, pin::pin, sync::Arc, time::Duration};
 
@@ -42,7 +39,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::InProcess,
     service::{
-        client::{Client, Error, Link, ANSWER_WAIT, KEEPALIVE},
+        client::{plain, Error, Link},
         watcher::{WatchStreamEnd, Watcher},
     },
     stages::StageRegistry,
@@ -53,7 +50,7 @@ use crate::{
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
-/// A PEM file of the follower's TLS dial.
+/// A PEM file of the keeper's TLS dial.
 ///
 /// The record gains fields: code outside this crate makes one by
 /// [`PemFile::of`], and a pattern of it ends with `..`.
@@ -78,7 +75,7 @@ impl PemFile {
     }
 }
 
-/// How a follower reaches its controller.
+/// How a keeper reaches its controller.
 ///
 /// The record gains fields: code outside this crate makes one by
 /// [`WorkerFollowerSettings::of`], and a pattern of it ends with `..`.
@@ -95,7 +92,7 @@ pub struct WorkerFollowerSettings {
     pub gateway_id: String,
 }
 
-/// The TLS files of a follower's dial.
+/// The TLS files of a keeper's dial.
 ///
 /// The record gains fields: code outside this crate makes one by
 /// [`Tls::of`], and a pattern of it ends with `..`.
@@ -192,7 +189,7 @@ async fn read(file: &PemFile) -> Result<Vec<u8>, DialError> {
 }
 
 impl WorkerFollowerSettings {
-    /// The settings of a follower that dials `address` under `tls` and
+    /// The settings of a keeper that dials `address` under `tls` and
     /// states `gateway_id`. It takes all three fields: an address and a
     /// name have no neutral value, and a TLS left out by silence would be
     /// a plain dial. It checks nothing: the dial does. Code outside this
@@ -208,12 +205,11 @@ impl WorkerFollowerSettings {
     }
 
     /// The endpoint of `address`: under the settings' TLS, or a plain one
-    /// without it, as [`Client::connect`] makes its own.
+    /// without it. The link sets its keepalive on it at the dial
+    /// ([`Link::redial`]).
     async fn endpoint(&self, address: &str) -> Result<Endpoint, DialError> {
         let Some(files) = &self.tls else {
-            let plain = Endpoint::from_shared(format!("http://{address}"))
-                .map_err(|error| Error::Address(error.to_string()))?;
-            return Ok(kept_alive(plain));
+            return Ok(plain(format!("http://{address}"))?);
         };
 
         let authority = Certificate::from_pem(read(&files.ca_cert).await?);
@@ -223,16 +219,11 @@ impl WorkerFollowerSettings {
             let key = read(&identity.key).await?;
             tls = tls.identity(Identity::from_pem(cert, key));
         }
-        let endpoint = kept_alive(Endpoint::from_shared(format!("https://{address}"))?);
+        let endpoint = Endpoint::from_shared(format!("https://{address}"))?;
         if let Some(host) = endpoint.uri().host() {
             tls = tls.domain_name(host.trim_matches(['[', ']']));
         }
         Ok(endpoint.tls_config(tls)?)
-    }
-
-    /// A follower's own client over a dial of `address`.
-    async fn connect(&self, address: &str) -> Result<Client, DialError> {
-        Ok(Client::connect_with(self.endpoint(address).await?, &self.gateway_id).await?)
     }
 
     /// The next session of a keeper's `link`, over a dial of `address`.
@@ -240,16 +231,6 @@ impl WorkerFollowerSettings {
         let endpoint = self.endpoint(address).await?;
         Ok(link.redial(endpoint, &self.gateway_id).await?)
     }
-}
-
-/// The watch's next event waits with no bound, so the channel is kept alive
-/// as the client's own dial keeps it: a controller gone silent ends the
-/// wait.
-fn kept_alive(endpoint: Endpoint) -> Endpoint {
-    endpoint
-        .http2_keep_alive_interval(KEEPALIVE)
-        .keep_alive_timeout(ANSWER_WAIT)
-        .keep_alive_while_idle(true)
 }
 
 /// Spawns `run` as a task that ends at its owner's word, and where the
@@ -272,66 +253,14 @@ fn spawned(
     (task, stop)
 }
 
-/// The gateway's side of a controller's watch: one task that keeps a store
-/// as the controller tells it.
-pub struct WorkerFollower {
-    task: JoinHandle<()>,
-    stop: oneshot::Sender<()>,
-    /// Whether a first snapshot was taken and its owner called after it.
-    first_snapshot: watch::Receiver<bool>,
-}
-
-impl WorkerFollower {
-    /// Starts the task. The watch alone writes `store`'s rows from here,
-    /// through `objects`, the holder of the owner's worker objects over
-    /// that store: the object of a row stands when its event returns. The
-    /// task calls `after_event` after each event the store takes at a
-    /// place. The objects stand by then, so the call lays nothing: it is
-    /// the word the owner's readiness waits for.
-    ///
-    /// It spawns the task, so it is called inside a Tokio runtime. Dropping
-    /// the follower ends the task too, without the wait [`Self::stop`]
-    /// makes.
-    pub fn start<G: Generation>(
-        settings: WorkerFollowerSettings,
-        store: Arc<MemoryStore>,
-        objects: Arc<Objects<G>>,
-        after_event: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
-        let (progress, first_snapshot) = watch::channel(false);
-        let (task, stop) = spawned(run(settings, None, store, objects, after_event, progress));
-        Self {
-            task,
-            stop,
-            first_snapshot,
-        }
-    }
-
-    /// Whether a first snapshot was taken: the store holds the workers as of
-    /// a place, and the owner was called after it. It stays true once it is,
-    /// whatever the watch does after.
-    pub fn has_first_snapshot(&self) -> bool {
-        *self.first_snapshot.borrow()
-    }
-
-    /// Ends the task and waits for it.
-    pub async fn stop(self) {
-        let _ = self.stop.send(());
-        if let Err(error) = self.task.await {
-            warn!(%error, "Worker follower task ended");
-        }
-    }
-}
-
 /// A host's side of its controller, whole: one task that keeps the host's
 /// one [`Link`] dialed and, on that link's channel, a store as the
 /// controller's watch tells it. Where its host starts one, the keeper
 /// keeps the reader of the documents the controller pushes over that link
 /// too ([`Self::read_pushes`]).
 ///
-/// The controller holds one session under a gateway's name. A host under a
-/// keeper starts no [`WorkerFollower`], whose client says a hello of its
-/// own: the keeper's link says the only one.
+/// The controller holds one session under a gateway's name, and the
+/// keeper's link says the host's only hello.
 pub struct LinkKeeper {
     link: Link,
     task: JoinHandle<()>,
@@ -344,17 +273,20 @@ pub struct LinkKeeper {
 }
 
 impl LinkKeeper {
-    /// Starts the task, with what [`WorkerFollower::start`] takes and for
-    /// the same writes: the watch alone writes `store`'s rows, through
-    /// `objects`, and the task calls `after_event` after each event the
-    /// store takes at a place.
+    /// Starts the task. The watch alone writes `store`'s rows from here,
+    /// through `objects`, the holder of the owner's worker objects over
+    /// that store: the object of a row stands when its event returns. The
+    /// task calls `after_event` after each event the store takes at a
+    /// place. The objects stand by then, so the call lays nothing: it is
+    /// the word the owner's readiness waits for.
     ///
     /// The task dials the link as `settings` say and, after each session's
     /// end, dials it again in place ([`Link::redial`]). It waits between
-    /// two dials as a follower does, and goes at once to the leader a
-    /// replica names, twice in a row at most. A watch that fails while the
-    /// session stands opens again on that session: the link is not dialed
-    /// again for it, which would end the asks its session carries.
+    /// two dials, a quarter second at first and five seconds at most, and
+    /// goes at once to the leader a replica names, twice in a row at
+    /// most. A watch that fails while the session stands opens again on
+    /// that session: the link is not dialed again for it, which would end
+    /// the asks its session carries.
     ///
     /// It spawns the task, so it is called inside a Tokio runtime. Dropping
     /// the keeper ends the task too, without the wait [`Self::stop`] makes.
@@ -366,7 +298,7 @@ impl LinkKeeper {
     ) -> Self {
         let link = Link::idle();
         let (progress, first_snapshot) = watch::channel(false);
-        let kept = Some(link.clone());
+        let kept = link.clone();
         let (task, stop) = spawned(run(settings, kept, store, objects, after_event, progress));
         Self {
             link,
@@ -428,8 +360,9 @@ impl LinkKeeper {
         &self.link
     }
 
-    /// Whether a first snapshot was taken, as
-    /// [`WorkerFollower::has_first_snapshot`] tells it.
+    /// Whether a first snapshot was taken: the store holds the workers as of
+    /// a place, and the owner was called after it. It stays true once it is,
+    /// whatever the watch does after.
     pub fn has_first_snapshot(&self) -> bool {
         *self.first_snapshot.borrow()
     }
@@ -447,6 +380,41 @@ impl LinkKeeper {
         if let Err(error) = self.task.await {
             warn!(%error, "Link keeper task ended");
         }
+    }
+}
+
+/// A [`LinkKeeper`] under the name a host started before the keeper stood.
+/// It is the same task, and it keeps the link to itself: a host that asks
+/// its controller for decisions starts the keeper and takes its link
+/// ([`LinkKeeper::link`]). A session the host holds beside the follower
+/// under the same name does not last: the controller holds one session
+/// under a name, and the follower dials again where its own ends, so the
+/// two end each other in turn.
+pub struct WorkerFollower(LinkKeeper);
+
+impl WorkerFollower {
+    /// Starts a keeper's task with the same arguments
+    /// ([`LinkKeeper::start`]). It spawns the task, so it is called inside
+    /// a Tokio runtime. Dropping the follower ends the task too, without
+    /// the wait [`Self::stop`] makes.
+    pub fn start<G: Generation>(
+        settings: WorkerFollowerSettings,
+        store: Arc<MemoryStore>,
+        objects: Arc<Objects<G>>,
+        after_event: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self(LinkKeeper::start(settings, store, objects, after_event))
+    }
+
+    /// Whether a first snapshot was taken
+    /// ([`LinkKeeper::has_first_snapshot`]).
+    pub fn has_first_snapshot(&self) -> bool {
+        self.0.has_first_snapshot()
+    }
+
+    /// Ends the task and waits for it ([`LinkKeeper::stop`]).
+    pub async fn stop(self) {
+        self.0.stop().await;
     }
 }
 
@@ -474,19 +442,11 @@ fn named_leader(error: &DialError, followed: u32) -> Option<&str> {
     (!leader.is_empty() && followed < REDIRECTS).then_some(leader.as_str())
 }
 
-/// What a loop opens its watch on.
-enum Channel<'a> {
-    /// A follower's own client.
-    Client(&'a mut Client),
-    /// The link a keeper keeps.
-    Link(&'a Link),
-}
-
-/// The loop of both tasks. A follower's (`link` is none) dials a client of
-/// its own each turn. A keeper's dials its link's next session.
+/// The keeper's loop. Each turn dials `link`'s next session and follows the
+/// watch on it until that session ends.
 async fn run<G: Generation>(
     settings: WorkerFollowerSettings,
-    link: Option<Link>,
+    link: Link,
     store: Arc<MemoryStore>,
     objects: Arc<Objects<G>>,
     after_event: impl Fn(),
@@ -499,27 +459,12 @@ async fn run<G: Generation>(
     let mut followed = 0;
     loop {
         let address = redirect.as_deref().unwrap_or(&settings.address);
-        let error = match &link {
-            Some(link) => match settings.redial(link, address).await {
-                Ok(()) => {
-                    let (after, told) = (&after_event, &progress);
-                    kept(link, &mut watcher, after, told, &mut delay, &mut followed).await
-                }
-                Err(error) => error,
-            },
-            None => match settings.connect(address).await {
-                Ok(mut client) => follow(
-                    Channel::Client(&mut client),
-                    &mut watcher,
-                    &after_event,
-                    &progress,
-                    &mut delay,
-                    &mut followed,
-                )
-                .await
-                .into(),
-                Err(error) => error,
-            },
+        let error = match settings.redial(&link, address).await {
+            Ok(()) => {
+                let (after, told) = (&after_event, &progress);
+                kept(&link, &mut watcher, after, told, &mut delay, &mut followed).await
+            }
+            Err(error) => error,
         };
         if let Some(leader) = named_leader(&error, followed) {
             followed += 1;
@@ -547,11 +492,10 @@ async fn kept<G: Generation>(
 ) -> DialError {
     let mut closed = pin!(link.closed());
     loop {
-        let on_link = Channel::Link(link);
         let error = tokio::select! {
             biased;
             () = &mut closed => break,
-            error = follow(on_link, watcher, after_event, progress, delay, followed) => error,
+            error = follow(link, watcher, after_event, progress, delay, followed) => error,
         };
         // A watch the session's end took with it is that end's to tell.
         if !link.stands() {
@@ -569,8 +513,12 @@ async fn kept<G: Generation>(
         .map_or(DialError::Client(Error::LinkEnded), DialError::Session)
 }
 
+/// Follows the watch on `link`'s channel until a watch fails, and answers
+/// that error. A watch that ends with none opens again after the place the
+/// watcher holds: at once where the stream brought it to a place, behind
+/// the wait where it did not.
 async fn follow<G: Generation>(
-    mut channel: Channel<'_>,
+    link: &Link,
     watcher: &mut Watcher<G>,
     after_event: &impl Fn(),
     progress: &watch::Sender<bool>,
@@ -578,11 +526,7 @@ async fn follow<G: Generation>(
     followed: &mut u32,
 ) -> Error {
     loop {
-        let opened = match &mut channel {
-            Channel::Client(client) => watcher.open(client).await,
-            Channel::Link(link) => watcher.open_on(link).await,
-        };
-        let mut following = match opened {
+        let mut following = match watcher.open_on(link).await {
             Ok(following) => following,
             Err(error) => return error,
         };

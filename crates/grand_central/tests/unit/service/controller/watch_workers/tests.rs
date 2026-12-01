@@ -2157,6 +2157,50 @@ async fn a_standbys_held_watch_is_told_to_start_again_where_a_later_term_starts_
     assert!(stream.next().await.is_none(), "one word, then the end");
 }
 
+/// A watcher held ahead of its standby's log is not held through that
+/// standby's own take of the lead. The place it holds is a write of the
+/// leader that left, which this replica never applied. The take wakes the
+/// parked stream with no row written. Its step finds its own replica
+/// leading, and a replica that leads holds no place past its own head. So
+/// the stream is told to start again at the take, and does not wait for
+/// that replica's first write.
+#[tokio::test]
+async fn a_standbys_held_watch_is_told_to_start_again_at_its_own_replicas_take() {
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let mut standby = standby();
+    standby.follows(&leader);
+    // Two writes the leader told a watcher and no standby.
+    leader.register(1, 1, "model-a");
+    leader.register(2, 1, "model-a");
+    let lost = leader.head();
+    let mut stream = standby.watch(Start::After(lost), &[]);
+    turns().await;
+    let (woken, waker) = Woken::waker();
+    parks(&mut stream, &waker);
+
+    // The take, as the serve makes it: the lease, the term's start, the
+    // forgotten frame, then the role's word. No row is written.
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.set_term(2);
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    // The new term started one place past the standby's head: the held
+    // place is past the head still.
+    let head = standby.feed.log.head();
+    assert_eq!((head.seq, head.term), (lost.seq - 1, 2));
+    woken.reads(1).await;
+    let word = next(&mut stream).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert!(stream.next().await.is_none(), "one word, then the end");
+}
+
 /// A standby's watch stands while its standby is synced and ends at the
 /// lapse of that sync: no sooner, and at the first step behind it. Frames
 /// that land inside the bound keep the watch open past the lapse of the

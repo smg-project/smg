@@ -248,47 +248,74 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     assert_eq!(shed_of(&bed.decide_with(&shedding).0), saturated);
 }
 
-/// Under a binding that steers, encoders the overload veto left none of are
-/// a missing endpoint under `encoders`: no encoder enters the all-vetoed
-/// rule, so none is steered to, and the request is answered as one whose
-/// encoders are not ready. The shed is made under the encode profile all
-/// the same. A pair's decode side picks among its rows under that binding,
-/// and under a veto its host lifted the encoders serve.
+/// Under a binding that steers, encoders the overload veto left none of
+/// take the items: the pass reads them once more with the veto lifted, and
+/// the encode profile places each key among them, as a pair's decode side
+/// picks among its rows under that binding. An encoder that is not ready
+/// takes no item, and where none reached the veto the request is answered
+/// as one whose encoders are not ready, under the encode profile. One
+/// encoder open under the veto keeps it standing for every other. A stage
+/// behind the veto that refuses the encoder the lift would open leaves a
+/// missing endpoint.
 #[test]
-fn encoders_the_veto_left_none_of_are_a_missing_endpoint_under_a_binding_that_steers() {
+fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     let stock = engine();
     let missing = (ShedReason::NoEndpoints, "encoders");
-    // Every encoder that takes the request is over its thresholds.
+    // The rows of the encoders a decision placed its keys on.
+    let taken = |bed: &Bed, engine: &Engine| {
+        let (decision, placed) = bed.decide_with(engine);
+        assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+        let rows = placed.encoders().iter().map(|target| target.position);
+        rows.collect::<Vec<_>>()
+    };
+    // Every encoder that takes the request is over its thresholds: the
+    // item goes to the one that holds fewer requests.
     let mut bed = Bed::new();
     bed.encoders = vec![
-        overloaded(row(0, Role::Encode, 0, 0)),
-        overloaded(row(1, Role::Encode, 0, 0)),
+        overloaded(row(0, Role::Encode, 0, 3)),
+        overloaded(row(1, Role::Encode, 0, 1)),
     ];
     bed.facts = vec![pushing(1), pushing(1)];
-    let shed = bed.decide().0;
-    assert_eq!(shed_of(&shed), missing);
-    assert_eq!(shed.trace().made_under(), encode_profile(&stock));
-    assert!(shed.trace().made_under().is_some());
+    assert_eq!(taken(&bed, &stock), [1]);
+    // Each key's run lifts the veto: two items are placed.
+    bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
+    assert_eq!(taken(&bed, &stock), [1, 1]);
+    bed.keys.truncate(1);
     // A pair's decode side over its thresholds is picked among under that
-    // binding: the rule steers there, and it is asked of no encoder.
+    // binding: the rule steers there too.
     let mut side = Bed::new();
     side.decodes = vec![overloaded(row(0, Role::Decode, 1, 0))];
     let pair = side.pair(&stock);
     assert!(matches!(pair, Decision::Pick(_)), "{pair:?}");
-    // The host lifted the veto on the encode side: the item is placed.
-    let (facts, _) = bed.asked();
-    let cx = Constraints::default();
-    let lifted = Constraints {
-        overload_lifted: true,
-        ..Constraints::default()
-    };
-    let sides = [&cx, &cx, &lifted];
-    let (decision, placed) = decide_under(&bed, &stock, &facts, bed.pools(), sides);
-    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
-    assert_eq!(placed.encoders().len(), 1);
-    // An unready encoder beside one over its thresholds reads the same.
-    bed.encoders[1] = unready(row(1, Role::Encode, 0, 0));
-    assert_eq!(shed_of(&bed.decide().0), missing);
+    // An unready encoder beside one over its thresholds takes no item.
+    bed.encoders[1] = unready(row(1, Role::Encode, 0, 1));
+    assert_eq!(taken(&bed, &stock), [0]);
+    // No encoder reached the veto: a missing endpoint, as before.
+    bed.encoders[0] = unready(row(0, Role::Encode, 0, 3));
+    let shed = bed.decide().0;
+    assert_eq!(shed_of(&shed), missing);
+    assert_eq!(shed.trace().made_under(), encode_profile(&stock));
+    assert!(shed.trace().made_under().is_some());
+    // An encoder under its thresholds keeps the veto standing: it takes
+    // the item, past a lighter encoder over its thresholds.
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 3),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    assert_eq!(taken(&bed, &stock), [0]);
+    // A hard filter listed behind the veto refuses the one encoder, which
+    // is over its thresholds: the lift opens none, a missing endpoint.
+    bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
+    bed.facts = vec![pushing(1)];
+    let mut behind = engine();
+    for profile in behind.profiles.iter_mut().map(own) {
+        profile
+            .filters
+            .push(Box::new(RefusesOne(bed.encoders[0].id)));
+    }
+    assert_eq!(shed_of(&bed.decide_with(&behind).0), missing);
+    // Without that filter the encoder takes the item.
+    assert_eq!(taken(&bed, &stock), [0]);
 }
 
 #[test]

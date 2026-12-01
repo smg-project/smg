@@ -18,10 +18,27 @@ use crate::{
 /// holder keeps one beside each object, and the two together state the row
 /// ([`Objects::row_of`](super::Objects::row_of)).
 ///
-/// Of the 24 facts a row states it holds 17 as stated and one bit of an
-/// eighteenth, the engine, and nothing the object holds whole: the key,
-/// the role, the models, the labels, the cache block size and the
-/// bootstrap port are the object's, and so is the status.
+/// Of the 24 facts a row states it holds 18 as stated and one bit of a
+/// nineteenth, the engine. Of the facts the object holds whole it keeps
+/// one, the models: the key, the role, the labels, the cache block size
+/// and the bootstrap port are the object's alone, and so is the status.
+///
+/// The models stand twice because the object's can move behind its row:
+/// a gateway's refresh of a worker's cards sets them on the object and
+/// writes no row. The lists a worker stands in stay as its registration
+/// wrote them there, so what the store decides of the row before goes by
+/// the models that row stated: whether a key's session pins follow to
+/// its next life, and which models a change takes its worker off
+/// ([`Self::row_before`]). A read of a row states the object's
+/// ([`Self::row`]). The rule every writer decides a registration by reads
+/// that one: whether a key's next life takes its standing row's status
+/// goes by the cards the object serves now.
+///
+/// The labels can move behind the row too. The worker's KV engine id in
+/// force stands among them, and a health loop sets it on the object
+/// ahead of the row's write (`Objects::tell_engine_id`). The store
+/// decides nothing by a label of the row before, so the labels stand
+/// once, on the object.
 ///
 /// Eight facts stand twice, in a narrower form on the object and stated
 /// here; of the engine one bit stands here. The rank and the width share
@@ -91,6 +108,9 @@ pub(crate) struct RowRemainder {
     pub signals: Signals,
     /// What the worker states for a request's hard demands.
     pub demand_facts: DemandFacts,
+    /// The models as the row stated them, in its order: one id each, and
+    /// no card.
+    pub models: Box<[String]>,
 }
 
 impl RowRemainder {
@@ -113,7 +133,7 @@ impl RowRemainder {
             role: _,
             wire_modes,
             engine_kind,
-            models: _,
+            models,
             dp_rank,
             dp_size,
             labels: _,
@@ -157,6 +177,7 @@ impl RowRemainder {
             reachable_from: *reachable_from,
             signals: *signals,
             demand_facts: *demand_facts,
+            models: models.as_slice().into(),
         }
     }
 
@@ -191,6 +212,8 @@ impl RowRemainder {
             reachable_from,
             signals,
             demand_facts,
+            // A read of a row states the models its object serves now.
+            models: _,
         } = self;
         let held = facts(worker, None);
         WorkerRow {
@@ -232,6 +255,21 @@ impl RowRemainder {
             admitted_at: *admitted_at,
             maker: maker.clone(),
         }
+    }
+
+    /// The row before a write over `worker`'s row, as the holder hands it
+    /// to the store: [`Self::row`] with the models the row stated in the
+    /// place of the ones the object serves now.
+    ///
+    /// Two readers, two questions. A read of a row asks what the worker
+    /// is now, and takes [`Self::row`]. A write over a row asks the store
+    /// what the change does to the row that stood, and the store answers
+    /// by what that row stated: the lists a worker stands in are written
+    /// from its registration, and a refresh of its cards moves none.
+    pub(super) fn row_before(&self, worker: &dyn Worker) -> WorkerRow {
+        let mut row = self.row(worker);
+        row.facts.models = self.models.to_vec();
+        row
     }
 }
 

@@ -545,6 +545,7 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         let counted = SessionCountedUnder::default;
         // No maker names an entry in a tree here: no tree is asked for.
+        // The caller is handed the decision and may read its trace.
         self.decide_sides::<false>(
             engine,
             sides,
@@ -557,6 +558,7 @@ impl<'a> PairLists<'a> {
             |_| true,
             counted,
             None,
+            false,
         )
     }
 
@@ -587,11 +589,21 @@ impl<'a> PairLists<'a> {
     /// holds the prompt at the prefill phase. The decode decided again
     /// states nothing.
     ///
+    /// `unread` says that nobody reads the best rows of the decision's
+    /// trace: it is kept behind a placement, which hands out no trace,
+    /// under a document that keeps no sample and none of whose stages
+    /// takes the issue
+    /// ([`InForce::reads_best_rows`](super::document::InForce::reads_best_rows)).
+    /// The word is stated to the engine's scratch as a single request's
+    /// is ([`Live::unread`]), for the prefill side's run: a pair's trace
+    /// is that side's. The decode side's pick is joined under it and
+    /// names no best row of its own under any document.
+    ///
     /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, and its shadows' room"
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room and its trace's word"
     )]
     fn decide_sides<'p, 'h, const TREES: bool>(
         &self,
@@ -606,6 +618,7 @@ impl<'a> PairLists<'a> {
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
+        unread: bool,
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         // The engine as a shadowed decision takes it, and what it keeps
@@ -628,7 +641,7 @@ impl<'a> PairLists<'a> {
         };
         // One value for both lists' records: this call's instant on the
         // clock and the host's snapshot, as the host holds it.
-        let live = Live::at(spec.engine(), clock, now, loads, prefill_key);
+        let live = Live::at(spec.engine(), clock, now, loads, prefill_key).unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -666,6 +679,10 @@ impl<'a> PairLists<'a> {
             },
         ];
         let decide = |buffers: &mut Buffers| {
+            // Whether nobody reads the best rows of this decision's trace.
+            // The thread's scratch keeps the word of its last decision, so
+            // every decision states its own.
+            buffers.scratch.unread(live.is_unread());
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -1567,10 +1584,11 @@ pub(super) fn decide<'p>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
 ) -> Decision {
-    // A host's own maker hashes its request itself.
+    // A host's own maker hashes its request itself, and its caller is
+    // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
     decide_with(
-        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, None,
+        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, None, false,
     )
 }
 
@@ -1578,11 +1596,12 @@ pub(super) fn decide<'p>(
 /// ([`SidesSaid`]): a first decision lent one leaves there what each
 /// side's shadow said beside it, and a decode decided again what its
 /// decode side's said, for the caller to count. A request declined for
-/// its wires has no shadow: no profile decided it.
+/// its wires has no shadow: no profile decided it. `unread` is the word
+/// of the decision's trace ([`PairLists::decide_sides`]).
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its entries ask it, and its shadows' room"
+    reason = "a pair's decision as its entries ask it, its shadows' room and its trace's word"
 )]
 fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -1596,6 +1615,7 @@ fn decide_with<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
+    unread: bool,
 ) -> Decision {
     // The engine's own value of each list, asked of the list's cell once.
     let sides = (own.members_of(lists.prefill), own.members_of(lists.decode));
@@ -1613,13 +1633,14 @@ fn decide_with<'p, 'h>(
     if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         return lists.decide_sides::<true>(
             own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
+            unread,
         );
     }
     // The other road reads the list in the request's facts: a request made
     // with none comes here never, since a list's word never goes down.
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
-        own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
+        own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said, unread,
     )
 }
 
@@ -1723,9 +1744,13 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// counted in either order. The decision and the issue are the ones of a
 /// document that names no shadow, which pays the test of that word here,
 /// the hand-on of `lends` and one test of the room in the decision.
+///
+/// `unread` says that nobody reads the best rows of the decision's trace
+/// ([`PairLists::decide_sides`]): the engine's own call says it of a first
+/// decision it keeps behind a placement, and the decode entry says no.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its host takes it, and its maker's three words"
+    reason = "a pair's decision as its host takes it, its maker's three words and its trace's word"
 )]
 pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -1739,13 +1764,14 @@ pub(super) fn decided<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
+    unread: bool,
 ) -> DecideOutcome {
     let target = held.map(|held| held.target);
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let decision = decide_with(
-        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, room,
+        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, room, unread,
     );
     if shadowed {
         count_sides(own, said, held.is_some());

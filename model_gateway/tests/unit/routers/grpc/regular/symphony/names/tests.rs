@@ -2469,6 +2469,80 @@ fn the_reasoning_name_step3_alone_leaves_the_calls_to_their_reader() {
     assert!(Arc::ptr_eq(&read(none(), step3(), plain), &cut));
 }
 
+/// Beside a `passthrough` tool-call name the reasoning name `step3` reads the thought as every
+/// other name a table reads the thought for: with its own table, without its calls, for every
+/// model, as the legacy `step3` reasoning parser read the thought beside calls nothing read.
+/// Over a model the registry lists for a table that reads no thought, the thought stays a
+/// thought and the answer is content.
+#[test]
+fn a_passthrough_tool_name_beside_step3_reads_the_thought_of_every_model() {
+    use symphony::{adapt, Declared, Engine, EngineFinish, Events, Input, Parser as _};
+
+    use crate::routers::grpc::regular::symphony::reader::asked;
+
+    let none = Names::default;
+    let both = || pair(Some("passthrough"), Some("step3"));
+    let read = |labels: Names, flags: Names, model: &str| match decision(
+        &ModelNames {
+            labels,
+            flags: &flags,
+            by_alias: &[],
+        },
+        model,
+    ) {
+        Decision::Table(format) => format,
+        Decision::Template(_) => panic!("a table reads {model}"),
+    };
+    let thoughtless = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
+    assert_eq!(table_for(thoughtless), Some(Table::Llama4));
+    let cut = asked(Table::Steptml.shared(), true, false);
+    for model in [
+        "Qwen/Qwen3-8B",
+        thoughtless,
+        "acme/llama-3.1-tune",
+        "acme/served-name",
+    ] {
+        // In the flags, in the labels, and with the two names in the two sources.
+        assert!(Arc::ptr_eq(&read(none(), both(), model), &cut), "{model}");
+        assert!(Arc::ptr_eq(&read(both(), none(), model), &cut), "{model}");
+        let across = read(
+            pair(Some("passthrough"), None),
+            pair(None, Some("step3")),
+            model,
+        );
+        assert!(Arc::ptr_eq(&across, &cut), "{model}");
+    }
+
+    // The output of the listed model whose own table reads no thought.
+    let format = read(none(), both(), thoughtless);
+    let text = "<think>plan</think>answer";
+    let prompt = format.unprompted(text);
+    let mut engine = Engine::shared(Arc::clone(&format), Declared::default());
+    let mut events = Events::new();
+    if !prompt.is_empty() {
+        let replay = Input::Prompt {
+            token_ids: &[],
+            text: &prompt,
+        };
+        engine
+            .feed(replay, &mut events)
+            .expect("the prompt is replayed");
+    }
+    let delta = Input::Delta {
+        token_ids: &[],
+        text,
+        spans: &[],
+    };
+    engine.feed(delta, &mut events).expect("the text is read");
+    let end = Input::End {
+        finish: EngineFinish::Stop,
+    };
+    engine.feed(end, &mut events).expect("the turn ends");
+    let message = adapt::chat::message(0, &events).message;
+    assert_eq!(message.reasoning_content.as_deref(), Some("plan"));
+    assert_eq!(message.content.as_deref(), Some("answer"));
+}
+
 /// `passthrough` leaves nothing unread of the table the cards mark: the mark reads the model
 /// whole whatever the names, `passthrough` among them, beside the mark in the labels as in
 /// the flags, which registration says of the name (`check_local_worker`).
@@ -2794,7 +2868,7 @@ const MOVED: &[(&str, usize)] = &[
     ("N n->a", 47),
     ("N n->t", 124),
     ("N t->a", 60),
-    ("N t->n", 182),
+    ("N t->n", 174),
     ("P f->r", 53),
     ("P f->x", 1),
     ("P n->a", 140),

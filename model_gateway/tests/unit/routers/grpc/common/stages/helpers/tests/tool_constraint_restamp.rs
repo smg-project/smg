@@ -456,6 +456,66 @@ fn retry_derives_the_json_answers_tag_for_its_own_workers_start_or_its_schema() 
     }
 }
 
+/// A JSON answer's tag on a prompt that opened the answer, as a test derives
+/// it: no tag on any start, the request's own schema in its place, and the
+/// first token whatever the worker's start.
+#[derive(Debug)]
+struct OpenedAnswerTag(Value);
+
+impl TagForStart for OpenedAnswerTag {
+    fn tag_for(
+        &self,
+        _start: GrammarStart,
+        _vocabulary: utils::TagVocabulary,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn schema(&self) -> Option<&Value> {
+        Some(&self.0)
+    }
+
+    fn starts_at_once(&self) -> bool {
+        true
+    }
+}
+
+/// A retry says the first token for a tag that starts at once whatever the
+/// worker's start, also where the worker takes the request's own schema
+/// and none of the table's tag; a tag that leaves it to the start says it
+/// only with a tag derived for a worker that starts there. On the backend
+/// whose request has the switch.
+#[test]
+fn a_retry_says_the_first_token_for_a_tag_that_starts_at_once() {
+    let factory = ToolParserFactory::new();
+    let after_reasoning = worker(&[("constrained_decoding_start", "after_reasoning")]);
+    let first_token = worker(&[("constrained_decoding_start", "first_token")]);
+    let schema = || serde_json::from_str(ANSWER_SCHEMA).unwrap();
+    let at_once: Arc<dyn TagForStart> = Arc::new(OpenedAnswerTag(schema()));
+    let by_start: Arc<dyn TagForStart> = Arc::new(AnswerTag(schema()));
+    for (tag, starts_at_once) in [(&at_once, true), (&by_start, false)] {
+        for (backend, request) in requests_with_schema(ANSWER_SCHEMA) {
+            let stamp = AttemptStamp {
+                id: IdStamp::Exact,
+                sampling_mask: None,
+                sampling_baseline: None,
+                inject_pd_metadata: false,
+                tool_constraint: ToolConstraintStamp::capture_table(Arc::clone(tag), &request),
+            };
+            let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
+            for (retry, starts_there) in [(&after_reasoning, false), (&first_token, true)] {
+                restamp_plan_for_attempt(&mut plan, &stamp, retry, &factory).unwrap();
+                assert_eq!(
+                    plan_request(&plan).grammar_from_first_token(),
+                    backend == "vllm" && (starts_at_once || starts_there),
+                    "{backend}: a tag that starts at once ({starts_at_once}) on a worker that \
+                     starts at the first token ({starts_there})"
+                );
+            }
+        }
+    }
+}
+
 const BARE_TABLE_TAG: &str = r#"{"format":{"type":"const_string","value":"<call>"}}"#;
 const THOUGHT_TABLE_TAG: &str = r#"{"format":{"type":"sequence","elements":[{"type":"tag","begin":"","content":{"type":"any_text","excludes":[]},"end":"</think>"},{"type":"const_string","value":"<call>"}]}}"#;
 
