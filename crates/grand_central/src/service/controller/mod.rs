@@ -369,8 +369,12 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same four words, over the
+    /// their host. Every controller says the same five words, over the
     /// stock build's stages and over a host's own.
+    ///
+    /// It finds a pair's binding by its model alone, so the validator
+    /// refuses through it a pair's plan beside a match on a fact of the
+    /// request.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -399,6 +403,7 @@ impl Controller {
     /// path, and keeps the document it ran.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
+            .without_pairs_by_request()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()

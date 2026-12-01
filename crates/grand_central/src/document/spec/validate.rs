@@ -23,7 +23,9 @@ use super::{
 use crate::{
     engine::{
         decision::KEPT,
-        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant},
+        framework::{
+            BesideAPair, Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant,
+        },
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -556,6 +558,13 @@ struct BindingContext<'a> {
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`StageRegistry::holding_labels`).
     holds_labels: bool,
+    /// Whether the host finds a pair's binding by the request it decides
+    /// ([`StageRegistry::finds_pairs_by_request`]).
+    pairs_by_request: bool,
+    /// The profiles that read who holds a prompt, by name, in a document
+    /// a binding of which matches by a fact of the request. Empty in every
+    /// other document.
+    holders: &'a [&'a str],
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -756,40 +765,88 @@ const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt in a document that matches by a fact of the request";
+const EPD_BESIDE_A_REQUEST_MATCH: &str =
+    "the epd plan in a document that matches by a fact of the request";
+const TENANT_MATCH_UNDER_A_PAIR: &str = "a tenant match on a binding of the pd-pair plan";
+const PRIORITY_MATCH_UNDER_A_PAIR: &str = "a priority match on a binding of the pd-pair plan";
+const HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH: &str =
+    "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
+const OVERRIDE_UNDER_A_PAIR: &str =
+    "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request";
+const SESSIONS_UNDER_A_PAIR: &str =
+    "a sessions rule on a binding of the pd-pair plan in a document that matches by a fact of the request";
+
+/// What this build lacks where the bindings one model's requests can take
+/// differ in a field beside a pair's plan ([`check_pairs_alike`]), as a
+/// refusal prints it behind the field's path.
+const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
+const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
+const OVERLOAD_BY_REQUEST: &str =
+    "an overload block chosen by a fact of the request under the pd-pair plan";
+
+/// What this build lacks for the plan `plan` of a binding in a document
+/// that matches by a fact of the request, as the refusal prints it. `None`
+/// where the build decides the plan there: the plan of one profile, and
+/// the `pd-pair` plan under a host that finds a pair's binding by the
+/// request it decides (`by_request`). A host that finds it by the model
+/// alone refuses every plan of several sides, in the words it always did.
+/// The `epd` plan's encode pass asks its binding of the model alone under
+/// every host.
+fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&'static str> {
+    match plan {
+        PlanName::Single => None,
+        PlanName::PdPair | PlanName::Epd if !by_request => Some(PLAN_BESIDE_A_REQUEST_MATCH),
+        PlanName::PdPair => None,
+        PlanName::Epd => Some(EPD_BESIDE_A_REQUEST_MATCH),
+    }
+}
 
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
-/// of the model alone: a pair's lists, a routing key's sources and a
-/// shadow's word. So each of the three is refused there, by its own path,
-/// on every binding of the document. A canary is taken: the engine asks it
-/// of a request where the decision finds the request's binding. The
-/// binding a named profile stands in is found by the request too, where
-/// the call that takes a name places it (`InProcess::place_overriding`),
-/// so a binding may let a request name its profile beside a match.
+/// of the model alone: a routing key's sources and a shadow's word. So each
+/// of the two is refused there, by its own path, on every binding of the
+/// document, and so is a plan of several sides this build does not decide
+/// there ([`plan_lacks_beside_request_match`]). A canary is taken: the
+/// engine asks it of a request where the decision finds the request's
+/// binding. The binding a named profile stands in is found by the request
+/// too, where the call that takes a name places it
+/// (`InProcess::place_overriding`), so a binding of one profile may let a
+/// request name its profile beside a match.
 ///
 /// A sessions rule is taken under a host that says it keys a request by
-/// the request's own binding (`keys_by_binding`, the catalog's word:
-/// [`StageRegistry::keying_by_binding`]). The engine reads the rule's pin
-/// where the decision finds the request's binding, and such a host reads
-/// the sources of the request's key off that binding too
+/// the request's own binding (`keys_by_binding` of the context, the
+/// catalog's word: [`StageRegistry::keying_by_binding`]). The engine reads
+/// the rule's pin where the decision finds the request's binding, and such
+/// a host reads the sources of the request's key off that binding too
 /// (`AppliedSpec::key_sources_of`). A host that does not say the word may
 /// key a request by its model alone, and would pin no such request of a
 /// model whose first binding asks a fact: the rule is refused there, by
 /// its own path.
+///
+/// A binding of the `pd-pair` plan is decided there, by the request's own
+/// binding at its first decision. Four things stand refused on it. A match
+/// by a tenant or a priority band: no shipped host both states that fact
+/// and finds a pair's binding by its request. A side whose profile reads
+/// who holds a prompt (`holders` of the context): a host asks a pair's
+/// holders of its model alone. A profile a request names: the document
+/// held for a name writes it on that one binding's decode side, where the
+/// bindings one model's requests can take name one decode profile
+/// ([`check_pairs_alike`]). And a sessions rule, under a host that keys by
+/// the request's binding too: a decode decided again asks the first
+/// binding its model's requests can take, whose rule may be another.
 fn note_beside_request_match(
     b: &BindingSpec,
+    cx: &BindingContext<'_>,
     at: &At,
-    keys_by_binding: bool,
     deferred: &mut Deferred,
 ) {
+    let plan = b.plan.unwrap_or_default();
+    if let Some(lacks) = plan_lacks_beside_request_match(plan, cx.pairs_by_request) {
+        deferred.note(at.field("plan"), lacks);
+    }
     let beside = [
-        (
-            "plan",
-            b.plan.unwrap_or_default() != PlanName::Single,
-            PLAN_BESIDE_A_REQUEST_MATCH,
-        ),
         (
             "routing_key",
             b.routing_key.is_some(),
@@ -797,7 +854,7 @@ fn note_beside_request_match(
         ),
         (
             "sessions",
-            b.sessions.is_some() && !keys_by_binding,
+            b.sessions.is_some() && !cx.keys_by_binding,
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
@@ -807,6 +864,98 @@ fn note_beside_request_match(
             deferred.note(at.field(field), what);
         }
     }
+    if plan != PlanName::PdPair {
+        return;
+    }
+    let matcher = at.sub("match");
+    if cx.stated.tenants && b.matcher.tenant.is_some() {
+        deferred.note(matcher.field("tenant"), TENANT_MATCH_UNDER_A_PAIR);
+    }
+    if cx.stated.priorities && b.matcher.priority.is_some() {
+        deferred.note(matcher.field("priority"), PRIORITY_MATCH_UNDER_A_PAIR);
+    }
+    for (side, profile) in &b.profiles {
+        if cx.holders.contains(&profile.as_str()) {
+            let path = at.sub("profiles").field(side);
+            deferred.note(path, HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH);
+        }
+    }
+    if b.profile_override == Override::Allowed {
+        deferred.note(at.field("override"), OVERRIDE_UNDER_A_PAIR);
+    }
+    // Under a host that does not key by the request's binding the rule is
+    // noted above, in the words of every plan.
+    if b.sessions.is_some() && cx.keys_by_binding {
+        deferred.note(at.field("sessions"), SESSIONS_UNDER_A_PAIR);
+    }
+}
+
+/// Holds the bindings one request can be taken by to state alike what a
+/// host asks of a pair ahead of a request's facts, where a pair's plan
+/// stands among them ([`BesideAPair`]): one plan, and under the
+/// `pd-pair` plan one decode profile and one overload block. A model's
+/// pair bindings then differ in their `match` and their prefill profile
+/// alone, and the first of them answers for each such question.
+///
+/// A field that differs is refused by its path on the later binding, with
+/// the place of the earlier one. `specs` and `bindings` are the document's
+/// bindings and the built ones, place for place, and `asked` what each
+/// asks of a request.
+///
+/// Each binding's three words get one number, so one compare tells two
+/// bindings that state them alike. Two that differ are asked whether one
+/// request can be taken by both, and no list of them is kept. So a
+/// document of many bindings that ask is checked in little time.
+fn check_pairs_alike(
+    specs: &[BindingSpec],
+    bindings: &[Binding],
+    asked: &[RequestMatch],
+) -> Result<(), SpecError> {
+    let overload = |b: &BindingSpec| b.overload.clone().unwrap_or_default();
+    let mut stated = Vec::new();
+    let mut numbers = Vec::with_capacity(specs.len());
+    for b in specs {
+        let words = (
+            b.plan.unwrap_or_default(),
+            b.profiles.get("decode"),
+            overload(b),
+        );
+        let known = stated.iter().position(|kept| *kept == words);
+        numbers.push(known.unwrap_or_else(|| {
+            stated.push(words);
+            stated.len() - 1
+        }));
+    }
+    let beside = BesideAPair::of(bindings, asked);
+    for (first, earlier) in specs.iter().enumerate() {
+        if !beside.asks(first) {
+            continue;
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach(first).min(specs.len() - 1);
+        for second in first + 1..=last {
+            if numbers[first] == numbers[second] || !beside.share(first, second) {
+                continue;
+            }
+            let later = &specs[second];
+            let at = At::new(format!("bindings[{second}]"));
+            let differs = |path, what| {
+                let other = first;
+                Err(SpecError::NotAlikeInBuild { path, what, other })
+            };
+            if earlier.plan.unwrap_or_default() != later.plan.unwrap_or_default() {
+                return differs(at.field("plan"), PLAN_BY_REQUEST);
+            }
+            if earlier.profiles.get("decode") != later.profiles.get("decode") {
+                let path = at.sub("profiles").field("decode");
+                return differs(path, DECODE_PROFILE_BY_REQUEST);
+            }
+            if overload(earlier) != overload(later) {
+                return differs(at.field("overload"), OVERLOAD_BY_REQUEST);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A binding's overload block names no number, with its switch on or off:
@@ -1300,7 +1449,7 @@ fn check_binding(
     held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
-        note_beside_request_match(b, &at, cx.keys_by_binding, deferred);
+        note_beside_request_match(b, cx, &at, deferred);
     }
     let mut built = resolve_plan(b, cx, shadow)?;
     // A picker that leaves the placement to a sessions rule places a side
@@ -1572,9 +1721,9 @@ impl PolicySpec {
             signals: &signal_columns,
             plugins: &plugins,
         };
-        // The profiles that read who holds a prompt, counted where a
+        // The profiles that read who holds a prompt, by name, kept where a
         // binding matches by a fact of the request.
-        let mut holders = 0_u32;
+        let mut holders = Vec::new();
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) =
                 check_profile(name, profile, &self.view, from, &mut depth, |settings| {
@@ -1592,8 +1741,8 @@ impl PolicySpec {
             if matches_requests && reads.ring {
                 deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
             } else if matches_requests && reads.affinity {
-                holders += 1;
-                if holders > 1 {
+                holders.push(name.as_str());
+                if holders.len() > 1 {
                     let path = format!("profiles.{name}");
                     deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
                 }
@@ -1654,6 +1803,8 @@ impl PolicySpec {
                 keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 holds_labels: catalog.holds_labels(),
+                pairs_by_request: catalog.finds_pairs_by_request(),
+                holders: &holders,
             };
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
@@ -1687,6 +1838,11 @@ impl PolicySpec {
             self.bindings.len(),
             "every binding is built once the deferred check has passed"
         );
+        // Each built binding stands at its place in the document, so the
+        // rule reads a binding's fields off the document by that place.
+        if matches_requests {
+            check_pairs_alike(&self.bindings, &bindings, &asked)?;
+        }
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
             bindings.push(Binding {

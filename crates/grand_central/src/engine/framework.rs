@@ -94,7 +94,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Issuing, Stood};
 pub use keyed::PoolRows;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
-pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
+pub(crate) use request_match::{BesideAPair, HeaderAsked, RequestMatch, Tenant};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -5138,6 +5138,26 @@ impl Binding {
             (Exact(id), Suffix(suffix)) | (Suffix(suffix), Exact(id)) => id.ends_with(suffix),
         }
     }
+
+    /// Whether this binding's pattern matches every model id `other`'s
+    /// matches. Where it does, stands ahead and asks nothing of a request,
+    /// this binding takes every request `other` would, in each phase it
+    /// covers.
+    fn names_every_model_of(&self, other: &Self) -> bool {
+        use Pattern::{Any, Exact, Prefix, Suffix};
+        match (self.pattern(), other.pattern()) {
+            (Any, _) => true,
+            (Prefix(wider), Prefix(prefix)) => prefix.starts_with(wider),
+            (Suffix(wider), Suffix(suffix)) => suffix.ends_with(wider),
+            (Prefix(wider), Exact(id)) => id.starts_with(wider),
+            (Suffix(wider), Exact(id)) => id.ends_with(wider),
+            (Exact(own), Exact(id)) => own == id,
+            // An id names one model, and a prefix names ids no suffix does.
+            (Exact(_), Any | Prefix(_) | Suffix(_))
+            | (Prefix(_), Any | Suffix(_))
+            | (Suffix(_), Any | Prefix(_)) => false,
+        }
+    }
 }
 
 /// A binding's model pattern: every id, the ids that end with a suffix,
@@ -8121,6 +8141,41 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn rows_stand_under(&self, model: &str, encode: impl FnOnce() -> bool) -> bool {
+        self.rows_stand_by(|| self.pair_entry(model), encode)
+    }
+
+    /// [`Self::rows_stand_under`] for a pair's decision of `facts`, by the
+    /// binding that decision runs under. A first decision's is its
+    /// request's own ([`Self::pair_entry_of`]). So where a request's facts
+    /// choose among a model's pair bindings, a pair under a binding whose
+    /// profiles read no count rests beside one whose profiles read it. A
+    /// decode decided again (`again`) asks no fact of its request, and its
+    /// binding is the first of them ([`Self::pair_first_taker`]). Where one
+    /// binding takes the model's every request, each is the binding
+    /// [`Self::rows_stand_under`] asks.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>, again: bool) -> bool {
+        let entry = || {
+            if again {
+                self.pair_first_taker(facts.model)
+            } else {
+                self.pair_entry_of(facts)
+            }
+        };
+        self.rows_stand_by(entry, || false)
+    }
+
+    /// [`Self::rows_stand_under`] by the lookup of the decision's pair
+    /// binding (`entry`), which is asked only where the document's pair
+    /// bindings differ in their word.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn rows_stand_by<'e>(
+        &'e self,
+        entry: impl FnOnce() -> Option<&'e Entry>,
+        encode: impl FnOnce() -> bool,
+    ) -> bool {
         let quiet = || !self.needs.session_in_flight && !self.needs.active_sessions;
         // The document's own word first, by the test it was read by
         // before a binding had one.
@@ -8136,19 +8191,18 @@ impl Engine {
             return false;
         }
         let encode = encode();
-        (pairs && !encode) || self.binding_stands(model, usize::from(encode))
+        (pairs && !encode) || self.binding_stands(entry, usize::from(encode))
     }
 
-    /// The word of the pair binding of `model` for
+    /// The word of the pair binding `entry` finds for
     /// [`Self::rows_stand_under`]: a pair's at 0, and at 1 the word of a
-    /// request the encode side lays its pass for. The binding is the one
-    /// both decisions resolve to, by the prefill lookup of the model. Out
-    /// of line: a document that stands whole, and one no binding of which
-    /// stands, never come here.
+    /// request the encode side lays its pass for. Out of line: a document
+    /// that stands whole, and one no binding of which stands, never come
+    /// here.
     #[cfg(feature = "in-process")]
     #[inline(never)]
-    fn binding_stands(&self, model: &str, at: usize) -> bool {
-        self.some_stand[at] && self.pair_entry(model).is_some_and(|entry| entry.stands[at])
+    fn binding_stands<'e>(&'e self, entry: impl FnOnce() -> Option<&'e Entry>, at: usize) -> bool {
+        self.some_stand[at] && entry().is_some_and(|entry| entry.stands[at])
     }
 
     /// What a decision of `phase` for `model` reads: the needs of the stages
@@ -8590,14 +8644,19 @@ impl Engine {
     /// no pair binding, and for the encode side of a `pd-pair` binding,
     /// which names none. One lookup of the binding answers both. Under
     /// `SHADOWED` the marks hold a scope to open where the side's shadow
-    /// holds one ([`Self::with_shadow_scope`]).
+    /// holds one ([`Self::with_shadow_scope`]). Where a request's facts
+    /// choose among a model's pair bindings, the first of them answers
+    /// ([`Self::pair_first_taker`]): they name one profile for each of
+    /// these sides, and none of them names a shadow.
     ///
     /// Under a pair binding that says `override: allowed` the decode side
     /// holds every profile's needs and marks: a pair that names its
     /// profile is decided by it on that side, whatever binding covers the
-    /// decode phase first. The encode side stays the binding's own.
+    /// decode phase first. The encode side stays the binding's own. No
+    /// binding says the word where a request's facts choose among the
+    /// bindings: a document's check refuses it there.
     fn pair_side<const SHADOWED: bool>(&self, model: &str, side: Phase) -> (Needs, Marks) {
-        let held = self.pair_entry(model).and_then(|entry| {
+        let held = self.pair_first_taker(model).and_then(|entry| {
             let binding = &entry.binding;
             let index = usize::from(profile_index(binding, side)?);
             let needs = self.profile_needs.get(index).copied().unwrap_or_default();
@@ -8617,10 +8676,16 @@ impl Engine {
         held.unwrap_or_default()
     }
 
-    /// The pair binding of `model`: the binding its prefill lookup resolves
-    /// to, where that binding's plan pairs (`pd-pair` or `epd`). Both sides
-    /// of a pair decision run under it ([`Self::decide_pair`]), whatever
-    /// binding covers the decode phase first.
+    /// The pair binding of `model` where one binding takes the model's
+    /// every request: the binding its prefill lookup resolves to, where
+    /// that binding's plan pairs (`pd-pair` or `epd`). Both sides of a pair
+    /// decision run under it then ([`Self::decide_pair`]), whatever binding
+    /// covers the decode phase first. `None` too where a request's facts
+    /// choose among the model's pair bindings: a pair's decision finds its
+    /// binding by its request there ([`Self::pair_entry_of`]), and what a
+    /// host asks here of the model alone is answered as for a model with
+    /// no pair binding. The engine over worker lists asks it, and no other
+    /// build does.
     #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
@@ -8629,8 +8694,42 @@ impl Engine {
     /// [`Self::pair_binding`] as the engine holds it: the binding beside
     /// its word for a pool a soft veto empties, which a pair's decode side
     /// is put to the all-vetoed rule by. Its prefill side is put to none.
+    #[cfg(any(test, feature = "in-process"))]
     fn pair_entry(&self, model: &str) -> Option<&Entry> {
         self.entry(model, Phase::Prefill).and_then(paired)
+    }
+
+    /// [`Self::pair_entry`] by a request: the binding its prefill lookup
+    /// resolves to by the request's own facts ([`Self::entry_of`]), where
+    /// that binding's plan pairs. A pair's first decision runs under it.
+    /// Under a document that states no request field it is
+    /// [`Self::pair_entry`] of the request's model.
+    #[inline(always)]
+    fn pair_entry_of(&self, facts: &RequestFacts<'_>) -> Option<&Entry> {
+        self.entry_of(facts, Phase::Prefill).and_then(paired)
+    }
+
+    /// The pair binding that answers for `model` whatever a request of it
+    /// states: the first binding its prefill lookup can take
+    /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
+    /// for what a model's pair bindings state alike: the plan, the decode
+    /// profile and the word for a pool the overload veto empties. A decode
+    /// decided after its prefill runs under it, and so does every question
+    /// of a pair's decode side asked ahead of a request.
+    fn pair_first_taker(&self, model: &str) -> Option<&Entry> {
+        self.first_taker(model, Phase::Prefill).and_then(paired)
+    }
+
+    /// The profile that picks the decode side of a pair of `model`, by
+    /// position: the decode profile of the first binding the model's
+    /// prefill lookup can take ([`Self::first_taker`]), and that binding's
+    /// one profile where it names no other. `None` where no binding names
+    /// the model. A host asks it behind a pair's pick, to name the profile
+    /// of the decode side: a model's pair bindings name one.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decode_profile_of(&self, model: &str) -> Option<u16> {
+        let binding = &self.first_taker(model, Phase::Prefill)?.binding;
+        Some(binding.decode_profile.unwrap_or(binding.profile))
     }
 
     /// What some decision of `phase` may read, over every binding that
@@ -8829,11 +8928,13 @@ impl Engine {
     /// request stands alone, and one that no binding matches does too: one
     /// profile decides it over the one list of its phase. A binding of one
     /// profile listed ahead of the pair's for the decode phase so decides
-    /// a decode asked alone.
+    /// a decode asked alone. Where a request's facts choose among the
+    /// model's bindings, the first of them answers ([`Self::first_taker`]):
+    /// they state one plan.
     #[cfg(feature = "in-process")]
     pub(crate) fn pairs(&self, model: &str, phase: Phase) -> bool {
-        self.binding(model, phase)
-            .is_some_and(|binding| binding.plan.pairs(phase))
+        self.first_taker(model, phase)
+            .is_some_and(|entry| entry.binding.plan.pairs(phase))
     }
 
     /// The shadow word of the binding at `at`, where its shadow is asked

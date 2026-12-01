@@ -446,6 +446,12 @@ pub struct StageRegistry {
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
     holds_labels: bool,
+    /// Whether the host finds a pair's binding by the request it decides.
+    /// The standalone controller does not: what it reads of a pair ahead
+    /// of a frame's facts it asks of the model alone. So a pair's plan
+    /// beside a binding that matches by a fact of the request is in no
+    /// build of that host.
+    pairs_by_request: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -505,6 +511,7 @@ impl StageRegistry {
             keys_by_binding: false,
             names_profiles: false,
             holds_labels: false,
+            pairs_by_request: true,
             judge: None,
             own: 0,
         }
@@ -777,6 +784,21 @@ impl StageRegistry {
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
         self.keying_by_binding()
+    }
+
+    /// The catalog of a host that finds a pair's binding by its model
+    /// alone, as the standalone controller does: the validator refuses
+    /// through it a plan of several sides in a document that matches by a
+    /// fact of the request, by the plan's path.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn without_pairs_by_request(mut self) -> Self {
+        self.pairs_by_request = false;
+        self
+    }
+
+    /// Whether the host finds a pair's binding by the request it decides.
+    pub(crate) fn finds_pairs_by_request(&self) -> bool {
+        self.pairs_by_request
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -1070,8 +1092,8 @@ fn find<'a, T: ?Sized, B, F>(
 /// the table's number. The host says whether it states a request's tenant
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
-/// name and whether it holds a binding's labels. A factory has nothing to
-/// print.
+/// name, whether it holds a binding's labels and whether it finds a pair's
+/// binding by its request. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1085,6 +1107,7 @@ impl fmt::Debug for StageRegistry {
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
             .field("holds_labels", &self.holds_labels)
+            .field("pairs_by_request", &self.pairs_by_request)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

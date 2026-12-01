@@ -8,7 +8,15 @@
 //! each side's end. A request that states the later decode has it decided again
 //! behind the prefill's dispatch (`pair_round_robin_later`). The cell
 //! `pair_round_robin_three_sided` places the same pair under a document of
-//! three sides, whose encode side places nothing of a pair.
+//! three sides, whose encode side places nothing of a pair. A cell named
+//! `pair_..._by_size` places its pair behind a binding that asks a prompt's
+//! size, which no turn meets: each pair's binding is found by its request,
+//! and a decode decided again by the first binding of the pair's model.
+//! The cell `pair_round_robin_past_least_load` gives that binding a prefill
+//! profile that reads each worker's load: the two bindings differ in
+//! whether their rows stand, and each pair rests by its own binding's word.
+//! `pair_round_robin_beside_least_load` places the same two profiles under
+//! no match: the binding of that prefill profile names another model.
 //!
 //! `pair_sessions` places a pair of a session that comes back, under the
 //! rule a gateway's routing settings write for the sticky override
