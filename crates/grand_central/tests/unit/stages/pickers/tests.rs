@@ -219,6 +219,80 @@ fn a_flat_band_is_drawn_by_rank_as_the_slots_draw_it_one_by_one() {
     }
 }
 
+/// Rows that all score alike are drawn by rank at once, with no pass
+/// over their scores. The targets are the ranked draw's, seed for seed,
+/// and under a band of zero or more the ones the slots draw one by one:
+/// under every value a score takes and under zeros of both signs, over
+/// one row and more. Under a band below zero or no band, and over a pool
+/// one of whose rows differs, the pick is the ranked draw's too.
+#[test]
+fn rows_that_all_score_alike_are_drawn_by_rank_as_the_ranked_draw_draws_them() {
+    fn ranked(scores: &[f32], band: TieBand, seed: u64) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let slots = MAX_TARGETS.min(scores.len());
+        draw_ranked::<false>(&mut Draw::new(seed), scores, band, slots, |row| {
+            rows.push(row);
+        });
+        rows
+    }
+    fn one_by_one(scores: &[f32], band: TieBand, seed: u64) -> Vec<usize> {
+        let (mut draw, mut taken) = (Draw::new(seed), Vec::new());
+        while taken.len() < MAX_TARGETS.min(scores.len()) {
+            let open = |i: usize| !taken.contains(&i);
+            let Some(row) = draw_in_band(scores, band, &mut draw, open) else {
+                break;
+            };
+            taken.push(row);
+        }
+        taken
+    }
+    let values = [
+        0.0f32,
+        1.0,
+        -3.5,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let bands = [1e-6, 0.0, 0.2, f32::INFINITY, -0.2, -3e-8, f32::NAN].map(TieBand);
+    for rows in 1..=40usize {
+        let mut pools: Vec<Vec<f32>> = values.iter().map(|&value| vec![value; rows]).collect();
+        // Zeros of both signs are equal scores.
+        pools.push(
+            (0..rows)
+                .map(|row| if row % 2 == 0 { 0.0 } else { -0.0 })
+                .collect(),
+        );
+        // One row that differs, at the pool's end and at its second place.
+        let mut differs = vec![0.5f32; rows];
+        differs[rows - 1] = 0.25;
+        pools.push(differs);
+        let mut differs = vec![0.5f32; rows];
+        differs[1.min(rows - 1)] = 0.75;
+        pools.push(differs);
+        let pool: Vec<Candidate> = (0..rows as u32).map(|i| candidate(i, 0)).collect();
+        let kept = kept(rows as u32);
+        for scores in &pools {
+            for band in bands {
+                for seed in 0..25u64 {
+                    let facts = RequestFacts {
+                        seed,
+                        ..RequestFacts::default()
+                    };
+                    let mut out = Targets::new();
+                    Best.pick(&facts, &pool, &kept, scores, band, &mut out);
+                    let got: Vec<usize> = out.iter().map(|t| t.position as usize).collect();
+                    let said = format!("{scores:?} under {band:?}, seed {seed}");
+                    assert_eq!(got, ranked(scores, band, seed), "the ranked draw: {said}");
+                    if band.0 >= 0.0 {
+                        assert_eq!(got, one_by_one(scores, band, seed), "one by one: {said}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A band that ends among the five best is read off them, and the rows
 /// and the draws are the ones the passes over the pool give. The pick
 /// kept in this case reads by passes: single bands off the five, one
