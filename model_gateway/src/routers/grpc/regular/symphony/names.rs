@@ -50,7 +50,10 @@ fn reader_named(name: Option<&str>) -> Option<&str> {
 const PYTHONIC: &str = "pythonic";
 
 /// The legacy tool-call name the `steptml` table answers to, read as [`PYTHONIC`] is: its
-/// legacy parser read the calls alone, beside whatever reasoning parser read the thought.
+/// legacy parser read the calls alone, beside whatever reasoning parser read the thought. The
+/// legacy reasoning parser of the same name read the thought beside whatever read the calls:
+/// as a reasoning name alone it selects nothing ([`selection`]), and the table's thought side
+/// reads the thought where nothing else reads the model ([`thought_named`]).
 const STEP3: &str = "step3";
 
 /// The legacy tool-call name no table of the registry answers to: its own table
@@ -158,7 +161,8 @@ pub(crate) fn names_template(names: &Names) -> bool {
 /// parser's that reads its format, or a launcher's for a family whose table has no older
 /// parser); a legacy tool-call name no table of the registry answers to ([`unanswered`]); or
 /// nothing, by no name at all, or a reasoning name alone that no table answers to, since every
-/// table reads the thought channel, or one that gives way ([`gives_way`]). A `passthrough` name
+/// table reads the thought channel, or one that gives way ([`gives_way`]), or [`STEP3`], whose
+/// table answers to the tool-call name. A `passthrough` name
 /// names no reader ([`reader_named`]): the other name of the source selects as if it stood
 /// alone, and `passthrough` alone, or in both names, selects nothing. None of it is asked for a
 /// model whose cards mark a table: [`decided`] takes the mark first ([`read_over_by_the_mark`]).
@@ -177,11 +181,33 @@ fn selection(names: &Names) -> Selection {
     let reasoning = reader_named(names.reasoning.as_deref());
     match tool.or(reasoning).and_then(answering_to) {
         // A reasoning name alone that gives way: [`decision`] reads with its table where
-        // neither source selects anything.
-        Some(_) if tool.is_none() && reasoning.is_some_and(gives_way) => Selection::Nothing,
+        // neither source selects anything. [`STEP3`] alone as the reasoning name: the next
+        // source or the registry reads the model, and the name reads the thought where
+        // neither does ([`thought_named`]).
+        Some(_) if tool.is_none() && reasoning.is_some_and(selects_nothing_alone) => {
+            Selection::Nothing
+        }
         Some(table) => Selection::Table(table),
         None if tool.is_none() => Selection::Nothing,
         None => Selection::Legacy,
+    }
+}
+
+/// Whether `name`, a reasoning name a table answers to, selects nothing where it stands alone
+/// in a source: one that gives way ([`gives_way`]), or [`STEP3`], whose legacy reasoning parser
+/// read the thought beside whatever read the calls.
+fn selects_nothing_alone(name: &str) -> bool {
+    gives_way(name) || is_named(Some(name), STEP3)
+}
+
+/// The table whose thought side reads the thought under `name`, a reasoning name that stands
+/// alone and selects nothing, over a model nothing else reads ([`thought_named`]): the table
+/// that reads the thought alone for the name ([`thought_only`]), and the table of [`STEP3`].
+fn thought_alone(name: &str) -> Option<Table> {
+    if is_named(Some(name), STEP3) {
+        answering_to(name)
+    } else {
+        thought_only(name)
     }
 }
 
@@ -332,9 +358,9 @@ fn by_name_part(names: &ModelNames<'_>, model: &str) -> Arc<Format> {
 /// The table the reasoning name in force gives a model nothing else reads ([`decided`]: both
 /// sources select nothing and the registry does not know `model`). The name in force is the
 /// labels' before the flags', as the legacy parsers take it. One that gives way ([`gives_way`])
-/// reads with its table, whole. One a table reads the thought for ([`thought_only`]:
-/// `deepseek_r1`, `qwen3_thinking`, `base`, `glm45`, `nano_v3`) reads the thought with the
-/// name's own table: without its calls where the served name holds no part, or one that marks a
+/// reads with its table, whole. One a table reads the thought for ([`thought_alone`]:
+/// `deepseek_r1`, `qwen3_thinking`, `base`, `glm45`, `nano_v3`, and `step3`, whose table
+/// answers to the tool-call name) reads the thought with the name's own table: without its calls where the served name holds no part, or one that marks a
 /// table for the thought alone (`symphony::formats::table_for_name_part`), so the calls are
 /// handed on unread, in the content as written; laid on the table that reads the calls
 /// ([`paired`]) where a part of the served name marks a table whole, or where its longest part
@@ -346,7 +372,7 @@ fn thought_named(names: &ModelNames<'_>, model: &str) -> Option<Arc<Format>> {
     if gives_way(name) {
         return answering_to(name).map(Table::shared);
     }
-    let table = thought_only(name)?;
+    let table = thought_alone(name)?;
     Some(match table_for_name_part(model) {
         Some(NamePart::Whole(calls)) => paired(calls.shared(), table),
         Some(NamePart::NoRow) => paired(Arc::clone(&SARASHINA_TABLE), table),
@@ -595,11 +621,9 @@ pub(crate) fn tables_by_alias(names: &ModelNames<'_>, model: &str) -> Vec<(Strin
 /// parser of its own kind has that a table answers to (the table's own name, a launcher's name
 /// for a family whose table has no older parser, or a legacy parser's name of the other kind),
 /// and [`TEMPLATE_PARSER`], bind the other name to the same table or to nothing: the two names
-/// are one selection, and where the other name selects the legacy parsers ([`decision`]) those
-/// read by the names they are given and have no parser of that name. A legacy parser's name a
-/// table answers to is the legacy name it is in its own kind, and selects its table in the
-/// other. The error says what is wrong with which name, for the startup or registration
-/// failure.
+/// are one selection. A legacy parser's name a table answers to is the legacy name it is in
+/// its own kind, and selects its table in the other. The error says what is wrong with which
+/// name, for the startup or registration failure.
 pub(crate) fn check_names(
     parser: ParserChoice,
     names: &Names,
@@ -732,10 +756,11 @@ pub(crate) fn reasoning_open_for(read: &Reading, prompt: &str) -> Option<PromptT
         // replay, as every other table is: telling that model apart would take the legacy
         // registry's pattern match, which it offers only by building the parser, and no Gemma 4
         // tokenizer ships a response template today.
+        // A pair takes the rule with the thought laid on it: it goes with the thought read.
         Reading::Table(format, _) => Some(PromptThought {
             open: format.reasoning_open(prompt),
             closed: format.thought_closed(prompt),
-            alone: format.name() == Table::Gemma4.name(),
+            alone: format.thought_is_by_prompt_alone(),
         }),
         Reading::Legacy => None,
     }

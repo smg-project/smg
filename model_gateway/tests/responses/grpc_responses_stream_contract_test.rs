@@ -231,19 +231,12 @@ async fn responses_result_for_input(
     // Every answer names the parser that read it, as the chat route does: the
     // JSON answer and the SSE answer, with and without MCP tools (the MCP
     // stream's header comes from the startup barrier, the non-stream tool
-    // loop's from its last completion). Which reader it is follows the
-    // parser rule the route test pins, and this helper's own setup decides
-    // it: the `qwen` tool parser is configured exactly when an output is
-    // scripted, and under a configured tool parser the Symphony reader is
-    // chosen, so every scripted-output case names `symphony` (the scripted
-    // plain answer included) and the two unscripted cases `legacy`, as does
-    // a case whose request asks for the legacy reader.
+    // loop's from its last completion). Under Symphony, the default, a table
+    // reads every model (the plain table where no name and no rule gives
+    // one), so every case names `symphony`, the two unscripted cases
+    // included, but for a case whose request asks for the legacy reader.
     let parser = parser.as_ref().and_then(|value| value.to_str().ok());
-    let expected = if output.is_some() && !legacy_reader {
-        "symphony"
-    } else {
-        "legacy"
-    };
+    let expected = if legacy_reader { "legacy" } else { "symphony" };
     assert_eq!(
         parser,
         Some(expected),

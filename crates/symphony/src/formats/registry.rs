@@ -646,7 +646,7 @@ pub fn table_for_name_part(id: &str) -> Option<NamePart> {
 }
 
 /// The table whose thought a part of a served name names: the name rules of the legacy
-/// reasoning parsers ([`THOUGHT_PARTS`]), asked in their own order, and the first that `id`
+/// reasoning parsers (`THOUGHT_PARTS`), asked in their own order, and the first that `id`
 /// holds in any ASCII case stands. It is asked beside [`table_for_name_part`] and of every
 /// name, whatever that lookup answers: those parsers chose the reader of the thought apart
 /// from the reader of the calls, so one name can mark one table for its calls and name

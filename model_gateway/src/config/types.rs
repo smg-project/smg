@@ -61,8 +61,9 @@ pub enum ParserChoice {
     /// for `muse_spark`); `hf` selects the model's response template's table; a reasoning name
     /// alone that no table answers to selects nothing; `passthrough` names no parser, and the
     /// table that reads the model leaves that channel as written (both names: the whole output
-    /// is content); any other legacy tool-call parser's name, and a model no table reads, keep
-    /// the legacy parsers.
+    /// is content); `sarashina` reads the calls with its own table, and a model nothing else
+    /// reads is read by the plain table: its whole output is content. No name selects the
+    /// legacy parsers.
     #[default]
     Symphony,
 }

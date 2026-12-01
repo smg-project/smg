@@ -589,7 +589,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         symphony_telemetry::FALLBACK,
-        "Requests Symphony was configured for (the --parser flag or the request's X-SMG-Parser header) that the legacy parsers read instead of a table, by reason (no_table: the registry has no table for the model and nothing names one; reasoning_name_only: a reasoning parser name alone that no table answers to; legacy_tool_name: a legacy tool-call parser name no table answers to), under the table none"
+        "Requests Symphony was configured for (the --parser flag or the request's X-SMG-Parser header) that the legacy parsers read instead of a table. No longer incremented: a table reads every such request, so the series (reasons no_table, reasoning_name_only, legacy_tool_name, under the table none) are published at zero and stay there, kept so that existing queries resolve"
     );
     describe_counter!(
         symphony_telemetry::REFUSED,

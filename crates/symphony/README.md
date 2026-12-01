@@ -240,14 +240,14 @@ name whose format a table reads to that table (`qwen` for `qwen3`, `qwen_xml` fo
 launcher's `muse` for `muse_spark`; a family's name reads with the table of the family's current
 line, `minimax` for `minimax_m3`, and the M2 line names `minimax_m2`; the map is the gateway's `routers::grpc::utils::ALIASES`, beside
 its parser resolution), so a deployment's existing flags keep a working parser under Symphony, the
-gateway's default parser; a legacy name no table answers to keeps the legacy parsers as a tool-call
-name and selects nothing as a reasoning name alone (`passthrough` names no reader in either place:
+gateway's default parser; a legacy tool-call name no table of the registry answers to (`sarashina`)
+reads the calls with its own table, and a reasoning name no table answers to selects nothing alone (`passthrough` names no reader in either place:
 the table that reads the model hands the calls, or the thought, on in the content as written); a
 reasoning name whose thought a table reads (`deepseek_r1`, `qwen3_thinking`, `base`, `glm45`,
-`nano_v3`) selects nothing alone either, and where nothing else reads the model it is read by a
+`nano_v3`), and `step3` as a reasoning name, selects nothing alone either, and where nothing else reads the model it is read by a
 table: the one a part of the served name marks for the whole output, else its own table without
 its calls, so the thought is read and the calls stay in the content as written (a served name whose
-longest part marks no row keeps the legacy parsers). The gateway lists each name no table answers
+longest part marks no row reads the calls with the table of `sarashina`). The gateway lists each name no table answers
 to with the reason (`utils::UNANSWERED`); its test over both legacy registries holds every legacy
 name to one of four: a table's own name (`qwen3`, `gemma4`), a row of `ALIASES`, a reasoning name
 whose thought a table reads, or a row of `UNANSWERED`. A name

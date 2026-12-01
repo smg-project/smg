@@ -423,6 +423,13 @@ pub struct Format {
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
+    /// Whether the prompt alone says that the thought is open
+    /// ([`Self::thought_is_by_prompt_alone`]).
+    prompt_alone: bool,
+    /// The opener of a thought laid on this table beside an opener of its own, both standing
+    /// as turn anchors ([`Self::with_thought_of`]): what [`Self::unprompted`] writes for the
+    /// turn's opener of such a pair.
+    paired_opener: Option<String>,
     /// The turn is a run of addressed messages ([`Format::addressed_messages`]).
     addressed_messages: bool,
     /// Whether the thought's close ends every message of the conversation alike, so that a
@@ -556,6 +563,8 @@ impl Format {
             stop_tokens: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
+            prompt_alone: false,
+            paired_opener: None,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
@@ -1113,6 +1122,23 @@ impl Format {
         self
     }
 
+    /// The template opens the thought in some turns alone (behind a tool response), so a
+    /// request's thinking switch says nothing about where a new turn starts: the replay of
+    /// the prompt alone tells whether the model is inside its thought
+    /// ([`Self::thought_is_by_prompt_alone`]). A fact of the thought: a pair takes it with
+    /// the thought it lays ([`Self::with_thought_of`]). Parsing does not change.
+    #[must_use]
+    pub fn thought_by_prompt_alone(mut self) -> Self {
+        self.prompt_alone = true;
+        self
+    }
+
+    /// Whether the replay of the prompt alone tells that the model is inside its thought,
+    /// without the request's thinking switch ([`Self::thought_by_prompt_alone`]).
+    pub fn thought_is_by_prompt_alone(&self) -> bool {
+        self.prompt_alone
+    }
+
     /// The table for a pair of names, one that picks the reading of the calls and one that picks
     /// the reading of the thought: this table's calls with the thought of `other`'s table. This
     /// table keeps its calls and every row of them; its own thought becomes content as written
@@ -1137,6 +1163,20 @@ impl Format {
     /// ([`Self::without_reasoning`], [`Self::without_calls`]) are made of the result as of any
     /// table: where the request does not separate the thought, its markers are content as
     /// written and move nothing.
+    ///
+    /// Two rules keep the pair on the turn of the model. A row that leaves the thought for the
+    /// space between two messages (the frame of a table that starts in a message header) is
+    /// laid as one into this table's first state, so the marker that ends the thought's
+    /// message closes the thought here too. And where both tables name a turn opener both
+    /// start a turn, as turn anchors into the first state, the thought's first: the prompt of
+    /// the model the calls are named for and the prompt of the thought's model are each
+    /// replayed from the last turn, so a marker of the thought that an earlier message quotes
+    /// opens none, and a prompt that holds neither opener is not replayed
+    /// ([`Self::unprompted`] writes the thought's opener for such a pair). Under a thought
+    /// that brings an unopened row this table's opener stays the one opener, and a prompt
+    /// without it starts in the row's state.
+    /// The pair takes the thought's word on the prompt as well
+    /// ([`Self::thought_is_by_prompt_alone`]).
     #[must_use]
     pub fn with_thought_of(self, other: &Format) -> Self {
         let side = other.thought_side();
@@ -1183,6 +1223,11 @@ impl Format {
             }
         }
         let thinks = |state: usize| other.emits(state) == Emits::Reasoning;
+        // Out of a thought into the space between two messages (a state of the frame where
+        // `other` starts in a message header): the marker ends the thought's message, and the
+        // thought with it, so the row stands as one into this table's first state.
+        let frame = other.message_frame();
+        let leaves = |row: &Transition| thinks(row.from) && frame[row.to];
         let lists = [
             &other.leading_transitions,
             &other.transitions,
@@ -1202,7 +1247,8 @@ impl Format {
         for (list, rows) in lists.into_iter().enumerate() {
             let laid = &mut laid[list.min(1)];
             for row in rows.iter().filter(|row| markers.contains(&row.on)) {
-                let (Some(from), Some(to)) = (places[row.from], places[row.to]) else {
+                let to = places[row.to].or_else(|| leaves(row).then_some(0));
+                let (Some(from), Some(to)) = (places[row.from], to) else {
                     continue;
                 };
                 let Some(on) = self.thought_terminal(&other.terminals[row.on], &own_calls) else {
@@ -1241,6 +1287,8 @@ impl Format {
         // Where a turn begins is the thought's to say: the prompt opens it or closes it.
         let begins = other.turn_opener.is_some() || !other.anchors.is_empty();
         if begins && self.start.is_none() {
+            let own = self.turn_opener.take();
+            self.paired_opener = None;
             self.turn_opener.clone_from(&other.turn_opener);
             self.anchors = other
                 .anchors
@@ -1252,6 +1300,24 @@ impl Format {
                     })
                 })
                 .collect();
+            // Where both tables name an opener the prompt may be of either model: both start
+            // a turn, as anchors into the first state (a table names an opener or anchors),
+            // the thought's first, and the replay starts behind the last one found. A thought
+            // that brings an unopened row needs the one opener the row is told by: this table
+            // keeps its own there, and a prompt without it starts in the row's state.
+            if let Some(own) = own {
+                if other.unopened.is_some() && self.turn_opener.is_some() {
+                    self.turn_opener = Some(own);
+                } else if let Some(thought) =
+                    self.turn_opener.take_if(|thought| thought.text != own.text)
+                {
+                    self.paired_opener = Some(thought.text.clone());
+                    self.anchors = [thought.text, own.text]
+                        .into_iter()
+                        .map(|text| Anchor { text, state: 0 })
+                        .collect();
+                }
+            }
             let holds_a_call = |state: usize| self.emits(state) == Emits::Arguments;
             self.unopened = other.unopened.as_ref().and_then(|row| {
                 let state = places[row.state].filter(|&state| !holds_a_call(state))?;
@@ -1262,6 +1328,7 @@ impl Format {
             });
             self.close_ends_every_message = other.close_ends_every_message;
         }
+        self.prompt_alone = other.prompt_alone;
         self.rebuild_scanner_markers();
         self
     }
@@ -2010,7 +2077,10 @@ impl Format {
     /// is lost there as it is with no prompt at all. A caller that has the prompt replays the
     /// prompt.
     pub fn unprompted(&self, text: &str) -> String {
-        let opener = self.turn_opener().unwrap_or_default();
+        let opener = self
+            .turn_opener()
+            .or(self.paired_opener.as_deref())
+            .unwrap_or_default();
         if let Some(unopened) = &self.unopened {
             let read = |row: &Transition| {
                 row.from == unopened.state && self.terminal_text(row.on) == opener
@@ -3264,6 +3334,87 @@ mod tests {
         let (content, reasoning, calls) = said(&events(read, "", &output));
         assert_eq!(reasoning, "a thought");
         assert_eq!((content, calls), (format!("an answer{A_CALL}"), 0));
+    }
+
+    #[test]
+    fn with_thought_of_closes_the_thought_where_its_message_ends() {
+        // Inkling ends the thought's message by the marker that ends every message: the row
+        // leads into the space between two messages, which stands for the receiver's first
+        // state, so the thought closes there and the call behind it is read.
+        let laid = with_calls().with_thought_of(&crate::formats::inkling());
+        assert_eq!(laid.validate(), Ok(()));
+        let output = format!("<|content_thinking|>plan<|end_message|>{A_CALL}");
+        let (content, reasoning, calls) = said(&events(laid, "", &output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("", "plan", 1)
+        );
+    }
+
+    #[test]
+    fn with_thought_of_keeps_the_receivers_opener_as_a_start_of_a_turn() {
+        // The prompt is of the model the calls table is named for: its last turn is found by
+        // the receiver's own opener, so a marker of the laid thought that an earlier message
+        // quotes unmatched opens no thought and the answer is content.
+        let laid = with_calls().with_thought_of(&thinks("[THINK]", "[/THINK]", "<|turn|>"));
+        assert_eq!(laid.validate(), Ok(()));
+        let prompt = "<|im_start|>user\nwhat is [THINK]?<|im_end|>\n<|im_start|>assistant\n";
+        assert!(!laid.reasoning_open(prompt));
+        let (content, reasoning, calls) = said(&events(laid.clone(), prompt, "a plain answer"));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("a plain answer", "", 0)
+        );
+        // A thought the template opens behind that opener is open.
+        assert!(laid.reasoning_open("<|im_start|>assistant\n[THINK]"));
+    }
+
+    #[test]
+    fn with_thought_of_starts_a_turn_at_the_thoughts_opener_too() {
+        // The mirrored prompt, of the model the thought is named for: its last turn is found by
+        // the thought's opener. Both openers stand as turn anchors, the thought's first, so a
+        // marker quoted before that turn opens no thought there either.
+        let laid = with_calls().with_thought_of(&thinks("[THINK]", "[/THINK]", "<|turn|>"));
+        assert_eq!(laid.validate(), Ok(()));
+        assert_eq!(laid.turn_opener(), None);
+        assert_eq!(laid.turn_texts(), ["<|turn|>", "<|im_start|>assistant"]);
+        let prompt = "<|user|>what is [THINK]?<|turn|>";
+        assert!(!laid.reasoning_open(prompt));
+        let (content, reasoning, calls) = said(&events(laid.clone(), prompt, "a plain answer"));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("a plain answer", "", 0)
+        );
+        assert!(laid.reasoning_open("<|user|>what is [THINK]?<|turn|>[THINK]"));
+        // A prompt that holds neither opener is not replayed.
+        assert!(!laid.reasoning_open("what is [THINK]?"));
+        // With no prompt the thought's opener stands for the turn's, as where it stood alone.
+        assert_eq!(laid.unprompted("a plain answer"), "<|turn|>");
+        assert_eq!(laid.unprompted("a plan[/THINK]an answer"), "<|turn|>");
+        // An opener both tables name stays the one opener.
+        let same =
+            with_calls().with_thought_of(&thinks("[THINK]", "[/THINK]", "<|im_start|>assistant"));
+        assert_eq!(same.validate(), Ok(()));
+        assert_eq!(same.turn_opener(), Some("<|im_start|>assistant"));
+        // A thought that brings an unopened row leaves this table its one opener: a prompt
+        // without it starts in the row's state and is not replayed.
+        let rowed =
+            thinks("[THINK]", "[/THINK]", "<|turn|>").unopened_turn_starts_in("content", "<|end|>");
+        let kept = with_calls().with_thought_of(&rowed);
+        assert_eq!(kept.validate(), Ok(()));
+        assert_eq!(kept.turn_opener(), Some("<|im_start|>assistant"));
+        assert!(!kept.reasoning_open("<|user|>what is [THINK]?<|turn|>"));
+    }
+
+    #[test]
+    fn with_thought_of_takes_the_prompt_alone_rule_with_the_thought() {
+        let thought = || thinks("[THINK]", "[/THINK]", "<|turn|>");
+        let alone = with_calls().with_thought_of(&thought().thought_by_prompt_alone());
+        assert!(alone.thought_is_by_prompt_alone());
+        let heard = with_calls()
+            .thought_by_prompt_alone()
+            .with_thought_of(&thought());
+        assert!(!heard.thought_is_by_prompt_alone());
     }
 
     #[test]

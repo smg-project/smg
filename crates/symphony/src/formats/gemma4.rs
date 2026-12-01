@@ -33,6 +33,7 @@ pub fn gemma4() -> Format {
         .transition("call", "call_close", "content")
         .calls(CallSyntax::Gemma(Spelling::GEMMA4))
         .opens_turn("<|turn>model")
+        .thought_by_prompt_alone()
         .with_layout(super::calls_layout(""))
 }
 
