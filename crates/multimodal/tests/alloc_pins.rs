@@ -30,11 +30,12 @@ mod common;
 use std::{
     io::Cursor,
     path::Path,
-    sync::{atomic::Ordering, Arc, Mutex, MutexGuard},
+    sync::{Arc, Barrier, Mutex, MutexGuard},
+    thread,
 };
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, BYTES, CALLS, LARGE, LARGE_CALLS};
+use common::counting_alloc::{Counting, LARGE, OWN};
 use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
@@ -54,8 +55,9 @@ use llm_multimodal::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The counters are process-wide and libtest runs tests on parallel threads: every
-/// measured window holds this lock.
+/// A window counts its own thread alone, but what a path allocates depends on what the
+/// process holds (its buffer pool, its parallelism mode) and libtest runs tests on
+/// parallel threads: every measured window holds this lock.
 static WINDOW: Mutex<()> = Mutex::new(());
 
 fn window() -> MutexGuard<'static, ()> {
@@ -72,16 +74,45 @@ struct Count {
 }
 
 fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
-    let calls = CALLS.load(Ordering::Relaxed);
-    let bytes = BYTES.load(Ordering::Relaxed);
-    let large = LARGE_CALLS.load(Ordering::Relaxed);
+    let [calls, bytes, large] = OWN.get();
     let value = work();
+    let [calls_after, bytes_after, large_after] = OWN.get();
     let count = Count {
-        calls: CALLS.load(Ordering::Relaxed) - calls,
-        bytes: BYTES.load(Ordering::Relaxed) - bytes,
-        large: LARGE_CALLS.load(Ordering::Relaxed) - large,
+        calls: calls_after - calls,
+        bytes: bytes_after - bytes,
+        large: large_after - large,
     };
     (value, count)
+}
+
+/// A window reads what its own thread allocates: a thread that allocates beside it, as
+/// the test harness and a test that starts or ends do, adds nothing to it.
+#[test]
+fn a_counted_window_reads_its_own_thread_alone() {
+    let _window = window();
+    let (start, done) = (Barrier::new(2), Barrier::new(2));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..1000 {
+                drop(std::hint::black_box(Vec::<u8>::with_capacity(64)));
+            }
+            done.wait();
+        });
+        let ((), count) = counted(|| {
+            start.wait();
+            done.wait();
+        });
+        assert_eq!(
+            count,
+            Count {
+                calls: 0,
+                bytes: 0,
+                large: 0
+            },
+            "a thread beside the window allocated 1,000 times"
+        );
+    });
 }
 
 /// The Qwen3-VL family's image preprocessing settings (its checkpoint's
