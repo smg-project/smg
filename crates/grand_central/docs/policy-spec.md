@@ -410,11 +410,12 @@ A binding with no block says the defaults.
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
 - A standalone controller's decision reads the verdict its load monitor writes on the worker. Its overload series count that monitor's verdicts.
 
-**When the overload veto refuses every usable worker.** `shed_when_all_vetoed` controls the fallback of the `single` plan, the fallback of a pair's decode pool, and what a plain ring does.
+**When the overload veto refuses every usable worker.** `shed_when_all_vetoed` controls the fallback of the `single` plan, a pair's decode pool and an encode pool, and what a plain ring does.
 
 - A worker under its thresholds that only the liveness check doubts is not refused by this veto.
 - For a decode pool that a pair uses, the binding selected at prefill supplies the overload policy.
-- That binding supplies an encode pool's shed word too, where its plan is `epd`.
+- That binding supplies an encode pool's word too, where its plan is `epd`. Under `false` the items go to encoders over their thresholds where the veto left none open. Under `true` they are shed as saturated there.
+- One encoder open under the veto keeps it standing for every other: no item is steered past an open encoder. A hard filter listed behind the veto that refuses an encoder the veto kept leaves a missing endpoint, under either word.
 
 ### Sessions
 

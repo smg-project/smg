@@ -29,7 +29,7 @@ This page says what a decision books and what the service refuses. It also cover
 - Draining, not-ready and breaker holds stay refused by the health check.
 - In a host's own process a pair's first decision takes both halves of that fallback, over its prefills and its decodes. A decode asked again behind its prefill takes both too.
 - The encoders of an `epd` decision take the overload half alone. Where the overload veto left no encoder open, the encode profile places the items among the encoders over their thresholds. Under `shed_when_all_vetoed: true` they shed as saturated there.
-- An encoder under a liveness doubt takes no item. Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name.
+- An encoder under a liveness doubt takes no item. Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name. That holds where a hard filter listed behind the veto refuses an encoder the veto kept.
 
 **What is a shed.**
 
