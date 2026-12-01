@@ -749,10 +749,10 @@ struct RoutingArgs {
     /// discovers and health-checks no worker of its own and polls no load.
     /// The controller decides a request's worker on the routes that ask it
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
-    /// engine places every other request over that list, and a request
-    /// whose answer does not come in time. Needs --grand-central on and
-    /// Linux or macOS, and is refused beside worker URLs, a discovery
-    /// provider or a mesh
+    /// engine places every other request over that list. On those routes it
+    /// also decides a request with no session, no answer in time or no
+    /// target it can send to. Needs --grand-central on and Linux or macOS,
+    /// and is refused beside worker URLs, a discovery provider or a mesh
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
