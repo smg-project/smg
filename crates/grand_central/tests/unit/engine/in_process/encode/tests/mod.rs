@@ -1882,8 +1882,9 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
 /// no veto the pair and the encoder are of that place. A veto on the
 /// encoder there, with a hold or without, moves the key alone: the pair
 /// stays. A place past the list's end masks nothing. The encode side lifts
-/// no veto: with every encoder masked the request is shed under the encode
-/// side's stage, as with no encoder ready, and what was placed is emptied.
+/// no such veto: with every encoder masked the request is shed under the
+/// encode side's stage, as with no encoder ready, and what was placed is
+/// emptied.
 #[test]
 fn an_encode_requests_encoders_read_their_own_lists_vetoes() {
     let mut host = Host::of(2, 2, 2);
