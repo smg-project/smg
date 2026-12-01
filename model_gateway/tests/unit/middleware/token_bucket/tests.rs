@@ -340,7 +340,7 @@ async fn test_no_lost_wakeup_under_tight_release_acquire_loop() {
 async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tracing_subscriber::layer::SubscriberExt;
+    use crate::observability::logging::test_support::test_subscriber;
 
     struct Message<'a>(&'a mut String);
     impl tracing::field::Visit for Message<'_> {
@@ -381,7 +381,7 @@ async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
         lines: Arc::clone(&lines),
         locked: Arc::clone(&locked),
     };
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(probe));
+    let _subscriber = test_subscriber(probe);
 
     assert!(bucket.try_acquire(1.0).is_ok());
     bucket.return_tokens_sync(1.0);
