@@ -603,10 +603,14 @@ async fn read_on_to_cursor<R: LinkReads + Send>(
 }
 
 /// A list read over `reads`: `limit` rows behind `after`. The first batch is the whole
-/// read unless it held a row that expired: such a row leaves its link in the index, so
-/// a batch can come back short while live rows follow it. The read then goes on behind
-/// the last link it read, and only then, so a read that met no expired row asks
-/// nothing more. A further batch asks the rows owed, [`EXPIRED_STRIDE`] at least. A
+/// read unless it leaves rows owed while the index may hold more. Two things leave rows
+/// owed so. A row that expired: it leaves its link in the index, so a batch can come
+/// back short while live rows follow it. And 32 or more links that share a cursor's
+/// score and read before it, the room [`index_count`] asks past the count: a read
+/// behind a cursor starts at the first link of its score, so it then holds fewer links
+/// behind the cursor than the count. The read then goes on behind the last link it
+/// read, and only then, so a read that met neither asks nothing more. A further batch
+/// asks the rows owed, [`EXPIRED_STRIDE`] at least. A
 /// link written again between two batches comes back behind the cursor: its row is
 /// listed once, the batch that read it again is short by it as by an expired row, and
 /// the next batch starts behind the last link read, so it is not read a third time.
@@ -652,8 +656,6 @@ async fn list_walk<R: LinkReads + Send>(
         ended = !more
             && ids.is_empty()
             && (first || after.as_ref() == items.last().map(|item| &item.id.0));
-        // The links this batch read: one that brings no new row leaves the batch short.
-        let read = ids.len();
         // The last link read where the drop takes it: the next batch starts behind it.
         let mut listed_last = None;
         if !first {
@@ -673,7 +675,6 @@ async fn list_walk<R: LinkReads + Send>(
         // was listed before or lies past the count stands behind the rows.
         ended = !more && listed_last.is_none() && items.last().map(|item| &item.id.0) == ids.last();
         let owed = limit.saturating_sub(items.len());
-        let short = live < read;
         let run_of_expired = !first && live == 0;
         // Newest first, nothing older than an expired row is live where retention took it:
         // a batch that held a live row and ends in an expired one ends the read. Its last
@@ -681,7 +682,10 @@ async fn list_walk<R: LinkReads + Send>(
         // every live row it read.
         let expired_tail =
             reads.newest_first() && live > 0 && items.last().map(|item| &item.id.0) != ids.last();
-        if owed == 0 || !more || !short || run_of_expired || expired_tail {
+        // The read goes on while it owes rows and the index may hold more: the batch held
+        // an expired row or a link listed before, or links that share its cursor's score
+        // took the room of the read.
+        if owed == 0 || !more || run_of_expired || expired_tail {
             break;
         }
         after = listed_last.or_else(|| ids.into_iter().next_back());
