@@ -1267,6 +1267,101 @@ fn byte_fallback_stream_end_releases_held_text_but_not_a_cut_character() {
     assert_decodes(&tokenizer, &cases);
 }
 
+/// A byte behind a lost run stays on that run through a special token the
+/// stream skips: the token renders nothing and does not split the run, so
+/// the byte is one more replacement character, as it is in the same stream
+/// without the token and in the full decode. It is not a character the end
+/// of the stream cut short, also where it is a lead byte.
+#[test]
+fn byte_fallback_lost_run_goes_on_behind_a_skipped_special_token() {
+    use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
+    let tokenizer = byte_fallback_full_tokenizer(Vec::new());
+    let stream = |ids: &[u32]| {
+        let mut decoder =
+            StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), true);
+        let mut text = String::new();
+        for &id in ids {
+            if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+            text.push_str(&delta);
+        }
+        text
+    };
+    // The word, three lead bytes and an invalid byte (the run is lost at its
+    // fourth byte), then a lead byte, of two or of three, as the last token.
+    let (word, lead_of_three, invalid, special) = (1, 0xE6 + 2, 0xFF + 2, 258);
+    for last in [0xC3 + 2, lead_of_three] {
+        let plain = [
+            word,
+            lead_of_three,
+            lead_of_three,
+            lead_of_three,
+            invalid,
+            last,
+        ];
+        let mut with_special = plain.to_vec();
+        with_special.insert(5, special);
+        let full = tokenizer.decode(&with_special, true).unwrap();
+        assert_eq!(full.matches('\u{FFFD}').count(), 5, "the full decode");
+        assert_eq!(stream(&plain), full, "without the special token");
+        assert_eq!(stream(&with_special), full, "with the special token");
+    }
+}
+
+/// Bytes behind a lost run and a special token the stream skips cost what
+/// they cost without the token: each streams its replacement character at
+/// once, and the window stays the lost run instead of growing with them.
+#[test]
+fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() {
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    let tokenizer = byte_fallback_full_tokenizer(Vec::new());
+    let (word, invalid, special) = (1u32, 0xFF + 2, 258);
+    // A lost run, then 1,024 two-byte characters: bytes of the same run, one
+    // replacement character each in the full decode.
+    let read = |with_special: bool| {
+        let mut ids = vec![word, invalid, invalid, invalid, invalid];
+        if with_special {
+            ids.push(special);
+        }
+        for _ in 0..1024 {
+            ids.extend([0xC3 + 2, 0xA9 + 2]);
+        }
+        let mut decoder =
+            StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), true);
+        let (mut text, mut steps_with_text, mut max_window) = (String::new(), 0, 0);
+        let before = rendered_ids();
+        for &id in &ids {
+            if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                text.push_str(&delta);
+                steps_with_text += 1;
+            }
+            max_window = max_window.max(decoder.sequence_window_len());
+        }
+        let rendered = rendered_ids() - before;
+        if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+            text.push_str(&delta);
+        }
+        let full = tokenizer.decode(&ids, true).unwrap();
+        assert_eq!(text, full, "the whole text, special token: {with_special}");
+        (steps_with_text, max_window, rendered)
+    };
+    let plain = read(false);
+    assert!(
+        plain.1 <= 8 && plain.2 <= 64,
+        "the run without the token: {plain:?}"
+    );
+    assert_eq!(
+        read(true),
+        plain,
+        "steps with text, largest window, ids rendered"
+    );
+}
+
 /// A byte-level stream keeps complete held text and invalid bytes, but drops
 /// the bytes of a character the end cut short. A literal replacement
 /// character remains text through `Sequence` and the stop decoder alike.

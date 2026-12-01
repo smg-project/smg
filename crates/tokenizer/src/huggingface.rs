@@ -1642,6 +1642,10 @@ impl HuggingFaceTokenizer {
     /// `tokenizers` decode by the added vocabulary), so it adds nothing to a
     /// window's text wherever it stands in it. A byte-level vocabulary
     /// answers no: its streams do not step through a window.
+    // Inlined by request: with its second caller (the lost-run check) the
+    // compiler stopped inlining it into the window step, a call of 12
+    // instructions for every skipped special token of a run.
+    #[inline]
     fn skipped_in_window(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         if let Some(table) = &self.pieces {
             return table.skips(id, skip_special_tokens);
@@ -2858,11 +2862,9 @@ impl HuggingFaceTokenizer {
                 *prefix = prefill;
             }
         }
-        if self.has_byte_fallback
-            && !eager
-            && self.tainted_run(ids, prefix, *prefix_index)
-            && self.byte_fallback_value(token_id).is_some()
-        {
+        let lost_run =
+            self.has_byte_fallback && !eager && self.tainted_run(ids, prefix, *prefix_index);
+        if lost_run && self.byte_fallback_value(token_id).is_some() {
             // A run that cannot become valid any more renders as one
             // replacement character per byte whatever follows: stream that
             // character now, without a decode. The window keeps the bytes that
@@ -2880,6 +2882,13 @@ impl HuggingFaceTokenizer {
                 text: Some('\u{FFFD}'.to_string()),
                 prefix_mismatch: false,
             }));
+        }
+        if lost_run && self.skipped_in_window(token_id, skip_special_tokens) {
+            // A special token the stream skips renders nothing and does not
+            // split the run in the decode. It leaves no id in the window, so
+            // the window stays the lost run and the bytes behind the token
+            // stream as they do without it.
+            return Ok(Stepped::Step(DecodeStep::default()));
         }
         if let Some(table) = &self.pieces {
             // Nothing pending and a plain piece: the window's text grows by
