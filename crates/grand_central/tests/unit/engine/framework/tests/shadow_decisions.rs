@@ -1566,3 +1566,19 @@ fn a_shadow_that_shows_its_rows_reads_rows_written_for_it() {
     assert!(shadow.is_some());
     assert_eq!(handed(&opens).len(), 1, "one open under the assignment");
 }
+
+/// A shadow's run marks its thread until it ends, and no longer. A run
+/// inside another leaves the outer one's mark standing at its own end: the
+/// close of the outer run's scopes still reads it.
+#[cfg(feature = "wasm")]
+#[test]
+fn a_shadows_run_marks_its_thread_until_it_ends() {
+    assert!(!ShadowRun::on_this_thread());
+    let outer = ShadowRun::enter();
+    let inner = ShadowRun::enter();
+    assert!(ShadowRun::on_this_thread());
+    drop(inner);
+    assert!(ShadowRun::on_this_thread(), "the outer run still stands");
+    drop(outer);
+    assert!(!ShadowRun::on_this_thread());
+}

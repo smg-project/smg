@@ -262,6 +262,31 @@ fn a_call_may_spend_its_frames_or_what_is_left_where_that_is_less() {
     assert_eq!(widest.grant_call(7, u32::MAX, 1), (7, u32::MAX));
 }
 
+/// A frame is taken whole or not at all, to the microsecond: a budget that
+/// holds it is drawn by it, and one a microsecond short stays as it is. So
+/// the second of two takes reads what the first left.
+#[cfg(feature = "wasm")]
+#[test]
+fn a_frame_is_taken_whole_where_what_is_left_holds_it() {
+    // What is left of a budget of 1,000, the frame, whether it is taken,
+    // and what is left behind the take.
+    let table = [
+        (1_000, 400, true, 600),
+        (400, 400, true, 0),
+        (399, 400, false, 399),
+        (0, 400, false, 0),
+        (0, 0, true, 0),
+    ];
+    for (left, frame, taken, behind) in table {
+        let mut held = budget(1_000, left);
+        assert_eq!(held.take_whole(frame), taken, "{frame} under {left}");
+        assert_eq!(left_and_seed(&held), (behind, 1_000));
+    }
+    let mut two = budget(1_000, 700);
+    assert_eq!([two.take_whole(400), two.take_whole(400)], [true, false]);
+    assert_eq!(left_and_seed(&two), (300, 1_000));
+}
+
 /// A decision's sample is read over the frames its plugin was given, at
 /// most the budget as seeded, whatever is left of it.
 #[test]

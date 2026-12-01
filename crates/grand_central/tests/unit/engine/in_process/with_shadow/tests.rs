@@ -30,12 +30,15 @@ use smg_worker::{
 
 use super::super::single::{
     self,
-    tests::{answered, decided, hashed_document, lending, lending_under, pool, Asks, MODEL},
+    tests::{
+        answered, decided, hashed_document, lending, lending_map_of, lending_under, pool, Asks,
+        MODEL,
+    },
 };
 use crate::{
     document::spec::{
         AffinitySource, AppliedSpec, Assignment, BestParams, PickStage, PolicySpec,
-        PrefixAffinityParams, ProfileSpec, ScoreStage, ShadowSpec, WarmupSliceParams,
+        PrefixAffinityParams, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, WarmupSliceParams,
     },
     engine::{
         decision::{Decision, ShadowKind, ShedReason, Targets},
@@ -1562,16 +1565,18 @@ const FRAME: u32 = 20_000;
 /// plugin's stage does, and states [`FRAME`]. It keeps every row. Under
 /// the name `framed` it keeps what each open was handed. Under the name
 /// `waits` its open takes a frame and a half on the clock and keeps
-/// nothing: a live decision's wait for a plugin of its own.
+/// nothing: a live decision's wait for a plugin of its own. Under the name
+/// `framed-by-row` it is `framed` that answers row by row, as a host's own
+/// stage may and a plugin's does not.
 #[derive(Debug)]
 struct Framed {
-    waits: bool,
+    name: &'static str,
     opens: Opens,
 }
 
 impl DecisionScope for Framed {
     fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
-        if self.waits {
+        if self.name == "waits" {
             thread::sleep(Duration::from_micros(u64::from(FRAME) * 3 / 2));
             return;
         }
@@ -1589,15 +1594,15 @@ impl DecisionScope for Framed {
 
 impl Filter for Framed {
     fn name(&self) -> &'static str {
-        if self.waits {
-            "waits"
-        } else {
-            "framed"
-        }
+        self.name
     }
 
     fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
         true
+    }
+
+    fn row_wise(&self) -> bool {
+        self.name == "framed-by-row"
     }
 
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -1605,15 +1610,15 @@ impl Filter for Framed {
     }
 }
 
-/// Adds the stages `framed` and `waits` ([`Framed`]) to `stages`, and
-/// answers what the scopes of `framed` are handed.
+/// Adds the stages `framed`, `waits` and `framed-by-row` ([`Framed`]) to
+/// `stages`, and answers what the scopes of the two framed ones are handed.
 fn framed_into(stages: &mut StageRegistry) -> Opens {
     let opens = Opens::default();
-    for (name, waits) in [("framed", false), ("waits", true)] {
+    for name in ["framed", "waits", "framed-by-row"] {
         let kept = Arc::clone(&opens);
         let added = stages.filter(name, move || {
             Box::new(Framed {
-                waits,
+                name,
                 opens: Arc::clone(&kept),
             })
         });
@@ -1622,7 +1627,7 @@ fn framed_into(stages: &mut StageRegistry) -> Opens {
     opens
 }
 
-/// The crate's own stages with `framed` and `waits` ([`framed_into`]).
+/// The crate's own stages with those of [`framed_into`].
 fn framed_stages() -> (StageRegistry, Opens) {
     let mut stages = StageRegistry::builtin();
     let opens = framed_into(&mut stages);
@@ -1773,4 +1778,59 @@ fn a_shadow_that_shows_its_rows_and_sheds_is_counted_beside_the_live_answer() {
     assert_eq!(handed(&opens).len(), 1, "the shadow was asked");
     assert_eq!(seen.shadows(), 1);
     assert_eq!(kinds(&engine), [0, 0, 1, 0], "another outcome, counted");
+}
+
+/// Inside a placement map its host lends, a shadow profile that shows its
+/// rows to a plugin is held as one that shows none
+/// ([`a_shadow_held_to_another_test_is_skipped_inside_a_lent_placement_map`]).
+/// The shadow here holds a host's own stage that opens a scope and answers
+/// row by row. So it draws first, and beside a scorer that weighs every
+/// holder its rows are named under a cap that cannot fill, as the live
+/// profile's are: its word is the live rows shown
+/// ([`ShadowRows::SameShown`]), which compares no test. Its own test of a
+/// row is not known to be the live profile's. So behind a request that
+/// reaches a boundary of the map it is counted as skipped, and its scope is
+/// not opened. A request that reaches none is named nobody under either
+/// test: its shadow runs, and the scope opens once.
+#[test]
+fn a_shadow_that_shows_its_rows_under_another_test_is_skipped_inside_a_lent_placement_map() {
+    let (stages, opens) = framed_stages();
+    let mut document = hashed_document(None);
+    let live = document.profiles.get_mut("cache_aware");
+    let live = live.expect("the preset's profile");
+    live.pick = "best".into();
+    for stage in &mut live.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
+            params.decay = Some(0.5);
+        }
+    }
+    let mut twin = live.clone();
+    twin.filter.push("framed-by-row".into());
+    twin.pick = PickStage::Best(BestParams { sample: 2 }).into();
+    document.profiles.insert("twin".into(), twin);
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    let (engine, _) = lending_map_of(spec_at(1, document, &stages));
+    let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
+    assert_eq!(word, Some((0, ShadowRows::SameShown)));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let now = Instant::now();
+    let sent = |tokens: &[u32]| {
+        let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+        let mut asked = request(7);
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks {
+            key: Some(tokens),
+            ..Asks::of(asked, Some(&members))
+        };
+        let answered = engine.decide_under(GatewayId::LOCAL, &asks, now);
+        let _ = answered.expect("an answer").whole();
+        (kinds(&engine), handed(&opens).len())
+    };
+    let reaches: Vec<u32> = (0..256).collect();
+    let skipped = sent(&reaches);
+    assert_eq!(skipped, ([0, 0, 0, 1], 0), "a boundary reached: no scope");
+    let (short, opened) = sent(&reaches[..32]);
+    let ran = (short.iter().sum::<u64>(), short[3], opened);
+    assert_eq!(ran, (2, 1, 1), "no boundary reached: {short:?}");
 }

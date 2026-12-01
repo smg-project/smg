@@ -1364,6 +1364,47 @@ impl Drop for Opened<'_> {
     }
 }
 
+thread_local! {
+    /// Whether the thread is inside a shadow profile's run that opened
+    /// scopes ([`ShadowRun`]).
+    static SHADOW_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread's mark, for as long as the value lives, that the run on it is
+/// a shadow profile's whose scopes the engine opened ([`Engine::shadow`]).
+/// The request waits behind that run and behind the close of its scopes,
+/// for an answer that is only counted. The budget a scope's open is handed
+/// bounds the scope's calls. A stage kind that does more at a close than
+/// forget the decision asks here, and keeps that inside what is left too.
+/// The mark is the thread's, as a decision is: one is opened and closed on
+/// one thread, and the mark stands from ahead of the opens until every
+/// scope is closed.
+pub(crate) struct ShadowRun {
+    /// The mark as this run found it: a run inside another leaves it set.
+    was: bool,
+}
+
+impl ShadowRun {
+    /// Marks the calling thread until the value drops.
+    fn enter() -> Self {
+        Self {
+            was: SHADOW_RUN.replace(true),
+        }
+    }
+
+    /// Whether the calling thread is inside such a run.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn on_this_thread() -> bool {
+        SHADOW_RUN.get()
+    }
+}
+
+impl Drop for ShadowRun {
+    fn drop(&mut self) {
+        SHADOW_RUN.set(self.was);
+    }
+}
+
 /// Closes every scope of the profile, each under a catch, so a close that
 /// panics keeps no scope after it open. The first panic of the decision is
 /// the one the host sees. Where one is already unwinding (a stage's, the
@@ -9827,6 +9868,12 @@ impl Engine {
     /// and drawn by every call of the decision, so the shadow's last
     /// answer comes inside the budget this call was handed.
     ///
+    /// The request waits behind the scope's close too. So the run is
+    /// marked on its thread from ahead of the open until the scope is
+    /// closed ([`ShadowRun`]): a plugin kind that would make an instance
+    /// again at a close makes it there only inside what the budget still
+    /// holds.
+    ///
     /// Cold and out of line: a shadow profile that shows its rows to no
     /// plugin holds none of it.
     #[cold]
@@ -9859,6 +9906,9 @@ impl Engine {
             budget_micros: left,
             ..*facts
         };
+        // The mark is made first, so it drops last: it stands while the
+        // scopes close, on an unwinding path too.
+        let _run = ShadowRun::enter();
         let _opened = self.profiles[usize::from(index)].open(facts, candidates, pool);
         self.shadow_as::<true>(facts, pool, candidates, cx, scratch)
     }

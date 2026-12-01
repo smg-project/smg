@@ -642,7 +642,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 **A plugin stage in a shadow.**
 
 - Each request that asks such a shadow asks each plugin stage of the shadow profile once more. It waits for each answer on the caller's thread, as it waits for a live profile's plugin stage.
-- A plugin named in a live profile and in a shadow is one plugin with one breaker. It is not told which of the two asks it.
+- A plugin named in a live profile and in a shadow is one plugin with one breaker. It is not told which of the two asks it. So a shadow's failures count on that breaker, and an open breaker bypasses the live profile's stage too.
 - Under `closed`, a plugin that fails sheds the shadow's decision under the plugin's name. That decision is counted, as `other-outcome` beside a live pick, and the live answer stands.
 - The plugin hears the live leases, as every stage does, and none of a shadow's pick.
 - A standing veto its host states is written into the rows such a shadow reads. The binding's own profile decides the same over them.
@@ -693,6 +693,8 @@ A pair's side has rules of its own:
 - A shadow that holds a plugin stage is asked only of a request that has more left: that millisecond, and one frame for each plugin stage of the shadow profile. A request with less skips the shadow, counted as `skipped`.
 - The engine over worker lists reads what is left behind the live decision. So a live decision that waited for a plugin of its own leaves its shadow the rest.
 - The shadow's plugins are handed what is left less the millisecond. So no ask of a shadow's outlasts its request's budget.
+- The request waits behind the shadow's close too. A WebAssembly plugin's instance that a shadow's call dropped is made again there only where what is left holds the whole `init` frame. Otherwise the thread's next decision that asks the plugin makes it, under its own budget.
+- The drop of a plugin's decision resource keeps a small frame of its own at a shadow's close, as at any close.
 - `Engine::shadow` holds that rule itself, by the budget its caller states. It declines such a request under the name `shadow-frames`, and a host counts that decline as skipped.
 - `shadow-frames` is one of [the engine's own refusal names](extending.md#the-engines-own-refusal-names). The count's label stays `skipped`: no series is new.
 - The engine over worker lists catches a shadow that panics. The live decision stands as made, and the engine's fault count rises by one.
