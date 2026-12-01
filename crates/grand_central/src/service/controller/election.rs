@@ -45,8 +45,18 @@
 //!
 //! A hand-over for a named successor is answered: the thread tells its
 //! caller once the leave returned, so behind the release's write, landed
-//! or failed (`ElectionNotifier::hand_over_told`). A standby that reads
-//! the name at the end of its stream says so (`ElectionNotifier::named`).
+//! or failed (`ElectionNotifier::hand_over_told`). That release states a
+//! wait of one renew deadline (`Elector::names_a_successor`). The thread
+//! answers only a leave of a take that owed nothing at the word. A take
+//! that still waits to lead names nobody: its answer is dropped untold,
+//! and its release says what the take owed, to every candidate.
+//!
+//! A standby that reads the name at the end of its stream says so, with
+//! the term of the leader whose stream it stood on
+//! (`ElectionNotifier::named`). The named replica's elector is handed
+//! that term and binds the word to the one take it saw held under it. It
+//! waits out no duration that take's own release states, inside one renew
+//! deadline of its last sight of the take held (`Elector::named_under`).
 //!
 //! The named replica's next step follows at once, and another replica's
 //! comes no sooner than one renew period later. Either is this thread's
@@ -506,8 +516,9 @@ enum Word {
     /// tells behind its leave ([`ElectionNotifier::hand_over_told`]).
     HandOver(u64, Option<oneshot::Sender<()>>),
     /// A leader that left named its successor: this replica (`true`) or
-    /// another ([`ElectionNotifier::named`]).
-    Named(bool),
+    /// another, and the term of the leader whose stream told the name
+    /// ([`ElectionNotifier::named`]).
+    Named(bool, u64),
 }
 
 /// The running election: its words and its end.
@@ -622,9 +633,16 @@ impl ElectionNotifier {
     /// the lease by the election's rules or not at all. A replica that
     /// holds the lease keeps its steps, and one word counts between two
     /// steps.
-    pub(crate) fn named(&self, own: bool) {
+    ///
+    /// `under` is the term of the leader whose stream stood: the lease's
+    /// term as this replica read that leader under it. The named
+    /// replica's elector is handed it ahead of that step, and waits out no
+    /// duration that the release of the take it saw held under that term
+    /// states ([`Elector::named_under`]). Another replica's elector is
+    /// handed nothing.
+    pub(crate) fn named(&self, own: bool, under: u64) {
         if let Some(words) = self.words.upgrade() {
-            let _ = words.send(Word::Named(own));
+            let _ = words.send(Word::Named(own, under));
         }
     }
 }
@@ -849,8 +867,20 @@ fn run_loop(
                 Ok(Word::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break true,
                 Ok(Word::StepDown(above)) => (above, None),
                 // The planned hand-over leaves the lease of its own term, as
-                // a word with no term does.
-                Ok(Word::HandOver(under, told)) if holds_under(elector, under) => (None, told),
+                // a word with no term does. One for a named successor is
+                // answered, and its release states a wait that the named
+                // standby does not wait out: but only where this replica's
+                // take owed nothing at the word. A take that still waits to
+                // lead covers a holder nobody saw, so it names nobody: its
+                // answer is dropped untold here, as for a term held no
+                // more, and its release says what the take owed.
+                Ok(Word::HandOver(under, told)) if holds_under(elector, under) => {
+                    let told = told.filter(|_| !elector.waits_to_lead());
+                    if told.is_some() {
+                        elector.names_a_successor();
+                    }
+                    (None, told)
+                }
                 // Planned under a term this replica no longer holds the lease
                 // under, it asks nothing: that lease is left already, and
                 // the take since stands. Its answer is dropped untold.
@@ -864,19 +894,23 @@ fn run_loop(
                 }
                 // A holder renews at its own steps, and a second name
                 // between two steps starts nothing.
-                Ok(Word::Named(_)) if elector.is_holder() || named => continue,
+                Ok(Word::Named(..)) if elector.is_holder() || named => continue,
                 // The named replica's step follows at once: the same step,
-                // sooner. It takes what the record's rules give it.
-                Ok(Word::Named(true)) => {
+                // sooner. It takes what the record's rules give it, and it
+                // waits out no duration that the release of the take that
+                // named it states.
+                Ok(Word::Named(true, under)) => {
+                    elector.named_under(under);
                     info!(
                         identity = elector.identity(),
+                        under,
                         "the leader that left named this replica its successor; its step follows at once"
                     );
                     break false;
                 }
                 // Another replica's step comes no sooner than one renew
                 // period from here: no step is made and nothing is written.
-                Ok(Word::Named(false)) => {
+                Ok(Word::Named(false, _)) => {
                     info!(
                         identity = elector.identity(),
                         "the leader that left named another replica its successor; this replica's next step waits one renew period"

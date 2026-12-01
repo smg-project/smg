@@ -4016,7 +4016,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | `GetSnapshot`, `Explain` | operators | served by the leader; `Explain` only for decisions that were sampled |
 | `Leader` | anyone | served by every replica |
 | `Replicate` (stream) | a standby follows the leader | served |
-| `StepDown` | an operator hands the leader's lease over | served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more. A named successor is a preference: the wait is for that standby, its name ends each standby's stream, and it steps for the lease first |
+| `StepDown` | an operator hands the leader's lease over | served by the leader: a bounded wait for one standby to hold the log's head, then the lease is released, and the answer comes once the replica leads no more. A named successor takes inside a stated wait: the wait is for that standby, its name ends each standby's stream, and the release states one renew deadline that every other candidate waits out |
 | `WatchRegime` (stream) | an autoscaler follows the overload word of each model and zone | served by the leader |
 
 A `Decide` request of the single phase is decided on one of a fixed set of threads (the model

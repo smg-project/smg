@@ -969,8 +969,9 @@ impl Standby {
                 }
                 Ok(Err(status)) => {
                     // A leader that left for a named successor says the
-                    // name here, and nowhere else.
-                    self.shared.stream_ended(&status);
+                    // name here, and nowhere else. The term is the one
+                    // this stream's leader was dialed under.
+                    self.shared.stream_ended(&status, leader.term);
                     return Ended::refused(&status, landed);
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),

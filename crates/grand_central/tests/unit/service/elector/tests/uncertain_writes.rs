@@ -280,9 +280,9 @@ fn a_take_that_lands_under_a_renewals_write_is_observed_at_the_read_after_it() {
 
 /// A backend whose writes fail while `fails` is above zero, as a stalled
 /// file system or an API server away would.
-struct Failing {
-    lease: MemoryLease,
-    fails: Arc<AtomicU32>,
+pub(super) struct Failing {
+    pub(super) lease: MemoryLease,
+    pub(super) fails: Arc<AtomicU32>,
 }
 
 impl LeaseBackend for Failing {

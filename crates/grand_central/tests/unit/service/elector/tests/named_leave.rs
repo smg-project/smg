@@ -1,0 +1,485 @@
+//! A leave that names a successor: the wait its release states, the named
+//! standby's take inside that wait, and every release the named standby
+//! still waits out.
+
+use super::{uncertain_writes::Failing, *};
+
+/// The wait a named leave states under the cases' settings: one renew
+/// deadline, in the record's milliseconds.
+const STATED: u64 = 2_000;
+
+/// What the store holds: the holder, the term and the duration its record
+/// says.
+fn stored(lease: &MemoryLease) -> (String, u64, u64) {
+    let record = lease.clone().read().expect("read").expect("the record");
+    (record.holder, record.term, record.duration_ms)
+}
+
+/// The leader of term 1 at `t0`: its take's wait is over, so it owes none.
+fn leads(lease: &MemoryLease, t0: Instant) -> Elector {
+    let mut a = candidate(lease, "a@host:1");
+    a.lead_at(t0);
+    a
+}
+
+/// A standby that follows the leader of term 1 at `t0`: it saw that
+/// leader's record held, under a term it had not counted before.
+fn follows(lease: &MemoryLease, identity: &str, t0: Instant) -> Elector {
+    let mut standby = candidate(lease, identity);
+    let look = standby.tick(t0).expect("follow");
+    let following = matches!(look, TickOutcome::Following { term: 1, .. });
+    assert!(following, "{look:?}");
+    standby
+}
+
+/// The leader's leave at `word` for a successor it names, as the election
+/// thread makes it: the word of the name, then the leave.
+fn names_and_leaves(a: &mut Elector, word: Instant) {
+    a.names_a_successor();
+    assert!(a.step_down(None, word).expect("the release"));
+}
+
+#[test]
+fn a_named_leave_states_one_renew_deadline_and_the_named_standby_takes_inside_it() {
+    // The plain order: each standby is a run that starts under the
+    // standing leader, so it counted no term before that leader's.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut b = follows(&lease, "b@host:2", t0);
+    let mut c = follows(&lease, "c@host:3", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    assert_eq!(stored(&lease), (String::new(), 1, STATED));
+    // The leader's fence reads closed where its standby's take is written.
+    assert_eq!(a.fence().leader_term(word), None);
+    // A standby that was not named waits the release out.
+    assert_eq!(c.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
+    // The named one takes at its step, by the election's own take: the
+    // next term, led at once.
+    b.named_under(1);
+    assert_eq!(
+        b.tick(word).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(b.fence().leader_term(word), Some(2));
+    assert_eq!(b.named, None, "the take ended the word");
+    let follow = c.tick(word + S).expect("follow");
+    assert!(
+        matches!(follow, TickOutcome::Following { term: 2, .. }),
+        "{follow:?}"
+    );
+}
+
+#[test]
+fn a_candidate_that_was_not_named_takes_at_its_first_look_past_the_stated_wait() {
+    // The named standby is gone inside the wait: it steps no more. A
+    // standby that reads no name stands as this one does: one of an
+    // earlier build, the named one among them.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut named = follows(&lease, "b@host:2", t0);
+    let mut c = follows(&lease, "c@host:3", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    named.named_under(1);
+    drop(named);
+    for wait in [Duration::ZERO, S, 2 * S - Duration::from_micros(1)] {
+        assert_eq!(
+            c.tick(word + wait).expect("look"),
+            TickOutcome::Gone { term: 1 },
+            "{wait:?}"
+        );
+    }
+    assert_eq!(
+        c.tick(word + 2 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(c.fence().leader_term(word + 2 * S), Some(2));
+}
+
+#[test]
+fn the_stated_wait_ends_at_the_next_take_and_an_elector_alone_states_none() {
+    // Nobody takes the named leave's release. The replica that left takes
+    // it back behind its hold, and its next leave names nobody: the
+    // record says no wait.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    assert_eq!(stored(&lease), (String::new(), 1, STATED));
+    assert_eq!(
+        a.tick(word + 3 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert!(a.step_down(None, word + 4 * S).expect("the release"));
+    assert_eq!(stored(&lease), (String::new(), 2, 0));
+
+    // An elector alone has no standby to name, and its own next take
+    // would wait out what it wrote.
+    let mut alone = Elector::alone("a@host:1", settings()).expect("settings");
+    alone.lead_at(t0);
+    alone.names_a_successor();
+    assert!(alone.step_down(None, t0 + S).expect("the release"));
+    let said = alone.observed().map(|record| record.duration_ms);
+    assert_eq!(said, Some(0));
+}
+
+/// A leader over a store whose writes can fail, at `t0`, with the count of
+/// writes that fail next.
+fn leads_over_failing(lease: &MemoryLease, t0: Instant) -> (Elector, Arc<AtomicU32>) {
+    let fails = Arc::new(AtomicU32::new(0));
+    let backend = Failing {
+        lease: lease.clone(),
+        fails: Arc::clone(&fails),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    a.lead_at(t0);
+    (a, fails)
+}
+
+#[test]
+fn a_named_leaves_release_that_failed_is_written_again_with_the_stated_wait() {
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let (mut a, fails) = leads_over_failing(&lease, t0);
+    let word = t0 + S / 2;
+    fails.store(1, Ordering::Relaxed);
+    a.names_a_successor();
+    a.step_down(None, word).expect_err("the backend is away");
+    assert_eq!(stored(&lease).0, "a@host:1", "the record stands held");
+    assert_eq!(a.fence().leader_term(word), None, "closed at the word");
+    // The next step is the release again, never a renewal.
+    assert_eq!(
+        a.tick(word + S).expect("the release again"),
+        TickOutcome::Waiting { term: 1 }
+    );
+    assert_eq!(stored(&lease), (String::new(), 1, STATED));
+}
+
+#[test]
+fn a_leader_told_a_higher_term_while_it_leaves_releases_under_it_and_its_standby_waits() {
+    // The named leave's release fails, and its answer is told all the
+    // same. Then the leader is told a term above its own: its release
+    // lands under that term. The word says term 1, so the named standby
+    // waits as every candidate does.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let (mut a, fails) = leads_over_failing(&lease, t0);
+    let mut b = follows(&lease, "b@host:2", t0);
+    let word = t0 + S / 2;
+    fails.store(1, Ordering::Relaxed);
+    a.names_a_successor();
+    a.step_down(None, word).expect_err("the backend is away");
+    b.named_under(1);
+    let look = b.tick(word).expect("follow");
+    assert!(
+        matches!(look, TickOutcome::Following { term: 1, .. }),
+        "{look:?}"
+    );
+    let told = word + S / 4;
+    assert!(a.step_down(Some(7), told).expect("the release"));
+    assert_eq!(stored(&lease), (String::new(), 7, STATED));
+    for wait in [Duration::ZERO, S, 2 * S - Duration::from_micros(1)] {
+        assert_eq!(
+            b.tick(told + wait).expect("look"),
+            TickOutcome::Gone { term: 7 },
+            "{wait:?}"
+        );
+    }
+    assert_eq!(
+        b.tick(told + 2 * S).expect("take"),
+        TickOutcome::Acquired { term: 8 }
+    );
+}
+
+/// A run that never saw the lease takes the absent record at `at`, under
+/// term 1 again: a take that waits to lead. It is stamped by another wall
+/// microsecond than the first take of term 1.
+fn taken_again(lease: &MemoryLease, at: Instant) -> Elector {
+    thread::sleep(Duration::from_millis(1));
+    let mut x = candidate(lease, "x@host:9");
+    assert_eq!(x.tick(at).expect("take"), TickOutcome::Acquired { term: 1 });
+    assert!(x.waits_to_lead(), "a take with no holder to wait for");
+    x
+}
+
+#[test]
+fn another_runs_release_under_the_same_term_number_is_waited_out_by_the_named_standby() {
+    // The leader of term 1 names its standby and leaves. The record is
+    // lost, and a run that never saw term 1 takes it again: a holder
+    // nobody saw may lead until that take's opening. Stopped inside its
+    // wait, it releases under term 1 and says what it owed. That release
+    // is not the leave of the take that named the standby, so the standby
+    // waits it out.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut s = follows(&lease, "b@host:2", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    s.named_under(1);
+    lease.lose();
+    let mut x = taken_again(&lease, word);
+    // Stopped at its take's own instant, it owed the whole of its wait.
+    assert!(x.release().expect("the stop"));
+    assert_eq!(stored(&lease), (String::new(), 1, STATED));
+    for wait in [Duration::ZERO, S, 2 * S - Duration::from_micros(1)] {
+        assert_eq!(
+            s.tick(word + wait).expect("look"),
+            TickOutcome::Gone { term: 1 },
+            "{wait:?}"
+        );
+    }
+    assert_eq!(
+        s.tick(word + 2 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+}
+
+#[test]
+fn a_term_seen_held_under_two_takes_binds_no_name() {
+    // The standby saw term 1 held under its leader's take, and then under
+    // another run's, taken over a lost record. A name under term 1 that
+    // reaches it behind that sight binds to neither take.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut s = follows(&lease, "b@host:2", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    lease.lose();
+    let mut x = taken_again(&lease, word);
+    let look = s.tick(word).expect("follow");
+    assert!(
+        matches!(look, TickOutcome::Following { term: 1, .. }),
+        "{look:?}"
+    );
+    s.named_under(1);
+    assert_eq!(s.named, None);
+    assert!(x.release().expect("the stop"));
+    let seen = word + S / 4;
+    assert_eq!(s.tick(seen).expect("look"), TickOutcome::Gone { term: 1 });
+    assert_eq!(
+        s.tick(seen + 2 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+}
+
+#[test]
+fn a_term_counted_from_a_release_ahead_of_the_takes_first_sight_binds_no_name() {
+    // The standby's first sight of the lease is a release under term 1
+    // that says a wait: it counts the term. The record is lost, and a run
+    // that never saw term 1 takes it again and leads. The standby follows
+    // that leader under a term it had counted already, and saw it held
+    // under that one take alone. A name under term 1 binds to nothing.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let released = LeaseRecord {
+        holder: String::new(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 1,
+        duration_ms: STATED,
+    };
+    let written = lease.clone().write(None, &released);
+    assert_eq!(written.expect("a write"), ConditionalWriteOutcome::Done);
+    let mut s = candidate(&lease, "b@host:2");
+    assert_eq!(s.tick(t0).expect("look"), TickOutcome::Gone { term: 1 });
+    lease.lose();
+    let mut a = leads(&lease, t0);
+    let look = s.tick(t0).expect("follow");
+    assert!(
+        matches!(look, TickOutcome::Following { term: 1, .. }),
+        "{look:?}"
+    );
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    s.named_under(1);
+    assert_eq!(s.named, None);
+    assert_eq!(s.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
+}
+
+#[test]
+fn a_word_under_a_term_the_standby_did_not_see_held_last_binds_nothing() {
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut s = follows(&lease, "b@host:2", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    s.named_under(9);
+    assert_eq!(s.named, None);
+    assert_eq!(s.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
+}
+
+#[test]
+fn the_named_standby_waits_for_a_record_gone_as_every_candidate() {
+    // A hand leaves the record released under a term below the one the
+    // standby saw held last: no holder's release, and no leave of the
+    // take that named it. It waits the duration of the record it saw
+    // held, and its take leads one renew deadline later.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut s = follows(&lease, "b@host:2", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    s.named_under(1);
+    let left = lease.clone().read().expect("read").expect("the release");
+    let emptied = LeaseRecord {
+        term: 0,
+        ..left.clone()
+    };
+    let written = lease.clone().write(Some(&left), &emptied);
+    assert_eq!(written.expect("a write"), ConditionalWriteOutcome::Done);
+    for wait in [Duration::ZERO, 3 * S - Duration::from_micros(1)] {
+        assert_eq!(
+            s.tick(word + wait).expect("look"),
+            TickOutcome::Gone { term: 1 },
+            "{wait:?}"
+        );
+    }
+    let took = word + 3 * S;
+    assert_eq!(
+        s.tick(took).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(s.fence().leader_term(took), None, "its lead still waits");
+}
+
+#[test]
+fn the_named_standby_inside_its_own_hold_waits_its_hold() {
+    // The standby led term 1 and left on a word: it takes nothing for one
+    // lease duration. The replica that took term 2 names it and leaves
+    // late inside that hold. The standby's hold stands. At its end the
+    // word still does: the standby takes, where the release's own wait
+    // runs on for one that read no name.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut s = candidate(&lease, "b@host:2");
+    s.lead_at(t0);
+    let mut a = follows(&lease, "a@host:1", t0);
+    let left = t0 + S / 2;
+    assert!(s.step_down(None, left).expect("the release"));
+    assert_eq!(
+        a.tick(left).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    let look = s.tick(left + 2 * S).expect("follow");
+    assert!(
+        matches!(look, TickOutcome::Following { term: 2, .. }),
+        "{look:?}"
+    );
+    let word = left + 2 * S + S / 2;
+    names_and_leaves(&mut a, word);
+    s.named_under(2);
+    assert!(s.named.is_some(), "bound to the take it saw held");
+    for at in [word, left + 3 * S - Duration::from_micros(1)] {
+        assert_eq!(s.tick(at).expect("look"), TickOutcome::Waiting { term: 2 });
+    }
+    assert_eq!(
+        s.tick(left + 3 * S).expect("take"),
+        TickOutcome::Acquired { term: 3 }
+    );
+}
+
+/// A leader of term 1 that named its standby and left at half a second
+/// past `t0`, and that standby: its last sight of the leader's take held
+/// is at `t0`, and the word is bound.
+fn named_at(lease: &MemoryLease, t0: Instant) -> Elector {
+    let mut a = leads(lease, t0);
+    let mut s = follows(lease, "b@host:2", t0);
+    names_and_leaves(&mut a, t0 + S / 2);
+    s.named_under(1);
+    assert!(s.named.is_some(), "bound to the take it saw held");
+    s
+}
+
+#[test]
+fn the_named_takes_release_first_seen_past_the_lapse_is_waited_out() {
+    // One renew deadline after its last sight of the take held, to the
+    // instant, the word still stands.
+    let t0 = Instant::now() + AHEAD;
+    let lapse = t0 + 2 * S;
+    let mut s = named_at(&MemoryLease::new(), t0);
+    assert_eq!(
+        s.tick(lapse).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    // Past it the release is any candidate's: the standby waits what the
+    // record says, from its own first sight.
+    let mut s = named_at(&MemoryLease::new(), t0);
+    let late = lapse + Duration::from_micros(1);
+    for wait in [Duration::ZERO, 2 * S - Duration::from_micros(1)] {
+        assert_eq!(
+            s.tick(late + wait).expect("look"),
+            TickOutcome::Gone { term: 1 },
+            "{wait:?}"
+        );
+    }
+    assert_eq!(
+        s.tick(late + 2 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+}
+
+#[test]
+fn a_word_ends_where_the_named_standby_sees_another_take_held() {
+    // Another candidate takes the named leave's release behind its wait.
+    // The named standby's sight of that take held ends its word.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut s = named_at(&lease, t0);
+    let mut c = candidate(&lease, "c@host:3");
+    let word = t0 + S / 2;
+    assert_eq!(c.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
+    let took = word + 2 * S;
+    assert_eq!(
+        c.tick(took).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    let look = s.tick(took).expect("follow");
+    assert!(
+        matches!(look, TickOutcome::Following { term: 2, .. }),
+        "{look:?}"
+    );
+    assert_eq!(s.named, None);
+}
+
+#[test]
+fn the_bound_takes_release_put_back_behind_another_take_held_is_waited_out() {
+    // The named standby sees another take held: a run that never saw term
+    // 1 took it again over a lost record. Then a hand puts the named
+    // leader's release back, inside one renew deadline of the standby's
+    // last sight of that leader's take. The sight of the other take ended
+    // the word, so the standby waits the release out.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut s = named_at(&lease, t0);
+    let left = lease.clone().read().expect("read").expect("the release");
+    lease.lose();
+    let _x = taken_again(&lease, t0 + S / 2);
+    let look = s.tick(t0 + S).expect("follow");
+    assert!(
+        matches!(look, TickOutcome::Following { term: 1, .. }),
+        "{look:?}"
+    );
+    let held = lease.clone().read().expect("read").expect("the take");
+    let written = lease.clone().write(Some(&held), &left);
+    assert_eq!(written.expect("a write"), ConditionalWriteOutcome::Done);
+    let back = t0 + S + S / 2;
+    for wait in [Duration::ZERO, 2 * S - Duration::from_micros(1)] {
+        assert_eq!(
+            s.tick(back + wait).expect("look"),
+            TickOutcome::Gone { term: 1 },
+            "{wait:?}"
+        );
+    }
+    assert_eq!(
+        s.tick(back + 2 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+}

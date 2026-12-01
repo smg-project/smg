@@ -462,14 +462,16 @@ impl Shared {
         }
     }
 
-    /// A stream this standby stood on ended under `ended`. Where the
-    /// leader that left names a successor there ([`successor`]), the
-    /// election is told whether the name is this replica's own
-    /// ([`ElectionNotifier::named`]). An end that names nobody says
+    /// A stream this standby stood on ended under `ended`. `under` is the
+    /// term of the leader that the stream was dialed to: the lease's term
+    /// as this replica read that leader under it, and no frame's. Where
+    /// the leader that left names a successor there ([`successor`]), the
+    /// election is told whether the name is this replica's own, and that
+    /// term ([`ElectionNotifier::named`]). An end that names nobody says
     /// nothing, and so does every end at a replica of an earlier build.
-    pub(crate) fn stream_ended(&self, ended: &Status) {
+    pub(crate) fn stream_ended(&self, ended: &Status, under: u64) {
         if let (Some(named), Some(door)) = (successor(ended), self.election.get()) {
-            door.named(named == self.controller_id);
+            door.named(named == self.controller_id, under);
         }
     }
 
@@ -1540,9 +1542,13 @@ impl GrandCentral for Service {
     /// refuses where the wait ends unmet: `FAILED_PRECONDITION`, by the
     /// name and by what the wait found. This replica then leads on, and
     /// nothing of it has changed. A wait that is met names the successor
-    /// to the standbys at the leave ([`Shared::hand_over_to`]). The name
-    /// is a preference: the election hands the lease to nobody, and the
-    /// named standby takes it by its own step, made first.
+    /// to the standbys at the leave ([`Shared::hand_over_to`]).
+    ///
+    /// The election hands the lease to nobody. The leave's release states
+    /// a wait of one renew deadline: the named standby takes inside it by
+    /// its own step, and every other candidate takes after it. A named
+    /// standby that does not step leaves the lease to the others past
+    /// that wait.
     ///
     /// It answers once this replica leads that term no more, by the fence,
     /// read at each telling of the role's word. The caller's deadline
