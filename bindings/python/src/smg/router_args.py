@@ -601,7 +601,7 @@ class RouterArgs:
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
     # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
     # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
-    # model whose cards mark a table is read by it under either choice); a request's
+    # model whose cards mark a table is read by that table under either choice); a request's
     # X-SMG-Parser header overrides it
     parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
