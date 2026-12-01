@@ -339,8 +339,8 @@ mod tests {
         };
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("llava spec");
-        // Token count comes from preprocessed.feature_token_counts (set by
-        // LlavaProcessor::calculate_num_tokens), not from image dimensions.
+        // Token count comes from preprocessed.feature_token_counts (the patch
+        // grid of each tensor, set by LlavaProcessor::preprocess).
         let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(336, 336)], &[576]);
         let replacements = spec.prompt_replacements(&metadata, &preprocessed).unwrap();
         assert_eq!(replacements[0].tokens.len(), 576);
@@ -371,6 +371,204 @@ mod tests {
         assert_eq!(replacements.len(), 2);
         assert_eq!(replacements[0].tokens.len(), 576);
         assert_eq!(replacements[1].tokens.len(), 1024);
+    }
+
+    /// A plain LLaVA checkpoint (`config.json`) in the pad mode or not.
+    fn plain_config(pad: bool) -> serde_json::Value {
+        json!({
+            "model_type": "llava",
+            "image_token_index": 32000,
+            "image_aspect_ratio": if pad { "pad" } else { "square" },
+            "vision_config": {"patch_size": 14, "image_size": 336}
+        })
+    }
+
+    /// Its `preprocessor_config.json` with the four keys a row moves.
+    fn plain_preprocessor_config(
+        size: u32,
+        crop: u32,
+        resize: bool,
+        center_crop: bool,
+    ) -> PreProcessorConfig {
+        PreProcessorConfig::from_json(&format!(
+            r#"{{"image_processor_type":"CLIPImageProcessor","size":{{"shortest_edge":{size}}},
+                "crop_size":{{"height":{crop},"width":{crop}}},"do_resize":{resize},
+                "do_center_crop":{center_crop},"resample":3,
+                "image_mean":[0.48145466,0.4578275,0.40821073],
+                "image_std":[0.26862954,0.26130258,0.27577711],
+                "do_rescale":true,"rescale_factor":0.00392156862745098,
+                "do_normalize":true,"do_convert_rgb":true}}"#
+        ))
+        .unwrap()
+    }
+
+    /// The plain tower counts an image by the patch grid of the tensor it
+    /// becomes, as the reference's prompt reads it off its tensor: the crop
+    /// where the center crop is on, the resized image where it is off. Every
+    /// row is the reference's tensor and the image tokens of its prompt for
+    /// that config and picture; the rule the budget check asks before the
+    /// decode gives the same count. A config whose size and crop agree
+    /// counts what it counted before.
+    #[test]
+    fn the_plain_tower_counts_an_image_by_the_grid_of_its_tensor() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use crate::Modality;
+
+        let registry = ModelRegistry::new();
+        let tokenizer = TestTokenizer::new(&[("<image>", 32000)]);
+        // (pad mode, size, crop, resize, center crop, the picture's (width,
+        // height), the tensor's (height, width), image tokens)
+        for (pad, size, crop, resize, center_crop, (width, height), tensor, tokens) in [
+            (false, 336, 336, true, true, (1000, 700), (336, 336), 576),
+            (false, 448, 336, true, true, (1000, 700), (336, 336), 576),
+            (false, 336, 224, true, true, (700, 1000), (224, 224), 256),
+            (false, 448, 448, true, true, (1000, 700), (448, 448), 1024),
+            (false, 448, 336, true, false, (1000, 700), (448, 640), 1440),
+            (false, 448, 336, true, false, (700, 1000), (640, 448), 1440),
+            (false, 448, 336, true, false, (100, 60), (448, 746), 1696),
+            (false, 336, 336, false, true, (1000, 700), (336, 336), 576),
+            (
+                false,
+                336,
+                336,
+                false,
+                false,
+                (1000, 700),
+                (700, 1000),
+                3550,
+            ),
+            (false, 336, 336, false, false, (100, 60), (60, 100), 28),
+            (true, 336, 336, true, true, (1000, 700), (336, 336), 576),
+            (true, 336, 336, false, false, (100, 60), (100, 100), 49),
+        ] {
+            let row = format!(
+                "pad {pad} size {size} crop {crop} resize {resize} center crop {center_crop} \
+                 picture {width}x{height}"
+            );
+            let config = plain_config(pad);
+            let metadata = ModelMetadata {
+                model_id: "llava-v1.5",
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let spec = registry.lookup(&metadata).expect("llava spec");
+            let processor = spec
+                .vision_processor(
+                    &config,
+                    &plain_preprocessor_config(size, crop, resize, center_crop),
+                    Modality::Image,
+                )
+                .unwrap();
+            let image =
+                DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([90, 120, 200])));
+            let preprocessed = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                preprocessed.encoder_input.shape(),
+                &[1, 3, tensor.0, tensor.1],
+                "{row}"
+            );
+            assert_eq!(preprocessed.feature_token_counts, vec![tokens], "{row}");
+            let replacements = spec.prompt_replacements(&metadata, &preprocessed).unwrap();
+            assert_eq!(replacements.len(), 1, "{row}");
+            assert_eq!(replacements[0].tokens.len(), tokens, "{row}");
+            assert_eq!(
+                processor.calculate_num_tokens(width, height).unwrap(),
+                tokens,
+                "{row}"
+            );
+        }
+    }
+
+    /// A header with a side of zero is no image: the rule asked before the
+    /// decode counts the square target for it, with the center crop on or
+    /// off, and the decode refuses it.
+    #[test]
+    fn a_size_with_a_side_of_zero_counts_the_square_target() {
+        use crate::Modality;
+
+        let registry = ModelRegistry::new();
+        let tokenizer = TestTokenizer::new(&[("<image>", 32000)]);
+        let config = plain_config(false);
+        let metadata = ModelMetadata {
+            model_id: "llava-v1.5",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let spec = registry.lookup(&metadata).expect("llava spec");
+        for (center_crop, resize) in [(true, true), (false, true), (false, false)] {
+            let processor = spec
+                .vision_processor(
+                    &config,
+                    &plain_preprocessor_config(448, 336, resize, center_crop),
+                    Modality::Image,
+                )
+                .unwrap();
+            for (width, height) in [(0, 700), (1000, 0), (0, 0)] {
+                assert_eq!(
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                    1024,
+                    "center crop {center_crop} resize {resize} size {width}x{height}"
+                );
+            }
+        }
+    }
+
+    /// The rule asked before the decode and the count of the preprocessing
+    /// are one: the patch grid of the tensor, under every branch of the
+    /// resize, the center crop and the pad mode, also where the crop is
+    /// larger than a side of the image, which the processor leaves as it is.
+    #[test]
+    fn the_rule_before_the_decode_counts_the_tensor_under_every_branch() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use crate::Modality;
+
+        let registry = ModelRegistry::new();
+        let tokenizer = TestTokenizer::new(&[("<image>", 32000)]);
+        for pad in [false, true] {
+            let config = plain_config(pad);
+            let metadata = ModelMetadata {
+                model_id: "llava-v1.5",
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let spec = registry.lookup(&metadata).expect("llava spec");
+            for (size, crop) in [(336, 336), (448, 336), (224, 336), (100, 448)] {
+                for (resize, center_crop) in
+                    [(true, true), (true, false), (false, true), (false, false)]
+                {
+                    let processor = spec
+                        .vision_processor(
+                            &config,
+                            &plain_preprocessor_config(size, crop, resize, center_crop),
+                            Modality::Image,
+                        )
+                        .unwrap();
+                    for (width, height) in [(500, 350), (350, 500), (100, 60), (400, 90), (28, 28)]
+                    {
+                        let row = format!(
+                            "pad {pad} size {size} crop {crop} resize {resize} center crop \
+                             {center_crop} picture {width}x{height}"
+                        );
+                        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                            width,
+                            height,
+                            Rgb([90, 120, 200]),
+                        ));
+                        let preprocessed = processor.preprocess(&[&image]).unwrap();
+                        let shape = preprocessed.encoder_input.shape();
+                        let grid = (shape[2] / 14) * (shape[3] / 14);
+                        assert_eq!(preprocessed.feature_token_counts, vec![grid], "{row}");
+                        assert_eq!(
+                            processor.calculate_num_tokens(width, height).unwrap(),
+                            grid,
+                            "{row}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Both specs render the one token the serving engine expands, so their

@@ -139,9 +139,11 @@ impl LlavaTransforms {
 ///
 /// # Token Calculation
 ///
-/// For LLaVA 1.5, the number of image tokens is:
+/// An image counts the patch grid of the tensor it becomes, as the reference
+/// reads it off the tensor it made (the crop where the center crop is on,
+/// the resized image where it is off); both divisions are whole:
 /// ```text
-/// num_tokens = (image_size / patch_size)²
+/// num_tokens = (tensor_height / patch_size) * (tensor_width / patch_size)
 /// ```
 /// With default settings (336x336, patch_size=14): 576 tokens
 #[derive(Debug, Clone)]
@@ -249,6 +251,45 @@ impl LlavaProcessor {
         self.transforms
             .target_size
             .map_or(self.image_size, |(h, _w)| h)
+    }
+
+    /// The width and height of the tensor `process_one_image` makes of an
+    /// image of `width` x `height`, by its own branches: the square of
+    /// the pad mode, else the shortest edge resize and the center crop, which
+    /// cuts a longer side and leaves a shorter one as it is.
+    fn emitted_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let transforms = &self.transforms;
+        let target = self.target_side();
+        match self.aspect_ratio {
+            ImageAspectRatio::Pad => {
+                let side = if transforms.do_resize {
+                    target
+                } else {
+                    width.max(height)
+                };
+                (side, side)
+            }
+            ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
+                let (width, height) = if transforms.do_resize {
+                    shortest_edge_size((width, height), target)
+                } else {
+                    (width, height)
+                };
+                if transforms.do_center_crop {
+                    let crop = transforms.crop_size.map_or(target, |(h, _w)| h);
+                    (width.min(crop), height.min(crop))
+                } else {
+                    (width, height)
+                }
+            }
+        }
+    }
+
+    /// The image tokens of a tensor of `width` x `height`: its whole patch
+    /// rows times its whole patch columns.
+    fn grid_tokens(&self, width: u32, height: u32) -> usize {
+        let rows = (height / self.patch_size) as usize;
+        rows.saturating_mul((width / self.patch_size) as usize)
     }
 
     /// Process a single image through the LLaVA 1.5 pipeline.
@@ -370,11 +411,14 @@ impl VisionPreProcessor for LlavaProcessor {
         // Stack into batch
         let encoder_input = stack_batch(&tensors)?;
 
-        // Calculate token counts
-        let feature_token_counts: Vec<usize> = images
+        // Each image counts the patch grid of the tensor it became.
+        let feature_token_counts: Vec<usize> = tensors
             .iter()
-            .map(|_| self.calculate_num_tokens(self.image_size, self.image_size))
-            .collect::<Result<_, _>>()?;
+            .map(|tensor| {
+                let (_channels, height, width) = tensor.dim();
+                self.grid_tokens(width as u32, height as u32)
+            })
+            .collect();
 
         Ok(PreprocessedEncoderInputs::new(
             encoder_input,
@@ -383,13 +427,16 @@ impl VisionPreProcessor for LlavaProcessor {
         ))
     }
 
-    fn calculate_num_tokens(&self, _width: u32, _height: u32) -> Result<usize, TransformError> {
-        // For LLaVA 1.5, token count is based on processed image size and patch size
-        let patch_size = self.patch_size;
-        let image_size = self.target_side();
-
-        let patches_per_side = image_size / patch_size;
-        Ok((patches_per_side * patches_per_side) as usize)
+    /// The count `preprocess` gives an image of `width` x `height`:
+    /// the patch grid of the tensor that size becomes. A size with a side of
+    /// zero is no image and counts the square target.
+    fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
+        if width == 0 || height == 0 {
+            let side = self.target_side();
+            return Ok(self.grid_tokens(side, side));
+        }
+        let (width, height) = self.emitted_size(width, height);
+        Ok(self.grid_tokens(width, height))
     }
 
     fn model_name(&self) -> &'static str {
