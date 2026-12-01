@@ -87,11 +87,21 @@ impl PixtralProcessor {
         // config reader hands on as a lone `shortest_edge`, bounds both.
         let side = |key: &str| config.size.as_ref().and_then(|s| s.get(key).copied());
         let square = |edge: u32| (edge, edge);
+        // A zero side in `height`, `width` or `shortest_edge` names no box:
+        // the stock bound stands for it, as before these were read.
+        let stock = (DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE);
+        let or_stock = |(height, width): (u32, u32)| {
+            if height == 0 || width == 0 {
+                stock
+            } else {
+                (height, width)
+            }
+        };
         let max_size = side("longest_edge")
             .map(square)
-            .or_else(|| side("height").zip(side("width")))
-            .or_else(|| side("shortest_edge").map(square))
-            .unwrap_or((DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE));
+            .or_else(|| side("height").zip(side("width")).map(or_stock))
+            .or_else(|| side("shortest_edge").map(square).map(or_stock))
+            .unwrap_or(stock);
 
         // Patch size uses the new PatchSize type from config
         let patch_size = config.get_patch_size(DEFAULT_PATCH_SIZE as usize) as u32;

@@ -778,6 +778,53 @@ mod tests {
         )
     }
 
+    /// A zero side in `height` and `width`, in a bare number or in a lone
+    /// `shortest_edge` names no box: the stock bound of 1,024 stands for it,
+    /// as it did before those spellings were read. A side of one is a box,
+    /// and `longest_edge` keeps its own reading of a zero.
+    #[test]
+    fn a_zero_side_of_the_pixtral_size_keeps_the_stock_box() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use crate::Modality;
+
+        let registry = ModelRegistry::new();
+        let tokenizer = pixtral_tokenizer();
+        let config = pixtral_config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let spec = registry.lookup(&metadata).expect("llava spec");
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(1000, 700, Rgb([90, 120, 200])));
+        for (size, height, width) in [
+            (r#"{"height": 0, "width": 448}"#, 704, 1008),
+            (r#"{"height": 448, "width": 0}"#, 704, 1008),
+            ("0", 704, 1008),
+            (r#"{"shortest_edge": 0}"#, 704, 1008),
+            (r#"{"height": 1, "width": 448}"#, 16, 16),
+            (r#"{"longest_edge": 0}"#, 16, 16),
+        ] {
+            let preprocessor =
+                PreProcessorConfig::from_json(&format!(r#"{{"size": {size}}}"#)).unwrap();
+            let processor = spec
+                .vision_processor(&config, &preprocessor, Modality::Image)
+                .unwrap();
+            let preprocessed = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                preprocessed.encoder_input.shape(),
+                &[1, 3, height, width],
+                "size {size}"
+            );
+            assert_eq!(
+                preprocessed.feature_token_counts,
+                vec![(height / 16) * (width / 16)],
+                "size {size}"
+            );
+        }
+    }
+
     fn pixtral_tokenizer() -> TestTokenizer {
         TestTokenizer::new(&[("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)])
     }
