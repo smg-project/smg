@@ -5725,13 +5725,62 @@ static OVER_WHITE: [[u8; 256]; 256] = {
     table
 };
 
-/// Composite straight-alpha RGBA over opaque white: per channel one read of
-/// [`OVER_WHITE`], in the row the pixel's alpha names. The row of a full
-/// alpha returns the value it is given, so the leading blocks in which every
-/// pixel is opaque keep their stored colour without those reads, and the
-/// table takes the image from the first block that holds a transparent pixel.
-/// The output is a buffer of the pool, and every pixel of the image writes
-/// its three bytes.
+/// Writes each pixel of `pixels` composited over opaque white into `out`,
+/// three bytes a pixel: per channel one read of [`OVER_WHITE`], in the row
+/// the pixel's alpha names.
+fn blend_over_white_by_table(pixels: &[[u8; 4]], out: &mut [u8]) {
+    for (rgb, px) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let over_white = &OVER_WHITE[usize::from(px[3])];
+        *rgb = [px[0], px[1], px[2]].map(|value| over_white[usize::from(value)]);
+    }
+}
+
+/// The bytes of [`blend_over_white_by_table`] without the table: the sum
+/// `value * alpha + 255 * (255 - alpha) + 127` is at most 65,152, so it fits
+/// sixteen bits, and for such a sum `(sum + 1 + (sum >> 8)) >> 8` is its
+/// quotient by 255. Every step stays in sixteen-bit lanes, which compile to
+/// vector code. Inlined into its caller so that the lanes compile to the
+/// caller's instruction set.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
+    for (rgb, px) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let alpha = u16::from(px[3]);
+        let white = 255 * (255 - alpha) + 127;
+        *rgb = [px[0], px[1], px[2]].map(|value| {
+            let sum = u16::from(value) * alpha + white;
+            ((sum + 1 + (sum >> 8)) >> 8) as u8
+        });
+    }
+}
+
+/// The blend of [`composite_over_white`]. `multiversion` compiles it with
+/// AVX2 and without and selects the clone at the first call. With AVX2 the
+/// arithmetic takes fewer instructions than the table reads; in the narrower
+/// vectors of the clone without AVX2 it takes more, so that clone reads the
+/// table.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
+    multiversion::target::match_target! {
+        "x86_64+avx2" => blend_over_white_by_arithmetic(pixels, out),
+        _ => blend_over_white_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`composite_over_white`] on an architecture where the
+/// arithmetic has no measured vector form: the table.
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
+    blend_over_white_by_table(pixels, out);
+}
+
+/// Composite straight-alpha RGBA over opaque white with the reference's
+/// integer blend ([`blend_over_white`]). A full alpha blends to the value it
+/// is given, so the leading blocks in which every pixel is opaque keep their
+/// stored colour without that blend, and the blend takes the image from the
+/// first block that holds a transparent pixel. The output is a buffer of the
+/// pool, and every pixel of the image writes its three bytes.
 fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let (width, height) = rgba.dimensions();
     let (pixels, _) = rgba.as_raw()[..4 * width as usize * height as usize].as_chunks::<4>();
@@ -5739,10 +5788,7 @@ fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let lead = opaque_lead(pixels, &mut out);
     let (_, blended) = pixels.split_at(lead);
     let (_, rest) = out.split_at_mut(3 * lead);
-    for (rgb, px) in rest.as_chunks_mut::<3>().0.iter_mut().zip(blended) {
-        let over_white = &OVER_WHITE[usize::from(px[3])];
-        *rgb = [px[0], px[1], px[2]].map(|value| over_white[usize::from(value)]);
-    }
+    blend_over_white(blended, rest);
     #[expect(
         clippy::expect_used,
         reason = "out holds exactly width * height * 3 bytes by construction"
