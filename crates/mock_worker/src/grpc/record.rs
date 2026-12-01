@@ -1176,6 +1176,82 @@ mod tests {
         }
     }
 
+    /// The logprobs of a choice go into its line only where their count
+    /// equals the count of its ids: where an engine sent logprobs with one
+    /// chunk and none with the next, or with each chunk a count that does
+    /// not sum to the count of the ids, the line holds the ids alone and the
+    /// script reads it (a list shorter than the ids is one the script
+    /// refuses).
+    #[tokio::test]
+    async fn logprobs_that_do_not_cover_the_ids_stay_out_of_the_line() {
+        use ts::generate_response::Response as Piece;
+        for (head, last, kept) in [
+            (
+                vec![-0.5, -1.0],
+                Some(vec![-1.5]),
+                Some(vec![-0.5, -1.0, -1.5]),
+            ),
+            (vec![-0.5, -1.0], None, None),
+            // Each chunk gives logprobs and their counts do not sum to three.
+            (vec![-0.5], Some(vec![-1.5]), None),
+            (vec![-0.5, -1.0, -1.2], Some(vec![-1.5]), None),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let call = exchange(
+                dir.path(),
+                "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+            );
+            let request = ts::GenerateRequest {
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids: vec![1, 2, 3],
+                    original_text: String::new(),
+                }),
+                stream: true,
+                ..Default::default()
+            };
+            call.asked(&Bytes::from(request.encode_to_vec()));
+            let frame = |response| ts::GenerateResponse {
+                response: Some(response),
+                ..Default::default()
+            };
+            let first = Piece::Chunk(ts::GenerateStreamChunk {
+                token_ids: vec![7, 8],
+                output_logprobs: Some(ts::OutputLogProbs {
+                    token_logprobs: head,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            call.answered(&Bytes::from(frame(first).encode_to_vec()));
+            let second = Piece::Chunk(ts::GenerateStreamChunk {
+                token_ids: vec![9],
+                output_logprobs: last.map(|token_logprobs| ts::OutputLogProbs {
+                    token_logprobs,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            call.answered(&Bytes::from(frame(second).encode_to_vec()));
+            let complete = Piece::Complete(ts::GenerateComplete {
+                finish_reason: "stop".to_string(),
+                completion_tokens: 3,
+                ..Default::default()
+            });
+            call.answered(&Bytes::from(frame(complete).encode_to_vec()));
+            drop(call);
+
+            let record =
+                std::fs::read_to_string(dir.path().join("session.jsonl")).expect("the record file");
+            let line: Value = serde_json::from_str(record.trim_end()).expect("one line");
+            assert_eq!(line.get("logprobs").is_some(), kept.is_some(), "{line}");
+            let answer = script::Answer::parse(&line)
+                .expect("a line the script reads")
+                .answer;
+            assert_eq!(answer.output_ids, [7, 8, 9]);
+            assert_eq!(answer.logprobs, kept);
+        }
+    }
+
     /// A decode request of the prepared-input road comes with its input ids
     /// cleared and its prompt in the layout its prefill side exported: its
     /// line holds the prompt ids of that layout, under the key a replaying
