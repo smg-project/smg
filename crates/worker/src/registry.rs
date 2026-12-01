@@ -175,8 +175,10 @@ type RemovalCondition<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 /// another writer's transition in that window.
 ///
 /// `upsert_pauses` does the same for an upsert, which holds no lock between
-/// its reads: behind a refused registration, and where its URL then reads
-/// free. Each of the two takes the next pause of the list, if one is left.
+/// its reads: behind a refused registration, behind its read of the URL's
+/// binding (before the replacement), behind a refused replacement, and where
+/// its URL then reads free. Each of the four takes the next pause of the
+/// list, if one is left.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct TransitionTestHooks {
@@ -1352,21 +1354,38 @@ impl<G: Generation> WorkerRegistry<G> {
         // tombstone could delete a locally-configured worker. The promotion
         // happens inside replace_inner, under the per-worker mutation lock.
         if let Some(existing_id) = self.url_to_id.get(worker.url()).map(|e| e.clone()) {
+            #[cfg(any(test, feature = "test-util"))]
+            self.pause_upsert();
             if !self.replace_as(
                 Replacement::Registration,
                 &existing_id,
-                worker,
+                Arc::clone(&worker),
                 Some(WorkerOrigin::Local),
                 None,
                 None,
                 clear_drain,
             ) {
-                // replace() returned false — worker was removed concurrently.
-                // The mutation lock prevents stale indexes, so this is safe to ignore.
                 tracing::warn!(
                     "register_or_replace: worker {} was removed during replace",
                     existing_id.as_str()
                 );
+                #[cfg(any(test, feature = "test-util"))]
+                self.pause_upsert();
+                // A replacement is refused where no worker stands under the
+                // id or the worker there serves another URL. A worker of
+                // another URL would refuse it again, so that id is returned
+                // as it was. Otherwise the removal of the worker ended
+                // behind the read of the binding (a reservation may hold the
+                // URL by now, and a worker of this URL may have entered
+                // under the id since): the worker handed in is not dropped,
+                // the upsert starts over and replaces what stands by then.
+                let another_url_stands = self
+                    .workers
+                    .get(&existing_id)
+                    .is_some_and(|standing| standing.url() != worker.url());
+                if !another_url_stands {
+                    return self.upsert(worker, clear_drain);
+                }
             }
             return existing_id;
         }
