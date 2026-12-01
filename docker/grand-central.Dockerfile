@@ -24,7 +24,7 @@ FROM scratch AS local_src
 COPY . /src
 
 ######################### BUILD IMAGE #########################
-FROM --platform=$BUILDPLATFORM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS build-image
+FROM --platform=$BUILDPLATFORM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS build-image
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH="/root/.cargo/bin:${PATH}"
@@ -100,7 +100,7 @@ RUN target="$(cat /cross-target 2>/dev/null || true)" \
     && install -D "target/${target:+${target}/}release/${PACKAGE}" /out/smg-grand-central
 
 ######################### CONTROLLER IMAGE #########################
-FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS grand-central-image
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS grand-central-image
 
 # The root certificates are the one package the binary needs beyond the base
 # (its shared libraries are the base's): the controller's HTTP client loads
