@@ -41,14 +41,15 @@ use llm_multimodal::{
     configure_parallelism,
     encoder_inputs::{EncoderDtype, EncoderInput, PreprocessedEncoderInputs},
     jpeg_turbo::turbojpeg_available,
+    minimax_resize::SGLANG_RESIZE_KEY,
     types::{ImageDetail, ImageFrame, ImageSize, ImageSource, TransparencyPolicy},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processors::{NemotronOmniProcessor, Qwen3VLProcessor},
+        processors::{MiniMaxM3VisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor},
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
-    MediaConnector, Modality, Parallelism,
+    MediaConnector, Modality, Parallelism, RgbFrameRef,
 };
 
 #[global_allocator]
@@ -754,6 +755,93 @@ fn a_pillow_resize_copies_no_rgb8_image() {
             "the resize of an RGB8 image allocates no copy of it"
         );
     }
+}
+
+/// A clip of RGB8 frames through the frame entry of the processor that resizes a clip
+/// by its own rule: the frames are read where they stand, so the entry allocates no
+/// large buffer the borrowed entry does not, and both entries write the same bytes. A
+/// copy of every frame that comes back raises the large count by one per frame.
+#[test]
+fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = PreProcessorConfig::from_json(&format!(
+        r#"{{"do_resize": true, "do_normalize": true, "{SGLANG_RESIZE_KEY}": true}}"#
+    ))
+    .expect("config");
+    let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).expect("processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let frames: Vec<DynamicImage> = (0..VIDEO_FRAMES).map(clip_frame).collect();
+    let refs: Vec<RgbFrameRef<'_>> = frames
+        .iter()
+        .map(|frame| {
+            let rgb = frame.as_rgb8().expect("an RGB8 frame");
+            RgbFrameRef {
+                width: rgb.width(),
+                height: rgb.height(),
+                data: rgb.as_raw(),
+            }
+        })
+        .collect();
+    let by_frames = || processor.preprocess_video(&frames, &clip).expect("frames");
+    let by_refs = || processor.preprocess_video_rgb(&refs, &clip).expect("refs");
+    // Warm: the first clip of each entry pays for the scratch and the pool's buffer.
+    returned(by_frames());
+    returned(by_refs());
+    let (borrowed, borrowed_count) = counted(by_refs);
+    returned(borrowed);
+    let (owned, owned_count) = counted(by_frames);
+    println!(
+        "resized video {}x1920x1080 | frame entry | {} | {} | {} | borrowed entry | {} | {} | {}",
+        frames.len(),
+        owned_count.calls,
+        owned_count.bytes,
+        owned_count.large,
+        borrowed_count.calls,
+        borrowed_count.bytes,
+        borrowed_count.large
+    );
+    let again = by_refs();
+    assert!(
+        owned.encoder_input == again.encoder_input,
+        "both entries write the same bytes"
+    );
+    returned(owned);
+    returned(again);
+    assert_eq!(
+        owned_count.large, borrowed_count.large,
+        "the frame entry allocates a large buffer the borrowed entry does not: {owned_count:?} against {borrowed_count:?}"
+    );
+    // A grey clip is converted once, to the bytes of the image library's conversion.
+    let grey: Vec<DynamicImage> = frames
+        .iter()
+        .map(|frame| DynamicImage::ImageLuma8(frame.to_luma8()))
+        .collect();
+    let spread: Vec<RgbImage> = grey.iter().map(DynamicImage::to_rgb8).collect();
+    let spread_refs: Vec<RgbFrameRef<'_>> = spread
+        .iter()
+        .map(|rgb| RgbFrameRef {
+            width: rgb.width(),
+            height: rgb.height(),
+            data: rgb.as_raw(),
+        })
+        .collect();
+    let of_grey = processor
+        .preprocess_video(&grey, &clip)
+        .expect("grey frames");
+    let of_spread = processor
+        .preprocess_video_rgb(&spread_refs, &clip)
+        .expect("spread refs");
+    assert!(
+        of_grey.encoder_input == of_spread.encoder_input,
+        "a grey clip writes the bytes of its RGB8 conversion"
+    );
+    returned(of_grey);
+    returned(of_spread);
 }
 
 /// Planning a JPEG picture (its hash, its size, its orientation tag) copies

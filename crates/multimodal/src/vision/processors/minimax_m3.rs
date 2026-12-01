@@ -54,7 +54,7 @@ use crate::{
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
-        transforms::{rgb_pixels, TransformError},
+        transforms::{rgb_bytes, TransformError},
     },
     EncoderDtype,
 };
@@ -357,13 +357,15 @@ impl VisionPreProcessor for MiniMaxM3VisionProcessor {
         clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if self.sglang_resize {
-            let owned: Vec<_> = frames.iter().map(DynamicImage::to_rgb8).collect();
-            let borrowed: Vec<_> = owned
+            // An RGB8 frame is read where it stands; any other layout is converted once.
+            let pixels: Vec<_> = frames.iter().map(|frame| rgb_bytes(frame).2).collect();
+            let borrowed: Vec<_> = frames
                 .iter()
-                .map(|frame| RgbFrameRef {
+                .zip(&pixels)
+                .map(|(frame, data)| RgbFrameRef {
                     width: frame.width(),
                     height: frame.height(),
-                    data: rgb_pixels(frame),
+                    data,
                 })
                 .collect();
             return self.preprocess_sglang_video(&borrowed, clip);
