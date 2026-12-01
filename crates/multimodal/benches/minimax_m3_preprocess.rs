@@ -128,8 +128,8 @@ fn bench_source_resize(c: &mut Criterion) {
         (1000, 500, 1008, 1, [[36, 72], [36, 72]]),
         (1920, 1080, 1008, 1, [[40, 72], [42, 72]]),
         (3840, 2160, 2016, 1, [[80, 144], [82, 144]]),
-        (1000, 50, 1008, 1, [[8, 160], [4, 72]]),
-        (2000, 100, 1008, 1, [[8, 162], [4, 72]]),
+        (1000, 50, 1008, 1, [[4, 72], [4, 72]]),
+        (2000, 100, 1008, 1, [[4, 72], [4, 72]]),
         (1920, 1080, 1008, 4, [[40, 72], [42, 72]]),
         (3840, 2160, 2016, 4, [[80, 144], [82, 144]]),
     ] {
@@ -192,7 +192,9 @@ fn bench_source_resize(c: &mut Criterion) {
                 })
             };
             // Pin token counts as well as timing: the arms differ where the source
-            // policy rounds a side up to the grid or caps an enlarged thin image.
+            // policy rounds a side up to the grid. A thin image takes one grid on
+            // both: the processor raises no short side, and the source policy
+            // scales an enlarged image back under the cap.
             let [grid_h, grid_w] = expected_grids[usize::from(source_policy)];
             for out in run() {
                 assert_eq!(out.feature_token_counts, vec![grid_h * grid_w / 4]);
