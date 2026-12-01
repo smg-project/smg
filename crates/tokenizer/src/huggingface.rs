@@ -1637,10 +1637,11 @@ impl HuggingFaceTokenizer {
         self.decode(ids, skip_special_tokens)
     }
 
-    /// Whether `id` is a special token the stream skips: every window render
-    /// drops it before a piece is read (the tables by their own mark, the
-    /// `tokenizers` decode by the added vocabulary), so it adds nothing to a
-    /// window's text wherever it stands in it. A byte-level vocabulary
+    /// Whether `id` adds nothing to a window's text wherever it stands in
+    /// it: a special token the stream skips, or an id the vocabulary has no
+    /// token for. Every window render drops both before a piece is read (the
+    /// tables by their own mark, the `tokenizers` decode by the added
+    /// vocabulary and by its lookup of the id). A byte-level vocabulary
     /// answers no: its streams do not step through a window.
     // Inlined by request: with its second caller (the lost-run check) the
     // compiler stopped inlining it into the window step, a call of 12
@@ -1653,7 +1654,8 @@ impl HuggingFaceTokenizer {
         if let Some(table) = self.token_texts() {
             return table.skips(id, skip_special_tokens);
         }
-        skip_special_tokens && self.byte_level.is_none() && self.special_added_token(id)
+        self.byte_level.is_none()
+            && ((skip_special_tokens && self.special_added_token(id)) || self.has_no_token(id))
     }
 
     /// Whether a window's text ends in a replacement character whenever `id`
@@ -1773,6 +1775,17 @@ impl HuggingFaceTokenizer {
             .get_added_tokens_decoder()
             .get(&id)
             .is_some_and(|token| token.special)
+    }
+
+    /// Whether the vocabulary has no token for `id`, by the lookups of
+    /// [`Self::token_text`]: every decode drops such an id.
+    fn has_no_token(&self, id: TokenIdType) -> bool {
+        let added = self.core.tokenizer.get_added_vocabulary();
+        !added.get_added_tokens_decoder().contains_key(&id)
+            && match &self.core.vocabulary {
+                None => self.core.tokenizer.get_model().id_to_token(id).is_none(),
+                Some(vocabulary) => vocabulary.listing.get(id).is_none(),
+            }
     }
 
     /// The text of `id` as the file spells it: an added token's content

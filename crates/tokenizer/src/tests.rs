@@ -2054,6 +2054,140 @@ fn skipped_specials_leave_every_step_as_it_was() {
 }
 
 #[test]
+fn unknown_id_run_costs_each_token_no_render() {
+    // 4,096 ids the vocabulary has no token for (a gap in its ids, an id
+    // beyond its last), behind one token of text and as the first tokens of
+    // a stream, special tokens skipped and kept: every decode drops such an
+    // id, so the window step takes each without a render and the ids the
+    // renders read stay a handful a token. They grew with the square of the
+    // run before: every such id rendered the window so far.
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 4_096;
+    let fuse = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "[EOS]": 3, "far": 20}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]")],
+    );
+    let wordpiece = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "hello": 1, "[SEP]": 4, "far": 20}),
+        serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+        &[(4, "[SEP]")],
+    );
+    // Each vocabulary with its token of text (1), a gap in its ids and an
+    // id beyond its last.
+    let vocabularies = [
+        ("fuse", fuse.1, 12u32, 1_000u32),
+        ("wordpiece", wordpiece.1, 12, 1_000),
+        (
+            "byte fallback",
+            byte_fallback_full_with(vec![], &[("far", 300)]),
+            280,
+            100_000,
+        ),
+    ];
+    let mut roads = Vec::new();
+    for text_first in [true, false] {
+        for stop_matching in [false, true] {
+            for skip in [true, false] {
+                roads.push((text_first, stop_matching, skip));
+            }
+        }
+    }
+    for (name, tokenizer, gap, beyond) in vocabularies {
+        for unknown in [gap, beyond] {
+            for &(text_first, stop_matching, skip) in &roads {
+                let mut ids = vec![unknown; RUN];
+                if text_first {
+                    ids.insert(0, 1);
+                }
+                ids.push(1);
+                let config = StopSequenceConfig::default();
+                let mut decoder = if stop_matching {
+                    StopSequenceDecoder::for_stop_matching(tokenizer.clone(), config, skip)
+                } else {
+                    StopSequenceDecoder::new(tokenizer.clone(), config, skip)
+                };
+                let before = rendered_ids();
+                let mut emitted = String::new();
+                for &id in &ids {
+                    if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        emitted.push_str(&delta);
+                    }
+                }
+                if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                    emitted.push_str(&delta);
+                }
+                let rendered = rendered_ids() - before;
+                let case = format!(
+                    "{name} id={unknown} first={text_first} matching={stop_matching} skip={skip}"
+                );
+                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
+                assert!(
+                    rendered > 0 && rendered <= 8 * ids.len() as u64,
+                    "{case}: the renders read {rendered} ids for {} tokens",
+                    ids.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_run_is_told_through_an_id_without_a_token() {
+    // A byte run that cannot become valid any more, with an id the vocabulary
+    // has no token for among its pending bytes (a gap in the ids, an id
+    // beyond the last): every decode drops such an id, so the pending bytes
+    // are read without it and the run is told lost as it is without the id.
+    // Each later byte then streams its replacement character at once, also
+    // where the stream ends in bytes that start a character. Before, the id
+    // hid the run: every byte rendered the window so far and the text came
+    // when the stream ended.
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 512;
+    let tokenizer = byte_fallback_full_with(vec![], &[("far", 300)]);
+    let (word, stray, start) = (1u32, 0x80 + 2, 0xE6 + 2);
+    for unknown in [280u32, 100_000] {
+        for skip in [true, false] {
+            for tail in [vec![start, start], vec![word]] {
+                let mut ids = vec![word, stray, unknown];
+                ids.extend(std::iter::repeat_n(stray, RUN));
+                ids.extend(&tail);
+                let config = StopSequenceConfig::default();
+                let mut decoder = StopSequenceDecoder::new(tokenizer.clone(), config, skip);
+                let before = rendered_ids();
+                let mut emitted = String::new();
+                let mut steps_with_text = 0usize;
+                for &id in &ids {
+                    if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        emitted.push_str(&delta);
+                        steps_with_text += 1;
+                    }
+                }
+                if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                    emitted.push_str(&delta);
+                }
+                let rendered = rendered_ids() - before;
+                let case = format!("id={unknown} skip={skip} tail={tail:?}");
+                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
+                assert!(
+                    steps_with_text > RUN / 2,
+                    "{case}: {steps_with_text} steps handed out text"
+                );
+                assert!(
+                    rendered <= 8 * ids.len() as u64,
+                    "{case}: the renders read {rendered} ids for {} tokens",
+                    ids.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn replacement_token_run_costs_each_token_no_render() {
     // 4,096 tokens whose own text is U+FFFD behind one token of text: the
     // step holds each as a possibly incomplete character (the rule of the

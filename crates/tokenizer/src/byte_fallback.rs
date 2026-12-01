@@ -192,11 +192,15 @@ impl PieceTable {
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
     }
 
-    /// Whether `id` is a special token the decode strips under
-    /// `skip_special_tokens`: [`Self::render`] reads nothing for it, wherever
-    /// it stands among the ids.
+    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
+    /// among the ids: a special token the decode strips under
+    /// `skip_special_tokens`, or an id the vocabulary has no token for.
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
-        skip_special_tokens && matches!(self.piece(id), Piece::Special)
+        match self.piece(id) {
+            Piece::Absent => true,
+            Piece::Special => skip_special_tokens,
+            Piece::Text | Piece::Byte(_) => false,
+        }
     }
 
     /// Whether the text [`Self::render`] gives ends in a replacement
