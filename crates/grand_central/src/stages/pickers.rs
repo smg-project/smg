@@ -397,10 +397,28 @@ fn draw_left(
 fn alike(scores: &[f32], band: TieBand) -> bool {
     match scores {
         [first, second, behind @ ..] => {
-            first == second && band.0 >= 0.0 && behind.iter().all(|score| score == first)
+            first == second && band.0 >= 0.0 && all_score(behind, *first)
         }
         _ => false,
     }
+}
+
+/// Whether every row of `rows` scores `level`. The rows are read sixteen at
+/// a time, what that leaves four at a time, and the last of them one by
+/// one. A chunk's tests fold into one answer with no way out inside it, so
+/// they may be laid wide, and a pool that differs is left between chunks.
+#[inline(always)]
+fn all_score(rows: &[f32], level: f32) -> bool {
+    let whole = |chunk: &[f32]| {
+        chunk
+            .iter()
+            .fold(true, |all, &score| all & (score == level))
+    };
+    let (wide, rest) = rows.as_chunks::<16>();
+    let (narrow, last) = rest.as_chunks::<4>();
+    wide.iter().all(|chunk| whole(chunk))
+        && narrow.iter().all(|chunk| whole(chunk))
+        && last.iter().all(|&score| score == level)
 }
 
 /// The ranked push over `rows` rows that all score alike ([`alike`]). The
