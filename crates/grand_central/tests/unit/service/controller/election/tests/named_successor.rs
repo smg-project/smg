@@ -172,6 +172,23 @@ fn a_hand_over_is_answered_behind_the_releases_write() {
     ended(running);
 }
 
+/// Waits for a hand-over's answer to end, and says whether it was told:
+/// `false` for an answer dropped untold. A told answer reads closed too
+/// once it is taken, so a wait for the close alone cannot tell the two
+/// apart.
+fn answer_told(answer: &mut oneshot::Receiver<()>) -> bool {
+    let mut told = false;
+    until("the answer's end", || match answer.try_recv() {
+        Ok(()) => {
+            told = true;
+            true
+        }
+        Err(oneshot::error::TryRecvError::Closed) => true,
+        Err(oneshot::error::TryRecvError::Empty) => false,
+    });
+    told
+}
+
 /// A take that still waits to lead names nobody. Its lease is one with no
 /// holder to wait for, so a holder nobody saw may lead until the take's
 /// opening, and the take's wait is all that covers it. A hand-over for a
@@ -194,9 +211,10 @@ fn a_take_that_still_waits_to_lead_tells_no_name_at_a_hand_over() {
     thread::sleep(Duration::from_millis(5));
     let (left, mut answer) = oneshot::channel();
     running.door().hand_over_told(1, left);
-    until("the answer dropped untold", || {
-        answer.try_recv() == Err(oneshot::error::TryRecvError::Closed)
-    });
+    assert!(
+        !answer_told(&mut answer),
+        "a take that still waits to lead tells no name"
+    );
     until("the leave", || {
         let stored = lease.clone().read().expect("a read");
         stored.is_some_and(|record| record.is_released())
@@ -241,9 +259,10 @@ fn a_hand_over_is_answered_behind_a_release_that_failed_and_dropped_where_none_w
     // A term this replica holds no lease under: no leave, and no answer.
     let (left, mut answer) = oneshot::channel();
     running.door().hand_over_told(7, left);
-    until("the word of another term dropped", || {
-        answer.try_recv() == Err(oneshot::error::TryRecvError::Closed)
-    });
+    assert!(
+        !answer_told(&mut answer),
+        "a word of another term is dropped untold"
+    );
     assert!(held(&lease) && releases.lock().is_empty());
 
     let (left, mut answer) = oneshot::channel();
