@@ -100,6 +100,40 @@ fn up_to_then_rate_cfg(sample_fps: f64) -> VideoFetchConfig {
     }
 }
 
+#[test]
+fn budgeted_up_to_then_rate_admits_both_lists_before_sampling() {
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::UpToThenRate {
+            max_frames: usize::MAX,
+            rate_max_frames: 4,
+        },
+        ..up_to_then_rate_cfg(2.0)
+    };
+    let large = metadata(Some(30.0), Some(1_000_000));
+    let limited = limited_video_budget(4096);
+    assert!(matches!(
+        ensure_probed_video_picks_fit(large, cfg, Some(&limited)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+
+    // Four resampled picks need room for the temporary fifth pick that
+    // establishes the spread. The 90 loader picks still own their buffer.
+    let probed = metadata(Some(30.0), Some(90));
+    let bytes = (90 + 5) * PICK_RECORD_BYTES;
+    let limited = limited_video_budget(bytes - 1);
+    assert!(matches!(
+        ensure_probed_video_picks_fit(probed, cfg, Some(&limited)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    let budget = limited_video_budget(bytes);
+    ensure_probed_video_picks_fit(probed, cfg, Some(&budget)).unwrap();
+    assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+    let expected = vec![0, 29, 59, 89];
+    let selection = FrameSelection::from_metadata(probed, cfg).expect("loader selection");
+    assert_eq!(selection.frame_indices, expected);
+    assert_eq!(sampled_frame_indices(90, 30.0, cfg), expected);
+}
+
 /// A rate binary32 cannot hold (0.3, 0.7, 0.9 or 3.3 frames a second, from
 /// a request or a checkpoint's video processor config) reaches the pick
 /// arithmetic as the double the model's reference processor computes

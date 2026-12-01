@@ -2551,6 +2551,20 @@ fn resampled_after_loader(
     glm5_next_frame_indices(total_frames, fps, cfg.sample_fps, rate_max_frames).unwrap_or(picks)
 }
 
+/// The target size of the rate pass before deduplication and temporal padding.
+fn glm5_next_frame_count(
+    total_frames: usize,
+    fps: f64,
+    target_fps: f64,
+    max_frames: usize,
+) -> usize {
+    if fps.is_finite() && fps > 0.0 {
+        ((total_frames as f64 / fps * target_fps) as usize).min(max_frames)
+    } else {
+        0
+    }
+}
+
 /// `Glm5NextVideoProcessor.sample_frames` (transformers) over a clip of
 /// `total_frames` at `fps`, at `target_fps`, at most `max_frames`, with the
 /// clip's duration taken as `total_frames / fps` as vLLM's loader reports
@@ -2566,12 +2580,12 @@ fn glm5_next_frame_indices(
     target_fps: f64,
     max_frames: usize,
 ) -> Option<Vec<usize>> {
-    if total_frames == 0 || !(fps.is_finite() && fps > 0.0) {
+    let extract = glm5_next_frame_count(total_frames, fps, target_fps, max_frames);
+    if extract == 0 {
         return None;
     }
     let duration = total_frames as f64 / fps;
     let max_seconds = duration.trunc();
-    let extract = ((duration * target_fps) as usize).min(max_frames);
     let last = (total_frames - 1) as f64;
     let mut picks = if total_frames < extract {
         numpy_linspace_indices(0.0, last, extract)
@@ -2584,7 +2598,8 @@ fn glm5_next_frame_indices(
             if index as f64 * duration_per_frame >= current_second {
                 current_second += interval;
                 picks.push(index);
-                if current_second >= max_seconds {
+                // One excess pick selects the full-clip spread below.
+                if current_second >= max_seconds || picks.len() > extract {
                     break;
                 }
             }
@@ -2884,6 +2899,25 @@ fn interval_walk(total_frames: usize, fps: f64, rate: f64) -> impl Iterator<Item
 /// length the decoder can be given it at.
 const PICK_RECORD_BYTES: usize = 128;
 
+/// The loader list and the rate pass can coexist. Price one extra rate pick
+/// for the walk to select a spread or for temporal padding.
+fn up_to_then_rate_pick_records(
+    total_frames: usize,
+    fps: f64,
+    target_fps: f64,
+    max_frames: usize,
+    rate_max_frames: usize,
+) -> usize {
+    let loader_picks = up_to_frame_count(total_frames, max_frames);
+    if loader_picks != total_frames {
+        return loader_picks;
+    }
+    let rate_picks = glm5_next_frame_count(total_frames, fps, target_fps, rate_max_frames);
+    loader_picks
+        .saturating_add(rate_picks)
+        .saturating_add(usize::from(rate_picks > 0))
+}
+
 /// Admit managed interval, even and loader-budget pick records before building
 /// their vectors. The interval walk also holds its frames to the decoder's byte
 /// cap. It counts at most one pick beyond the cap, including for an unsized
@@ -2909,6 +2943,16 @@ fn ensure_video_picks_fit(
                 total_frames,
                 rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
             ),
+            FrameSampling::UpToThenRate {
+                max_frames,
+                rate_max_frames,
+            } => up_to_then_rate_pick_records(
+                total_frames,
+                fps,
+                cfg.sample_fps,
+                max_frames,
+                rate_max_frames,
+            ),
             FrameSampling::Even | FrameSampling::Interval if total_frames > 0 => {
                 even_frame_count(total_frames, fps, cfg)
             }
@@ -2930,20 +2974,25 @@ fn ensure_probed_video_picks_fit(
     cfg: VideoFetchConfig,
     budget: Option<&VideoByteBudget>,
 ) -> Result<(), MediaConnectorError> {
-    let (total_frames, fps) =
-        if budget.is_some() && matches!(cfg.sampling, FrameSampling::UpTo { .. }) {
-            let claimed = probed.container_frames.unwrap_or(0);
-            let visible = probed.total_frames.unwrap_or(claimed);
-            (
-                loader_frame_total(claimed, visible),
-                probed.source_fps.unwrap_or(0.0),
-            )
-        } else {
-            let (Some(total_frames), Some(fps)) = (probed.total_frames, probed.source_fps) else {
-                return Ok(());
-            };
-            (total_frames, fps)
+    let fps = match probed.source_fps {
+        Some(fps) => fps,
+        None if budget.is_some() && matches!(cfg.sampling, FrameSampling::UpTo { .. }) => 0.0,
+        None => return Ok(()),
+    };
+    let total_frames = if budget.is_some()
+        && matches!(
+            cfg.sampling,
+            FrameSampling::UpTo { .. } | FrameSampling::UpToThenRate { .. }
+        ) {
+        let claimed = probed.container_frames.unwrap_or(0);
+        let visible = probed.total_frames.unwrap_or(claimed);
+        loader_frame_total(claimed, visible)
+    } else {
+        let Some(total_frames) = probed.total_frames else {
+            return Ok(());
         };
+        total_frames
+    };
     let frame_size = if probed.is_unsized() {
         0
     } else {
@@ -3200,7 +3249,29 @@ async fn decode_video_with_ffmpeg(
     // resample instead.
     if cfg.sampling.follows_the_loader() {
         let resized = match probe_decoded_frame_count(input_path).await {
-            Ok(visible) => selection.sized_to_visible(visible, cfg),
+            Ok(visible) => {
+                if let (
+                    Some(budget),
+                    FrameSampling::UpToThenRate {
+                        max_frames,
+                        rate_max_frames,
+                    },
+                ) = (budget, cfg.sampling)
+                {
+                    let total_frames = loader_frame_total(selection.claimed_frames, visible);
+                    let picks = up_to_then_rate_pick_records(
+                        total_frames,
+                        selection.source_fps,
+                        cfg.sample_fps,
+                        max_frames,
+                        rate_max_frames,
+                    );
+                    // The original selection stays live while its replacement is built.
+                    budget
+                        .admit_pick_records(selection.frame_indices.len().saturating_add(picks))?;
+                }
+                selection.sized_to_visible(visible, cfg)
+            }
             Err(_) => Resized::Unchanged,
         };
         match resized {
