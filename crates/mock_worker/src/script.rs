@@ -2522,6 +2522,43 @@ mod tests {
         );
     }
 
+    /// Alternatives need one logprob a position: a list of logprobs of
+    /// another length than the ids, or than the pieces, gives none, and so
+    /// does a `k` of 0.
+    #[test]
+    fn alternatives_need_one_logprob_a_position() {
+        let answer = parse(r#"{"output_ids": [4, 5], "output_text": "hello world"}"#)
+            .expect("answer")
+            .answer;
+        assert_eq!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5], 2).is_empty());
+        assert!(answer.top_logprobs(&[4], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 0).is_empty());
+
+        let pieces = ["hello".to_string(), " world".to_string()];
+        assert_eq!(answer.top_pieces(&pieces, &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_pieces(&pieces, &[-0.5], 2).is_empty());
+        assert!(answer.top_pieces(&pieces[..1], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_pieces(&pieces, &[-0.5, -1.0], 0).is_empty());
+    }
+
+    /// The made-up logprobs of a sampled answer are eight values, repeating:
+    /// the second eight ids read the values of the first eight, in order.
+    #[test]
+    fn sampled_logprobs_repeat_after_eight_values() {
+        use llm_tokenizer::MockTokenizer;
+        let ids: Vec<u32> = (1..=16).collect();
+        let sampled = parse(&format!(
+            r#"{{"output_ids": {ids:?}, "logprobs": "sampled"}}"#
+        ))
+        .expect("answer")
+        .answer
+        .encoded_with(&MockTokenizer::new())
+        .expect("encoded");
+        let cycle = [-0.125_f32, -0.25, -0.375, -0.5, -0.625, -0.75, -0.875, -1.0];
+        assert_eq!(sampled.logprobs, Some([cycle, cycle].concat()));
+    }
+
     #[test]
     fn a_text_only_answer_takes_its_ids_from_the_tokenizer() {
         use llm_tokenizer::{traits::Encoder, MockTokenizer};
@@ -2819,6 +2856,30 @@ mod tests {
             .map(|frame| frame.ids.len())
             .sum();
         assert_eq!(streamed, 3);
+    }
+
+    #[test]
+    fn a_choice_is_left_open_by_a_status_whose_line_states_no_completion() {
+        // A status with no stated finish reason, or beside a stated `error`,
+        // ended the call ahead of the choice's completion. A line that says
+        // how the choice completed ahead of the status holds no open choice,
+        // and neither does a finish reason of `error` with no status.
+        for (line, open) in [
+            (r#"{"output_ids": [1], "status": {"code": 14}}"#, true),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "error"}"#,
+                true,
+            ),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "stop"}"#,
+                false,
+            ),
+            (r#"{"output_ids": [1], "finish_reason": "error"}"#, false),
+            (r#"{"output_ids": [1]}"#, false),
+        ] {
+            let answer = parse(line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
+        }
     }
 
     #[test]
