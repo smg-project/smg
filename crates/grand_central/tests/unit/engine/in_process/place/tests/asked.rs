@@ -1688,6 +1688,69 @@ async fn a_controllers_placement_names_its_requests_routing_value() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
 }
 
+/// A frame states the key of the binding that takes its request: the
+/// asking call keeps the word a controller's catalog says for its clients
+/// ([`StageRegistry::keying_by_binding`]). Under a document that matches
+/// by a prompt's size, a long prompt's rule reads `x-talk` and a short
+/// prompt's reads `x-chat`. Each frame states the key of its own binding's
+/// header: with the two values swapped, the two frames swap their keys. A
+/// request that carries the other binding's header alone states no key.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk","x-chat"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
+           "sessions":{"sticky_header":"x-talk"}},
+          {"match":{"model":"*"},"profile":"turns",
+           "sessions":{"sticky_header":"x-chat"}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    // A window of six: each of the case's six asks is given no answer, and
+    // holds its credit while it waits.
+    let mut peer = Peer::new(6);
+    peer.read_hello().await;
+    let host = Host::of(
+        InProcess::new(spec.expect("the document validates")),
+        3,
+        &peer,
+    );
+
+    // The key the frame of a request of `tokens` prompt tokens states,
+    // under an id of its own: each ask before it stays taken while it
+    // waits.
+    let ids = [7; 300];
+    let mut asked = 0_u8;
+    let mut key_of = |tokens: usize, headers: &dyn HeaderRead| {
+        asked += 1;
+        let id = char::from(asked).to_string();
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            headers,
+            request_id: Some(id.as_str()),
+            ..host.request()
+        };
+        let facts = host.frame(&mut peer, &request).facts;
+        let key = facts.expect("the request's facts").session_key;
+        key.and_then(|key| key.form)
+    };
+
+    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
+    let (long, short) = (key_of(300, &stated), key_of(4, &stated));
+    assert!(long.is_some() && short.is_some());
+    assert_ne!(long, short, "each binding reads its own header");
+    let swapped = [("x-talk", "c-1"), ("x-chat", "t-1")];
+    assert_eq!((key_of(300, &swapped), key_of(4, &swapped)), (short, long));
+    // The other binding's header is no key of a request.
+    assert_eq!(key_of(300, &[("x-chat", "c-1")]), None);
+    assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
+}
+
 /// A pair's host: [`Host`] with its rows in two lists, the first half of
 /// them its prefills and the rest its decodes, and its own word of a pair
 /// beside them.

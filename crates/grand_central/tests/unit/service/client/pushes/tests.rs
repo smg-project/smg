@@ -262,3 +262,78 @@ async fn a_reader_that_starts_behind_a_push_reads_it_and_hands_the_document_on()
     assert_eq!(handed, [(2, 1)]);
     assert_eq!(runs(&engine), (2, digest_of(RANDOM)));
 }
+
+/// A document that states a sessions rule beside a match on a fact of the
+/// request, as a controller that takes one pushes it. A host whose catalog
+/// does not say that it keys a request by the request's own binding
+/// refuses the push: by the rule's path, in the validator's words, with
+/// one warning, and the document it ran stands. Such a host would pin
+/// nothing under the rule. A host that says the word puts the document in
+/// force.
+#[tokio::test]
+async fn a_host_that_does_not_key_by_binding_refuses_a_pushed_sessions_rule_beside_a_match() {
+    use std::sync::Arc;
+
+    use crate::{
+        document::{operator::test_support::Logged, spec::SpecError},
+        stages::StageRegistry,
+    };
+
+    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
+        profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+        bindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  \
+        sessions: {sticky_header: x-talk}\n- profile: default\n";
+    const REFUSAL: &str = "bindings[0].sessions: a sessions rule in a document that matches by \
+        a fact of the request is not in this build";
+
+    // The lines this thread logs: each reader below is polled on it. A
+    // second subscriber stays registered beside the taker, so the line is
+    // on whichever thread reached it first.
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _taken = tracing::subscriber::set_default(subscriber);
+    let warned = || {
+        let said = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
+        said.matches("a pushed policy spec is refused: the spec in force stays")
+            .count()
+    };
+
+    // The refusal is the validator's, as not in this build.
+    let read = Format::Yaml
+        .read(RULED.as_bytes())
+        .expect("the fixture reads");
+    assert!(matches!(
+        AppliedSpec::validate_in(&read, &stock(), &[]),
+        Err(SpecError::NotInBuild { path, .. }) if path == "bindings[0].sessions"
+    ));
+
+    // One host under `catalog`: the answer its reader gives the push, how
+    // often its apply ran, and what its engine runs behind the answer.
+    let pushed = async |catalog: Arc<StageRegistry>| {
+        let engine = InProcess::new(validated(LEAST_LOAD, 1));
+        let puts = AtomicUsize::new(0);
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let link = peer.link.clone();
+        let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+            puts.fetch_add(1, Relaxed);
+            engine.apply(spec)
+        }));
+        push(&peer, 3, RULED.as_bytes(), "yaml");
+        let answer = answered(&mut peer, &mut reading).await;
+        (answer, puts.load(Relaxed), runs(&engine).0)
+    };
+
+    let kept = (refused(3, REFUSAL), 0, 1);
+    assert_eq!(pushed(stock()).await, kept, "the document it ran stands");
+    assert_eq!(warned(), 1, "one warning");
+
+    let by_binding = Arc::new(StageRegistry::builtin().keying_by_binding());
+    assert_eq!(pushed(by_binding).await, (taken(3), 1, 2));
+    assert_eq!(warned(), 1, "and no second one");
+}

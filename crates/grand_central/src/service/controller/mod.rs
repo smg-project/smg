@@ -369,7 +369,7 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same three words, over the
+    /// their host. Every controller says the same four words, over the
     /// stock build's stages and over a host's own.
     ///
     /// It states each request's tenant and its priority band: a decision's
@@ -382,11 +382,27 @@ impl Controller {
     /// It holds a binding's labels: every frame is decided through the
     /// engine over worker lists, which holds a labelled binding's request
     /// to the workers that carry the labels.
+    ///
+    /// It keys a request by the request's own binding, by its clients'
+    /// word: a decision takes the key its client's frame states, and the
+    /// controller derives none. So a client owes one thing: the key it
+    /// states is read by the sources of the binding that takes the
+    /// request. The crate's asking call keeps that
+    /// (`InProcess::place_asked`): it makes the frame's request as the
+    /// engine's own placing call does. A client of its own writing asks
+    /// [`AppliedSpec::key_sources_of`](crate::document::AppliedSpec::key_sources_of).
+    /// One that reads the sources by the model states no key for a model
+    /// whose first binding asks a fact of the request: the controller pins
+    /// no request of that model, and says no word of it. A host that
+    /// follows a controller and does not say the word on its own catalog
+    /// refuses a pushed sessions rule beside such a match, by the rule's
+    /// path, and keeps the document it ran.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .stating_tenants()
             .stating_priorities()
             .holding_labels()
+            .keying_by_binding()
     }
 
     /// Validates the configuration, installs the process crypto provider,
