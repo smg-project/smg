@@ -524,7 +524,13 @@ pub struct PlaceRequest<'a> {
     /// every worker of the list, once a call, and the call decides again
     /// among the workers it takes ([`InProcess::place`]): those of a
     /// single request's list, and those of each of a pair's two, among the
-    /// places its caller states for that side. A first call may ask the
+    /// places its caller states for that side. Under the crate's own
+    /// `passthrough`, which picks in the list's order, a single request
+    /// whose one pick the rule refuses is not decided again: the rule is
+    /// asked on of the list in that order, of a worker ready or not, and
+    /// the first worker it takes that is eligible is the request's. It
+    /// is asked of no worker behind that one, and of each worker once.
+    /// A first call may ask the
     /// rule of any worker
     /// of its lists, picked or not. A pick it is asked of is ready. A
     /// worker of a list it is asked of may not be: it answers for a worker
@@ -2508,6 +2514,92 @@ const fn shed_under_admits() -> Unplaced {
     }
 }
 
+/// Whether the rule that refused a pick is asked on of the pick's list
+/// ([`asked_on`]): under the crate's own `passthrough`
+/// ([`Engine::picks_in_order`](crate::engine::framework::Engine::picks_in_order)),
+/// under a document that keeps no sample and takes no word on a lease, and
+/// for a call that holds no places. The call goes on as before under any
+/// other picker, under a host's own picker in an engine built in code,
+/// under a document that keeps a sample or takes a word on a lease, whose
+/// record of the pick stands, and for a call that holds places already. In
+/// line: a pick refused under another picker pays this test and no call.
+#[inline]
+fn asks_on(engine: Loaded<'static, '_>, pick: AlonePick, call: &Call) -> bool {
+    let document = engine.document;
+    document.spec.engine().picks_in_order(pick.profile)
+        && !document.leases_or_samples
+        && call.admitted.is_none()
+}
+
+/// Behind a pick its route's rule refused ([`ask`]), where the rule is
+/// asked on ([`asks_on`]): the rule asked on of `list` in its order, from
+/// the place behind the pick. The first worker it takes whose read is
+/// eligible is the request's place. It is the worker the call's next
+/// decision would name: held to the rule's workers, that decision takes
+/// the first row of the list's order that its filters keep, and a place
+/// one pick decides has no filter but a worker's own test of its health.
+/// No hold is kept for such a request, and no decision is made again.
+///
+/// The rule is asked ahead of a worker's read, of a worker ready or not,
+/// as the hold asks it ([`hold_to_rule`]). Where it takes no worker that
+/// is eligible, what it answered here is that hold: the places it took are
+/// kept in the call ([`Call::admitted`]) behind the ones ahead of the
+/// pick, which are asked then, and the call decides again among them as
+/// before. So the rule is asked of each worker of the list once.
+///
+/// `None` where the rule takes no worker that is eligible: the call holds
+/// the places it took and goes on as before.
+///
+/// A rule that panics here leaves no lease behind: a place holds none. Out
+/// of line: a request whose pick its rule admits runs none of it.
+///
+/// The time the rule takes is the request's. A request that states a
+/// budget has it counted where a worker is found, as the call's next ask
+/// counted it ([`Call::left`]).
+///
+/// # Errors
+///
+/// The shed of a request whose rule takes no worker of the list
+/// ([`shed_under_admits`]), as [`hold_to_rule`] answers it. The shed of a
+/// request none of whose budget is left behind the rule
+/// ([`ShedReason::Deadline`], under `budget`).
+#[cold]
+#[inline(never)]
+fn asked_on<'l>(
+    request: &PlaceRequest<'_>,
+    list: LentList<'l>,
+    pick: AlonePick,
+    call: &mut Call,
+) -> Result<Option<&'l Arc<dyn Worker>>, Unplaced> {
+    let workers = &list.workers[..];
+    let refused = pick.place as usize;
+    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
+    // The places behind the pick whose worker the rule takes and the read
+    // does not: the hold's, where the walk finds nobody.
+    let mut behind = Vec::new();
+    for (place, worker) in (pick.place + 1..).zip(workers.iter().skip(refused + 1)) {
+        if takes(worker) {
+            if worker.routing_state().eligible() {
+                // The time the rule took is the request's, as it was the
+                // call's next ask's to count.
+                call.left(request)?;
+                return Ok(Some(worker));
+            }
+            behind.push(place);
+        }
+    }
+    let ahead = (0..).zip(workers.iter().take(refused));
+    let mut places: Vec<u32> = ahead
+        .filter_map(|(place, worker)| takes(worker).then_some(place))
+        .collect();
+    places.append(&mut behind);
+    if places.is_empty() {
+        return Err(shed_under_admits());
+    }
+    call.admitted = Some(places);
+    Ok(None)
+}
+
 /// [`hold_to_rule`] ahead of a single request's first ask ([`ruled`]):
 /// the places of `list` whose worker the request's rule takes, kept in
 /// `call` where the rule refuses a worker of the list. The rule is asked
@@ -2978,7 +3070,10 @@ fn behind_pick<'a>(
 /// targets join the ones the call's next ask leaves out
 /// ([`Call::missed`]), and the call's next ask answers ([`Call::again`]).
 /// The later asks of a request that states a rule are held to the
-/// workers the rule takes ([`hold_to_rule`]).
+/// workers the rule takes ([`hold_to_rule`]). A place the rule refuses
+/// under the crate's own `passthrough` is answered here, by the next
+/// worker of the list's order that the rule takes and that is eligible
+/// ([`asked_on`]): the call asks no second time for it.
 ///
 /// `RULE` says whether the request may state a rule. The call's first
 /// ask of a request that states none is the instance that asks no rule
@@ -3024,12 +3119,30 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
         Some(pick) => {
             let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
             if RULE && !admitted(request, worker.as_ref()) {
-                let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
-                call.missed.push(id);
-                // The pick read the worker ready, and a place holds no
-                // decision: the rule is asked of the list at once.
-                hold_to_rule(request, list, None, &mut call.admitted)?;
-                return call.again(|call| ask::<RULE, false>(engine, request, list, call));
+                // Under the crate's own `passthrough` the rule is asked on
+                // of the list in its order: the first worker it takes
+                // that is eligible is the request's place, as the call's
+                // next decision would name it. The request's key is read
+                // ahead of it: the walk writes in the call.
+                let on = match list {
+                    Some(list) if asks_on(engine, pick, call) => {
+                        let key = made.key();
+                        asked_on(request, list, pick, call)?.map(|next| (next, key))
+                    }
+                    _ => None,
+                };
+                let Some((next, key)) = on else {
+                    let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
+                    call.missed.push(id);
+                    // The pick read the worker ready, and a place holds no
+                    // decision: the rule is asked of the list at once.
+                    hold_to_rule(request, list, None, &mut call.admitted)?;
+                    return call.again(|call| ask::<RULE, false>(engine, request, list, call));
+                };
+                let mut placement =
+                    Placement::alone(Arc::clone(next), engine.label_at(pick.profile));
+                placement.routing_key = key;
+                return Ok(placement);
             }
             let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
             placement.routing_key = made.key();
@@ -3231,6 +3344,12 @@ impl InProcess {
     /// binding's rule for a list wholly over them, and one an earlier
     /// attempt tried is handed again where no other is left. The call's
     /// two later decisions are made among them: three decisions a call.
+    /// Under the crate's own `passthrough` a single request whose one
+    /// pick the rule refuses is not decided again: the rule is asked on
+    /// of the list in its order, and the first worker it takes that is
+    /// eligible is the request's place, the worker that second decision
+    /// would name. Where it takes none that is eligible, the call goes
+    /// on as above, among the workers the rule took.
     /// A request whose rule takes no worker of a list is shed
     /// with no endpoint, under `admits`. A pair whose first decision shed
     /// it with no endpoint keeps that shed there but in the last case
