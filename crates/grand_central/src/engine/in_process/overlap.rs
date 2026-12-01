@@ -2323,13 +2323,16 @@ impl Table {
         let every = Self::every_worker(facts.hash_kind, reader);
         let usable = |id: WorkerId| {
             self.row_by_id(id).is_some_and(|row| {
-                let speaks = every || self.past_index(row);
-                debug_assert_eq!(
-                    speaks,
+                // The check is a conditional statement. A debug assertion
+                // turns off its test alone, and the closure would hold
+                // what the test names in a release build too.
+                #[cfg(debug_assertions)]
+                assert_eq!(
+                    every || self.past_index(row),
                     self.recorded(facts.hash_kind, reader, Some(row)),
                     "the read's two parts are the rule"
                 );
-                speaks
+                every || self.past_index(row)
             })
         };
         let predictor = record.predictor.read();
