@@ -76,7 +76,9 @@ impl InProcess {
     ///   request: the first in the document's order that names its model
     ///   and its phase and whose every field holds for it. Where the
     ///   model's first binding asks such a fact, the request is made once
-    ///   more to find that binding, ahead of its decision.
+    ///   more to find that binding, ahead of its decision. The call looks
+    ///   only under a document a binding of which says the word: under any
+    ///   other the name is ignored, and nothing is looked up for it.
     ///
     /// The call reads the document in force once. The name is looked up in
     /// that document, and the request is decided under it. A document put
@@ -137,7 +139,12 @@ impl InProcess {
         let binding = match engine.binding_position(request.model, request.phase()) {
             // No one binding answers for a model whose first binding asks a
             // fact of the request: the request's own is found by the request.
-            None if engine.matches_requests() => self.taker_of(&document, request)?,
+            // It is looked up under a document a binding of which says the
+            // word. Under any other the name is ignored, whichever binding
+            // takes the request.
+            None if engine.names_any() && engine.matches_requests() => {
+                self.taker_of(&document, request)?
+            }
             found => found,
         };
         let named = match binding.map(|binding| document.named(binding, profile)) {

@@ -182,6 +182,64 @@ fn a_header_reader_that_panics_in_the_lookup_costs_its_request_alone() {
     assert_eq!(next, Ok(("turns", Some(0))), "the next request is placed");
 }
 
+/// The call looks a named request's binding up only under a spec a binding
+/// of which says the word. Under a spec that matches by a fact of the
+/// request and says the word nowhere, a name is ignored whichever binding
+/// takes the request, and the call asks the request nothing for it: a
+/// header the spec's view shows is read as often as the plain call reads
+/// it. Under the word the lookup reads that header too, so the reader's
+/// count would show a lookup.
+#[test]
+fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
+    /// The header the spec's view shows.
+    const SHOWN: &str = "x-tier";
+
+    /// Headers that count the reads of the shown header.
+    struct Counted(Cell<u32>);
+
+    impl HeaderRead for Counted {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == SHOWN {
+                self.0.set(self.0.get() + 1);
+            }
+            None
+        }
+    }
+
+    // What decided one long prompt under a spec whose first binding is
+    // written as `long`, by the plain call or under the name `turns`, and
+    // the reads of the shown header it cost.
+    let reads = |long: &str, named: bool| {
+        let mut document = by_size(long, SHADE);
+        document.view.headers = vec![SHOWN.to_owned()];
+        let engine = hosted(naming(&document));
+        let members = PublishedList::new(pool(4));
+        let (ids, headers) = ([7; 8], Counted(Cell::new(0)));
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids),
+                ..Prompt::NONE
+            },
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placed = if named {
+            engine.place_overriding(&request, b"turns")
+        } else {
+            engine.place(&request)
+        };
+        let profile = placed.expect("a placement").profile;
+        (profile, headers.0.get())
+    };
+    let locked = r#""profile": "first""#;
+    let plain = reads(locked, false);
+    assert_eq!(plain.0, "first");
+    assert_eq!(reads(locked, true), plain, "nothing is asked for the name");
+    let (profile, read) = reads(FIRST_ALLOWED, true);
+    assert_eq!(profile, "turns");
+    assert!(read > plain.1, "{read} reads under the word, {plain:?}");
+}
+
 /// The spec in force says what a named request reads, beside a match too.
 /// No one binding answers for a model whose first binding asks a fact of
 /// the request, so the engine answers for the model with the reads of
