@@ -31,7 +31,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         (&Constraints::default(), unvetoed(None)),
         &pool(&decodes),
         pools(&prefills, &decodes, &classes),
-        &prefill_alone(WorkerId(1)),
+        (&prefill_alone(WorkerId(1)), None),
         &mut Scratch::default(),
     );
     assert_eq!(picked(&again), (1, 102));
@@ -63,7 +63,7 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
         (&Constraints::default(), unvetoed(None)),
         &pool(&decodes),
         pools(&prefills, &decodes, &classes),
-        &prefill_alone(WorkerId(5)),
+        (&prefill_alone(WorkerId(5)), None),
         &mut Scratch::default(),
     );
     match again {
@@ -99,7 +99,7 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
             (&free, unvetoed(Some(places))),
             &pool(&decodes),
             pools(&prefills, &decodes, &classes),
-            &prefill_alone(WorkerId(2)),
+            (&prefill_alone(WorkerId(2)), None),
             &mut Scratch::default(),
         )
     };
@@ -244,7 +244,7 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
             (&demanded, unvetoed(None)),
             &pool(&decodes),
             pools(&prefills, &decodes, &classes),
-            &prefill_alone(WorkerId(1)),
+            (&prefill_alone(WorkerId(1)), None),
             &mut Scratch::default(),
         );
         match again {
@@ -462,7 +462,7 @@ fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states(
             (cx, unvetoed(places)),
             &pool(&decodes),
             pools(&prefills, &decodes, &classes),
-            &prefill_alone(WorkerId(held)),
+            (&prefill_alone(WorkerId(held)), None),
             &mut Scratch::default(),
         )
     };

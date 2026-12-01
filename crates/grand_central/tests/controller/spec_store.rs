@@ -513,6 +513,10 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
         "  - profile: live\n",
         "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
     );
+    let paired = paired.replace(
+        "      profile: next\n",
+        "      profiles: { decode: next }\n",
+    );
     let refused = apply(&replica, ApplyMode::DryRun, &paired).await;
     let refused = refused.expect("a verdict");
     assert!(!refused.accepted, "{refused:?}");

@@ -841,6 +841,20 @@ pub(super) fn runs(run: &Run) -> bool {
         }
         document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
     }
+    if run.canary != 0 {
+        // A copy of each side's profile, as the binding's canary by side,
+        // for `--canary N` in a hundred of the cell's pairs.
+        let mut twins = Vec::new();
+        for (side, live) in document.bindings[0].profiles.clone() {
+            let twin = format!("twin-{side}");
+            let profile = document.profiles[&live].clone();
+            document.profiles.insert(twin.clone(), profile);
+            twins.push(format!(r#""{side}":"{twin}""#));
+        }
+        let (sides, percent) = (twins.join(","), run.canary);
+        let canary = format!(r#"{{"profiles":{{{sides}}},"percent":{percent}}}"#);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
+    }
     if run.refused == Refused::Overload {
         for worker in decodes.iter() {
             worker.set_overloaded(true);

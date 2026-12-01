@@ -5787,6 +5787,12 @@ pub struct Engine {
     /// ([`Self::rows_stand_under`]): the document stands whole.
     #[cfg(feature = "in-process")]
     rows_stand: bool,
+    /// Each profile's own word of that count ([`rest_under`]), by
+    /// position. Kept behind the build for a pair binding's canary, whose
+    /// side profiles join their binding's word where the validator names
+    /// them ([`Self::decides_a_pairs_share`]).
+    #[cfg(feature = "in-process")]
+    reads_no_count: Box<[bool]>,
     /// What answers a decision behind a document that does not stand
     /// whole ([`Self::rows_stand_under`]), in one byte: nothing, every
     /// pair's own rest, or the binding of the request's model.
@@ -6014,6 +6020,10 @@ pub(crate) const CANARIES: u8 = 8;
 /// A binding of the generation holds its workers to labels
 /// ([`Engine::hold_to_labels`]).
 pub(crate) const LABELS: u8 = 16;
+/// A pair binding of the generation names a canary
+/// ([`Engine::decides_a_pairs_share`]): a host's placing call reads the word
+/// by one test before it asks a pair what its canary answered.
+pub(crate) const PAIR_CANARIES: u8 = 32;
 
 /// Which of a profile's leading stages are ranks, read once when the engine
 /// is built: a stage that writes levels ([`ScoreSpread::Levels`]) and whose
@@ -6803,8 +6813,9 @@ struct Entry {
     ///
     /// A canary's profile decides a share of the requests of a binding of
     /// the single plan ([`Engine::decides_a_share`]), whose word no
-    /// decision asks. A document's check refuses a canary under a pair's
-    /// plan: the day a pair's is built it joins this word. A request that
+    /// decision asks. A pair's canary names a profile a side, and each
+    /// joins this word where the validator names it
+    /// ([`Engine::decides_a_pairs_share`]). A request that
     /// names its own profile ([`Engine::allow_override`]) asks this word
     /// of no binding of this engine: the binding's words say nothing of a
     /// profile it does not name. Such a request, a pair's among them, is
@@ -7664,6 +7675,8 @@ impl Engine {
             // decision asks one. Nor under one no binding of which stands.
             #[cfg(feature = "in-process")]
             rows_stand,
+            #[cfg(feature = "in-process")]
+            reads_no_count,
             #[cfg(feature = "in-process")]
             by_binding: match (rows_stand, some_stand) {
                 (true, _) | (false, [false, false]) => ByBinding::None,
@@ -8655,6 +8668,11 @@ impl Engine {
     /// decode phase first. The encode side stays the binding's own. No
     /// binding says the word where a request's facts choose among the
     /// bindings: a document's check refuses it there.
+    ///
+    /// Under a pair binding that names a canary the side holds the reads of
+    /// the canary's profiles too ([`Self::with_canary_reads`]): a pair the
+    /// canary takes is decided by them, whatever binding covers the decode
+    /// phase first.
     fn pair_side<const SHADOWED: bool>(&self, model: &str, side: Phase) -> (Needs, Marks) {
         let held = self.pair_first_taker(model).and_then(|entry| {
             let binding = &entry.binding;
@@ -8667,6 +8685,7 @@ impl Engine {
                 marks
             };
             let reads = (needs.or(self.shadow_needs(binding, side)), marks);
+            let reads = self.with_canary_reads(entry.canary.as_ref(), reads);
             if entry.override_allowed && side == Phase::Decode {
                 Some(self.with_every_profile(reads))
             } else {
@@ -8788,11 +8807,13 @@ impl Engine {
                 }
                 // The decode side of every pair this binding's prefill
                 // lookup starts, and the encode side of an `epd` pair, each
-                // with that side's shadow.
+                // with that side's shadow, and with the binding's canary:
+                // a pair it takes is decided by its profiles on that side.
                 if PAIR_SIDES.contains(&phase) && pairs && covers(Phase::Prefill) {
                     needs = needs
                         .or(own(phase).unwrap_or_default())
                         .or(self.shadow_needs(binding, phase));
+                    needs = self.with_canary_needs(entry.canary.as_ref(), needs);
                 }
                 if needs == Needs::default() {
                     continue;
@@ -11358,7 +11379,8 @@ impl Engine {
     /// shown: the first partners' where `firsts`, else every open
     /// partner's. The rule's run takes the whole scratch, so the classes
     /// its set reads are lent for the run and stand in the scratch again
-    /// behind it.
+    /// behind it. The profile and its place are the side's that decides
+    /// this pair: the binding's own, or its canary's.
     ///
     /// Out of line: a pair whose prefill side its profile runs holds the
     /// test of it at each run and the two runs of its profile, as it did.
@@ -11371,7 +11393,7 @@ impl Engine {
         &self,
         firsts: bool,
         binding: &Binding,
-        profile: &Profile,
+        (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         prefills: &[Candidate],
@@ -11385,7 +11407,6 @@ impl Engine {
         };
         let classes = std::mem::take(shown);
         let set = Set::side(prefills, None, Some(&classes));
-        let index = binding.profile;
         let decision =
             self.placed_side::<false>(binding, index, profile, facts, pool, set, cx, scratch);
         if firsts {

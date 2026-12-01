@@ -192,8 +192,8 @@ pub struct BindingSpec {
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // an admission switched on is in the schema and is refused, and so is a canary beyond a
-    // share of a binding of one profile: section 14
+    // an admission switched on is in the schema and is refused, and so is a canary this build
+    // does not decide: section 14
 }
 
 pub struct Match {
@@ -5196,7 +5196,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where no binding of the document states a routing key or shadow, no profile reads a hash ring, and one profile at the most reads who holds a prompt; built under the `pd-pair` plan too, by the prompt's size or a header in a host's own process, where the bindings one model's requests can take state one plan, one decode profile and one overload block and no side of a pair reads who holds a prompt; not built: the `epd` plan beside such a field, a pair's plan beside one through a served controller, a tenant, a band, a sessions rule or `override: allowed` on a pair's binding there, and a decode profile chosen by the request; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; a sessions rule stands beside such a field on a binding of one profile, over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`), where the key is read off the binding that takes the request; the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose first binding asks such a fact, so no request of that model is pinned; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | built for a binding of the `single` plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it; the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`; refused under `pd-pair` and `epd`; an SMG gateway does not say the word yet and refuses the field as before, in a document its controller pushes too: a request it asks its controller for is held by the controller's decision, and one its own engine decides is placed under the document it kept; a request that names its worker by a number counts the workers the labels leave out |
 | A session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets it is refused as not in this build (`issue_session_id: false` sets none) |
-| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a sessions rule keys there, or by the seed of a request that carries none; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, a pair's plan, and a canary profile that would be named affinity rows or a ring place of its own |
+| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a sessions rule keys there, or by the seed of a request that carries none; under `pd-pair`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`), the canary names its profiles by side (`canary.profiles`) and takes a pair whole, at its first decision and at its decode decided again, by the session key or by the first decision's seed, which the host's guard holds; such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, the `epd` plan, one `profile` under a pair's plan, a pair's canary in a document that matches by a fact of the request, a pair's canary over a catalog that does not say the word of a later decode, as an SMG gateway's and the stock controller's are (the controller takes that word off any catalog it is bound over), a pair's canary profile that shows its rows to a plugin, and a canary profile that would be named affinity rows or a ring place of its own |
 | An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under every plan, and under the `single` plan in a document that matches on a fact of the request, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept; an SMG gateway and the stock controller hand none yet, and each refuses the document as before |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
@@ -5405,7 +5405,11 @@ one. Its lease is the one issued, its trace names the canary profile, and its wo
 every lease's are (section 6). No request of such a binding is answered by one pick, and none the
 canary takes by the rows its key names. The canary profile decides over what the binding's own
 profile is handed, so the validator takes it only where that is what it would be handed live: the
-same affinity rows or no column, a ring read by the same place, and no row shown to a plugin. The
+same affinity rows or no column, and a ring read by the same place. A canary profile that shows
+its rows to a plugin is named no rows. Where no stage of it reads the affinity column it is taken,
+and decides less the rows named for the binding's own profile. Where one does, it is handed the
+column whole: it is refused behind a profile that is named rows, and where it reads the record of
+sent prefixes by another source than the binding's own profile's. The
 needs of its stages join the needs of the binding's place. A request that names another profile
 (`override: allowed`) is decided under the document held for that name, which writes no canary
 on its binding: the canary draws none of those. A binding may name a shadow beside its canary.
@@ -5417,6 +5421,26 @@ states each request's tenant, or a header a request carries, read as a binding's
 reads it. Nothing is drawn then. A session whose requests differ in the header falls on both
 sides, and a pinned key keeps its worker whichever profile decides. A document that writes any
 other `canary` or an `admission` switched on is refused. No engine runs those.
+
+A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own,
+and a side left out keeps the binding's profile. The canary takes a pair whole. The pair's first
+decision asks it once, by the session key or by the request's seed, and both sides run under the
+canary's profiles. A decode decided again follows that decision. A key, a tenant and a header are
+the call's own request's. A pair with no key under a share is drawn by the first decision's seed,
+which the host's guard holds. A caller that holds no first decision hands none, and the binding's
+own decode profile decides such a pair: a second draw would put a pair on both sides. Each side's
+canary profile is taken where it reads what the binding's profile of that side is handed, and it
+shows no row to a plugin. It joins the binding's word of its rows, and a binding that names a
+canary is asked by no draw of its sides. A pair the canary takes asks no side's shadow. Such a
+pair says so by one bit of its decode byte (`DecodePlacing::under_canary`), which each of its two
+decisions writes by its own test of the canary, and its placement labels each side by the profile
+that ran it.
+
+A host takes a pair's canary by a word of its catalog: that it hands a later decode its pair's
+first decision (`StageRegistry::following_first_decisions`). The validator refuses a pair's canary
+by its path over a catalog that does not say so, and the stock table does not. A served controller
+decides a later decode off a file of leases, which holds no seed: it takes the word off every
+catalog it is bound over. Every host refuses a canary under the `epd` plan.
 
 | Option | Cost |
 |---|---|

@@ -452,6 +452,9 @@ pub struct StageRegistry {
     /// beside a binding that matches by a fact of the request is in no
     /// build of that host.
     pairs_by_request: bool,
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision ([`Self::following_first_decisions`]).
+    follows_first_decisions: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -512,6 +515,7 @@ impl StageRegistry {
             names_profiles: false,
             holds_labels: false,
             pairs_by_request: true,
+            follows_first_decisions: false,
             judge: None,
             own: 0,
         }
@@ -799,6 +803,44 @@ impl StageRegistry {
     /// Whether the host finds a pair's binding by the request it decides.
     pub(crate) fn finds_pairs_by_request(&self) -> bool {
         self.pairs_by_request
+    }
+
+    /// The catalog of a host that hands a pair's decode decided again the
+    /// pair's first decision. The host owes one thing for the word: that
+    /// decode is asked with what its first decision held. A host that
+    /// places through `InProcess::place` keeps the word there: the call's
+    /// guard holds that decision. A host that decides over its own lists
+    /// hands the first decision's seed to `Engine::decide_decode_held`.
+    /// Two entries are handed no first decision, `PairLists::decide` and
+    /// `Engine::decide_decode`: a host that decides a later decode by
+    /// either does not say the word.
+    ///
+    /// The validator takes a `canary` on a `pd-pair` binding over this
+    /// catalog: a pair's canary decides both of the pair's decisions, so a
+    /// decode decided again follows its first decision. Over any other it
+    /// refuses the canary as not in this build, by its path, so no host
+    /// takes a word it does not keep. The standalone controller takes the
+    /// word off the catalog it is handed: it decides a decode again off a
+    /// file of leases, and a lease keeps no word of the pair's first
+    /// decision.
+    #[must_use]
+    pub fn following_first_decisions(mut self) -> Self {
+        self.follows_first_decisions = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::following_first_decisions`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn following_no_first_decision(mut self) -> Self {
+        self.follows_first_decisions = false;
+        self
+    }
+
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision.
+    pub(crate) fn follows_first_decisions(&self) -> bool {
+        self.follows_first_decisions
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -1092,8 +1134,9 @@ fn find<'a, T: ?Sized, B, F>(
 /// the table's number. The host says whether it states a request's tenant
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
-/// name, whether it holds a binding's labels and whether it finds a pair's
-/// binding by its request. A factory has nothing to print.
+/// name, whether it holds a binding's labels, whether it finds a pair's
+/// binding by its request and whether it hands a later decode its pair's
+/// first decision. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1108,6 +1151,7 @@ impl fmt::Debug for StageRegistry {
             .field("names_profiles", &self.names_profiles)
             .field("holds_labels", &self.holds_labels)
             .field("pairs_by_request", &self.pairs_by_request)
+            .field("follows_first_decisions", &self.follows_first_decisions)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

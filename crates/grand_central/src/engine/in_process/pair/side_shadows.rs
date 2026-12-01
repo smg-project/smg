@@ -11,9 +11,9 @@
 //! that module as they stand: [`Beside`] and its method `of`,
 //! [`decide_records`], [`decide_decode_records`] and [`first_decode`].
 
-use super::{decide_decode_records, decide_records, first_decode, Beside};
+use super::{decide_decode_records, decide_records, first_decode, Beside, Held};
 use crate::engine::{
-    decision::{Decision, PairSide, Pick, ShadowKind, Target},
+    decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
     framework::{PairPools, Scratch, ShadowRows},
     in_process::{with_shadow, Loaded},
@@ -138,6 +138,12 @@ fn side_shadows(
     let Some((at, ShadowRows::Sides)) = word else {
         return [None; 2];
     };
+    // A pair its binding's canary decided asks no side's shadow, as a
+    // single request does: a shadow's kinds answer against the binding's
+    // own profiles. The canary is asked as the decision asked it.
+    if engine.pair_canary_takes(at, facts, Some(&facts.seed)) {
+        return [None; 2];
+    }
     let [prefills, decodes] = sides;
     let (prefill_cx, decode_cx) = (prefills.of(cx), decodes.of(cx));
     let left = budget_left(facts);
@@ -267,7 +273,7 @@ pub(super) fn decide_decode_shadowed(
     side: (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    held: &Target,
+    held: Held<'_>,
     scratch: &mut Scratch,
     (said, lends): Room<'_, '_>,
 ) -> Decision {
@@ -311,7 +317,7 @@ fn later_shadow(
     (cx, side): (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    (held, live): (&Target, &Decision),
+    ((held, first_seed), live): (Held<'_>, &Decision),
     scratch: &mut Scratch,
 ) -> Option<Shadowed> {
     let engine = own.document.spec.engine();
@@ -320,7 +326,10 @@ fn later_shadow(
     let Some((at, ShadowRows::Sides)) = word else {
         return None;
     };
-    if !engine.shadows_side(at, PairSide::Decode) {
+    // A decode its binding's canary decided is due no shadow, as its pair's
+    // first decision was due none ([`side_shadows`]).
+    if !engine.shadows_side(at, PairSide::Decode) || engine.pair_canary_takes(at, facts, first_seed)
+    {
         return None;
     }
     let said = |kind, first| {

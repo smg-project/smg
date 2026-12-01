@@ -2678,13 +2678,15 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             reason: "a tenant id",
         })
     );
+    // One profile under a pair's plan is refused as it was before a canary
+    // named its sides: by the canary's path, as not in this build.
     let pair =
         format!(r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},{canary}}}"#);
     assert_eq!(
         not_in_build(&spec_with_binding(&pair)),
         (
             "bindings[0].canary".to_string(),
-            "a canary under a pair plan"
+            "a canary of one profile under a pair plan"
         )
     );
     // A binding names a shadow beside its canary: a third profile. The
@@ -2780,6 +2782,134 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             .validate()
             .is_ok()
     );
+}
+
+/// A canary names its profiles as its binding names its own: one `profile`
+/// or `profiles.single` under the `single` plan, and `profiles` by side
+/// under `pd-pair`, where a side left out keeps the binding's profile. A
+/// form the plan does not take is refused in the sentence the binding's own
+/// profiles get for it, behind the canary's path. What is not in a build
+/// keeps "is not in this build": the `epd` plan, a catalog that does not
+/// say a later decode is handed its pair's first decision (the stock table
+/// among them), and a side's profile the engine cannot run in its live
+/// profile's place, by that side's path.
+///
+/// A canary that names no `profiles` keeps the kind of each refusal it
+/// read before the key stood: an unknown name where it names none, and
+/// "is not in this build" for one profile under a plan of several sides.
+#[test]
+fn a_canary_names_its_profiles_as_its_binding_does() {
+    let single =
+        |canary: &str| spec_with_binding(&format!(r#"{{"profile":"p","canary":{canary}}}"#));
+    let pair = |canary: &str| {
+        let sides = r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#;
+        spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#))
+    };
+    let said = |spec: &PolicySpec| {
+        let refused = spec.validate().expect_err("a form the plan does not take");
+        assert!(
+            matches!(refused, SpecError::CanaryProfiles { .. }),
+            "{refused:?}"
+        );
+        (refused.to_string(), refused.field_path())
+    };
+    let at = |field: &str| format!("bindings[0].canary{field}");
+    // Under `single`: one name, written one way.
+    let taken = single(r#"{"profiles":{"single":"q"},"percent":5}"#);
+    assert_eq!(taken.validate().err(), None);
+    let twice = single(r#"{"profile":"q","profiles":{"single":"q"},"percent":5}"#);
+    let sentence = "bindings[0].canary: names its profile twice, as profile and under profiles";
+    assert_eq!(said(&twice), (sentence.to_owned(), at(".profile")));
+    // No name at all reads as the empty name did before the key stood.
+    let unnamed = |spec: PolicySpec| {
+        let (path, name) = (at(".profile"), String::new());
+        let unknown = SpecError::UnknownProfileAt { path, name };
+        assert_eq!(spec.validate().err(), Some(unknown));
+    };
+    unnamed(single(r#"{"percent":5}"#));
+    unnamed(single(r#"{"profile":"","percent":5}"#));
+    let sided = single(r#"{"profiles":{"prefill":"q"},"percent":5}"#);
+    let sentence = r#"bindings[0].canary: the single plan has no "prefill" side"#;
+    assert_eq!(said(&sided), (sentence.to_owned(), at(".profiles.prefill")));
+    // Under `pd-pair`: by side, either side or both, over a catalog that
+    // says a later decode is handed its pair's first decision. The stock
+    // table does not say it, and refuses each by the canary's path.
+    let says = StageRegistry::builtin().following_first_decisions();
+    for sides in [
+        r#"{"prefill":"q"}"#,
+        r#"{"decode":"q"}"#,
+        r#"{"prefill":"q","decode":"q"}"#,
+    ] {
+        let taken = pair(&format!(r#"{{"profiles":{sides},"percent":5}}"#));
+        assert_eq!(taken.validate_in(&says, &[]).err(), None, "{sides}");
+        let lacks = "a canary under the pd-pair plan";
+        assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
+    }
+    // One profile under the plan keeps the kind of its refusal. Beside
+    // `profiles` it is a form of the key, refused in the binding's sentence.
+    let alone = r#"{"profile":"q","percent":5}"#;
+    assert_eq!(
+        not_in_build(&pair(alone)),
+        (at(""), "a canary of one profile under a pair plan")
+    );
+    // Its name is checked first, as before.
+    let stray = pair(r#"{"profile":"nope","percent":5}"#).validate().err();
+    let (path, name) = (at(".profile"), "nope".to_owned());
+    assert_eq!(stray, Some(SpecError::UnknownProfileAt { path, name }));
+    let both = pair(r#"{"profile":"q","profiles":{"decode":"q"},"percent":5}"#);
+    let sentence =
+        "bindings[0].canary: the pd-pair plan takes its profiles per side, not one profile";
+    assert_eq!(said(&both), (sentence.to_owned(), at(".profile")));
+    let unknown = pair(r#"{"profiles":{"left":"q"},"percent":5}"#);
+    let sentence = r#"bindings[0].canary: profiles names an unknown side "left""#;
+    assert_eq!(said(&unknown), (sentence.to_owned(), at(".profiles.left")));
+    let other = pair(r#"{"profiles":{"encode":"q"},"percent":5}"#);
+    let sentence = r#"bindings[0].canary: the pd-pair plan has no "encode" side"#;
+    assert_eq!(said(&other), (sentence.to_owned(), at(".profiles.encode")));
+    unnamed(pair(r#"{"percent":5}"#));
+    // A side's profile is found by its own path.
+    let lost = pair(r#"{"profiles":{"decode":"nope"},"percent":5}"#);
+    assert_eq!(
+        lost.validate().err(),
+        Some(SpecError::UnknownProfileAt {
+            path: at(".profiles.decode"),
+            name: "nope".into(),
+        })
+    );
+    // Not in this build under any catalog: the `epd` plan, and one profile
+    // under a pair's plan, also where the catalog says the word.
+    let decode = r#"{"profiles":{"decode":"q"},"percent":5}"#;
+    let sides = r#""plan":"epd","profiles":{"encode":"p","prefill":"p","decode":"p"}"#;
+    let epd = |canary: &str| spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#));
+    let lacks = "a canary under the epd plan";
+    assert_eq!(not_in_build(&epd(decode)), (at(""), lacks));
+    let (path, what) = (at(""), lacks);
+    let refused = epd(decode).validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(
+        not_in_build(&epd(alone)),
+        (at(""), "a canary of one profile under a pair plan")
+    );
+    let (path, what) = (at(""), "a canary of one profile under a pair plan");
+    let refused = pair(alone).validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    // The stock table takes a canary of one profile on a `single` binding.
+    let share = single(r#"{"profile":"q","percent":5}"#);
+    assert_eq!(share.validate().err(), None);
+    // A side's profile that reads another column than its live side's pool
+    // carries is refused by that side's path.
+    let mut apart = pair(r#"{"profiles":{"decode":"c"},"percent":5}"#);
+    let preset = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let reads_rows = preset.profiles.into_values().next();
+    apart
+        .profiles
+        .insert("c".into(), reads_rows.expect("the preset's profile"));
+    let (path, what) = (
+        at(".profiles.decode"),
+        "a canary profile that reads affinity rows of its own",
+    );
+    let refused = apart.validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
 }
 
 /// A binding's `routing_key` block names one to eight sources, each a

@@ -429,7 +429,9 @@ impl PlacementSide {
 
     /// The label of the profile that picked this side, as its placement
     /// names it: [`Placement::profile`], and for a pair's decode side
-    /// [`Placement::decode_profile`]. What a host counts the side under.
+    /// [`Placement::decode_profile`]. For a pair the binding's canary
+    /// decided, each is the canary's profile of the side. What a host
+    /// counts the side under.
     #[must_use]
     pub fn profile(&self) -> &'static str {
         self.profile

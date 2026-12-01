@@ -401,6 +401,12 @@ impl Controller {
     /// follows a controller and does not say the word on its own catalog
     /// refuses a pushed sessions rule beside such a match, by the rule's
     /// path, and keeps the document it ran.
+    ///
+    /// It takes one word off whatever catalog it is handed: that a decode
+    /// decided again is handed its pair's first decision. It decides that
+    /// decode off its file of leases, where a decode call names a lease
+    /// and no first decision: the validator refuses a pair's canary
+    /// through it, which follows that decision.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .without_pairs_by_request()
@@ -408,6 +414,7 @@ impl Controller {
             .stating_priorities()
             .holding_labels()
             .keying_by_binding()
+            .following_no_first_decision()
     }
 
     /// Validates the configuration, installs the process crypto provider,

@@ -1,6 +1,7 @@
 //! The cases of a request with a pair's two lists.
 
 mod by_request;
+mod canary;
 mod decode_again;
 mod named;
 mod no_block;

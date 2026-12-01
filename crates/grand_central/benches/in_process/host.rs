@@ -206,9 +206,11 @@ pub(super) const SILENT_PICKER: &str = "past-first-silent";
 
 /// A cell's document validated as its host validates it: over the stock
 /// catalog and the six stages of this file. The catalog holds a binding's
-/// labels, as every cell's does (`--labels N`).
+/// labels, as every cell's does (`--labels N`), and says a later decode's
+/// word, by which a pair's cell takes a canary (`--canary N`).
 pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
-    let mut stages = StageRegistry::builtin().holding_labels();
+    let stages = StageRegistry::builtin().holding_labels();
+    let mut stages = stages.following_first_decisions();
     let added = stages
         .scorer_with(SCORER, |build| {
             Ok(Box::new(build.params::<PreferWorker>()?))
