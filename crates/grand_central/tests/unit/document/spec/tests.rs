@@ -379,10 +379,10 @@ fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
 }
 
 /// A shadow profile may hold a stage that opens a plugin's scope, at any
-/// of its three places, under a binding of one profile. A side of a pair
-/// may not: the document is refused by the side's path.
+/// of its three places: under a binding of one profile, and on either
+/// side of a pair.
 #[test]
-fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_and_a_pairs_side_refuses_it() {
+fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pairs_side() {
     #[derive(Debug)]
     struct Scoped;
 
@@ -466,17 +466,13 @@ fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_and_a_pairs_side_refuses_it(
         let single = single.expect("a single's shadow may hold such a stage");
         let binding = single.binding("m", Phase::Single);
         assert_eq!(binding.expect("the binding").shadow, Some(1));
-        // A side of a pair is refused by its own path, in words that name
-        // what is refused: no stage of the build is missing.
-        for side in ["prefill", "decode"] {
-            let refused = with(&format!(r#"{pair}{{"{side}":"q"}}}}"#));
-            assert_eq!(
-                refused.expect_err("a side's shadow opens no scope"),
-                SpecError::NotInBuild {
-                    path: format!("bindings[0].shadow.{side}"),
-                    what: "a pair's shadow profile that holds a plugin stage",
-                }
-            );
+        // A side of a pair takes one too: the engine opens the scope for
+        // that side's run.
+        for (side, shadows) in [("prefill", [Some(1), None]), ("decode", [None, Some(1)])] {
+            let pair = with(&format!(r#"{pair}{{"{side}":"q"}}}}"#));
+            let pair = pair.expect("a side's shadow may hold such a stage");
+            let binding = pair.binding("m", Phase::Prefill).expect("the binding");
+            assert_eq!([binding.shadow, binding.decode_shadow], shadows, "{side}");
         }
     }
 }

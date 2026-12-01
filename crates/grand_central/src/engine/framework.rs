@@ -1111,9 +1111,10 @@ pub trait DecisionScope: Send + Sync + Debug {
     /// microseconds: a plugin's own frame. `0`, the default, where it
     /// waits for none. A shadow profile is asked only of a request that
     /// has the frames of its scopes left, one a stage that holds one,
-    /// beside the floor of every shadow ([`Engine::shadow`]): a shadow's
-    /// answer is only counted, and the request keeps its budget for the
-    /// answer that serves it.
+    /// beside the floor of every shadow ([`Engine::shadow`]), a pair's
+    /// side by its own shadow profile's: a shadow's answer is only
+    /// counted, and the request keeps its budget for the answer that
+    /// serves it.
     fn frame_micros(&self) -> u32 {
         0
     }
@@ -1374,7 +1375,8 @@ thread_local! {
 }
 
 /// A thread's mark, for as long as the value lives, that the run on it is
-/// a shadow profile's whose scopes the engine opened ([`Engine::shadow`]).
+/// a shadow profile's whose scopes the engine opened: a single's
+/// ([`Engine::shadow`]) or a pair's side's ([`Engine::open_side_shadow`]).
 /// The request waits behind that run and behind the close of its scopes,
 /// for an answer that is only counted. The budget a scope's open is handed
 /// bounds the scope's calls. A stage kind that does more at a close than
@@ -1406,6 +1408,15 @@ impl Drop for ShadowRun {
     fn drop(&mut self) {
         SHADOW_RUN.set(self.was);
     }
+}
+
+/// The open scopes of a pair side's shadow profile for that side's run,
+/// with the thread's mark of the run ([`Engine::open_side_shadow`]). The
+/// fields drop in their order: the scopes close first, and the mark
+/// stands until they are closed.
+struct ShadowScope<'a> {
+    _opened: Opened<'a>,
+    _run: ShadowRun,
 }
 
 /// Closes every scope of the profile, each under a catch, so a close that
@@ -5327,20 +5338,64 @@ impl ShadowRows {
     }
 }
 
+/// The shadow profile of one side of a pair's binding, by position, where
+/// the build finds it free to run beside the live one ([`side_shadows`]).
+/// One that shows its rows to a plugin is told apart at the build: it
+/// runs under a scope of its own and is asked by its own word
+/// ([`Engine::shadow_side_as`]), so the run of a side that holds no scope
+/// tests nothing for it, and never runs such a profile shut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideShadow {
+    /// The side names no shadow that is free to run.
+    None,
+    /// A shadow profile whose stages hold no scope.
+    Plain(u16),
+    /// A shadow profile that shows its rows to a plugin.
+    Shown(u16),
+}
+
+impl SideShadow {
+    /// The shadow profile's position, of either kind.
+    const fn index(self) -> Option<u16> {
+        match self {
+            Self::None => None,
+            Self::Plain(index) | Self::Shown(index) => Some(index),
+        }
+    }
+
+    /// The shadow profile's position where it is of the kind `SHOWN`
+    /// names: one that shows its rows, or one that holds no scope.
+    #[inline(always)]
+    const fn of<const SHOWN: bool>(self) -> Option<u16> {
+        match (self, SHOWN) {
+            (Self::Plain(index), false) | (Self::Shown(index), true) => Some(index),
+            (Self::None, _) | (Self::Plain(_), true) | (Self::Shown(_), false) => None,
+        }
+    }
+}
+
 /// The shadow profile of each side of a pair's binding, the prefill's
 /// then the decode's, where the build finds it free to run beside the
 /// live one: no binding decides by it live, as a single's shadow
-/// ([`Engine::shadow_for`]), and it shows its rows to no plugin, since a
-/// side's shadow opens no scope. None for a binding of one profile.
-fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [Option<u16>; 2] {
+/// ([`Engine::shadow_for`]). One that shows its rows to a plugin is said
+/// so ([`SideShadow::Shown`]): it runs under a scope of its own
+/// ([`Engine::open_side_shadow`]). None for a binding of one profile.
+fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [SideShadow; 2] {
     if !matches!(binding.plan, Plan::PdPair | Plan::Epd { .. }) {
-        return [None; 2];
+        return [SideShadow::None; 2];
     }
     [binding.shadow, binding.decode_shadow].map(|shadow| {
-        shadow.filter(|&index| {
-            let at = usize::from(index);
-            live.get(at) == Some(&false) && marks.get(at).is_some_and(|marks| !marks.scoped())
-        })
+        let free = shadow.filter(|&index| live.get(usize::from(index)) == Some(&false));
+        let scoped = |index: u16| {
+            marks
+                .get(usize::from(index))
+                .is_some_and(|own| own.scoped())
+        };
+        match free {
+            None => SideShadow::None,
+            Some(index) if scoped(index) => SideShadow::Shown(index),
+            Some(index) => SideShadow::Plain(index),
+        }
     })
 }
 
@@ -5481,8 +5536,9 @@ pub struct Engine {
     shadow_rows: Box<[ShadowRows]>,
     /// Each side's shadow profile beside each pair's binding, the
     /// prefill's then the decode's ([`side_shadows`]), in the same order
-    /// and as empty.
-    shadow_sides: Box<[[Option<u16>; 2]]>,
+    /// and as empty. One that shows its rows to a plugin is said so
+    /// ([`SideShadow::Shown`]).
+    shadow_sides: Box<[[SideShadow; 2]]>,
     /// Per pair's binding and side, whether the side's shadow profile is
     /// named and not asked ([`side_reads_another_column`]), in the same
     /// order and as empty.
@@ -7254,9 +7310,9 @@ impl Engine {
             shadow_sides = sides
                 .map(|binding| side_shadows(binding, &live, &marks))
                 .collect();
-            let apart = |(binding, sides): (&Binding, &[Option<u16>; 2])| {
+            let apart = |(binding, sides): (&Binding, &[SideShadow; 2])| {
                 PairSide::BOTH.map(|side| {
-                    sides[side.index()].is_some_and(|shadow| {
+                    sides[side.index()].index().is_some_and(|shadow| {
                         let (by, needs) = (&named_by[..], &profile_needs[..]);
                         side_reads_another_column(binding, side, shadow, by, needs)
                     })
@@ -7264,7 +7320,7 @@ impl Engine {
             };
             side_apart = bindings.iter().zip(&shadow_sides).map(apart).collect();
             let rows = bindings.iter().enumerate().map(|(at, binding)| {
-                if shadow_sides[at] != [None; 2] {
+                if shadow_sides[at] != [SideShadow::None; 2] {
                     return ShadowRows::Sides;
                 }
                 let beside = || live_reader_beside(&bindings, at, &named_by);
@@ -8002,9 +8058,10 @@ impl Engine {
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
     /// pair. It carries the binding's canary profile too: a request of the
-    /// binding may be that profile's. And it carries the shadow profile of
-    /// a binding of one profile, which reads the rows its live decision
-    /// read. Written rows are the safe side.
+    /// binding may be that profile's. And it carries the shadow profile
+    /// the binding names for the phase, a single's or a side's of a pair:
+    /// a shadow reads the rows its live decision read. Written rows are
+    /// the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -8024,9 +8081,10 @@ impl Engine {
     }
 
     /// The body of [`Self::reads_for`]. `SHADOWED` says its second word
-    /// carries the shadow profile of a binding of one profile
-    /// ([`Self::with_shadow_scope`]). The word is a parameter of the type:
-    /// the needs alone are asked on a decision's own road
+    /// carries the shadow profile a binding names for the phase
+    /// ([`Self::with_shadow_scope`]), and a pair's side with its shadow
+    /// ([`Self::pair_side`]). The word is a parameter of the type: the
+    /// needs alone are asked on a decision's own road
     /// ([`Self::needs_for`]), and read no mark of a shadow there.
     #[inline(always)]
     fn reads_as<const SHADOWED: bool>(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
@@ -8038,7 +8096,7 @@ impl Engine {
                     .or(session_needs(&entry.binding, phase));
                 let marks = self.marks[usize::from(index)];
                 let marks = if SHADOWED {
-                    self.with_shadow_scope(&entry.binding, marks)
+                    self.with_shadow_scope(&entry.binding, phase, marks)
                 } else {
                     marks
                 };
@@ -8052,7 +8110,7 @@ impl Engine {
             .unwrap_or_else(|| self.asked_reads(model, phase));
         match phase {
             Phase::Decode | Phase::Encode => {
-                let (needs, pair) = self.pair_side(model, phase);
+                let (needs, pair) = self.pair_side::<SHADOWED>(model, phase);
                 (
                     own.or(needs),
                     marks.scoped() || pair.scoped(),
@@ -8229,7 +8287,7 @@ impl Engine {
     /// rules are each stated the places of their own heads.
     fn side_ring_profile(&self, at: u32, side: PairSide) -> Option<u16> {
         let sides = self.shadow_sides.get(at as usize)?;
-        let shadow = sides[side.index()]?;
+        let shadow = sides[side.index()].index()?;
         let lives = live_sides(&self.bindings.get(at as usize)?.binding);
         let reads = |profile: u16| Some(self.profile_needs.get(usize::from(profile))?.ring);
         let alone = reads(shadow)? && !reads(lives[0])? && !reads(lives[1])?;
@@ -8358,18 +8416,25 @@ impl Engine {
     /// `side`, one of [`PAIR_SIDES`]: the needs of that side's profile with
     /// its shadow's, and the profile's marks. Nothing where the model has
     /// no pair binding, and for the encode side of a `pd-pair` binding,
-    /// which names none. One lookup of the binding answers both.
+    /// which names none. One lookup of the binding answers both. Under
+    /// `SHADOWED` the marks hold a scope to open where the side's shadow
+    /// holds one ([`Self::with_shadow_scope`]).
     ///
     /// Under a pair binding that says `override: allowed` the decode side
     /// holds every profile's needs and marks: a pair that names its
     /// profile is decided by it on that side, whatever binding covers the
     /// decode phase first. The encode side stays the binding's own.
-    fn pair_side(&self, model: &str, side: Phase) -> (Needs, Marks) {
+    fn pair_side<const SHADOWED: bool>(&self, model: &str, side: Phase) -> (Needs, Marks) {
         let held = self.pair_entry(model).and_then(|entry| {
             let binding = &entry.binding;
             let index = usize::from(profile_index(binding, side)?);
             let needs = self.profile_needs.get(index).copied().unwrap_or_default();
             let marks = self.marks.get(index).copied().unwrap_or_default();
+            let marks = if SHADOWED {
+                self.with_shadow_scope(binding, side, marks)
+            } else {
+                marks
+            };
             let reads = (needs.or(self.shadow_needs(binding, side)), marks);
             if entry.override_allowed && side == Phase::Decode {
                 Some(self.with_every_profile(reads))
@@ -8482,12 +8547,13 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// `marks` with a scope to open where the shadow profile a `single`
-    /// `binding` names holds one ([`Marks::with_scope_of`]): the shadow
-    /// reads the rows its live decision read, so a host writes them for
-    /// the two. A side's shadow of a pair shows its rows to no plugin.
-    fn with_shadow_scope(&self, binding: &Binding, marks: Marks) -> Marks {
-        let shadow = binding.single_shadow();
+    /// `marks` with a scope to open where the shadow profile `binding`
+    /// names for `phase` holds one ([`shadow_index`],
+    /// [`Marks::with_scope_of`]): a single's, or a side's of a pair. The
+    /// shadow reads the rows its live decision read, so a host writes them
+    /// for the two.
+    fn with_shadow_scope(&self, binding: &Binding, phase: Phase, marks: Marks) -> Marks {
+        let shadow = shadow_index(binding, phase);
         let shadow = shadow.and_then(|index| self.marks.get(usize::from(index)));
         shadow.map_or(marks, |own| marks.with_scope_of(*own))
     }
@@ -10031,6 +10097,74 @@ impl Engine {
         let floor = u32::try_from(SHADOW_FLOOR.as_micros()).unwrap_or(u32::MAX);
         let left = facts.budget_micros.checked_sub(floor)?;
         (u64::from(left) >= frames.sum::<u64>()).then_some(left)
+    }
+
+    /// The open scope of a pair side's shadow profile at `shadow` for its
+    /// run over `rows`, the side's whole list, under `SHOWN`: the run of a
+    /// profile that shows its rows to a plugin
+    /// ([`Self::open_side_shadow`]). `None` where such a side is not
+    /// asked. The run of a profile that holds no scope opens nothing and
+    /// leaves `facts` as they stand. The word is a parameter of the type,
+    /// so that run holds no test of it and no guard.
+    #[inline(always)]
+    fn side_scope<'e, const SHOWN: bool>(
+        &'e self,
+        shadow: u16,
+        facts: &mut RequestFacts<'_>,
+        rows: &[Candidate],
+        pool: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Option<Option<ShadowScope<'e>>> {
+        if !SHOWN {
+            return Some(None);
+        }
+        self.open_side_shadow(shadow, facts, rows, pool, cx)
+            .map(Some)
+    }
+
+    /// The scope of a pair side's shadow profile that shows its rows to a
+    /// plugin, opened for the side's run as a single's shadow's is
+    /// ([`Self::shadow_shown`]): one scope over `rows`, the side's whole
+    /// list, as the live pair opens one a side ([`Self::decide_pair`]).
+    /// It opens under what the request has left less the floor of every
+    /// shadow, and `facts` state that budget from here on, for the side's
+    /// runs.
+    ///
+    /// `None` ahead of the open, and the scope is not asked: over rows
+    /// that carry a mask beside them ([`Constraints::stalled`]), which
+    /// were not written for the plugin, and for a request that has not
+    /// the plugins' frames left ([`Self::left_past_frames`]). A host
+    /// counts that side as one it did not ask.
+    ///
+    /// The value answered closes the scope where it drops, on every path
+    /// out of the side's run, inside the thread's mark of a shadow's run
+    /// ([`ShadowScope`]).
+    ///
+    /// Cold and out of line: a side's shadow that shows its rows to no
+    /// plugin holds none of it.
+    #[cold]
+    #[inline(never)]
+    fn open_side_shadow<'e>(
+        &'e self,
+        shadow: u16,
+        facts: &mut RequestFacts<'_>,
+        rows: &[Candidate],
+        pool: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Option<ShadowScope<'e>> {
+        if !cx.stalled.is_empty() {
+            return None;
+        }
+        facts.budget_micros = self.left_past_frames(shadow, facts)?;
+        let profile = self.profiles.get(usize::from(shadow))?;
+        // The mark is made first: it stands while an open that unwinds
+        // closes the scopes it opened.
+        let run = ShadowRun::enter();
+        let opened = profile.open(facts, rows, pool);
+        Some(ShadowScope {
+            _opened: opened,
+            _run: run,
+        })
     }
 
     /// `facts` with no ring lent and no place stated, a pair's decode

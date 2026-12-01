@@ -252,8 +252,8 @@ impl GatesRead {
 /// them beside each list too, by place ([`Self::prefill_stalled`],
 /// [`Self::prefill_held`], [`Self::decode_stalled`],
 /// [`Self::decode_held`]): a place of one list says nothing of the other.
-/// A side whose profile shows its rows to a plugin reads them in the rows
-/// written for the decision.
+/// A side whose profile shows its rows to a plugin, or whose shadow
+/// profile does, reads them in the rows written for the decision.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct PairLists<'a> {
@@ -390,10 +390,11 @@ impl<'a> Beside<'a> {
 
     /// The side as its decision of `phase` reads it over `rows`, the
     /// side's records written for that decision. Where the side's profile
-    /// shows its rows to a plugin, the mask is written into them and the
-    /// side states none ([`vetoes::written`]): a plugin is shown a record's
-    /// own fields, and the engine declines such a profile over a mask
-    /// beside its rows. A side under no veto pays one test.
+    /// or its shadow's shows its rows to a plugin, the mask is written
+    /// into them and the side states none ([`vetoes::written`]): a plugin
+    /// is shown a record's own fields, and the engine declines such a
+    /// profile over a mask beside its rows. A side under no veto pays one
+    /// test.
     fn written(self, engine: &Engine, model: &str, phase: Phase, rows: &mut [Candidate]) -> Self {
         if self.stalled.is_empty() {
             return self;
@@ -867,8 +868,9 @@ impl<'a> PairLists<'a> {
             } else {
                 (cx, prefill_side, decode_side)
             };
-            // A side whose profile shows its rows is handed its mask in
-            // them. The decode asked again reads no mask of the prefills.
+            // A side whose profile shows its rows, or whose shadow's does,
+            // is handed its mask in them. The decode asked again reads no
+            // mask of the prefills.
             let decode_side = decode_side.written(engine, facts.model, Phase::Decode, decodes);
             let prefill_side = match held {
                 None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),

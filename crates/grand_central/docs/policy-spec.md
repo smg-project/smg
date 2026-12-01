@@ -642,7 +642,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 - A pair's sides are shadowed where a host's own process decides the pair over its two lists. A pair a controller serves shadows no side.
 - A request placed with an encode side shadows no side at its first decision. One that names a worker and is answered as a pair is shadowed as a pair.
 - Name a profile that no binding uses live.
-- A `single` binding's shadow profile can hold a [plugin](#plugins) stage. A side of a pair cannot: the validator refuses that spec at the side's path.
+- A shadow profile can hold a [plugin](#plugins) stage: a `single` binding's, and each side's of a pair.
 
 **A plugin stage in a shadow.**
 
@@ -650,7 +650,9 @@ A `single` binding can name a second profile, as in `shadow: next`.
 - A plugin named in a live profile and in a shadow is one plugin with one breaker. It is not told which of the two asks it. So a shadow's failures count on that breaker, and an open breaker bypasses the live profile's stage too.
 - Under `closed`, a plugin that fails sheds the shadow's decision under the plugin's name. That decision is counted, as `other-outcome` beside a live pick, and the live answer stands.
 - The plugin hears the live leases, as every stage does, and none of a shadow's pick.
-- A standing veto its host states is written into the rows such a shadow reads. The binding's own profile decides the same over them.
+- A standing veto its host states is written into the rows such a shadow reads, a pair's side by side. The binding's own profiles decide the same over them.
+- On a side of a pair the plugin is shown that side's workers: the prefills for the prefill's shadow, the decodes for the decode's. A plugin named on both sides is one plugin with one breaker.
+- A prefill's shadow can be counted as `skipped` after its plugin was asked. That happens where its own run sheds and the live decode profile holds a plugin's filter, or a host-registered filter that is shown the whole pool. A `single` binding's skipped shadow asks no plugin.
 
 **What the engine counts.** The engine counts what each shadow said, by the binding's position in its spec and one of four kinds:
 
@@ -698,6 +700,7 @@ A pair's side has rules of its own:
 - A shadow that holds a plugin stage is asked only of a request that has more left: that millisecond, and one frame for each plugin stage of the shadow profile. A request with less skips the shadow, counted as `skipped`.
 - The engine over worker lists reads what is left behind the live decision. So a live decision that waited for a plugin of its own leaves its shadow the rest.
 - The shadow's plugins are handed what is left less the millisecond. So no ask of a shadow's outlasts its request's budget.
+- A pair's side is held to its own frames, by what is left when that side is asked. The prefill's shadow is asked behind the pair's decision, and the decode's behind the prefill's shadow. So a short budget skips the decode's shadow first.
 - The request waits behind the shadow's close too. A WebAssembly plugin's instance that a shadow's call dropped is made again there only where what is left holds the whole `init` frame. Otherwise the thread's next decision that asks the plugin makes it, under its own budget.
 - The drop of a plugin's decision resource keeps a small frame of its own at a shadow's close, as at any close.
 - `Engine::shadow` holds that rule itself, by the budget its caller states. It declines such a request under the name `shadow-frames`, and a host counts that decline as skipped.
