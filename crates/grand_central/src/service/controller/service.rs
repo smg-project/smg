@@ -69,7 +69,7 @@ use super::{
     generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    lifecycle,
+    lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
     principal::{self, Layer, Principal},
     replication::{Batches, Replication},
@@ -85,7 +85,7 @@ use crate::{
         operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
         spec::Digest,
     },
-    engine::{explain::DecisionRecord, framework::Engine},
+    engine::{explain::DecisionRecord, framework::Engine, view::WorkerId},
     service::{
         elector::Elector,
         proto::{
@@ -537,6 +537,7 @@ impl Shared {
             store: Arc::clone(&self.store),
             hand: Hand::new(gateway),
             objects: Arc::clone(&self.objects),
+            own_failed: OwnFailed::default(),
         }
     }
 
@@ -718,7 +719,9 @@ impl Shared {
 /// the hand is handed through. This type keeps the two together, and
 /// [`Shared::hand`] alone makes one. It holds the replica's worker objects
 /// too: a completion under a gateway's own id goes to no file, and is
-/// recorded on its worker's object where the frame is read.
+/// recorded on its worker's object where the frame is read. A session's
+/// hand lives as long as its session, so it keeps the session's count of
+/// such ends.
 pub(crate) struct LeaseHand {
     /// The store whose files take the hand's frames.
     store: Arc<MemoryStore>,
@@ -727,6 +730,10 @@ pub(crate) struct LeaseHand {
     /// The replica's worker objects, the ones the store's word to the
     /// engine asks ([`lifecycle::tells`]).
     objects: Arc<Objects<Members>>,
+    /// The failed ends this hand's session recorded under its gateway's
+    /// own ids, a worker ([`OwnFailed`]). A hand that reads no completion
+    /// keeps it empty.
+    own_failed: OwnFailed,
 }
 
 impl LeaseHand {
@@ -742,13 +749,19 @@ impl LeaseHand {
     }
 
     /// A `Completed` frame of the hand's gateway
-    /// ([`lifecycle::completed`]).
+    /// ([`lifecycle::completed`]). The answer names a worker once a
+    /// session: the one whose failed end under an own id is the first the
+    /// session's bound keeps from a breaker.
     ///
     /// # Errors
     ///
     /// The frame reads wrong: it is refused by its field's name.
-    pub(crate) fn completed(&self, frame: &proto::Completed) -> Result<(), Status> {
-        lifecycle::completed(&self.store, &self.hand, &self.objects, frame)
+    pub(crate) fn completed(
+        &mut self,
+        frame: &proto::Completed,
+    ) -> Result<Option<WorkerId>, Status> {
+        let said = &mut self.own_failed;
+        lifecycle::completed(&self.store, &self.hand, &self.objects, said, frame)
     }
 
     /// A `Released` frame of the hand's gateway ([`lifecycle::released`]).

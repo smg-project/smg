@@ -4645,8 +4645,9 @@ gateway                                           controller (leader)
   room, and drops it otherwise. The placement owes that completion until it is told. A gateway
   that keeps the sides of a placement that owes then keeps this one's, and the outcome its
   side reports is the one told. A controller records such a completion on that worker's
-  circuit breaker too, where it holds the worker in the role the completion's side names. Nothing
-  holds the number of such ends one gateway can say. The gateway's regular HTTP router places a
+  circuit breaker too, where it holds the worker in the role the completion's side names and
+  the breaker is closed. One session's failed completions of that kind are recorded one short
+  of what opens the breaker. The gateway's regular HTTP router places a
   single request by that call. In process these tell the
   gateway's own engine the outcome: the regular HTTP router's typed and pass-through routes, the
   HTTP pair route, the multipart transcription route, and a single request and a pair on the

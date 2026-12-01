@@ -502,7 +502,7 @@ async fn session(
                     Ok(None) => break None,
                     Err(status) => break Some(unread("a Session frame", status)),
                 };
-                if let Some(status) = judge(shared, &principal.subject, &hand, term, &seat, &frame, answers).await {
+                if let Some(status) = judge(shared, &principal.subject, &mut hand, term, &seat, &frame, answers).await {
                     break Some(status);
                 }
             }
@@ -692,12 +692,33 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
     }
 }
 
+/// The `Completed` arm: the frame goes to the session's hand
+/// ([`LeaseHand::completed`]). One line is written the first time a failed
+/// end of a request the gateway placed itself meets the session's bound,
+/// with the gateway and the worker: a bound that bites in silence would
+/// hide the fault it bounds. Such an end has no answer in the stream, and
+/// each later one writes a `debug!` line alone.
+fn completed(subject: &str, hand: &mut LeaseHand, frame: &proto::Completed) -> Option<Status> {
+    match hand.completed(frame) {
+        Ok(None) => None,
+        Ok(Some(worker)) => {
+            warn!(
+                gateway = %subject,
+                worker = worker.0,
+                "a gateway's failed ends under its own ids met their bound for a worker: the next are not recorded"
+            );
+            None
+        }
+        Err(status) => Some(status),
+    }
+}
+
 /// One frame after the `Welcome`: the seat, the fence, the floor, then its
 /// kind's arm. `Some` ends the session; the frame is then not applied.
 async fn judge(
     shared: &Shared,
     subject: &str,
-    hand: &LeaseHand,
+    hand: &mut LeaseHand,
     term: u64,
     seat: &SessionPlace,
     frame: &proto::GatewayFrame,
@@ -724,7 +745,7 @@ async fn judge(
             "a session stands on this stream: a second Hello needs a new stream",
         )),
         Some(Frame::Dispatched(dispatched)) => hand.dispatched(dispatched, now).err(),
-        Some(Frame::Completed(completed)) => hand.completed(completed).err(),
+        Some(Frame::Completed(ended)) => completed(subject, hand, ended),
         Some(Frame::Released(released)) => hand.released(released).err(),
         Some(Frame::Veto(veto)) => vetoed(seat, veto, now),
         Some(Frame::SpecAck(ack)) => {

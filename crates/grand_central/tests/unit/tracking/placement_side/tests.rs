@@ -1485,6 +1485,7 @@ fn a_sides_handles_report_from_two_threads() {
 async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
     use std::pin::pin;
 
+    use tokio::time::timeout;
     use tokio_stream::StreamExt as _;
 
     use crate::service::{
@@ -1532,7 +1533,9 @@ async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
             "a handle stands"
         );
         drop(end);
-        let said = peer.reports.next().await;
+        // A bounded wait: an end that is never told fails the case here.
+        let said = timeout(Duration::from_secs(5), peer.reports.next()).await;
+        let said = said.expect("the prefill's end is told in time");
         let Some(Frame::Completed(first)) = said.and_then(|report| report.frame) else {
             panic!("the prefill's end, told: leased {leased}");
         };

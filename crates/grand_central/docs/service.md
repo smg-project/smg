@@ -374,7 +374,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A failed connect and a cancel record nothing, whatever status the frame states. Neither does a release.
 - A request the gateway decided itself ends under the gateway's own id, which names no lease. Its completion is recorded by the same rules of status and class.
 - Two things stand in the lease's place there: the controller holds an object for the worker the frame says served, and that worker's role is the frame's side. A frame that fails either records nothing and is not refused. The encode side records nothing, as under a lease.
-- Nothing holds the number of such ends one gateway can say. Five failed ends in a row under own ids, with no good end between them from any gateway, hold the worker back for every gateway. A frame sent twice is counted twice.
+- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: four in a row under the default of five. Its next is recorded nowhere, until its own good end for that worker starts the count again.
+- So one session's own ends alone open no breaker. One failure at least of the row that opens it comes under a lease or from another gateway's session. A gateway whose session starts again counts from nothing. A frame sent twice is counted twice, inside the bound.
+- The count is of what the session recorded. A good end under a lease does not start it again, and it keeps no 60-second window. Both err to recording less.
+- An end under an own id moves no breaker that is not closed. At an open breaker and at one on trial it records nothing, failed or good. A breaker on trial then waits for an end under a lease, and every request passes meanwhile.
+- The controller writes one warning the first time a session's failed end meets the bound, with the gateway and the worker.
+- A good end under an own id starts a closed breaker's count again, and nothing bounds how many one gateway says.
 - The two kinds of end keep no order between them. A good end under a lease can be counted behind a failed end the gateway sent later under its own id.
 - A dispatch and a release under a gateway's own id are read whole and count nothing. No frame under such an id waits behind the leases' frames.
 - The crate's call tells such an end ([Placing a request under a controller](#placing-a-request-under-a-controller)). The SMG gateway's regular HTTP router places a single request by that call, so it tells the end of one its own engine decided behind an ask.
