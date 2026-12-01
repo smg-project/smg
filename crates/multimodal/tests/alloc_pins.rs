@@ -5,8 +5,9 @@
 //! one) fails the test; it is lowered on purpose when a copy goes.
 //!
 //! The counts are exact for the stages the crate owns outright (the copy, the preprocess
-//! and the move) and run with every task inline on the test thread, so no pool thread
-//! allocates into the window. The decode's own calls depend on which decoder is loaded
+//! and the move). Every task runs inline on the test thread, because a window counts
+//! what its own thread allocates: work handed to a pool thread would allocate there
+//! and the pin would read low. The decode's own calls depend on which decoder is loaded
 //! (TurboJPEG and libwebp are runtime bindings; their C allocations never reach this
 //! allocator), so the decode pin counts the large buffers only, per decoder: the TurboJPEG
 //! binding decodes a frame of 256 KiB or more into a buffer from the pool, and the fallback
@@ -474,7 +475,8 @@ const PINS: &[Pin] = &[
 #[test]
 fn every_stage_allocates_what_it_allocates_today() {
     let _window = window();
-    // Every task on this thread: no pool thread allocates into a measured window.
+    // Every task on this thread: a window counts its own thread alone, so work handed to a
+    // pool thread would go uncounted and the pin would read low.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
@@ -795,7 +797,8 @@ fn a_pillow_resize_copies_no_rgb8_image() {
 #[test]
 fn a_jpeg_s_header_read_copies_no_file() {
     let _window = window();
-    // Every task on this thread: no pool thread allocates into a measured window.
+    // Every task on this thread: a window counts its own thread alone, so work handed to a
+    // pool thread would go uncounted and the pin would read low.
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
