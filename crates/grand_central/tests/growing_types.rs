@@ -27,7 +27,7 @@ use std::{
 };
 
 #[cfg(feature = "in-process")]
-use smg_grand_central::engine::{TextKey, TokenKey};
+use smg_grand_central::engine::{GivenUp, TextKey, TokenKey};
 use smg_grand_central::{
     document::Needs,
     engine::{
@@ -153,6 +153,20 @@ fn a_match_on_a_stages_answer_keeps_an_arm_for_the_rest() {
         _ => ANOTHER,
     };
     assert_eq!(unit(DrawUnit::default()), "row");
+}
+
+/// The word a placing call says of a controller's answer it gave up is
+/// matched with the cases it has today and an arm for the rest, on every
+/// build of the engine in process.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_match_on_the_word_of_an_answer_given_up_keeps_an_arm_for_the_rest() {
+    let word = |word: GivenUp| match word {
+        GivenUp::PastDeadline => "past-deadline",
+        GivenUp::NoTargetHeld => "no-target-held",
+        _ => ANOTHER,
+    };
+    assert_eq!(word(GivenUp::NoTargetHeld), "no-target-held");
 }
 
 /// The two records a stage answers with are made by their calls, and a

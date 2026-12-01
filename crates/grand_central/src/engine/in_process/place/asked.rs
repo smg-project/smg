@@ -46,6 +46,11 @@
 //! placement its own engine makes tells the controller each side's end,
 //! best effort: a completion under an id of the host's own, with no
 //! dispatch ahead of it.
+//!
+//! **One placing path.** A host that holds an answer for one request and
+//! none for the next places both by one call ([`InProcess::place_by`]): by
+//! the answer as this second half places it, and by its own engine's call
+//! where it holds none.
 
 use std::{
     fmt,
@@ -59,7 +64,7 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
-use super::{picked, ready, sendable, target, Made, PlaceRequest, Unplaced};
+use super::{picked, ready, sendable, target, GivenUp, Made, PlaceRequest, Unplaced};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -139,24 +144,6 @@ impl<G> fmt::Debug for Asked<'_, G> {
             .field("answer", &self.answer)
             .finish_non_exhaustive()
     }
-}
-
-/// Why the second half gave a controller's answer up
-/// ([`Asked::place_saying`]): the answer picked, and the host's own engine
-/// decided the request all the same. More words may be added.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GivenUp {
-    /// The answer was held past its lease's dispatch deadline at the
-    /// call. Its lease was given up as abandoned.
-    PastDeadline,
-    /// None of the answer's targets held at the call, by the rule
-    /// [`Asked::place`] reads: for a pair, both its workers and what its
-    /// host states beside the lists; for an encode request, its encoders
-    /// too. None holds for an encode request whose tables turned across
-    /// the wait. A lease the answer carried was given up as a commit that
-    /// failed.
-    NoTargetHeld,
 }
 
 impl InProcess {
