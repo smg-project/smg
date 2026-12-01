@@ -616,16 +616,20 @@ impl ImageFrame {
         self
     }
     /// Decode the pixels of every frame that is still encoded: in parallel on
-    /// the preprocessing pool where it has threads to spare, and one photo
-    /// after another on the calling thread where it is busy (and under
-    /// `Parallelism::Inline`), so a call does not queue its photos behind
-    /// other calls' while its own thread waits. [`image`](Self::image) is a
-    /// lookup for each of them afterwards.
+    /// the preprocessing pool, and one photo after another on the calling
+    /// thread where the pool's queue is long enough that the caller is done
+    /// sooner (and under `Parallelism::Inline`), so a call does not queue
+    /// its photos behind many other calls' while its own thread waits.
+    /// [`image`](Self::image) is a lookup for each of them afterwards.
     pub fn decode_all(frames: &[Arc<Self>]) -> Result<(), MediaConnectorError> {
         let pending = Self::undecoded(frames);
-        // The pool's free share, asked as a band asks it; a decode's output
-        // is not known before it runs, so the photos count and no size does.
-        if pending.len() < 2 || execution::task_count(usize::MAX, pending.len(), 1) < 2 {
+        // A photo is one whole task: its decoded size is not known before
+        // it runs, so the photos count and no size does.
+        let counted = (pending.len() >= 2)
+            .then(|| execution::pool_takes(pending.len()))
+            .flatten();
+        // Counted as asked of the pool until this call ends, fails or unwinds.
+        let Some(_counted) = counted else {
             // Every photo is tried, as on the pool, and the first failure in
             // their order is the answer.
             let mut first = None;
@@ -635,7 +639,7 @@ impl ImageFrame {
                 }
             }
             return first.map_or(Ok(()), Err);
-        }
+        };
         let failures: Vec<OnceLock<MediaConnectorError>> =
             pending.iter().map(|_| OnceLock::new()).collect();
         execution::scope(|spawner| {
@@ -1267,18 +1271,23 @@ mod tests {
         assert!(good.image().is_ok());
     }
 
-    /// Two undecoded photos, one of them not an image, and what a call of
-    /// `decode_all` over them did: how many scopes its thread entered, its
-    /// answer, and whether it decoded the good photo.
-    fn decode_two_counted() -> (usize, bool, bool) {
-        let bad = Arc::new(ImageFrame::encoded(
-            bytes::Bytes::from_static(b"not an image"),
+    /// An encoded frame whose bytes decode to no image.
+    fn undecodable(bytes: &'static [u8]) -> Arc<ImageFrame> {
+        Arc::new(ImageFrame::encoded(
+            bytes::Bytes::from_static(bytes),
             ImageDetail::Auto,
             ImageSource::InlineBytes,
             String::new(),
             ImageSize::new(1, 1),
             None,
-        ));
+        ))
+    }
+
+    /// Two undecoded photos, one of them not an image, and what a call of
+    /// `decode_all` over them did: how many scopes its thread entered, its
+    /// answer, and whether it decoded the good photo.
+    fn decode_two_counted() -> (usize, bool, bool) {
+        let bad = undecodable(b"not an image");
         let good = Arc::new(encoded_fixture());
         let before = execution::scopes_entered();
         let failed = ImageFrame::decode_all(&[bad, Arc::clone(&good)]).is_err();
@@ -1286,60 +1295,140 @@ mod tests {
         (entered, failed, good.decoded.get().is_some())
     }
 
+    /// Run `call` while `holds` tasks that wait for a word are counted busy
+    /// on a pool of `threads`: `call` starts once every hold a thread can
+    /// take has begun, and the holds are released before this returns, so a
+    /// failed assertion behind it leaves none.
+    fn while_the_pool_holds<R>(threads: usize, holds: usize, call: impl FnOnce() -> R) -> R {
+        use std::{
+            sync::{mpsc, Mutex},
+            time::Duration,
+        };
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (started, running) = mpsc::channel::<()>();
+        std::thread::scope(|holder| {
+            holder.spawn(|| {
+                execution::scope(|spawner| {
+                    for _ in 0..holds {
+                        spawner.spawn(|_| {
+                            let _ = started.send(());
+                            // Bounded: a pool that could not be built runs
+                            // its tasks here, where no release reaches them.
+                            let _ = held
+                                .lock()
+                                .expect("receiver")
+                                .recv_timeout(Duration::from_secs(10));
+                        });
+                    }
+                });
+            });
+            // The pool's own thread runs a hold only once all are spawned,
+            // so these words say that every hold is counted as well.
+            for _ in 0..holds.min(threads) {
+                let _ = running.recv_timeout(Duration::from_secs(10));
+            }
+            let result = call();
+            for _ in 0..holds {
+                let _ = release.send(());
+            }
+            drop(release);
+            result
+        })
+    }
+
     #[test]
-    fn decode_all_keeps_its_photos_on_its_caller_while_the_pool_is_busy() {
-        use std::sync::{mpsc, Mutex};
+    fn decode_all_keeps_its_photos_on_its_caller_behind_a_long_queue() {
+        use std::time::{Duration, Instant};
         let _serial = execution::POOL_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let execution::Parallelism::Pool(threads) = execution::parallelism() else {
             return;
         };
-        // A pool with threads to spare takes the photos. Other tests of the
-        // binary spawn on the pool for an instant, so the call is repeated
-        // until one finds it free.
-        if threads.get() > 1 {
-            let on_the_pool = (0..1_000)
-                .map(|_| decode_two_counted())
-                .find(|(entered, ..)| *entered == 1);
-            assert_eq!(
-                on_the_pool,
-                Some((1, true, true)),
-                "a pool with threads to spare decodes the photos of a call"
-            );
-        }
-
-        // All but one of the pool's threads are counted busy: tasks that
-        // wait for a word hold them, so the free share of the pool is one.
-        let holds = threads.get() - 1;
-        let (release, held) = mpsc::channel::<()>();
-        let held = Mutex::new(held);
-        let (spawned, ready) = mpsc::channel::<()>();
-        let on_the_caller = std::thread::scope(|holder| {
-            holder.spawn(|| {
-                execution::scope(|spawner| {
-                    for _ in 0..holds {
-                        spawner.spawn(|_| {
-                            let _ = held.lock().expect("receiver").recv();
-                        });
-                    }
-                    let _ = spawned.send(());
-                });
-            });
-            ready.recv().expect("the holds are spawned");
-            let counted = decode_two_counted();
-            // Released before any assertion, so a failure leaves no hold.
-            for _ in 0..holds {
-                let _ = release.send(());
-            }
-            drop(release);
-            counted
+        let threads = threads.get();
+        // All but one of the pool's threads are held and nothing waits: the
+        // pool takes the two photos. Other tests of the binary spawn on the
+        // pool for an instant, so the call is repeated until one finds the
+        // queue that short.
+        let on_the_pool = while_the_pool_holds(threads, threads - 1, || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            std::iter::from_fn(|| (Instant::now() < deadline).then(decode_two_counted))
+                .find(|(entered, ..)| *entered == 1)
         });
+        assert_eq!(
+            on_the_pool,
+            Some((1, true, true)),
+            "a pool with one thread free and no queue decodes the photos of a call"
+        );
+
+        // One whole task short of two for each of the pool's threads is
+        // asked ahead: the pool still takes the two photos of a call.
+        let short = execution::whole_tasks_ahead(2 * threads - 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let behind_a_short_queue =
+            std::iter::from_fn(|| (Instant::now() < deadline).then(decode_two_counted))
+                .find(|(entered, ..)| *entered == 1);
+        drop(short);
+        assert_eq!(
+            behind_a_short_queue,
+            Some((1, true, true)),
+            "a queue one whole task short of the caller's own time leaves the photos to the pool"
+        );
+
+        // Two whole tasks for each of the pool's threads are asked ahead:
+        // that queue is as long as the two decodes of a call on its caller.
+        let long = execution::whole_tasks_ahead(2 * threads);
+        let on_the_caller = decode_two_counted();
+        drop(long);
         assert_eq!(
             on_the_caller,
             (0, true, true),
-            "a call that finds the pool busy enters no scope: its photos decode on its \
-             caller, each of them tried and the first failure reported"
+            "a call behind a long queue enters no scope: its photos decode on its caller, \
+             each of them tried and the first failure reported"
+        );
+    }
+
+    #[test]
+    fn decode_all_reports_the_first_of_two_different_failures() {
+        use std::time::{Duration, Instant};
+        let _serial = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = execution::whole_tasks_counted();
+        // Two photos that fail in different ways: the answer of a call over
+        // them, and the failure of the first alone.
+        let answered = || {
+            let first = undecodable(b"not an image");
+            let second = undecodable(b"\x89PNG\r\n\x1a\nnot a picture");
+            let first_alone = first.image().expect_err("no image").to_string();
+            let second_alone = second.image().expect_err("no image").to_string();
+            assert_ne!(first_alone, second_alone, "the photos fail the same way");
+            let answer = ImageFrame::decode_all(&[first, second])
+                .expect_err("neither photo decodes")
+                .to_string();
+            (answer, first_alone)
+        };
+        let (answer, first_alone) = answered();
+        assert_eq!(answer, first_alone, "a call reports its first failure");
+        if let execution::Parallelism::Pool(threads) = execution::parallelism() {
+            let long = execution::whole_tasks_ahead(2 * threads.get());
+            let (answer, first_alone) = answered();
+            drop(long);
+            assert_eq!(
+                answer, first_alone,
+                "a call behind a long queue reports its first failure"
+            );
+        }
+        // A call that failed left nothing counted. Other tests' calls stand
+        // in the count for an instant, so it is read until it is back.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while execution::whole_tasks_counted() > before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            execution::whole_tasks_counted() <= before,
+            "a failed call left its photos counted as asked of the pool"
         );
     }
 }

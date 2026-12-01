@@ -253,6 +253,59 @@ pub(crate) fn task_count(
         .clamp(1, MAX_TASKS_PER_OPERATION)
 }
 
+/// Whole tasks that operations asked of the pool and that have not ended:
+/// the queue ahead of the next one. [`BUSY_TASKS`] does not see it: a task
+/// is counted there at its spawn, which itself waits for a pool thread.
+static WHOLE_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// The whole tasks of one operation, counted in [`WHOLE_TASKS`] until this
+/// drops: when the operation ends, fails or unwinds.
+pub(crate) struct WholeTasks(usize);
+
+impl WholeTasks {
+    /// Count `tasks`; the count before them comes back beside the guard.
+    fn begin(tasks: usize) -> (usize, Self) {
+        let ahead = WHOLE_TASKS.fetch_add(tasks, Ordering::Relaxed);
+        (ahead, WholeTasks(tasks))
+    }
+}
+
+impl Drop for WholeTasks {
+    fn drop(&mut self) {
+        WHOLE_TASKS.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// Whether the pool takes `tasks` whole tasks of one operation, which then
+/// count as asked of it until the guard drops. It does not where the whole
+/// tasks asked ahead number `tasks` for each of its threads: that queue
+/// takes the pool about as long as the caller needs for all of them, one
+/// after another on its own thread. Nor under `Parallelism::Inline` and
+/// inside [`on_caller`], where a task runs on its caller in any case.
+pub(crate) fn pool_takes(tasks: usize) -> Option<WholeTasks> {
+    if ON_CALLER.get() {
+        return None;
+    }
+    let threads = match parallelism() {
+        Parallelism::Inline => return None,
+        Parallelism::Pool(threads) => threads.get(),
+    };
+    let (ahead, asked) = WholeTasks::begin(tasks);
+    (ahead < threads.saturating_mul(tasks)).then_some(asked)
+}
+
+/// Count `tasks` whole tasks as asked of the pool until the guard drops.
+#[cfg(test)]
+pub(crate) fn whole_tasks_ahead(tasks: usize) -> WholeTasks {
+    WholeTasks::begin(tasks).1
+}
+
+/// The whole tasks asked of the pool that have not ended.
+#[cfg(test)]
+pub(crate) fn whole_tasks_counted() -> usize {
+    WHOLE_TASKS.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Scopes the thread has entered: what a test of a caller of [`scope`]

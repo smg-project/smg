@@ -1053,14 +1053,14 @@ async fn preprocess_image_batch(
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
 }
 
-/// Decode a batch in parallel and borrow its frames for the vision processor.
+/// Decode a batch and borrow its frames for the vision processor.
 fn preprocess_image_frames(
     images: &[Arc<ImageFrame>],
     vision_processors: &VisionProcessors,
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
-    // Decode every frame first, in parallel on the preprocessing
-    // pool, rather than one photo after another on this thread.
+    // Decode every frame first: in parallel on the preprocessing pool,
+    // or one photo after another on this thread where its queue is long.
     ImageFrame::decode_all(images).map_err(llm_multimodal::MultiModalError::Media)?;
     let processor = vision_processors.image()?;
     // The frames' own pixels, borrowed from the cells `decode_all`
