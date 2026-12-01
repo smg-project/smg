@@ -3,7 +3,14 @@
 //! Manages WASM component execution using wasmtime with async support.
 //! Provides a thread pool for concurrent WASM execution.
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use lru::LruCache;
 use tokio::sync::oneshot;
@@ -50,6 +57,26 @@ pub enum WasmTask {
         input: WasmComponentInput,
         response: oneshot::Sender<Result<WasmComponentOutput>>,
     },
+}
+
+/// Held by the thread of a pool worker for as long as that worker lives.
+///
+/// The last worker to leave, at its start or later, closes the channel of the pool and drops
+/// the tasks still queued. A dropped task drops its response sender, so its caller gets an
+/// error, and a later call fails at the send: no call waits for a worker that will never take
+/// it.
+struct WorkerGuard {
+    alive: Arc<AtomicUsize>,
+    receiver: async_channel::Receiver<WasmTask>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if self.alive.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.receiver.close();
+            while self.receiver.try_recv().is_ok() {}
+        }
+    }
 }
 
 impl WasmRuntime {
@@ -133,11 +160,19 @@ impl WasmThreadPool {
             num_workers
         );
 
+        let alive = Arc::new(AtomicUsize::new(num_workers));
+
         for worker_id in 0..num_workers {
             let receiver = receiver.clone();
             let config = config.clone();
+            let guard = WorkerGuard {
+                alive: Arc::clone(&alive),
+                receiver: receiver.clone(),
+            };
 
             let worker = std::thread::spawn(move || {
+                // Dropped behind the runtime of this thread, on every way the worker leaves.
+                let _guard = guard;
                 // An independent runtime for this thread. The worker loop runs on this thread
                 // itself; the runtime keeps one thread of its own for the epoch ticker, which
                 // must run while a guest holds this one. The default would keep one a core.
