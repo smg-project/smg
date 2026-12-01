@@ -1543,6 +1543,29 @@ mod tests {
             ],
             "text where a member should be"
         );
+        // More in the region behind the refused member than the piece an object takes of one
+        // delta: the object hands back what it took past its stop, so the call reads the same
+        // however much that was.
+        let long = " Done.".repeat(500);
+        assert_eq!(
+            run(
+                &format,
+                &format!("<c>{{\"name\": \"f\", \"arguments\": {{\"a\": 1}}, junk{long}</f>\n</c>")
+            ),
+            [
+                wrapper("<c>"),
+                start("f", "{\"name\": \"f\", \"arguments\": "),
+                arguments("{\"a\": 1}"),
+                end(", "),
+                Event::Malformed {
+                    text: Text::uncounted(format!("junk{long}")),
+                    why: MalformedReason::TextAfterTheArguments,
+                },
+                wrapper("</f>\n</c>"),
+                finish(1),
+            ],
+            "text where a member should be, with a long text before the trailer"
+        );
         assert_eq!(
             run(
                 &format,
