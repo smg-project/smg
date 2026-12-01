@@ -1419,9 +1419,8 @@ impl AppContextBuilder {
     /// registry, through the crate's holder of worker objects over that
     /// registry. Each object is handed this context's connector, as a
     /// worker this gateway registers is, and its card the gateway's model
-    /// aliases. The engine decides over that list
-    /// as over one this gateway registered, and under the spec the
-    /// controller pushes over the link.
+    /// aliases. The engine decides over that list as over one this gateway
+    /// registered, and under the spec the controller pushes over the link.
     ///
     /// The keeper reads those pushes too ([`LinkKeeper::read_pushes`]),
     /// over `stages`, the table the start was handed, or the stock one, and
