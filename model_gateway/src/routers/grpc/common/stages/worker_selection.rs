@@ -3589,15 +3589,27 @@ pub(crate) fn engine_binds_encode_plan(engine: &InProcess, model_id: &str) -> bo
 }
 
 /// Whether the EPD selection uses an overloaded encode worker when it has
-/// no other. It does so only if overload shedding is off and Grand Central
-/// does not place the encode workers. The engine places no overloaded
-/// encode worker, so under it the selection refuses the request. The
-/// gateway's family draw uses this rule too.
+/// no other. It does so only if overload shedding is off. Under Grand
+/// Central, the engine also needs that no encode worker of the model
+/// (`encoders`) that takes the request is available. A request with images
+/// or videos (`vision`) takes only an encode worker with a vision encoder.
+/// One available encode worker keeps the overload veto for every other,
+/// also one that serves no pair. The gateway's family draw uses this rule
+/// too.
 pub(crate) fn uses_overloaded_encoders(
     registry: &WorkerRegistry,
     policies: Option<&PolicyRegistry>,
+    encoders: &[Arc<dyn Worker>],
+    vision: bool,
 ) -> bool {
-    !registry.overload_shed_enabled() && policies.is_none_or(|policies| policies.engine().is_none())
+    if registry.overload_shed_enabled() {
+        return false;
+    }
+    let engine_places = policies.is_some_and(|policies| policies.engine().is_some());
+    let open = |encoder: &Arc<dyn Worker>| {
+        encoder.is_available() && (!vision || vision_capable(encoder.as_ref()))
+    };
+    !engine_places || !encoders.iter().any(open)
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
@@ -8095,6 +8107,23 @@ mod tests {
                 .build(),
         );
         registry.register(serves_no_pair).unwrap();
+        // The gateway's family draw reads the same: the classic lines use
+        // the overloaded encoder, and the engine does not.
+        let snapshot = registry.get_routing_snapshot(model);
+        let encoders = snapshot.pool(RoutingPool::GrpcEncode);
+        assert_eq!(encoders.len(), 2);
+        assert!(uses_overloaded_encoders(
+            &registry,
+            Some(&*classic.policy_registry),
+            encoders,
+            true
+        ));
+        assert!(!uses_overloaded_encoders(
+            &registry,
+            Some(&*stage.policy_registry),
+            encoders,
+            true
+        ));
         for items in [one, two] {
             placed(&classic, items);
             heard.lock().expect("the stage heard").clear();
@@ -10231,6 +10260,81 @@ mod tests {
         }
     }
 
+    /// An encode worker without a vision encoder takes no image, so it
+    /// keeps no overload veto for an encode worker that has one. With no
+    /// shed option, the engine places the image on the overloaded encode
+    /// worker beside an available one without vision. The gateway's family
+    /// draw reads the same rule.
+    #[tokio::test]
+    async fn an_encoder_without_vision_keeps_no_overload_veto_for_an_image() {
+        let model = "epd-blind-beside";
+        let demand = EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                vision: true,
+                ..MediaDemands::NONE
+            },
+            decode_vision: false,
+            image_fanout: true,
+            partition: CachePartitionDemand::default(),
+        };
+        let registry = ec_registry(
+            model,
+            &[
+                (8960, WorkerType::Encode, "ECCPUConnector"),
+                (8962, WorkerType::Prefill, "ECCPUConnector"),
+                (8963, WorkerType::Decode, "ECCPUConnector"),
+            ],
+        );
+        let blind = BasicWorkerBuilder::new("grpc://127.0.0.1:8961")
+            .model(ModelCard::new(model))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
+            .label("supports_vision", "false")
+            .build();
+        registry.register(Arc::new(blind)).unwrap();
+        registry.set_overload_shed(false);
+        let encoder = registry
+            .get_by_url("grpc://127.0.0.1:8960")
+            .expect("registered");
+        registry.set_worker_overloaded(&encoder, true);
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(epd_policies(None, true, false)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let admitted = stage
+            .admit_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                None,
+                &[vec![1]],
+                demand,
+                || pictured(1),
+            )
+            .await;
+        let Ok(((encoders, _, _, _), _ahead)) = admitted else {
+            panic!("the engine places the image on the overloaded encode worker");
+        };
+        assert_eq!(encoders.len(), 1);
+        assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:8960");
+        let snapshot = registry.get_routing_snapshot(model);
+        let pool = snapshot.pool(RoutingPool::GrpcEncode);
+        assert_eq!(pool.len(), 2);
+        assert!(uses_overloaded_encoders(
+            &registry,
+            Some(&*stage.policy_registry),
+            pool,
+            true
+        ));
+    }
+
     /// Every encoder of the model over its overload thresholds, for a request
     /// that carries an item. Under `--worker-overload-shed` a client reads
     /// one answer whichever places the request, by its status, its code and
@@ -10296,6 +10400,20 @@ mod tests {
                 if engine {
                     assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
                 }
+                // The gateway's family draw counts an overloaded encoder by
+                // the same rule.
+                let snapshot = stage.worker_registry.get_routing_snapshot(model);
+                let uses_overloaded = uses_overloaded_encoders(
+                    &stage.worker_registry,
+                    Some(&*stage.policy_registry),
+                    snapshot.pool(RoutingPool::GrpcEncode),
+                    true,
+                );
+                assert_eq!(
+                    admitted.is_ok(),
+                    uses_overloaded,
+                    "shed={shed}, engine={engine}"
+                );
                 let refusal = match admitted {
                     Ok(((encoders, prefill, decode, _), _ahead)) => {
                         assert!(!shed, "placed: shed={shed}, engine={engine}");

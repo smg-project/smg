@@ -730,8 +730,9 @@ impl Gateway {
     /// carries one sample. A prepared-input handoff needs the prepared-input
     /// adapter, which IGW mode does not turn on. The EPD router does
     /// not use a stalled encode worker. It uses an overloaded one only if
-    /// overload shedding is off and Grand Central does not place the encode
-    /// workers ([`uses_overloaded_encoders`]). Under Grand Central, the
+    /// overload shedding is off. Under Grand Central, it also needs that no
+    /// encode worker of the model that takes the request is available
+    /// ([`uses_overloaded_encoders`]). Under Grand Central, the
     /// policy spec in force must bind the model an encode plan
     /// ([`engine_binds_encode_plan`]). For a request that needs vision, the
     /// decode worker of the pair must also take mRoPE grids
@@ -825,8 +826,14 @@ impl Gateway {
         let grids = OnceCell::new();
         let media_grids = || *grids.get_or_init(|| self.media_grids(canonical_model_id(), pixels));
         // Whether the EPD router uses an overloaded encode worker when it
-        // has no other.
-        let overloaded = uses_overloaded_encoders(&self.worker_registry, self.policies.as_deref());
+        // has no other. Only a request with media asks.
+        let overloaded = matches!(epd, EpdDemand::PairAndEncoder { .. })
+            && uses_overloaded_encoders(
+                &self.worker_registry,
+                self.policies.as_deref(),
+                snapshot.pool(RoutingPool::GrpcEncode),
+                vision,
+            );
         // Whether `pool` holds an encode worker that the EPD router can use
         // for `worker`. The EPD router has no fallback to a stalled encode
         // worker, so this does not change with the check.
@@ -4354,12 +4361,13 @@ mod tests {
 
     /// Under Grand Central the engine places the encode workers of a request
     /// with media. It places them only if the policy spec in force binds the
-    /// model an encode plan, and it places no overloaded encode worker, also
-    /// with overload shedding off. Where it places none, the EPD router
-    /// refuses the request and the HTTP worker gets it. The TokenSpeed EPD
-    /// family takes it under an encode plan, also under one that binds the
-    /// model by name to a request that names its alias. Text goes to the
-    /// EPD family.
+    /// model an encode plan. With overload shedding off, it places an
+    /// overloaded encode worker only if no encode worker that takes the
+    /// request is available, also one that serves no pair. Where it places
+    /// none, the EPD router refuses the request and the HTTP worker gets it.
+    /// The TokenSpeed EPD family takes it under an encode plan, also under
+    /// one that binds the model by name to a request that names its alias.
+    /// Text goes to the EPD family.
     #[test]
     fn under_grand_central_an_epd_family_takes_media_only_if_the_engine_places_encode_workers() {
         use smg_grand_central::document::{AppliedSpec, PolicySpec};
@@ -4427,7 +4435,19 @@ mod tests {
         let overloaded = ("TokenSpeed under Grand Central", fleet);
         let registered = [("grpc_epd", 0.75), ("http", 0.25)];
         assert_drawn(&gateway, EpdDemand::Pair, overloaded, &registered);
-        assert_drawn(&gateway, image, overloaded, &[("http", 1.0)]);
+        assert_drawn(&gateway, image, overloaded, &registered);
+        // An available vLLM encode worker serves no TokenSpeed pair, and
+        // the engine steers no item past it to the overloaded one.
+        let open = BasicWorkerBuilder::new("grpc://vllm-encode:8000")
+            .connection_mode(GRPC)
+            .worker_type(Encode)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build();
+        gateway.worker_registry.register(Arc::new(open)).unwrap();
+        let beside_open = ("TokenSpeed beside an available vLLM encode worker", fleet);
+        assert_drawn(&gateway, image, beside_open, &[("http", 1.0)]);
     }
 
     /// Registers a ready SGLang EPD fleet of model `m` with vision encoders,
