@@ -4595,3 +4595,236 @@ fn a_plain_upsert_whose_url_was_freed_keeps_a_drain_marked_meanwhile() {
         WorkerStatus::Draining
     );
 }
+
+/// Runs `upsert` with one pause laid for each of `steps`: at the n-th pause
+/// the upsert reaches, the n-th step runs before the upsert goes on.
+fn upsert_through_pauses<'a>(
+    registry: &WorkerRegistry,
+    upsert: impl FnOnce() -> WorkerId + Send,
+    steps: Vec<Box<dyn FnOnce() + 'a>>,
+) -> WorkerId {
+    use std::{sync::mpsc, time::Duration};
+
+    let pauses: Vec<_> = steps
+        .iter()
+        .map(|_| {
+            let (reached, at_pause) = mpsc::channel();
+            let (resume, resumed) = mpsc::channel();
+            registry
+                .transition_test_hooks
+                .lock()
+                .upsert_pauses
+                .push_back((reached, resumed));
+            (at_pause, resume)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let upsert = scope.spawn(upsert);
+        for ((at_pause, resume), step) in pauses.into_iter().zip(steps) {
+            at_pause
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the upsert reaches its pause");
+            step();
+            resume.send(()).expect("the upsert waits");
+        }
+        upsert.join().expect("the upsert ends")
+    })
+}
+
+/// The removal of the worker ends behind the upsert's read of the binding:
+/// the replacement finds no worker under the id it read.
+#[test]
+fn an_upsert_behind_a_failed_replacement_registers_where_its_worker_was_removed() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![
+            Box::new(|| {}) as Box<dyn FnOnce() + '_>,
+            Box::new(|| {
+                registry
+                    .remove(&first)
+                    .expect("the removal takes the first worker");
+            }),
+        ],
+    );
+
+    assert_ne!(id, first, "the removed id is not returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// Behind the refused registration the worker is removed and its URL is
+/// reserved: the upsert reads the reserved id, under which no worker stands.
+#[test]
+fn an_upsert_behind_a_failed_replacement_takes_a_reservation_made_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let mut reserved = None;
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![Box::new(|| {
+            registry
+                .remove(&first)
+                .expect("the removal takes the first worker");
+            reserved = Some(registry.reserve_id_for_url(url));
+        }) as Box<dyn FnOnce() + '_>],
+    );
+
+    assert_eq!(reserved.as_ref(), Some(&id), "the reserved id is returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// A replacement refused with a worker standing under the id (its URL is
+/// another one) would be refused again: the upsert returns that id and ends.
+#[test]
+fn an_upsert_behind_a_failed_replacement_keeps_the_id_where_a_worker_stands() {
+    let registry = WorkerRegistry::new();
+    let standing = plain_worker("http://other:8080");
+    let id = registry
+        .register(Arc::clone(&standing))
+        .expect("the standing worker registers");
+    let url = "http://worker:8080";
+    registry.url_to_id.insert(url.to_string(), id.clone());
+
+    let returned = registry.register_or_replace(plain_worker(url));
+
+    assert_eq!(returned, id, "the id the URL is bound to is returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &standing)),
+        "the standing worker is not replaced"
+    );
+    assert_eq!(registry.len(), 1, "no worker is added");
+}
+
+/// Behind the refused replacement a worker of the same URL enters under the
+/// id the upsert read (the owner of the reservation registers): the upsert
+/// starts over and replaces it, so the worker handed in is not dropped.
+#[test]
+fn an_upsert_behind_a_failed_replacement_replaces_a_worker_that_entered_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let mut reserved = None;
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![
+            // Behind the refused registration: the worker leaves and its URL
+            // is reserved.
+            Box::new(|| {
+                registry
+                    .remove(&first)
+                    .expect("the removal takes the first worker");
+                reserved = Some(registry.reserve_id_for_url(url));
+            }) as Box<dyn FnOnce() + '_>,
+            // Before the replacement under the reserved id.
+            Box::new(|| {}),
+            // Behind the refused replacement: the owner of the reservation
+            // registers its worker under the reserved id.
+            Box::new(|| {
+                registry
+                    .register(plain_worker(url))
+                    .expect("the owner of the reservation registers");
+            }),
+        ],
+    );
+
+    assert_eq!(reserved.as_ref(), Some(&id), "the reserved id is returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// Each start over takes one more removal by another caller: a second worker
+/// that entered at the URL leaves before the second replacement, and the
+/// upsert registers in its third round.
+#[test]
+fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let second = std::cell::OnceCell::new();
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![
+            // Round one, behind the refused registration.
+            Box::new(|| {}) as Box<dyn FnOnce() + '_>,
+            // Round one, before the replacement: the first worker leaves and
+            // a second one enters at the URL.
+            Box::new(|| {
+                registry
+                    .remove(&first)
+                    .expect("the removal takes the first worker");
+                let entered = registry
+                    .register(plain_worker(url))
+                    .expect("the second worker registers");
+                assert!(second.set(entered).is_ok(), "the second worker enters once");
+            }),
+            // Round one, behind the refused replacement.
+            Box::new(|| {}),
+            // Round two, behind the refused registration.
+            Box::new(|| {}),
+            // Round two, before the replacement: the second worker leaves.
+            Box::new(|| {
+                let entered = second.get().expect("the second worker entered");
+                registry
+                    .remove(entered)
+                    .expect("the removal takes the second worker");
+            }),
+        ],
+    );
+
+    let second = second.into_inner().expect("the second worker entered");
+    assert_ne!(id, first, "the first removed id is not returned");
+    assert_ne!(id, second, "the second removed id is not returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
