@@ -976,11 +976,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// and reads none of it for a request it decides inside a lent tree's
     /// match or a lent placement map. A request its caller's ring places
     /// is made with no block hashed too, where no stage reads the list
-    /// ([`Self::keyed_by_no_block`]). Every other request is hashed at its
-    /// making: a pair's sides read the list in their columns, and the list
-    /// of a prompt of more token ids, or of more bytes of text, than a
-    /// request's size counts may be what sizes it. The asks of a call
-    /// answer alike: its decisions are one document's.
+    /// ([`Self::keyed_by_no_block`]): one over one list, and a pair on
+    /// both its sides. Every other request is hashed at its making. Under
+    /// a lookup of holders a pair's sides read the list in their columns,
+    /// and the list of a prompt of more token ids, or of more bytes of
+    /// text, than a request's size counts may be what sizes it. The asks
+    /// of a call answer alike: its decisions are one document's.
     ///
     /// A pair's request leaves the list too where each of its two lists
     /// says that its side may be decided inside a token tree its host lends
@@ -1008,14 +1009,19 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// Whether the request's making hashes no block that no stage reads:
-    /// a call's request over one list, `placed` on a ring its caller lends
-    /// (it states a place there) under a document whose hashes a hash
-    /// ring keyed by a prefix alone reads
-    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Such a ring places
-    /// the request where the lender put its heads
+    /// a call's request over one list or over a pair's two, `placed` on a
+    /// ring its caller lends under a document whose hashes a hash ring
+    /// keyed by a prefix alone reads
+    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Placed, it states a
+    /// place there, and a pair one for each of its sides
+    /// ([`RequestFacts::decode_ring_positions`]). Such a ring places the
+    /// request where the lender put its heads
     /// ([`LentRing::head_position`]) and keys it by no block. A request
     /// the lender placed no head of is keyed on the stage's own ring, by
-    /// its blocks: it is hashed at its making.
+    /// its blocks: it is hashed at its making. So is a pair one side of
+    /// which states no place: that side's ring keys it by its blocks. An
+    /// encode request is hashed too: the rule asks nothing of its third
+    /// side.
     ///
     /// The call's first making says it for the call's later asks: what it
     /// states of the blocks is the call's one value ([`Call::hashes`]). The
@@ -1023,13 +1029,24 @@ impl<'r, 'a> Made<'r, 'a> {
     /// call. A call borrows one lender and makes one request, and a lender
     /// answers nothing for a head by its program, not by the head.
     fn keyed_by_no_block(&self, placed: bool) -> bool {
-        placed && self.sized_with_no_list()
+        let lists = &self.request.lists;
+        placed
+            && self.counted_with_no_list()
+            && matches!(lists, WorkerLists::Single(_) | WorkerLists::Pair(_))
     }
 
     /// Whether the engine sizes the request the same with its list of
     /// block hashes and with none: a call's request over one list, of a
     /// prompt whose length a request's size counts.
     fn sized_with_no_list(&self) -> bool {
+        self.counted_with_no_list() && matches!(self.request.lists, WorkerLists::Single(_))
+    }
+
+    /// [`Self::sized_with_no_list`] of whatever lists the request is over:
+    /// a call's request, of a prompt whose length a request's size counts.
+    /// The list of such a prompt is never longer than the count its length
+    /// gives, so the size stands with the list and with none.
+    fn counted_with_no_list(&self) -> bool {
         let prompt = self.request.prompt;
         // Token ids win, as they do where the prompt is hashed.
         let counted = match (prompt.tokens, prompt.text) {
@@ -1037,7 +1054,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (None, Some(text)) => u32::try_from(text.len()).is_ok(),
             (None, None) => false,
         };
-        self.of_call.is_some() && counted && matches!(self.request.lists, WorkerLists::Single(_))
+        self.of_call.is_some() && counted
     }
 
     /// The prompt's block hashes as deep as `spec` reads them, for the
@@ -1630,10 +1647,16 @@ impl RequestMaker for Made<'_, '_> {
             // Whether the request's caller's ring places it, under a
             // document whose prefix rings alone read the hashes. The
             // document's word is asked first: under any other document no
-            // place is read. The answer is one bit, made ahead of the
-            // cell: read by the cell's maker, the ring and its places cost
-            // every made request 23 to 27 instructions.
-            let placed = spec.hashes_keyed_on_rings_alone() && ring.is_some() && !places.is_empty();
+            // place is read. A pair whose sides are stated apart is placed
+            // where each side states a place: a side that states none is
+            // keyed by its blocks, on its stage's own ring. The answer is
+            // one bit, made ahead of the cell: read by the cell's maker,
+            // the ring and its places cost every made request 23 to 27
+            // instructions.
+            let placed = spec.hashes_keyed_on_rings_alone()
+                && ring.is_some()
+                && !places.is_empty()
+                && decode_places.is_none_or(|places| !places.is_empty());
             // Under the decision's own document, as the keys are.
             let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
             let hashes = cell.get_or_init(|| {
