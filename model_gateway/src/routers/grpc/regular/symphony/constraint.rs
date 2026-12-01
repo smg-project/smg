@@ -160,10 +160,32 @@ fn calls_tag(
             start,
         },
     );
+    forced_tag(
+        grammar,
+        compiled,
+        model,
+        vocabulary,
+        continues,
+        start == GrammarStart::FirstToken,
+    )
+}
+
+/// What `grammar`, the table's tag of a forced call, comes to in the `vocabulary` the worker's
+/// grammar compiler takes ([`tagged`]), marked where a registry table's tag opens with free text
+/// ([`Prepared::OpensWithFreeText`]). `first_token` says the tag is owed from the first token:
+/// the one built for workers that start there ([`calls_tag`]), and the one that starts inside
+/// the answer a prompt opened, on every worker ([`Format::opened_call_grammar`]).
+fn forced_tag(
+    grammar: Option<Grammar>,
+    compiled: bool,
+    model: &str,
+    vocabulary: TagVocabulary,
+    continues: bool,
+    first_token: bool,
+) -> PreparedConstraint {
     // The response template's table keeps its tag unmarked: it has no other syntax the older
     // registry could constrain and the table still read ([`tagged`]).
     let free = !compiled && grammar.as_ref().is_some_and(opens_with_free_text);
-    let first_token = start == GrammarStart::FirstToken;
     let tag = tagged(
         grammar,
         vocabulary,
@@ -702,11 +724,22 @@ impl<'a> Asks<'a> {
     /// [`Self::json_answer`] where the turn has a text answer to format and the model starts it:
     /// no choice forces a call to one of `tools` ([`Self::forced_call`]), and the prompt does not
     /// continue the assistant's message ([`Self::continues`]), whose tag stays with the worker's
-    /// start and whose thought stays with the thinking switch. The one request whose prompt is
-    /// asked whether it opened the answer
-    /// ([`PromptThought::answer_opened`](super::names::PromptThought::answer_opened)).
+    /// start and whose thought stays with the thinking switch. Its prompt is asked whether it
+    /// opened the answer
+    /// ([`PromptThought::answer_opened`](super::names::PromptThought::answer_opened)), as the
+    /// prompt of a request that owes a call is ([`Self::owes_a_call`]).
     pub(crate) fn answers_in_json(self, tools: &[Tool]) -> bool {
         self.json_answer() && self.forced_call(tools).is_none() && !self.continues()
+    }
+
+    /// The request owes a call the model starts: a choice forces a call to one of `tools`
+    /// ([`Self::forced_call`]) and the prompt does not continue the assistant's message
+    /// ([`Self::continues`]), whose tag stays with the worker's start and whose thought stays
+    /// with the thinking switch. Its prompt is asked whether it opened the answer as a JSON
+    /// answer's is ([`Self::answers_in_json`]): the call's tag then starts inside that answer
+    /// ([`constraint_for`]).
+    pub(crate) fn owes_a_call(self, tools: &[Tool]) -> bool {
+        self.forced_call(tools).is_some() && !self.continues()
     }
 }
 
@@ -818,7 +851,9 @@ pub(crate) fn constraint(
 /// the one it builds. The tests ask through `constraint`, which reads the decision first and
 /// finds the set by its tools. `answer_opened` says the prompt opened the answer itself
 /// ([`Format::answer_opened`]): a JSON answer then owes the schema and the answer's end alone,
-/// from the first token on every worker.
+/// from the first token on every worker, and a forced call's tag starts inside that answer
+/// ([`Format::opened_call_grammar`]), from the first token on every worker as well; a table with
+/// no tag from inside its answer keeps the tag of the turn.
 #[expect(
     clippy::too_many_arguments,
     reason = "the ask, the tools and their kept set, where prompt and engines leave the model"
@@ -851,19 +886,41 @@ pub(crate) fn constraint_for(
         // reads the one a request of the same tools and parts built before it, kept with the
         // tools' prepared set (`utils::prepared_tools`) and handed down by the preparation; a
         // refusal is never kept, and a tool list no template prepared keeps nothing.
-        let kept = kept.map(|calls| {
-            let key = ForcedCallKey {
-                table: Arc::downgrade(&format),
-                compiled,
-                one_call,
-                reasoning_open,
-                thought_closed,
-                start,
-                vocabulary,
-                continues,
-            };
-            (calls, key)
-        });
+        let key_of = |answer_opened: bool| ForcedCallKey {
+            table: Arc::downgrade(&format),
+            compiled,
+            one_call,
+            reasoning_open,
+            thought_closed,
+            start,
+            vocabulary,
+            continues,
+            answer_opened,
+        };
+        // The prompt opened the answer itself: the call's tag starts inside that answer and is
+        // owed from the first token on every worker, kept apart from the tag of the turn. A
+        // table with no tag from inside its answer keeps the tag of the turn below.
+        if answer_opened {
+            let key = key_of(true);
+            if let Some(call) = kept.and_then(|calls| calls.get(&key)) {
+                return Ok(Prepared::of_kept(call, GrammarStart::FirstToken));
+            }
+            if let Some(grammar) = format.opened_call_grammar(tools, one_call) {
+                let built = forced_tag(
+                    Some(grammar),
+                    compiled,
+                    asks.model(),
+                    vocabulary,
+                    continues,
+                    true,
+                )?;
+                if let (Some(calls), Some(call)) = (kept, built.to_keep()) {
+                    calls.keep(key, call);
+                }
+                return Ok(built);
+            }
+        }
+        let kept = kept.map(|calls| (calls, key_of(false)));
         if let Some(call) = kept.as_ref().and_then(|(calls, key)| calls.get(key)) {
             return Ok(Prepared::of_kept(call, start));
         }

@@ -848,6 +848,40 @@ impl Format {
     /// a table whose turn ends at a stop token writes nothing after the call. `None` as for
     /// [`Self::grammar`].
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
+        self.calls_from(tools, options, None)
+    }
+
+    /// The structural tag of a call the request owes on a prompt that opened the answer itself
+    /// ([`Self::answer_opened`]), the mirror of [`Self::opened_answer_grammar`]: the model stands
+    /// inside the answer and is past its thought, so the tag leads with the way from the answer
+    /// to the calls and holds no thought and no free text, from the first token whatever the
+    /// engine. A table whose calls sit in a block takes the block's one way in from the answer.
+    /// A table whose calls start in the turn's own state takes the answer's close, then the rows
+    /// back to that state or, where the close lands there and no row is left to write, the
+    /// turn's text, which a template writes between two messages. `None` for a table whose
+    /// answer is no region of its own, which no prompt opens, and wherever
+    /// [`Self::grammar_for`] derives no tag.
+    pub fn opened_call_grammar(&self, tools: &[Tool], one_call: bool) -> Option<Grammar> {
+        let answer = self.answer_state().filter(|&state| state != 0)?;
+        self.calls_from(
+            tools,
+            Options {
+                at_least_one: true,
+                one_call,
+                ..Options::default()
+            },
+            Some(answer),
+        )
+    }
+
+    /// [`Self::grammar_for`]'s tag from where the prompt left the model: the turn's own state or
+    /// its thought, or, with `opened`, inside the answer the prompt opened (the answer's state).
+    fn calls_from(
+        &self,
+        tools: &[Tool],
+        options: Options,
+        opened: Option<usize>,
+    ) -> Option<Grammar> {
         let named: Vec<&Tool> = tools
             .iter()
             .filter(|tool| !tool.function.name.is_empty())
@@ -891,7 +925,11 @@ impl Format {
             // XTML's grammar is its own: the block's ways in come from the table.
             CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => {
                 let markers = markers?;
-                let ways_in = self.ways_into(markers.block.as_ref()?.state);
+                let block = markers.block.as_ref()?.state;
+                let ways_in = match opened {
+                    Some(answer) => vec![self.way_in(answer, block)?],
+                    None => self.ways_into(block),
+                };
                 (xtml::calls(markers, &ways_in, tags, &named, count)?, false)
             }
             CallSyntax::Attributed(tags) => {
@@ -976,6 +1014,28 @@ impl Format {
             // derives nothing of its own.
             CallSyntax::ForcedArguments | CallSyntax::ForcedList => return None,
         };
+        // Inside the answer the prompt opened, the model is past its thought. A block's one way in
+        // closes the answer itself. A tag that starts in the turn's own state follows the
+        // answer's close: the rows back to that state, or, where the close lands there, the
+        // turn's text, which a template writes between two messages.
+        if let Some(answer) = opened {
+            let block = markers.is_some_and(|markers| markers.block.is_some());
+            let tag = match self.call_syntax()? {
+                CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => calls,
+                _ if !block => {
+                    let (close, landing) = self.close_of(answer)?;
+                    let mut lead = close.to_string();
+                    if landing == 0 {
+                        lead.push_str(self.turn_texts().first().copied().unwrap_or_default());
+                    } else {
+                        lead.extend(self.path(landing, 0)?);
+                    }
+                    Grammar::Sequence(vec![Grammar::ConstString(lead), calls])
+                }
+                _ => return None,
+            };
+            return Some(self.bounded(tag));
+        }
         // The calls' tag takes what the template writes after the thought's close where it starts
         // there; an answer's keeps the schema alone, the engine's own constraint
         // ([`Self::answer_grammar_for`]).
@@ -1225,6 +1285,22 @@ impl Format {
     pub fn answer_opened(&self, prompt: &str) -> bool {
         self.answer_state()
             .is_some_and(|answer| answer != 0 && self.prompt_state(prompt) == answer)
+    }
+
+    /// What `prompt` leaves the model inside, by one replay of it: `Some(Emits::Reasoning)` its
+    /// thought ([`Self::reasoning_open`]), `Some(Emits::Content)` an answer the prompt opened
+    /// itself ([`Self::answer_opened`]), `None` neither. The prompt ends in one state, so the
+    /// two questions rest on one walk: a caller that asks both asks this and replays the prompt
+    /// once.
+    pub fn left_inside(&self, prompt: &str) -> Option<Emits> {
+        let state = self.prompt_state(prompt);
+        if self.emits(state) == Emits::Reasoning {
+            Some(Emits::Reasoning)
+        } else if state != 0 && self.answer_state() == Some(state) {
+            Some(Emits::Content)
+        } else {
+            None
+        }
     }
 
     /// The grammar of a JSON answer following `schema` on a prompt that opened the answer itself
@@ -5200,6 +5276,87 @@ mod tests {
         assert!(!format.stopped(1));
     }
 
+    /// A call the request owes on a prompt that opened the answer, over the whole registry. A
+    /// table with no answer region has no opened tag. Each table with one knows a turn that
+    /// replays into the answer; there its opened tag passes its own check, for one call and for
+    /// several, and the reader, from inside the answer, reads a text the tag admits as the owed
+    /// call with no answer text.
+    #[test]
+    fn a_call_owed_on_a_prompt_that_opened_the_answer_is_read_from_inside_it() {
+        use crate::{engine::Engine, formats::registry::Table, testing};
+        // One text a tag admits: the first choice at every node.
+        fn sample(node: &Value) -> String {
+            let text = |key: &str| node[key].as_str().unwrap_or_default().to_string();
+            let each = |key: &str| -> Vec<String> {
+                let nodes = node[key].as_array().map(Vec::as_slice).unwrap_or_default();
+                nodes.iter().map(sample).collect()
+            };
+            match node["type"].as_str().unwrap_or_default() {
+                "sequence" => each("elements").concat(),
+                "or" => each("elements").swap_remove(0),
+                "triggered_tags" | "tags_with_separator" => each("tags").swap_remove(0),
+                "tag" => {
+                    let end = match &node["end"] {
+                        Value::Array(ends) => ends[0].as_str().unwrap_or_default().to_string(),
+                        end => end.as_str().unwrap_or_default().to_string(),
+                    };
+                    format!("{}{}{end}", text("begin"), sample(&node["content"]))
+                }
+                "const_string" => text("value"),
+                "json_schema" => "{\"city\":\"Paris\"}".to_string(),
+                "any_text" | "optional" | "star" => String::new(),
+                "plus" => sample(&node["content"]),
+                // The patterns a call tag of these tables holds: a call's index, a parameter's name.
+                "regex" => match text("pattern").as_str() {
+                    "[1-9][0-9]*" => "1".to_string(),
+                    "[^\"]+" => "city".to_string(),
+                    other => panic!("a pattern this sample does not know: {other}"),
+                },
+                other => panic!("a node this sample does not know: {other}"),
+            }
+        }
+        let tools = weather_tools();
+        let mut reached = Vec::new();
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let Some(content) = format.answer_state().filter(|&state| state != 0) else {
+                assert!(format.opened_call_grammar(&tools, true).is_none(), "{name}");
+                continue;
+            };
+            let way = format.way_in(0, content).expect("a way into the answer");
+            let (opener, before_it) = way.rows.split_last().expect("an opener");
+            let before = format.around(|layout| layout.answer.as_ref()).0;
+            let way = format!("{}{before}{opener}", before_it.concat());
+            let turns = match format.turn_texts() {
+                turns if turns.is_empty() => vec![""],
+                turns => turns,
+            };
+            let prompt = turns
+                .iter()
+                .map(|turn| format!("{turn}{way}"))
+                .find(|prompt| format.answer_opened(prompt))
+                .unwrap_or_else(|| panic!("{name}: no turn replays into the answer"));
+            for one_call in [true, false] {
+                let tag = format
+                    .opened_call_grammar(&tools, one_call)
+                    .unwrap_or_else(|| panic!("{name}: no opened tag"));
+                assert!(tag.check().is_ok(), "{name}");
+                let text = sample(&tag.payload()["format"]);
+                let mut engine = Engine::new(format.clone(), testing::weather_declared());
+                let said = testing::said(&testing::drive(&mut engine, &prompt, &[text.as_str()]));
+                let called: Vec<String> =
+                    said.calls.iter().map(|call| call.0.to_string()).collect();
+                assert_eq!(called, ["get_weather"], "{name}: {text:?}");
+                assert_eq!(said.content, "", "{name}: {text:?}");
+            }
+            reached.push(name);
+        }
+        assert_eq!(
+            reached,
+            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+        );
+    }
+
     /// The reach of a prompt that opened the answer, over the whole registry. The tables that
     /// write the answer in a region of its own are named here as a gate on purpose: a table
     /// registered with such a region changes the JSON answer of a prompt that ends inside it,
@@ -5280,6 +5437,63 @@ mod tests {
                 {"type": "const_string",
                  "value": "<|close|>response<|sep|><|close|>message<|sep|>"},
             ]}}))
+        );
+    }
+
+    /// One replay says what the prompt leaves the model inside as the two questions say it
+    /// apart, over the whole registry: each turn a table knows, alone, with the thought's opener
+    /// behind it and with the way into an answer's region behind it. All three answers are met:
+    /// a thought, an answer on each table that writes it in a region of its own, and neither.
+    #[test]
+    fn one_replay_says_the_thought_and_the_opened_answer_as_the_two_questions_do() {
+        use crate::formats::registry::Table;
+        let (mut thoughts, mut answers, mut neither) = (0, Vec::new(), 0);
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let mut written = vec![String::new()];
+            let thought = format.state_emitting(Emits::Reasoning);
+            if let Some((open, _)) = thought.and_then(|state| format.thought_markers(state)) {
+                written.push(open.to_string());
+            }
+            if let Some(content) = format.answer_state().filter(|&state| state != 0) {
+                let way = format.way_in(0, content).expect("a way into the answer");
+                let (opener, rows) = way.rows.split_last().expect("an opener");
+                let before = format.around(|layout| layout.answer.as_ref()).0;
+                written.push(format!("{}{before}{opener}", rows.concat()));
+            }
+            let turns = match format.turn_texts() {
+                turns if turns.is_empty() => vec![""],
+                turns => turns,
+            };
+            for turn in &turns {
+                for written in &written {
+                    let prompt = format!("{turn}{written}");
+                    let apart = (
+                        format.reasoning_open(&prompt),
+                        format.answer_opened(&prompt),
+                    );
+                    let said = match apart {
+                        (true, false) => Some(Emits::Reasoning),
+                        (false, true) => Some(Emits::Content),
+                        (false, false) => None,
+                        (true, true) => panic!("{name}: two states for {prompt:?}"),
+                    };
+                    assert_eq!(format.left_inside(&prompt), said, "{name}: {prompt:?}");
+                    match said {
+                        Some(Emits::Content) if answers.last() != Some(&name) => {
+                            answers.push(name);
+                        }
+                        Some(Emits::Content) => {}
+                        Some(_) => thoughts += 1,
+                        None => neither += 1,
+                    }
+                }
+            }
+        }
+        assert!(thoughts > 0 && neither > 0, "{thoughts} {neither}");
+        assert_eq!(
+            answers,
+            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
         );
     }
 

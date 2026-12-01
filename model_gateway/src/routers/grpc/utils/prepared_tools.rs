@@ -138,6 +138,8 @@ pub(crate) struct ForcedCallKey {
     pub(crate) vocabulary: TagVocabulary,
     /// The prompt continues the assistant's message.
     pub(crate) continues: bool,
+    /// The prompt opened the answer itself and the tag starts inside it.
+    pub(crate) answer_opened: bool,
 }
 
 impl ForcedCallKey {
@@ -150,6 +152,7 @@ impl ForcedCallKey {
             && self.start == other.start
             && self.vocabulary == other.vocabulary
             && self.continues == other.continues
+            && self.answer_opened == other.answer_opened
     }
 }
 

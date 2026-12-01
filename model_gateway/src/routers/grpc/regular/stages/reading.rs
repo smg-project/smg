@@ -152,16 +152,21 @@ pub(crate) fn prepare(
     // The replay is asked whatever the thinking switch says: a template may
     // close the thought for a request that names no switch while the switch's
     // default says thinking, and a prompt that closed the thought is past it.
-    // Whether it opened the answer is asked for a JSON answer alone: only that
-    // answer's tag and its thought read it.
+    // Whether it opened the answer is asked for a JSON answer and for a call
+    // the request owes: only their tags and their thought read it.
     let prompt_thought = reading.as_ref().ok().and_then(|read| {
-        symphony::reasoning_open_for(read, processed_text, asks.answers_in_json(tools))
+        symphony::reasoning_open_for(
+            read,
+            processed_text,
+            asks.answers_in_json(tools) || asks.owes_a_call(tools),
+        )
     });
     // The prompt closed the thought itself and wrote the template's text
     // after it (thinking switched off): the calls' tag owes none of it, and
     // no thought stands in front of the calls.
     let thought_closed = prompt_thought.is_some_and(|thought| thought.closed);
-    // The prompt opened the answer itself: a JSON answer owes no way into it.
+    // The prompt opened the answer itself: a JSON answer owes no way into it,
+    // and an owed call starts inside it.
     let answer_opened = prompt_thought.is_some_and(|thought| thought.answer_opened);
     // The one rule request building asks (`reasoning_decision`): the replay's
     // answer, with the switch only where the replay does not decide alone; the
@@ -1812,14 +1817,14 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Whether the prompt opened the answer is asked for a JSON answer alone, the one request
-    /// whose tag and thought read it. A request with no JSON answer, one whose choice forces a
-    /// call in the JSON answer's place, and one whose prompt continues the assistant's message
-    /// (its tag stays with the worker's start) are not asked on the very prompt that is inside
-    /// the answer: their replay says `false` and the thinking switch decides their thought, as
-    /// before.
+    /// Whether the prompt opened the answer is asked for a JSON answer and for a call the
+    /// request owes, the requests whose tag and thought read it. A request with neither, and
+    /// one whose prompt continues the assistant's message (its tag stays with the worker's
+    /// start), a JSON answer's or an owed call's, are not asked on the very prompt that is
+    /// inside the answer: their replay says `false` and the thinking switch decides their
+    /// thought, as before.
     #[test]
-    fn only_a_json_answer_is_asked_whether_the_prompt_opened_the_answer() {
+    fn a_json_answer_and_an_owed_call_are_asked_whether_the_prompt_opened_the_answer() {
         const INSIDE: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
         const PART: &str = "{\"city\":";
         let format = json!({"type": "json_schema",
@@ -1829,8 +1834,10 @@ mod tests {
         for (ask, json_format, forced, continued, asked) in [
             ("no constraint", false, false, false, false),
             ("a JSON answer", true, false, false, true),
-            ("a forced call, a JSON format", true, true, false, false),
+            ("a forced call", false, true, false, true),
+            ("a forced call, a JSON format", true, true, false, true),
             ("a continued JSON answer", true, false, true, false),
+            ("a continued forced call", false, true, true, false),
         ] {
             let mut body =
                 json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]});
@@ -1884,6 +1891,71 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A call the request owes on a prompt that opened the answer itself, through preparation
+    /// and the decision: the worker is asked one tag, the one that starts inside the answer,
+    /// from the first token and past the thought, wherever its engine starts a grammar and
+    /// whatever the thinking switch says. The other side: on the turn alone the tag of the turn
+    /// stands, another text, and a worker that does not start a grammar at the first token is
+    /// not told it does.
+    #[test]
+    fn an_owed_call_on_a_prompt_that_opened_the_answer_is_asked_from_inside_it() {
+        const TURN: &str = "<|open|>message role=\"assistant\"<|sep|>";
+        const OPENER: &str = "<|open|>response<|sep|>";
+        let chat = forced(true);
+        let tools = chat.tools.clone().unwrap_or_default();
+        let tokenizer = hiding(&[]);
+        let asked = |prompt: &str, start: Option<&str>, switch: bool| {
+            let components = pool("kimi_k3", start);
+            let worker = components.worker_registry.get_all().remove(0);
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), components);
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            let asks = Asks::Chat(&chat);
+            let prepared = prepare(&ctx, asks, &tools, None, prompt, switch, &tokenizer, "test")
+                .map_err(|response| response.status())
+                .expect("nothing refused");
+            ctx.state.parser_names = Some(prepared.names);
+            ctx.state.prompt_thought = Some(prepared.prompt_thought);
+            let reasoning = reasoning_decision(&ctx, SERVED, prompt, |_| switch).0;
+            let decided = decide(&mut ctx, asks, &tools, prompt, prepared.constraint, |_| {
+                panic!("a forced call: no auto tag")
+            })
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            (decided.tool_constraints, decided.first_token, reasoning)
+        };
+        let inside = format!("{TURN}{OPENER}");
+        let (mut tags, mut wrong) = (Vec::new(), Vec::new());
+        for start in [Some("first_token"), Some("after_reasoning"), None] {
+            for switch in [false, true] {
+                let (tag, first_token, reasoning) = asked(&inside, start, switch);
+                if !first_token || reasoning {
+                    wrong.push(format!(
+                        "inside the answer, a worker that starts at {start:?}, the switch \
+                         {switch}: the first token {first_token}, the thought open {reasoning}"
+                    ));
+                }
+                let (turn, at_once, _) = asked(TURN, start, switch);
+                if turn == tag || (at_once && start != Some("first_token")) {
+                    wrong.push(format!(
+                        "the turn alone, a worker that starts at {start:?}, the switch {switch}: \
+                         the first token {at_once}, the tag from inside the answer {}",
+                        turn == tag
+                    ));
+                }
+                tags.push(tag.expect("a tag from inside the answer"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        tags.dedup();
+        assert_eq!(tags.len(), 1, "one tag from inside the answer");
+        assert_eq!(tags[0].0, "structural_tag");
     }
 
     /// The assignment of a forced call under the schema starts the reader where the model's

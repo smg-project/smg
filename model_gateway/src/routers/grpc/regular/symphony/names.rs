@@ -6,7 +6,7 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use llm_tokenizer::traits::Tokenizer;
 use symphony::{
     formats::{for_model_shared, table_for, Table},
-    Format,
+    Emits, Format,
 };
 
 use super::{telemetry, template::Templates, SymphonyError};
@@ -564,7 +564,7 @@ pub(crate) fn reasoning_open(
     prompt: &str,
 ) -> Option<PromptThought> {
     match reading(parser, names, model, templates) {
-        // No JSON answer's tag is built from this replay, so the answer's state is not asked.
+        // No tag is built from this replay, so the answer's state is not asked.
         Ok(read) => reasoning_open_for(&read, prompt, false),
         Err(_) => None,
     }
@@ -572,14 +572,17 @@ pub(crate) fn reasoning_open(
 
 /// [`reasoning_open`] over the table decision already read for the request (`read`): the
 /// thought's state in `prompt` where a table reads the response, `None` where none does.
-/// `json_answer` says the table's tag holds the request's answer to a JSON schema
-/// ([`Asks::answers_in_json`](super::constraint::Asks::answers_in_json)): only then is the
-/// prompt asked whether it opened the answer ([`PromptThought::answer_opened`]), so a request
-/// with no such answer pays nothing for the question.
+/// `answer_asked` says a tag of the request reads where the answer stands: the table's tag
+/// holds its answer to a JSON schema
+/// ([`Asks::answers_in_json`](super::constraint::Asks::answers_in_json)) or the request owes a
+/// call ([`Asks::owes_a_call`](super::constraint::Asks::owes_a_call)). Only then is the prompt
+/// asked whether it opened the answer ([`PromptThought::answer_opened`]), by the one replay
+/// that reads its thought ([`Format::left_inside`]), so a request with no such tag pays
+/// nothing for the question.
 pub(crate) fn reasoning_open_for(
     read: &Reading,
     prompt: &str,
-    json_answer: bool,
+    answer_asked: bool,
 ) -> Option<PromptThought> {
     match read {
         // The registry's Gemma 4 table carries the rule; a Gemma 4 model read through its own
@@ -588,13 +591,18 @@ pub(crate) fn reasoning_open_for(
         // registry's pattern match, which it offers only by building the parser, and no Gemma 4
         // tokenizer ships a response template today.
         Reading::Table(format, _) => {
-            let open = format.reasoning_open(prompt);
+            // The prompt ends in one state, so one replay says the thought and the answer; a
+            // request that does not ask about the answer asks the thought alone, as before.
+            let inside = if answer_asked {
+                format.left_inside(prompt)
+            } else {
+                format.reasoning_open(prompt).then_some(Emits::Reasoning)
+            };
             Some(PromptThought {
-                open,
+                open: inside == Some(Emits::Reasoning),
                 closed: format.thought_closed(prompt),
                 alone: format.name() == Table::Gemma4.name(),
-                // The prompt ends in one state: inside its thought, it is not inside the answer.
-                answer_opened: json_answer && !open && format.answer_opened(prompt),
+                answer_opened: inside == Some(Emits::Content),
             })
         }
         Reading::Legacy | Reading::Fallback(_) => None,
@@ -619,9 +627,10 @@ pub(crate) struct PromptThought {
     /// The prompt opened the answer itself and leaves the model inside it (a template that writes
     /// the opener of the answer's region, thinking switched off: [`Format::answer_opened`]): the
     /// model is past the thought whatever the request's thinking switch says, and a JSON answer
-    /// owes the schema and the answer's end alone, from the first token. Asked only for a
-    /// request whose answer the table's tag holds to a JSON schema ([`reasoning_open_for`]);
-    /// `false` for every other request, which keeps the switch's answer.
+    /// owes the schema and the answer's end alone, from the first token, where a call the
+    /// request owes starts inside that answer. Asked only for a request whose answer the
+    /// table's tag holds to a JSON schema or that owes a call ([`reasoning_open_for`]); `false`
+    /// for every other request, which keeps the switch's answer.
     pub answer_opened: bool,
 }
 
