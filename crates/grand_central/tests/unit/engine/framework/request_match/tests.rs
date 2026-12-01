@@ -516,12 +516,14 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it: a
-/// plan of several sides, a routing key, a sessions rule and a shadow,
-/// and a profile that reads a hash ring. Each of the four request fields
-/// is such a match, a tenant and a band under a host that states them. A
-/// document that states no request field takes each of them as before. A
-/// canary is taken beside such a match, and one under a pair's plan is
-/// still refused by the canary's own word.
+/// plan of several sides, a routing key and a shadow, and a profile that
+/// reads a hash ring. Each of the four request fields is such a match, a
+/// tenant and a band under a host that states them. A document that
+/// states no request field takes each of them as before. A canary is
+/// taken beside such a match, and one under a pair's plan is still refused
+/// by the canary's own word. A sessions rule is taken beside such a match
+/// under a host that keys a request by the request's own binding, and
+/// refused by its path under one that keys a request by its model alone.
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -610,15 +612,35 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         document.view.headers = vec!["x-session-id".to_owned()];
         document
     };
+    // A sessions rule beside a request match, on a binding that asks
+    // nothing and on the one that asks. The stock catalog's host keys a
+    // request by the request's own binding, and takes the rule. A host
+    // that keys a request by its model alone would pin no request of a
+    // model whose first binding asks: the rule is refused there, by the
+    // path of the binding that states it. Such a host takes the rule in a
+    // document that states no request field.
     let sessions = r#"{"profile":"second","sessions":{"sticky_header":"x-session-id"}}"#;
-    assert_eq!(
-        ruled(&format!("{sized},{sessions}")).validate().err(),
-        Some(SpecError::NotInBuild {
-            path: "bindings[1].sessions".to_owned(),
-            what: "a sessions rule in a document that matches by a fact of the request",
-        })
+    let asking = concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
+        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"second"}"#
     );
+    let by_model = StageRegistry::builtin().keying_by_model();
+    for (bindings, path) in [
+        (format!("{sized},{sessions}"), "bindings[1].sessions"),
+        (asking.to_owned(), "bindings[0].sessions"),
+    ] {
+        assert!(ruled(&bindings).validate().is_ok(), "{bindings}");
+        assert_eq!(
+            ruled(&bindings).validate_in(&by_model, &[]).err(),
+            Some(SpecError::NotInBuild {
+                path: path.to_owned(),
+                what: "a sessions rule in a document that matches by a fact of the request",
+            }),
+            "{bindings}"
+        );
+    }
     assert!(ruled(sessions).validate().is_ok());
+    assert!(ruled(sessions).validate_in(&by_model, &[]).is_ok());
 
     // A profile that reads a hash ring, bound or not.
     let mut ring = document(sized);

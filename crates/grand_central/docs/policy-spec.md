@@ -368,7 +368,7 @@ In this build a spec that states one of the four is refused where it also holds 
 |---|---|
 | A binding under `pd-pair` or `epd`. | `bindings[N].plan` |
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
-| A binding with `sessions`. | `bindings[N].sessions` |
+| A binding with `sessions`, in the standalone controller. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice`. | `profiles.NAME`, the second by name |
@@ -378,6 +378,8 @@ Such a spec can hold one profile that reads who holds a prompt, under any number
 A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profile) says how its requests are drawn there.
 
 A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
+
+A binding of such a spec can state a `sessions` rule in a host that links the library. [Sessions](#sessions) says how its keys and its pins go there.
 
 ### The workers' labels
 
@@ -529,6 +531,16 @@ A binding with no block says the defaults.
 - Under a rule with no expiry, a key that holds no pin can also leave when its request pins none. Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target. The key stays where another request read it.
 - A gateway's own engine tells its table of no worker that left. So there a key that a sent request pinned leaves at its end alone.
 - So a table full of such keys stays full under a rule with no expiry.
+
+**Beside a match on the request.** A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can state a rule in a host that links the library:
+
+- A request's key is read off the binding that takes the request. So two bindings of one model can read two headers.
+- The pins are a model's. A session is its key within its model and its phase, so the bindings of one model share a key's pin.
+- Two rules that read two headers share a pin where the two values are equal.
+- Each read goes by the rule of the binding that takes the request: its idle time, its cap and its assignment. So a pin written under one rule is read under another's idle time.
+- A request whose binding states no rule carries no key and moves no pin.
+- A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. `AppliedSpec::key_sources_for` answers none for a model whose first binding matches on such a fact.
+- The standalone controller refuses the rule there by its path, `bindings[N].sessions`. A client states each request's key, and the controller cannot say that the key was read off the request's own binding.
 
 ### The request's key
 
@@ -768,7 +780,8 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 **Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings:
 
 - The first binding whose match holds takes the request. Then that binding's canary takes the request or leaves it. A canary decides for its own binding alone.
-- Such a spec holds no `routing_key` and no `sessions` rule yet, so the engine's own call reads no key there. A canary by `percent` draws each request by its decision's seed.
+- Such a spec holds no `routing_key` yet. Under a `sessions` rule there, a canary by `percent` draws a keyed request by its key, read off the binding that takes the request. So a session stays on one side.
+- A request that carries no key is drawn by its decision's seed.
 - The SMG gateway seeds each decision anew. So one prompt sent twice can fall on both sides.
 - A host that states a request's seed itself keeps the request on one side while it states that seed.
 - `tenants` and `header` draw nothing there, as elsewhere.
@@ -876,7 +889,7 @@ A request that names no profile is decided by `chat`.
 - That decline comes with the prefill sent already. The decode that the first decision named still stands, booked nowhere: the host sends to it or answers its client.
 - Behind a spec whose binding says `locked`, the name is ignored: the binding's decode side decides.
 - The engine keeps a pair's name by a number. A process numbers 65,535 distinct profile names that a request may name. A pair that names one past them is declined.
-- Beside a match, the engine builds a named request's facts twice where the model's first binding states a request field: once to find its binding, and once to decide. A request that names no profile pays nothing more.
+- Beside a match, the engine states what a match reads of a named request once more, to find its binding before the decision. It does so where the model's first binding states a request field, and makes no request for it. A request that names no profile pays nothing.
 
 **Who can name a profile today.**
 

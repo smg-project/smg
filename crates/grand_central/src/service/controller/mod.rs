@@ -369,8 +369,16 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same three words, over the
+    /// their host. Every controller says the same four words, over the
     /// stock build's stages and over a host's own.
+    ///
+    /// Its clients state each request's key, and it cannot say that a key
+    /// was read off the request's own binding: a client that reads the
+    /// key's sources by the model
+    /// ([`AppliedSpec::key_sources_for`](crate::document::AppliedSpec::key_sources_for))
+    /// states none for a model whose first binding asks a fact of the
+    /// request. So the validator refuses through it a sessions rule beside
+    /// a match on such a fact.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -384,6 +392,7 @@ impl Controller {
     /// to the workers that carry the labels.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
+            .keying_by_model()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()

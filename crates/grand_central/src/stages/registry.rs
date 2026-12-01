@@ -436,6 +436,15 @@ pub struct StageRegistry {
     /// Whether the host lends its hash ring to every request a ring
     /// places ([`Self::lending_rings`]).
     lends_rings: bool,
+    /// Whether the host keys a request by the request's own binding: it
+    /// reads the sources of a request's key off the binding the request's
+    /// facts resolve to (`AppliedSpec::key_sources_of`), as the engine's
+    /// own placing call does. The standalone controller cannot say so:
+    /// each client states its frame's key, and one that reads the sources
+    /// by the model alone states none for a model whose first binding
+    /// asks a fact. A sessions rule in a document that matches by a fact
+    /// of the request needs the first, and is in no build of that host.
+    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
@@ -499,6 +508,7 @@ impl StageRegistry {
             states_tenants: false,
             states_priorities: false,
             lends_rings: false,
+            keys_by_binding: true,
             names_profiles: false,
             holds_labels: false,
             judge: None,
@@ -650,6 +660,22 @@ impl StageRegistry {
     fn added(&mut self) -> &mut Self {
         self.own = OWN_TABLES.fetch_add(1, Ordering::Relaxed);
         self
+    }
+
+    /// The catalog of a host that may key a request by its model alone,
+    /// as a client of the standalone controller may key its frame: the
+    /// validator refuses through it a sessions rule in a document that
+    /// matches by a fact of the request, by the rule's path.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn keying_by_model(mut self) -> Self {
+        self.keys_by_binding = false;
+        self
+    }
+
+    /// Whether the host keys a request by the request's own binding, and
+    /// not by its model alone.
+    pub(crate) fn keys_by_binding(&self) -> bool {
+        self.keys_by_binding
     }
 
     /// The catalog of a host that hands the engine the profile a request
@@ -993,9 +1019,10 @@ fn find<'a, T: ?Sized, B, F>(
 
 /// The names by kind, the plugins' names, what the host says of itself, and
 /// the table's number. The host says whether it states a request's tenant
-/// and its priority band, whether it lends its ring, whether it hands the
-/// engine a profile's name and whether it holds a binding's labels. A
-/// factory has nothing to print.
+/// and its priority band, whether it lends its ring, whether it keys a
+/// request by its own binding, whether it hands the engine a profile's
+/// name and whether it holds a binding's labels. A factory has nothing to
+/// print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1006,6 +1033,7 @@ impl fmt::Debug for StageRegistry {
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
             .field("lends_rings", &self.lends_rings)
+            .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
             .field("holds_labels", &self.holds_labels)
             .field("judged", &self.judge.is_some())

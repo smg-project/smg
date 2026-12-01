@@ -1205,6 +1205,87 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     assert!(!AppliedSpec::unbound().reads_request_id());
 }
 
+/// The applied document answers a request's key sources by the request
+/// too: those of the binding the request's facts resolve to. Under a
+/// document that states no request field the two questions answer alike,
+/// for every model and phase. Under one a binding of which matches by a
+/// fact of the request, the question asked of a model alone answers none
+/// for a model whose first binding asks such a fact. The question asked of
+/// a request answers by the binding that takes it: here by the prompt's
+/// size, read of facts that hold no key.
+#[test]
+fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
+    /// The headers `sources` read, in order.
+    fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
+        sources.map(|sources| sources.headers().collect())
+    }
+
+    let facts = |model: &'static str, phase, tokens| crate::engine::RequestFacts {
+        model,
+        phase,
+        prompt_tokens: tokens,
+        ..Default::default()
+    };
+    let plain = AppliedSpec::validate(&doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+                {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
+                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-talk"}},
+                {"profile":"p"}]}"#,
+    ))
+    .expect("the document validates");
+    for model in ["chat/a", "code/a", "other"] {
+        for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+            let by_model = plain.key_sources_for(model, phase);
+            for tokens in [0, 9] {
+                let by_request = plain.key_sources_of(&facts(model, phase, tokens));
+                assert_eq!(by_request, by_model, "{model} {phase:?} {tokens}");
+            }
+        }
+    }
+    let of_code = plain.key_sources_for("code/a", Phase::Single);
+    assert_eq!(headers(of_code), Some(vec!["x-talk"]));
+
+    let sized = AppliedSpec::validate(&doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
+                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-chat"}},
+                {"profile":"p"}]}"#,
+    ))
+    .expect("the document validates");
+    let of_model = |model| sized.key_sources_for(model, Phase::Single);
+    let of_request = |model, tokens| sized.key_sources_of(&facts(model, Phase::Single, tokens));
+    assert_eq!(of_model("code/a"), None, "no one binding answers");
+    assert_eq!(headers(of_request("code/a", 8)), Some(vec!["x-talk"]));
+    assert_eq!(headers(of_request("code/a", 7)), Some(vec!["x-chat"]));
+    // A model whose first binding asks nothing is answered alike by both.
+    assert_eq!(of_model("other"), None);
+    assert_eq!(of_request("other", 8), None);
+}
+
+/// Whether a binding names a key source at all is decided when the
+/// document is applied. One binding of several is enough: a `routing_key`
+/// block, or a sessions rule, whose own headers are its sources. A
+/// document that names none says so, as the generation no document was
+/// applied to does: the engine's own call then looks no binding up for a
+/// request's sources.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_applied_document_says_whether_a_binding_names_a_key_source() {
+    let applied = |second: &str| {
+        AppliedSpec::validate(&doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"chat/*"}},"profile":"p"}},
+                {{"profile":"p"{second}}}]}}"#
+        )))
+        .expect("the document validates")
+    };
+    assert!(!applied("").names_key_source());
+    let keyed = applied(r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#);
+    assert!(keyed.names_key_source());
+    assert!(applied(r#","sessions":{"sticky_header":"x-talk"}"#).names_key_source());
+    assert!(!AppliedSpec::unbound().names_key_source());
+}
+
 /// Whether a binding names a target source is decided when the document
 /// is applied. One binding of several is enough, and its sources alone
 /// say so. A document that names none says so, as the generation no

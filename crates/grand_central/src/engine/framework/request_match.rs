@@ -344,14 +344,9 @@ impl Engine {
 
     /// [`Self::binding_position`] by a request: the position in this
     /// generation of the binding the request of `facts` resolves to at
-    /// `phase` ([`Self::entry_of`]).
-    #[cfg_attr(
-        not(feature = "in-process"),
-        expect(
-            dead_code,
-            reason = "the engine over worker lists names a kept decision's binding by it"
-        )
-    )]
+    /// `phase` ([`Self::entry_of`]). It reads of `facts` what a binding's
+    /// match reads and no key, so a host asks it ahead of a request's keys
+    /// (`AppliedSpec::key_sources_of`).
     pub(crate) fn binding_position_of(
         &self,
         facts: &RequestFacts<'_>,

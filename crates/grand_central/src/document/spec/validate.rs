@@ -546,6 +546,10 @@ struct BindingContext<'a> {
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
+    /// Whether the host keys a request by the request's own binding
+    /// ([`StageRegistry::keys_by_binding`]). One that cannot say so may key
+    /// it by its model alone.
+    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
@@ -757,15 +761,28 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// whose bindings matches by a fact of the request. Such a document's
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
-/// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin and a shadow's word. So each of the four is refused there, by
-/// its own path, on every binding of the document. A canary is taken: the
-/// engine asks it of a request where the decision finds the request's
-/// binding. The binding a named profile stands in is found by the request
-/// too, where the call that takes a name places it
-/// (`InProcess::place_overriding`), so a binding may let a request name
-/// its profile beside a match.
-fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
+/// of the model alone: a pair's lists, a routing key's sources and a
+/// shadow's word. So each of the three is refused there, by its own path,
+/// on every binding of the document. A canary is taken: the engine asks it
+/// of a request where the decision finds the request's binding. The
+/// binding a named profile stands in is found by the request too, where
+/// the call that takes a name places it (`InProcess::place_overriding`),
+/// so a binding may let a request name its profile beside a match.
+///
+/// A sessions rule is taken under a host that keys a request by the
+/// request's own binding (`keys_by_binding`, the catalog's word:
+/// [`StageRegistry::keys_by_binding`]). The engine reads the rule's pin
+/// where the decision finds the request's binding, and such a host reads
+/// the sources of the request's key off that binding too
+/// (`AppliedSpec::key_sources_of`). A host that may key a request by its
+/// model alone would pin no such request of a model whose first binding
+/// asks a fact: the rule is refused there, by its own path.
+fn note_beside_request_match(
+    b: &BindingSpec,
+    at: &At,
+    keys_by_binding: bool,
+    deferred: &mut Deferred,
+) {
     let beside = [
         (
             "plan",
@@ -779,7 +796,7 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
         ),
         (
             "sessions",
-            b.sessions.is_some(),
+            b.sessions.is_some() && !keys_by_binding,
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
@@ -1312,7 +1329,7 @@ fn check_binding(
     held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
-        note_beside_request_match(b, &at, deferred);
+        note_beside_request_match(b, &at, cx.keys_by_binding, deferred);
     }
     let mut built = resolve_plan(b, cx, shadow)?;
     // A picker that leaves the placement to a sessions rule places a side
@@ -1653,6 +1670,7 @@ impl PolicySpec {
                 by_assignment: &by_assignment,
                 stated,
                 matches_requests,
+                keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 holds_labels: catalog.holds_labels(),
             };
