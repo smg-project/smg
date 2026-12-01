@@ -382,7 +382,7 @@ pub struct PolicyRegistry {
     /// document put in force first reads sent prefixes, at the start
     /// ([`Self::lend_trees`]) or behind a worker's label
     /// ([`LentTrees::under`]). A worker the registry lost is taken out of
-    /// them by their own task ([`LentTrees::follow_removals`]).
+    /// them by a task their owner starts ([`LentTrees`]).
     lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
 
     /// Shared sticky selector for the routing-key override. `Some` when the

@@ -70,6 +70,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 - `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
 - A host whose policies keep no such tree takes `engine::LentTrees` for them, over six answers of its own (`engine::TreeHost`). It hands the engine `engine::EngineCaches`, which lends a single request's two trees and its placement map.
+- `LentTrees` is made over the worker crate's registry (`WorkerRegistry`) alone: a host's own registry type does not build in. Such a registry's subscription can close while it stands, and the task that takes a lost worker out of the trees would end there.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
