@@ -1310,3 +1310,47 @@ fn an_owned_render_of_a_string_format_template_leaves_the_strings_alone() {
     assert_eq!(owned.text, borrowed.text, "the same prompt either way");
     assert_eq!(borrowed.text, "system:Be brief.\nuser:Hi\n");
 }
+
+#[test]
+fn model_ids_answer_as_the_model_or_are_not_read() {
+    // The set of the model's ids answers as the model's own lookup for every
+    // id, or it is not read. A word vocabulary whose ids have a gap reads it
+    // from its map. A model that keeps a list with one text twice does not:
+    // its map keeps the last id of `x` alone and the model answers for both.
+    // The ids of a list have no gap, so no stream asks for a set of them.
+    let word = serde_json::json!({
+        "type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "x": 1, "far": 20}
+    });
+    let list = serde_json::json!({
+        "type": "Unigram", "unk_id": 0,
+        "vocab": [["[UNK]", 0.0], ["x", -1.0], ["x", -2.0], ["far", -3.0]]
+    });
+    let models = [
+        ("a word vocabulary with a gap", word, true),
+        ("a list with one text twice", list, false),
+    ];
+    for (name, model, read) in models {
+        let definition = serde_json::json!({
+            "version": "1.0", "added_tokens": [], "model": model, "decoder": {"type": "Fuse"}
+        });
+        let native =
+            tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+        let wrapped = HuggingFaceTokenizer::from_tokenizer(native.clone());
+        let ids = wrapped.walked_model_ids();
+        if let Some(ids) = &ids {
+            for id in 0..64u32 {
+                let held = ids
+                    .get(id as usize / 64)
+                    .is_some_and(|bits| (bits >> (id % 64)) & 1 == 1);
+                let answered = tokenizers::Model::id_to_token(native.get_model(), id).is_some();
+                assert_eq!(held, answered, "{name} id={id}");
+            }
+        }
+        assert_eq!(ids.is_some(), read, "{name}: a set is read");
+        assert_eq!(
+            wrapped.dense_end().is_none(),
+            read,
+            "{name}: the ids have a gap"
+        );
+    }
+}

@@ -1840,7 +1840,9 @@ impl HuggingFaceTokenizer {
     /// The ids the model holds as a bit set, for a vocabulary whose ids have
     /// a gap; read on first use. `None` where the largest id is more than 64
     /// times the count of tokens: a set over little but gaps, whose ids ask
-    /// the model one by one instead.
+    /// the model one by one instead. `None` too where the model's map holds
+    /// fewer texts than the model has tokens: a list with one text twice
+    /// keeps one id of it in the map, and the set would leave the other out.
     fn model_ids(&self) -> Option<&[u64]> {
         self.core
             .model_ids
@@ -1853,7 +1855,13 @@ impl HuggingFaceTokenizer {
     /// once a tokenizer.
     #[cold]
     fn walked_model_ids(&self) -> Option<Box<[u64]>> {
-        let vocabulary = self.core.tokenizer.get_model().get_vocab();
+        let model = self.core.tokenizer.get_model();
+        let vocabulary = model.get_vocab();
+        // A list answers for every index of it, and its map keeps one id of
+        // a text that stands twice: the map would leave an id out.
+        if vocabulary.len() < model.get_vocab_size() {
+            return None;
+        }
         let largest = usize::try_from(*vocabulary.values().max()?).ok()?;
         if largest / 64 > vocabulary.len() {
             return None;
