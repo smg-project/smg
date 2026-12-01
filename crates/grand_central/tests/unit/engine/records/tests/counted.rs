@@ -37,16 +37,23 @@ fn word_moved_by(worker: &Arc<dyn Worker>) {
 }
 
 /// The counts of requests in flight that the records of the first two
-/// workers carry, by every write that reads its workers: one record alone
-/// and every record, under a snapshot the list holds no rows of, under
-/// one it holds and under none, into a fresh buffer and over rows that
-/// stand.
+/// workers carry, by every write that reads its workers.
+struct Counts {
+    /// By every write of every record: under a snapshot the list holds no
+    /// rows of, under one it holds and under none, into a fresh buffer
+    /// and over rows that stand.
+    every: Vec<(u32, u32)>,
+    /// By one record read alone, under each of the three.
+    one: Vec<(u32, u32)>,
+}
+
+/// [`Counts`] of `pool`, the list made from `workers`.
 fn counts_by_every_write(
     pool: &PoolRecords,
     workers: &[Arc<dyn Worker>],
     spec: &AppliedSpec,
     clock: &DecisionClock,
-) -> Vec<(u32, u32)> {
+) -> Counts {
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let at = Instant::now();
     let reported = Live::at(spec.engine(), clock, at, Some(&loads), None);
@@ -72,29 +79,30 @@ fn counts_by_every_write(
         assert!(written.iter().all(|row| row.zone == 9), "the rows stood");
         (written[0].in_flight, written[1].in_flight)
     };
-    let mut counts = Vec::new();
+    let (mut every, mut one) = (Vec::new(), Vec::new());
     // The list holds no rows of the snapshot yet. A record alone looks its
     // report up, and so does every record while another decision converts.
-    counts.push(alone(&reported));
+    one.push(alone(&reported));
     let claim = pool.converting.try_lock().expect("the claim is free");
-    counts.push(whole(&reported));
+    every.push(whole(&reported));
     drop(claim);
     // This write converts the list's reports, and the ones behind it copy
     // the list's rows.
-    counts.push(whole(&reported));
-    counts.push(over_standing_rows(&reported));
-    counts.push(alone(&reported));
-    counts.push(whole(&bare));
-    counts.push(over_standing_rows(&bare));
-    counts.push(alone(&bare));
-    counts
+    every.push(whole(&reported));
+    every.push(over_standing_rows(&reported));
+    one.push(alone(&reported));
+    every.push(whole(&bare));
+    every.push(over_standing_rows(&bare));
+    one.push(alone(&bare));
+    Counts { every, one }
 }
 
 /// A list every worker of which has published that it is available reads
 /// each record's count of requests in flight of the state the worker
-/// handed at the list's making, by every write. A published veto has
-/// every object read, the vetoed worker's and the others', and the list
-/// reads the states again once the veto lifts.
+/// handed at the list's making, by every write of the list. A published
+/// veto has every such write read every object, the vetoed worker's and
+/// the others', and the list reads the states again once the veto lifts.
+/// A record read alone is read of its worker's object throughout.
 #[test]
 fn a_list_that_stands_reads_each_count_of_the_state_its_worker_handed() {
     let spec = applied("least_load");
@@ -107,14 +115,47 @@ fn a_list_that_stands_reads_each_count_of_the_state_its_worker_handed() {
     moved_onto_another_state(&workers[0], 2);
     let counts = || counts_by_every_write(&pool, &workers, &spec, &clock);
 
-    assert_eq!(counts(), [(0, 1); 8], "each count is the kept state's");
+    let Counts { every, one } = counts();
+    assert_eq!(every, [(0, 1); 5], "each count is the kept state's");
+    assert_eq!(one, [(2, 1); 3], "a record alone reads its object");
     assert!(workers[2].set_overloaded(true));
-    assert_eq!(counts(), [(2, 1); 8], "a veto: each count is the object's");
+    let Counts { every, one } = counts();
+    assert_eq!(every, [(2, 1); 5], "a veto: each count is the object's");
+    assert_eq!(one, [(2, 1); 3]);
     let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
     let vetoed = pool.read(&workers, &live, 2).expect("a worker");
     assert!(vetoed.health.overloaded && !vetoed.health.routable());
     assert!(workers[2].set_overloaded(false));
-    assert_eq!(counts(), [(0, 1); 8], "the list stands again");
+    let Counts { every, one } = counts();
+    assert_eq!(every, [(0, 1); 5], "the list stands again");
+    assert_eq!(one, [(2, 1); 3]);
+}
+
+/// A read of one record reads its own worker's object and asks no worker
+/// whether its list stands: the list's kept answer stays as the read
+/// found it. Behind a write of the list, which asks and reads the kept
+/// states, the read is of the object still.
+#[test]
+fn a_read_of_one_record_reads_its_workers_object_and_asks_no_worker() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    // The first worker's object counts two requests on another state. The
+    // state it handed the list counts none.
+    moved_onto_another_state(&workers[0], 2);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let alone = || pool.read(&workers, &live, 0).expect("a worker").in_flight;
+
+    assert_eq!(alone(), 2, "the object's count");
+    assert!(!pool.stood(published_word()), "the read asked no worker");
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        written[0].in_flight, 0,
+        "the list's write: the kept state's"
+    );
+    assert_eq!(alone(), 2, "behind it the read is of the object still");
 }
 
 /// Every record of `pool` as `live` reads it, as text: by a whole write,

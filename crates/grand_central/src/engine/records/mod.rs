@@ -418,20 +418,43 @@ impl<'a> Live<'a> {
 
     /// Writes the live half of `worker`'s record into `row`, whose fixed
     /// half stands, and says whether the worker carries a report: what the
-    /// worker object says ([`Self::object`]), the worker's report from the
-    /// load snapshot by one look-up of its address ([`report_into`]), and
-    /// the report's age at the decision ([`Self::age`]).
+    /// worker object says ([`Self::object_as`]), the worker's report from
+    /// the load snapshot by one look-up of its address ([`report_into`]),
+    /// and the report's age at the decision ([`Self::age`]).
     ///
     /// For a record written alone, where its list holds no rows of the
-    /// decision's snapshot ([`Reported`]).
-    #[inline]
-    fn write(
+    /// decision's snapshot ([`Reported`]). `REST` is its caller's, as
+    /// [`Self::object_as`] takes it. The worker's object is read, or the
+    /// row is written at rest: a record read of its worker's state is
+    /// [`Self::write_counted`]'s.
+    ///
+    /// Out of line, as it always stood: a caller's frame is the one its
+    /// own rows need, whatever this write holds.
+    #[inline(never)]
+    fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+        self.object_as::<REST>(None, worker, row);
+        self.report_and_age(worker, row)
+    }
+
+    /// [`Self::write`] for a record not at rest whose list stands: with
+    /// `state`, the worker's own, and no read of the object's routing
+    /// state ([`Self::object_as`]). Out of line, as [`Self::write`] is.
+    #[inline(never)]
+    fn write_counted(
         &self,
-        state: Option<&WorkerRuntime>,
+        state: &WorkerRuntime,
         worker: &dyn Worker,
         row: &mut Candidate,
     ) -> bool {
-        self.object(state, worker, row);
+        self.object_as::<false>(Some(state), worker, row);
+        self.report_and_age(worker, row)
+    }
+
+    /// The report's half of a record written alone, and whether the worker
+    /// carries one: the worker's report by one look-up of its address
+    /// ([`report_into`]), and the report's age ([`Self::age`]).
+    #[inline(always)]
+    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
         let reported = self
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row));
@@ -454,20 +477,13 @@ impl<'a> Live<'a> {
     /// say, and their counts stay at rest ([`Self::rested_where`]). Any
     /// other is handed the worker's own `state` where its list stands
     /// ([`PoolRecords::counted`]): the row is written ready too, and its
-    /// count of requests in flight is one load of that state
-    /// ([`Self::object_as`]).
-    #[inline]
-    fn object(&self, state: Option<&WorkerRuntime>, worker: &dyn Worker, row: &mut Candidate) {
-        if self.rest {
-            self.object_as::<true>(None, worker, row);
-        } else {
-            self.object_as::<false>(state, worker, row);
-        }
-    }
-
-    /// [`Self::object`] where the caller has asked whether the decision's
-    /// records are written at rest, `REST`: a write of a whole list asks
-    /// once, and its loop over the rows is compiled without the question.
+    /// count of requests in flight is one load of that state.
+    ///
+    /// `REST` is whether the decision's records are written at rest, as
+    /// the caller has asked: a write of a whole list asks once, and its
+    /// loop over the rows is compiled without the question. A write of one
+    /// record asks once a record ([`Singly::write`]), or once a decision
+    /// where its caller holds the answer ([`Singly::write_as`]).
     /// So it is without the question of `state`, which a whole write hands
     /// for every row or for none.
     ///
@@ -526,8 +542,8 @@ impl<'a> Live<'a> {
 /// What `worker`'s object says of its health and of its requests in
 /// flight: one read of the object for its status, its circuit breaker and
 /// its overload and liveness vetoes, as a decision's record states them
-/// ([`Live::object`]). A reader of the rows that makes no decision asks it
-/// too, so both read one object alike.
+/// ([`Live::object_as`]). A reader of the rows that makes no decision asks
+/// it too, so both read one object alike.
 #[inline(always)]
 pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     let state = worker.routing_state();
@@ -674,7 +690,7 @@ pub(super) fn stated_signals<'c>(
 /// that holds that snapshot and that list and by no other
 /// ([`Self::is_of`]). They are replaced whole, never changed, and they die
 /// with their list. Nothing a worker object says is in them: that is a
-/// decision's to write ([`Live::object`]), and so is the report's age
+/// decision's to write ([`Live::object_as`]), and so is the report's age
 /// ([`Live::age`]).
 #[derive(Debug)]
 struct Reported {
@@ -1554,7 +1570,10 @@ impl PoolRecords {
                             let state = counted
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
-                            all &= live.write(state, worker.as_ref(), &mut row);
+                            all &= match state {
+                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
+                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                            };
                             row
                         }));
                         all
@@ -1723,7 +1742,11 @@ impl PoolRecords {
     /// The worker's report is read from the list's rows where the list
     /// holds those of the decision's snapshot, and by one look-up of the
     /// worker's address in the snapshot where it does not. A read of one
-    /// record converts no other worker's report.
+    /// record converts no other worker's report, and asks no worker
+    /// whether the list stands: it reads its own worker's object, as it
+    /// always did. A question of every worker would cost it more than
+    /// that one read, and a list that is only ever read record by record
+    /// keeps no answer a read could take.
     #[must_use]
     pub fn read(
         &self,
@@ -1734,7 +1757,14 @@ impl PoolRecords {
         let fixed = self.fixed.get(position as usize)?;
         workers.get(position as usize)?;
         let mut row = *fixed;
-        Singly::new(self, workers, live).write(fixed, &mut row);
+        // The writer holds no states, and the question of rest is asked in
+        // this frame: the write is compiled without a look for a state.
+        let singly = Singly::of_one(self, workers, live);
+        if live.rest {
+            singly.write_as::<true>(fixed, &mut row);
+        } else {
+            singly.write_as::<false>(fixed, &mut row);
+        }
         Some(row)
     }
 
@@ -1963,13 +1993,50 @@ impl<'a> Singly<'a> {
     /// The writer over `workers`, the list `records` was made from, as
     /// `live` reads them: with the list's rows where they are of the
     /// decision's snapshot, and with its states where the list stands and
-    /// the decision's records do not rest ([`PoolRecords::counted`]).
+    /// the decision's records do not rest ([`PoolRecords::counted`]). A
+    /// draw's: it asks the list's workers where the process's word moved.
     fn new(records: &'a PoolRecords, workers: &'a [Arc<dyn Worker>], live: &'a Live<'a>) -> Self {
         let states = if live.rest {
             None
         } else {
             records.counted(workers)
         };
+        Self::with(states, records, workers, live)
+    }
+
+    /// [`Self::new`] for the read of one record ([`PoolRecords::read`]):
+    /// with no states of the list, so that no worker is asked whether the
+    /// list stands. The record is read of its worker's object, or written
+    /// ready where the decision's records rest.
+    #[inline(always)]
+    fn of_one(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        Self::with(None, records, workers, live)
+    }
+
+    /// [`Self::new`] for a decision whose records rest, as its caller has
+    /// asked once ([`PoolRecords::decide_pair_drawn`]): with no states of
+    /// the list, and no question of rest here.
+    fn rested(
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
+        debug_assert!(live.rest, "the caller asked: the decision's records rest");
+        Self::with(None, records, workers, live)
+    }
+
+    /// The writer with `states`, as one of its makers found them.
+    #[inline(always)]
+    fn with(
+        states: Option<&'a [Arc<WorkerRuntime>]>,
+        records: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: &'a Live<'a>,
+    ) -> Self {
         let held = live.loads.and_then(|loads| {
             let held = records.reported.load();
             held.as_deref()
@@ -1997,36 +2064,60 @@ impl<'a> Singly<'a> {
     /// list holds them, and by a look-up of the worker's own report where
     /// it does not. What the worker object says is read here either way,
     /// or written ready by a decision whose records rest
-    /// ([`Live::object`]), or by one whose list stands, which reads the
+    /// ([`Live::object_as`]), or by one whose list stands, which reads the
     /// count of the worker's own state.
+    ///
+    /// Whether the decision's records rest is asked here, once a record:
+    /// a caller that holds the answer writes without the question
+    /// ([`Self::write_as`]).
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
+        if self.live.rest {
+            self.write_as::<true>(fixed, row);
+        } else {
+            self.write_as::<false>(fixed, row);
+        }
+    }
+
+    /// [`Self::write`] where the caller has asked whether the decision's
+    /// records rest, `REST`: a pair's draws ask once a decision
+    /// ([`PoolRecords::decide_pair_drawn`]). A record at rest reads no
+    /// state, and pays no look at the list's.
+    #[inline(always)]
+    fn write_as<const REST: bool>(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;
         let Some(worker) = self.workers.get(at) else {
             *row = *fixed;
             return;
         };
-        let state = self
-            .states
-            .and_then(|states| states.get(at))
-            .map(|state| state.as_ref());
         let reported = self
             .held
             .as_deref()
             .and_then(|held| held.as_deref())
             .and_then(|reported| reported.rows.get(at));
+        let state = if REST { None } else { self.state_at(at) };
         match reported {
             Some(reported) => {
                 *row = *reported;
-                self.live.object(state, worker.as_ref(), row);
+                self.live.object_as::<REST>(state, worker.as_ref(), row);
                 self.live.age(row);
             }
             None => {
                 *row = *fixed;
                 self.looked_up.set(self.looked_up.get() + 1);
-                self.live.write(state, worker.as_ref(), row);
+                match state {
+                    Some(state) => self.live.write_counted(state, worker.as_ref(), row),
+                    None => self.live.write::<REST>(worker.as_ref(), row),
+                };
             }
         }
+    }
+
+    /// The state of the worker at `at`, where the writer holds the list's.
+    #[inline(always)]
+    fn state_at(&self, at: usize) -> Option<&'a WorkerRuntime> {
+        let states = self.states?;
+        states.get(at).map(|state| state.as_ref())
     }
 }
 

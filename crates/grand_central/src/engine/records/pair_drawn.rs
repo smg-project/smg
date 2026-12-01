@@ -188,14 +188,26 @@ impl PoolRecords {
         if decode_rows.len() < decodes.len() {
             decode_rows.resize(decodes.len(), Candidate::default());
         }
-        let prefill_singly = Singly::new(prefills, prefill_workers, prefill_live);
-        let decode_singly = Singly::new(decodes, decode_workers, decode_live);
+        // The kind of decision is this copy's own, so neither writer asks
+        // it again: a pair at rest takes no states of its lists, and each
+        // record of either kind is written without the question.
+        let (prefill_singly, decode_singly) = if RESTS {
+            (
+                Singly::rested(prefills, prefill_workers, prefill_live),
+                Singly::rested(decodes, decode_workers, decode_live),
+            )
+        } else {
+            (
+                Singly::new(prefills, prefill_workers, prefill_live),
+                Singly::new(decodes, decode_workers, decode_live),
+            )
+        };
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
-            prefill_singly.write(fixed, row);
+            prefill_singly.write_as::<RESTS>(fixed, row);
             prefill_stamp(row);
         };
         let mut write_decode = |fixed: &Candidate, row: &mut Candidate| {
-            decode_singly.write(fixed, row);
+            decode_singly.write_as::<RESTS>(fixed, row);
             decode_stamp(row);
         };
         let decision = engine.decide_pair_drawn(
