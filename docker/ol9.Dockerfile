@@ -1,6 +1,6 @@
 # Build from the repository root: docker build -f docker/ol9.Dockerfile -t smg:ol9 .
 ######################## FFMPEG IMAGE ########################
-FROM oraclelinux:9@sha256:06f1c40f41e4026172cc2065103e313e454747ca48d40d165097c5297d764b38 AS ffmpeg-image
+FROM oraclelinux:9@sha256:0066326b08e6bf0cf06f748e4d8bfc552eaa665a40aa9647fe579652746241a0 AS ffmpeg-image
 
 # TODO: Add a scheduled updater for these source-built media dependencies.
 # Version and SHA256 must be updated together.
@@ -87,7 +87,7 @@ ENV LD_LIBRARY_PATH="${OPENCV_PREFIX}/lib:${FFMPEG_PREFIX}/lib"
 ENV PKG_CONFIG_PATH="${OPENCV_PREFIX}/lib/pkgconfig:${FFMPEG_PREFIX}/lib/pkgconfig"
 
 ######################## BASE IMAGE ##########################
-FROM oraclelinux:9@sha256:06f1c40f41e4026172cc2065103e313e454747ca48d40d165097c5297d764b38 AS base
+FROM oraclelinux:9@sha256:0066326b08e6bf0cf06f748e4d8bfc552eaa665a40aa9647fe579652746241a0 AS base
 
 # Use the distribution's Python and OpenSSL, including their security updates.
 ARG PYTHON_VERSION=3.12
