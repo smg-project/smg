@@ -3058,7 +3058,7 @@ impl PDRouter {
         };
 
         // Merge logprobs from prefill and decode
-        let (Ok(prefill_json), Ok(mut decode_json)) = (
+        let (Ok(mut prefill_json), Ok(mut decode_json)) = (
             serde_json::from_slice::<Value>(&prefill_body),
             serde_json::from_slice::<Value>(&decode_body),
         ) else {
@@ -3066,7 +3066,7 @@ impl PDRouter {
             return Self::non_stream_pd_json_response(status, decode_body);
         };
 
-        Self::merge_logprobs_in_json(&prefill_json, &mut decode_json);
+        Self::merge_logprobs_in_json(&mut prefill_json, &mut decode_json);
 
         // Return merged response; the two side bodies together bound the
         // merge, and the trim drops whatever the prefill side didn't add.
@@ -3214,23 +3214,25 @@ impl PDRouter {
     }
 
     // Helper to merge logprobs from prefill and decode responses
-    // Optimized to avoid double cloning by taking ownership of decode array
-    fn merge_logprobs_in_json(prefill_json: &Value, decode_json: &mut Value) -> bool {
+    // Neither side is cloned: the caller drops the prefill tree behind this
+    // call, so its entries move into the merged array, list and all.
+    fn merge_logprobs_in_json(prefill_json: &mut Value, decode_json: &mut Value) -> bool {
         if let (Some(prefill_meta), Some(decode_meta)) = (
-            prefill_json.get("meta_info"),
+            prefill_json.get_mut("meta_info"),
             decode_json.get_mut("meta_info"),
         ) {
             if let (Some(prefill_logprobs), Some(decode_logprobs)) = (
-                prefill_meta.get("input_token_logprobs"),
+                prefill_meta.get_mut("input_token_logprobs"),
                 decode_meta.get_mut("input_token_logprobs"),
             ) {
-                if let Some(prefill_arr) = prefill_logprobs.as_array() {
+                if let Some(prefill_arr) = prefill_logprobs.as_array_mut() {
                     // Take ownership of decode array to avoid cloning it
                     let decode_arr = std::mem::take(decode_logprobs);
                     if let Value::Array(decode_vec) = decode_arr {
-                        // Pre-allocate merged array with exact capacity
-                        let mut merged = Vec::with_capacity(prefill_arr.len() + decode_vec.len());
-                        merged.extend(prefill_arr.iter().cloned());
+                        // The prefill list becomes the merged list and grows
+                        // only where it lacks the room for the decode entries
+                        let mut merged = std::mem::take(prefill_arr);
+                        merged.reserve_exact(decode_vec.len());
                         merged.extend(decode_vec);
                         decode_meta["input_token_logprobs"] = Value::Array(merged);
                         return true;
@@ -4701,6 +4703,113 @@ mod tests {
             serialized, ENTRIES,
             "{serialized} prefill entries serialized for {ENTRIES} entries in {FRAMES} frames"
         );
+    }
+
+    /// The merge of the value tree for an answer that is not streamed, as it
+    /// stood while it cloned the prefill side's entries: the reading the
+    /// moving merge is held to, shape by shape.
+    fn cloned_merge(prefill_json: &Value, decode_json: &mut Value) -> bool {
+        let (Some(prefill_meta), Some(decode_meta)) = (
+            prefill_json.get("meta_info"),
+            decode_json.get_mut("meta_info"),
+        ) else {
+            return false;
+        };
+        let (Some(prefill_logprobs), Some(decode_logprobs)) = (
+            prefill_meta.get("input_token_logprobs"),
+            decode_meta.get_mut("input_token_logprobs"),
+        ) else {
+            return false;
+        };
+        let Some(prefill_arr) = prefill_logprobs.as_array() else {
+            return false;
+        };
+        let Value::Array(decode_vec) = std::mem::take(decode_logprobs) else {
+            return false;
+        };
+        let merged = prefill_arr.iter().cloned().chain(decode_vec).collect();
+        decode_meta["input_token_logprobs"] = Value::Array(merged);
+        true
+    }
+
+    /// An unstreamed merge moves the prefill side's entries into the merged
+    /// list: each keeps the heap address of its text, which a clone made
+    /// while the original lives cannot.
+    #[test]
+    fn an_unstreamed_merge_moves_the_prefill_entries() {
+        const ENTRIES: usize = 50;
+        let entries: Value = (0..ENTRIES)
+            .map(|at| json!([-0.25, at, format!("p{at}")]))
+            .collect();
+        let mut prefill = json!({"meta_info": {"input_token_logprobs": entries}});
+        let mut decode =
+            json!({"text": "t", "meta_info": {"input_token_logprobs": [[-0.5, 0, "d"]]}});
+        let text_address = |entry: &Value| entry[2].as_str().map(str::as_ptr);
+        let addresses: Vec<_> = prefill["meta_info"]["input_token_logprobs"]
+            .as_array()
+            .expect("the prefill list")
+            .iter()
+            .map(text_address)
+            .collect();
+
+        assert!(PDRouter::merge_logprobs_in_json(&mut prefill, &mut decode));
+
+        let merged = decode["meta_info"]["input_token_logprobs"]
+            .as_array()
+            .expect("the merged list");
+        assert_eq!(merged.len(), ENTRIES + 1);
+        assert_eq!(merged[ENTRIES], json!([-0.5, 0, "d"]));
+        let moved = merged
+            .iter()
+            .zip(&addresses)
+            .filter(|(entry, address)| text_address(entry) == **address)
+            .count();
+        assert_eq!(
+            moved, ENTRIES,
+            "{moved} of {ENTRIES} prefill entries moved, the others cloned"
+        );
+    }
+
+    /// Whatever the two answers hold at the merged key, the moving merge
+    /// answers what the cloning merge answered and leaves the decode tree
+    /// that merge left, to the byte.
+    #[test]
+    fn an_unstreamed_merge_reads_every_shape_as_the_cloning_merge() {
+        let sides = [
+            json!("s"),
+            json!([{"meta_info": {"input_token_logprobs": [1]}}]),
+            json!({"text": "t"}),
+            json!({"meta_info": null}),
+            json!({"meta_info": "m"}),
+            json!({"meta_info": [1]}),
+            json!({"meta_info": {"id": "x"}}),
+            json!({"meta_info": {"input_token_logprobs": null}}),
+            json!({"meta_info": {"input_token_logprobs": "s"}}),
+            json!({"meta_info": {"input_token_logprobs": {"a": 1}}}),
+            json!({"meta_info": {"input_token_logprobs": []}}),
+            json!({"meta_info": {"id": "x", "input_token_logprobs": [[-0.5, 7, "d"]], "n": 1}}),
+            json!({"meta_info": {"input_token_logprobs": [[-0.25, 1, "p"], [-0.5, 2, null], 3]}}),
+        ];
+        let mut merges = 0;
+        for prefill in &sides {
+            for decode in &sides {
+                let mut expected = decode.clone();
+                let expected_answer = cloned_merge(prefill, &mut expected);
+                let (mut taken, mut merged) = (prefill.clone(), decode.clone());
+                let answer = PDRouter::merge_logprobs_in_json(&mut taken, &mut merged);
+                assert_eq!(
+                    answer, expected_answer,
+                    "prefill {prefill}, decode {decode}"
+                );
+                assert_eq!(
+                    merged.to_string(),
+                    expected.to_string(),
+                    "prefill {prefill}, decode {decode}"
+                );
+                merges += usize::from(answer);
+            }
+        }
+        assert_eq!(merges, 9, "three sides hold a list: 9 pairs merge");
     }
 
     #[test]
