@@ -11,7 +11,10 @@
 //!   document's binding names, read in the caller's headers and in the
 //!   request's own id ([`AppliedSpec::key_sources_for`]), with where the
 //!   value stands on the hash ring the caller lends
-//!   ([`PlaceRequest::ring`]);
+//!   ([`PlaceRequest::ring`]). Under a document a binding of which matches
+//!   by a fact of the request, the binding is the request's own, found by
+//!   what a match reads of it ahead of its keys
+//!   ([`AppliedSpec::key_sources_of`]);
 //! - the seed is one no other request of the thread was given
 //!   ([`fresh_seed`]);
 //! - the prompt's blocks are hashed under its cache partition, at the first
@@ -126,7 +129,7 @@ use crate::{
     document::{
         routing_key::{KeptName, SourceRead},
         spec::{AppliedSpec, DecodePick},
-        DerivedKey, DerivedKeys, KeySource,
+        DerivedKey, DerivedKeys, KeySource, KeySources,
     },
     engine::{
         decision::{
@@ -1080,6 +1083,40 @@ impl<'r, 'a> Made<'r, 'a> {
         whole.as_ref()
     }
 
+    /// The sources of the request's key in `spec`, for its making: those
+    /// of the binding the request resolves to. Under a document none of
+    /// whose bindings names a source there are none, and no binding is
+    /// looked up ([`AppliedSpec::names_key_source`]). Else the model's own
+    /// lookup answers first, as [`AppliedSpec::key_sources_for`] asks it,
+    /// and a lookup that finds its binding runs nothing else. Where it
+    /// finds none, under a document that matches on a fact of the request,
+    /// the binding is found by the request ([`Self::sources_by_request`]):
+    /// no one binding answers for a model whose first binding asks such a
+    /// fact.
+    #[inline(always)]
+    fn sources<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
+        if !spec.names_key_source() {
+            return None;
+        }
+        let (engine, request) = (spec.engine(), self.request);
+        match engine.binding_position(request.model, request.phase()) {
+            Some(at) => spec.key_sources_at(at),
+            None if engine.matches_requests() => self.sources_by_request(spec),
+            None => None,
+        }
+    }
+
+    /// [`Self::sources`] where no one binding answers for the request's
+    /// model: the sources of the binding that takes the request, found by
+    /// what a binding's match reads of it ([`Self::matched`],
+    /// [`AppliedSpec::key_sources_of`]). Cold and out of line: a request
+    /// whose model one binding takes whole never comes here.
+    #[cold]
+    #[inline(never)]
+    fn sources_by_request<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
+        spec.key_sources_of(&self.matched(spec))
+    }
+
     /// What a binding's match reads of the request, in facts that hold
     /// nothing else: its model, its phase, its tenant, its priority band,
     /// the headers the view shows and the prompt's size. Each is stated as
@@ -1089,7 +1126,9 @@ impl<'r, 'a> Made<'r, 'a> {
     /// block is hashed and no character of a text is counted: no match
     /// reads either. So the binding these facts find is the one the
     /// request's decision finds by the facts made, with no request made
-    /// for the lookup.
+    /// for the lookup. A match reads no key and nothing a key changes, so
+    /// the facts are stated ahead of the request's keys too
+    /// ([`Self::sources_by_request`]).
     fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         let request = self.request;
         let prompt = request.prompt;
@@ -1122,6 +1161,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// a fact of the request: the two statements of one request agree. A
     /// debug build asserts it at each making, so a fact a match comes to
     /// read is stated in both places.
+    ///
+    /// The check reads the header list this making built, not a second
+    /// one. Where that list states a header by a key's text, it agrees
+    /// with the list read off the request by the document's own word: the
+    /// text is that header's whole value
+    /// ([`AppliedSpec::hands_keys_whole`]).
     fn found_alike(&self, spec: &AppliedSpec, facts: &RequestFacts<'_>) -> bool {
         let engine = spec.engine();
         if !engine.matches_requests() {
@@ -1174,7 +1219,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (Some(None), Some(client)) => return DerivedKeys::of_client(client, place),
             _ => {}
         }
-        let sources = spec.key_sources_for(request.model, request.phase());
+        let sources = self.sources(spec);
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();

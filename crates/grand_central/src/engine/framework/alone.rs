@@ -587,9 +587,12 @@ impl Engine {
             // The rule is named ahead of a shadow, a canary and a
             // binding's labels, as before: each of them asks more of a
             // request with no key too.
-            // No document states a rule beside a binding that matches by
-            // a fact of the request: the validator refuses one, so the
-            // place a model names is every request's of that model.
+            // A rule may stand on a binding that matches by a fact of the
+            // request, and this arm asks nothing of that match. The short
+            // path reads its answer of the place a model names alone
+            // (`Self::alone_for`), and a model names a place only where
+            // its first binding asks no such fact: that place is every
+            // request's of the model. Any other caller is named the rule.
             let more = self.asks_more_of_a_keyless_request(place);
             return if !more && !rule.places_a_request_with_no_key() {
                 OnePick::NoKeyByPicker(InTheWay::Sessions)

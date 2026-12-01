@@ -415,6 +415,8 @@ These calls belong to a host's own code, not to a spec.
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 - The header fields say what the host reads. Sending the header in a `DecideRequest` alone creates no key.
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
+- Under a spec that matches on a fact of the request, the host asks `AppliedSpec::key_sources_of` with the request's facts. `key_sources_for` answers none there for a model whose first binding states such a fact.
+- A host that keys so says it where it validates a spec: its catalog says `StageRegistry::keying_by_binding`. Over any other catalog the validator refuses a sessions rule beside such a match. `InProcess::place` and `InProcess::place_overriding` keep the word by themselves.
 - A host in process does both inside `InProcess`: through `InProcess::place`, or with its own `engine::RequestMaker` through `InProcess::decide_under` or `DecisionGuard::decide_under`. That maker lends the host's lists by `engine::LendsLists`.
 - `InProcess` hands `RequestMaker::make` the applied spec of the world the decision is made under. So the key's sources and the rule that pins the key are of one generation, whatever is applied meanwhile.
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.

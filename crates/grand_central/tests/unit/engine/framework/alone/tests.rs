@@ -430,9 +430,11 @@ fn a_sessions_rule_leaves_a_request_with_no_key_to_its_profiles_one_pick() {
 /// decides the requests a fact of each draws. A profile whose stages ask
 /// more than one pick is named by its stage, under the rule as under
 /// none. A caller is named the rule or the stage, as before. A binding
-/// that matches by a fact of the request stands beside no rule: the
-/// validator refuses such a document, and the short path's answer under
-/// a rule stands on that refusal.
+/// that matches by a fact of the request stands beside a rule over a
+/// catalog that says its host keys a request by its own binding. The
+/// short path is answered nothing for a model whose first binding asks
+/// such a fact. Its answer under a rule stands for a model whose first
+/// binding asks none: that place is every request's of the model.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_ruled_place_that_asks_more_is_one_picks() {
@@ -460,10 +462,13 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
         assert_eq!(short_path(document), None, "{what}");
         assert_eq!(named(document, MODEL), Some(InTheWay::Sessions), "{what}");
     }
-    // A binding ahead that asks a fact of the request: no document states
-    // one beside a rule. A ruled place is so found by its model alone, and
-    // the short path asks nothing of a request's match there. The build
-    // that lifts this refusal reads that answer again.
+    // A binding ahead that asks a fact of the request, with the rule on
+    // both. The stock table refuses the document. A catalog that says its
+    // host keys a request by its own binding takes it. There the short
+    // path is answered nothing for a model the asking binding names: each
+    // request of it is found its binding by its facts. A model that
+    // binding does not name is the ruled binding's whole, and the short
+    // path's answer under a rule stands for it.
     let mut sized = ruled_by("round_robin", delegate);
     let mut first = sized.bindings[0].clone();
     first.matcher.model = "chat-*".to_owned();
@@ -479,6 +484,19 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
         refused.as_ref().is_err_and(|why| why.contains(beside)),
         "{refused:?}"
     );
+    let by_binding = crate::stages::StageRegistry::builtin().keying_by_binding();
+    let taken = sized.validate_in(&by_binding, &[]);
+    let engine = taken.expect("the catalog takes a rule beside a match");
+    assert_eq!(engine.alone_for("chat-a", Phase::Single), None);
+    assert_eq!(
+        engine.place_for("chat-a", Phase::Single),
+        Place::NotAlone {
+            profile: "round_robin",
+            in_the_way: InTheWay::RequestMatch
+        }
+    );
+    let asked = Some((AloneProfile(0), AloneAsks::SessionKeyByPicker));
+    assert_eq!(engine.alone_for(MODEL, Phase::Single), asked);
     // A profile whose stages ask more is named by its stage.
     for stage in ["power_of_two", "least_load"] {
         let ruled = ruled_by(stage, delegate);
