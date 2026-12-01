@@ -1715,16 +1715,19 @@ mod tests {
         }
     }
 
-    /// A gateway of many routers in the encode mode starts under each main
-    /// policy of this list, and the document it hosts binds a single request
-    /// beside the mode's three sides. No setting of the flags writes a stage
-    /// the build does not run. A main prefix ring of any depth and over any
-    /// boundary binds one too, which the stock check holds to the view's
-    /// blocks: the gateway lends its ring, and its own table of stages says
-    /// so (`RouterConfig::hosted_stages`). The document is checked as the
-    /// start checks it, over that table.
+    /// A gateway of many routers in the encode mode starts under a main
+    /// policy its check refuses: a cache-aware setting the build does not
+    /// run, which is the uncached credit beside a hash index. The validator
+    /// takes the configuration, and the document the gateway hosts is the
+    /// mode's three sides alone, as it was before the mode bound a single
+    /// request. A main policy the check takes binds one: the uncached credit
+    /// under the tree index is such a policy. So does a main prefix ring of
+    /// any depth and over any boundary, which the stock check holds to the
+    /// view's blocks: the gateway lends its ring, and its own table of
+    /// stages says so (`RouterConfig::hosted_stages`). The document is
+    /// checked as the start checks it, over that table.
     #[test]
-    fn an_encode_gateway_of_many_routers_binds_a_single_request_under_each_main_policy() {
+    fn an_encode_gateway_of_many_routers_starts_under_a_main_policy_the_check_refuses() {
         use crate::config::validation::ConfigValidator;
         let ring = |prefix_token_count, cache_boundaries| PolicyConfig::PrefixHash {
             prefix_token_count,
@@ -1739,6 +1742,8 @@ mod tests {
                 selection_temperature,
                 selection_accounting_ttl_ms,
                 balance_uncached_credit,
+                cache_index,
+                cache_boundaries,
                 ..
             } = &mut policy
             {
@@ -1747,6 +1752,11 @@ mod tests {
                     "selection_temperature" => *selection_temperature = 0.05,
                     "selection_accounting_ttl_ms" => *selection_accounting_ttl_ms = 200,
                     "balance_uncached_credit" => *balance_uncached_credit = true,
+                    "the credit beside a hash index" => {
+                        *balance_uncached_credit = true;
+                        *cache_index = CacheIndexKind::Hash;
+                        *cache_boundaries = vec![512, 2048];
+                    }
                     _ => {}
                 }
             }
@@ -1780,6 +1790,11 @@ mod tests {
                 2,
             ),
             ("the uncached credit", cached("balance_uncached_credit"), 2),
+            (
+                "the uncached credit beside a hash index",
+                cached("the credit beside a hash index"),
+                1,
+            ),
             ("a cache-aware main policy that sets none", cached(""), 2),
         ] {
             let round_robin = Some(PolicyConfig::RoundRobin);

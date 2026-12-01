@@ -9,7 +9,7 @@
 use std::{borrow::Cow, fs, path::Path};
 
 use clap::Parser;
-use smg_grand_central::document::{PolicySpec, RoutingSettingsError, PRESETS};
+use smg_grand_central::document::{PolicySpec, RoutingSettingsError, SpecError, PRESETS};
 use smg_worker::identity::basic::ConnectionMode;
 
 use super::{
@@ -294,6 +294,14 @@ const OTHERS: &[(&str, Verdict)] = &[
     ),
 ];
 
+/// The items whose document names a stage this build of the controller does
+/// not run yet, with the controller's word for it: the list of its own
+/// corpus test. The one item sets the uncached credit beside a hash index.
+const NOT_IN_BUILD: &[(&str, &str)] = &[(
+    "28-cli-cache-aware-hash-index-full.md",
+    "the prefix-affinity uncached credit",
+)];
+
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let Some(argv) = argv(item) else {
         return Ok(Verdict::Keywords);
@@ -338,9 +346,14 @@ fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
             serde_json::to_string(&expected).unwrap_or_default(),
         ));
     }
-    match document.validate() {
-        Ok(_) => Ok(Verdict::Converts),
-        Err(refused) => Err(format!("the controller refuses the document: {refused}")),
+    let listed = NOT_IN_BUILD.iter().find(|(item, _)| *item == name);
+    match (document.validate(), listed) {
+        (Ok(_), None) => Ok(Verdict::Converts),
+        (Err(SpecError::NotInBuild { what, .. }), Some((_, word))) if what == *word => {
+            Ok(Verdict::Converts)
+        }
+        (Ok(_), Some(_)) => Err("listed as not in this build, and it validates".to_string()),
+        (Err(refused), _) => Err(format!("the controller refuses the document: {refused}")),
     }
 }
 
@@ -364,7 +377,8 @@ fn each_corpus_item_converts_to_its_document_or_is_listed_with_its_reason() {
             Err(defect) => defects.push(format!("{name}: {defect}")),
         }
     }
-    for listed in OTHERS.iter().map(|(name, _)| name) {
+    let listed = OTHERS.iter().map(|(name, _)| name);
+    for listed in listed.chain(NOT_IN_BUILD.iter().map(|(name, _)| name)) {
         assert!(
             items.iter().any(|(name, _)| name == listed),
             "{listed} is listed and is no item of the corpus"
@@ -780,6 +794,32 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
             .refusal()
             .is_some_and(|sentence| sentence.contains("Decode policy should not be allowed")),
         "{bucket:?}"
+    );
+
+    // A document this build's controller does not run yet, the uncached
+    // credit beside a hash index: it prints, with the controller's word
+    // for the part.
+    let credited = printed(&[
+        "smg",
+        "--cache-index",
+        "hash",
+        "--cache-boundaries",
+        "512,2048",
+        "--balance-uncached-credit",
+        "--print-policy-spec",
+    ]);
+    assert_ne!(
+        read_back(&credited),
+        PolicySpec::preset("cache_aware").expect("a preset")
+    );
+    assert!(
+        credited
+            .refusal()
+            .is_some_and(|sentence| is_one_sentence_headed(
+                sentence,
+                "profiles.cache_aware.score[1].prefix-affinity: "
+            )),
+        "{credited:?}"
     );
 }
 

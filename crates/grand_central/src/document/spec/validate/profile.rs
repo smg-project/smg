@@ -345,21 +345,25 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
 /// mean prefill. A profile that writes the word and holds no reader of the
 /// count builds no count, and the word does nothing there.
 fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
-    let mut credited = false;
-    let mut mean = None;
-    for entry in &p.score {
-        match entry {
-            ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) => {
-                let spill = params.spill.as_ref();
-                credited |= spill.is_some_and(|spill| spill.uncached_credit == Some(true));
-            }
-            ScoreSpec::Params(ScoreStage::LeastLoad(params)) => {
-                mean = params.mean_prefill_tokens.or(mean);
-            }
-            _ => {}
+    credited_at(p)?;
+    let mean = p.score.iter().rev().find_map(|entry| match entry {
+        ScoreSpec::Params(ScoreStage::LeastLoad(params)) => params.mean_prefill_tokens,
+        _ => None,
+    });
+    Some(mean.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS))
+}
+
+/// The place among the profile's scorers of the `prefix-affinity` entry
+/// that writes `spill.uncached_credit: true`: the first, where several do.
+/// The refusal of the credit names it (`PolicySpec::credit_refusal`).
+pub(super) fn credited_at(p: &ProfileSpec) -> Option<usize> {
+    p.score.iter().position(|entry| match entry {
+        ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) => {
+            let spill = params.spill.as_ref();
+            spill.is_some_and(|spill| spill.uncached_credit == Some(true))
         }
-    }
-    credited.then(|| mean.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS))
+        _ => false,
+    })
 }
 
 /// The stage's scorer, with its profile's gates and the view's boundaries.

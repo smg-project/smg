@@ -162,7 +162,9 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 - Two profiles that differ in the word, or in that mean prefill, keep two tallies.
 - The decision states what the worker holds as a share of the request's blocks. The classic policy subtracts the held tokens themselves.
 - The classic policy credits a remainder to a pick among the deepest holders its gate keeps, and the whole prompt to any other pick. The engine credits by what the picked worker holds, whichever way it was picked.
-- A served controller's store keeps no such statement, and neither does a host that tells the engine a dispatch itself. Each send counts whole there.
+- A host that tells the engine a dispatch itself states no holding. Each send counts whole there.
+- Beside a hash index the validator refuses the word. A single request decided inside a placement map the host lends states no share, and the classic policy credits a holder of its map the boundary it holds.
+- A served controller refuses the word too. Its store keeps no pick's word of what a worker holds.
 
 The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`. The gateway's settings write the four flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
 

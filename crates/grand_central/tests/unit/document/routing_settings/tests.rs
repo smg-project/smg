@@ -1734,7 +1734,7 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     // A main policy the controller's check refuses is no document of
     // the single family: a prefix ring the view carries no block for
     // (its depth past the blocks a request carries, or a boundary under
-    // one block). The
+    // one block), or a cache-aware setting the build does not run. The
     // mode's own document stands there too, the controller takes it, and
     // a single request has no side under it. A ring under one block is
     // no such policy: the settings name the size it counts in, unless a
@@ -1763,13 +1763,15 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     }
     // A selection temperature, an overlap decay, an accounting time and
     // the uncached credit are settings the build runs: the check takes
-    // each, as it takes a policy that sets none.
+    // each, as it takes a policy that sets none. The uncached credit
+    // beside a hash index is the one the build does not run.
     for (setting, alone) in [
         ("", false),
         ("overlap_decay", false),
         ("selection_temperature", false),
         ("selection_accounting_ttl_ms", false),
         ("balance_uncached_credit", false),
+        ("the credit beside a hash index", true),
     ] {
         let mut main = at_flag_defaults("cache_aware");
         if let PolicySettings::CacheAware {
@@ -1777,6 +1779,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             selection_temperature,
             selection_accounting_ttl_ms,
             balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut main
         {
@@ -1785,6 +1789,11 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                 "selection_temperature" => *selection_temperature = 0.05,
                 "selection_accounting_ttl_ms" => *selection_accounting_ttl_ms = 200,
                 "balance_uncached_credit" => *balance_uncached_credit = true,
+                "the credit beside a hash index" => {
+                    *balance_uncached_credit = true;
+                    *cache_index = IndexKind::Hash;
+                    *cache_boundaries = vec![512, 2048];
+                }
                 _ => {}
             }
         }

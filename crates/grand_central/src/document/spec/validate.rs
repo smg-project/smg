@@ -404,7 +404,8 @@ fn side(glob: &str) -> Option<(usize, usize)> {
 
 /// The first thing this build lacks on the validator's walk (profiles in
 /// name order, then bindings in their order), kept until the whole
-/// document's shape has been read: a shape error outranks it.
+/// document's shape has been read: a shape error outranks it. The uncached
+/// credit beside a hash index is noted ahead of the walk.
 #[derive(Default)]
 struct Deferred(Option<SpecError>);
 
@@ -1481,6 +1482,22 @@ impl PolicySpec {
         Ok(engine)
     }
 
+    /// The refusal of a document that writes the uncached credit where
+    /// the build cannot serve it: not in this build, at the first
+    /// `prefix-affinity` entry that writes the word, in the profiles' name
+    /// order. It is the answer a document whose one fault was the word was
+    /// given before the credit was built, word for word. The validator
+    /// gives it beside a hash index, ahead of every other note of its
+    /// walk. A served controller's own pass gives it wherever the word
+    /// stands, behind the stock pass. `None`: no profile writes the word.
+    pub(crate) fn credit_refusal(&self) -> Option<SpecError> {
+        let at = |(name, p)| Some((name, profile::credited_at(p)?));
+        let (name, entry): (&String, usize) = self.profiles.iter().find_map(at)?;
+        let what = "the prefix-affinity uncached credit";
+        let path = format!("profiles.{name}.score[{entry}].prefix-affinity");
+        Some(SpecError::NotInBuild { path, what })
+    }
+
     /// [`PolicySpec::validate_in`], and beside the engine how deep its
     /// stages read a request's block hashes and the document's signals,
     /// resolved.
@@ -1517,6 +1534,14 @@ impl PolicySpec {
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
+        // A single request under a hash index may be decided inside a
+        // placement map its host lends, and a pick made there states no
+        // share: a count that credits a remainder would take each such
+        // send whole, where the classic policy credits a holder of the
+        // map its boundary. So beside a hash index the credit is not in
+        // this build ([`Self::credit_refusal`]).
+        let hashed = (self.index.values()).any(|index| index.kind == IndexKind::Hash);
+        deferred.0 = self.credit_refusal().filter(|_| hashed);
         let mut depth = HashDepths::default();
         // What no stage declares: the sessions rules' counts and the view's
         // headers. The engine folds every profile's stages in.
