@@ -971,6 +971,90 @@ async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
     }
 }
 
+/// A scripted index whose cursor leaves it between the two commands of one read: the
+/// score read of read `under` finds the cursor and its range read no longer holds it.
+struct LosesItsCursorUnderARead {
+    index: ScriptedIndex,
+    under: usize,
+}
+
+impl LinkReads for LosesItsCursorUnderARead {
+    fn newest_first(&self) -> bool {
+        self.index.newest_first()
+    }
+
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
+        let nth = self.index.asked.len();
+        let mut links = self.index.links(after, count, skip).await?;
+        if let Some(cursor) = after.filter(|_| nth == self.under) {
+            // The range read answers every link from the cursor's score on but the cursor.
+            assert!(
+                links.behind_cursor && !links.full,
+                "the script: a short read"
+            );
+            links.ids.retain(|id| id != cursor);
+            self.index.links.retain(|(id, _)| id != cursor);
+        }
+        Ok(links)
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<usize> {
+        self.index.tied(after).await
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        self.index.rows(ids, items, limit).await
+    }
+}
+
+/// A read that finds its cursor by the score and comes back without it (the link left
+/// the index between the two commands of the read) tells nothing of what stands behind
+/// the cursor: the list read keeps none of its links and does not say the list ended,
+/// behind the caller's cursor and behind its own in a further batch.
+#[tokio::test]
+async fn a_list_read_whose_cursor_leaves_under_a_read_does_not_end_the_list() {
+    let live = |id: &str| (id.to_string(), true);
+    let expired = |id: &str| (id.to_string(), false);
+    let mut said = Vec::new();
+    for (links, after, under) in [
+        // The caller's cursor K leaves under the first read: A and B stand behind it.
+        (vec![live("K"), live("A"), live("B")], Some("K"), 0),
+        // The first batch is short by X and lists A; A leaves under the read behind it:
+        // B and C stand behind it.
+        (vec![expired("X"), live("A"), live("B"), live("C")], None, 1),
+    ] {
+        let mut reads = LosesItsCursorUnderARead {
+            index: ScriptedIndex {
+                links,
+                ties: 0,
+                leaves: None,
+                moves: None,
+                newer: 0,
+                newest_first: false,
+                asked: Vec::new(),
+                counted: 0,
+            },
+            under,
+        };
+        let (items, ended) = list_walk(&mut reads, after.map(str::to_string), 2)
+            .await
+            .unwrap();
+        let listed: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+        said.push((listed.join(" "), ended));
+    }
+    assert_eq!(said, [(String::new(), false), ("A".to_string(), false)]);
+}
+
 /// The list walk as it stood before it answered whether the list ended, over an index
 /// that holds no link written again: the rows a read lists are pinned to it.
 async fn walk_by_batches(
