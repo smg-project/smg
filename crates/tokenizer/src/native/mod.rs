@@ -3142,7 +3142,7 @@ impl NativeEncoder {
     /// container with one CPU) encodes the units one after the other and
     /// pays the cut, the Vec per unit and the join for nothing: 5 % of the
     /// cycles and 140 allocations per encode of 2 MB on one core, measured.
-    fn worth_the_pool(text: &str) -> bool {
+    pub(crate) fn worth_the_pool(text: &str) -> bool {
         text.len() >= PARALLEL_MIN_BYTES && rayon::current_num_threads() > 1
     }
 
