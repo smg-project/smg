@@ -875,8 +875,8 @@ fn run_loop(
                 Ok(Word::StepDown(above)) => (above, None),
                 // The planned hand-over leaves the lease of its own term, as
                 // a word with no term does. One for a named successor is
-                // answered, and its release states a wait that the named
-                // standby does not wait out: but only where the elector
+                // answered, and its release states a wait that no standby
+                // that reads the name waits out: but only where the elector
                 // says that this leave names. A take that still waits to
                 // lead covers a holder nobody saw, so it names nobody: its
                 // answer is dropped untold here, as for a term held no
