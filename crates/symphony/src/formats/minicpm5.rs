@@ -42,7 +42,7 @@ pub fn minicpm5() -> Format {
         .transition("function", "function_close", "content")
         .calls(CallSyntax::Attributed(attributed::Tags::MINICPM5))
         .opens_turn("<|im_start|>assistant")
-        .with_layout(super::thought_layout("</think>", "\n\n"))
+        .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
 }
 
 #[cfg(test)]
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(names, ["spotify_play", "spotify_play"]);
         assert!(events.iter().any(|event| matches!(
             event,
-            Event::ToolCallEnd { index: 1, source } if source.text == "</function>"
+            Event::ToolCallEnd { index: 1, source, .. } if source.text == "</function>"
         )));
         assert!(malformed(&events).is_empty());
     }

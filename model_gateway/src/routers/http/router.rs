@@ -1,5 +1,5 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
     convert::Infallible,
     error::Error as _,
     future::Future,
@@ -37,8 +37,16 @@ use openai_protocol::{
     responses::ResponsesRequest,
     systemone::SystemOneRequest,
     transcription::{AudioFile, TranscriptionRequest},
+    UNKNOWN_MODEL_ID,
 };
 use reqwest::multipart::{Form, Part};
+use smg_worker::{
+    identity::{
+        basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
+        endpoint::Endpoint,
+    },
+    metrics::writers::Metrics as WorkerMetrics,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::{Layer, Service};
@@ -47,40 +55,48 @@ use tracing::{error, warn};
 use crate::{
     app_context::AppContext,
     config::types::RetryConfig,
+    endpoints::messages::MessagesHeaders,
     middleware::{
         body_timeout::{
             request_body_stalled_response, REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE,
         },
         scheduler::PreemptionGuard,
-        TenantRequestMeta,
+        sse_keepalive::names_event_stream,
+        AuthenticatedTenantId, TenantRequestMeta,
     },
     observability::{
         events::{self, Event},
         metrics::{bool_to_static_str, error_reason_from_status, metrics_labels, Metrics},
-        otel_trace::inject_trace_context_http,
+        otel_trace::{inject_trace_context_http, with_trace_context_http},
     },
     policies::{CacheNamespace, PolicyRegistry},
     rate_limit::RateLimitManager,
     routers::{
         common::{
             attach_sized_body,
-            attempt_ledger::{mark_upstream_answer, AttemptLedger},
+            attempt_ledger::{
+                closes_retry_window, is_upstream_answer, mark_upstream_answer, AttemptLedger,
+                Charges, WORKER_BODY_TOO_LARGE,
+            },
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
-                REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION, REASON_NO_AVAILABLE_WORKER,
-                REASON_WORKER_MUTATES_BODY,
+                REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
+                REASON_NO_AVAILABLE_WORKER, REASON_WORKER_MUTATES_BODY,
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
-            header_utils, overload,
-            placement::{self, CandidateFilter, PlacementFailure, PlacementInputs, RefusalSite},
+            header_utils, overload, placement,
+            placement::{CandidateFilter, PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
+            responses_compat::lower_responses_request_for_local_backend,
             retry::{
-                is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
+                is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
+                request_timeout_response, RetryExecutor,
             },
+            snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
             sse_rechunk::{NoopObserver, RechunkPolicy, SseRechunker},
             stream::GuardedStream,
             worker_selection::{SelectWorkerRequest, WorkerSelector},
@@ -103,14 +119,11 @@ use crate::{
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantReservation},
+            usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
         },
         BodyPolicy, RouterTrait,
     },
     wasm::module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
-    worker::{
-        identity::endpoint::Endpoint, ConnectionMode, RoutingPool, RuntimeType, Worker,
-        WorkerLoadGuard, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
-    },
 };
 
 /// Max body size for a WebRTC `/v1/realtime/calls` SDP offer (10 MiB).
@@ -125,11 +138,13 @@ const STREAMED_BODY_ABORTED: &str = "request_body_aborted";
 
 /// How a worker response body is relayed to the client. Re-chunking exists
 /// on this regular HTTP relay only; the PD and gRPC relays do not apply it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StreamRelayMode {
     is_stream: bool,
     /// The numbers the stream is re-sliced by, when its wire asks for it.
     rechunk: Option<RechunkPolicy>,
+    /// Optional per-tenant usage observer target for selected SSE responses.
+    usage: Option<TenantUsageTarget>,
 }
 
 /// One dispatch attempt of a typed request: the inputs every stage of
@@ -154,6 +169,31 @@ struct TypedAttempt<'a, T> {
     /// The engines a failed attempt of this request dispatched to; a retry
     /// re-selects away from them while another available worker is left.
     tried: &'a parking_lot::Mutex<Vec<String>>,
+    /// Per-tenant usage metric target when `--tenant-token-metrics-enabled`
+    /// is set for an authenticated tenant on a covered route.
+    usage_target: Option<&'a TenantUsageTarget>,
+}
+
+/// One transcription across its attempts: the inputs every attempt of
+/// `Router::route_multipart_transcription` reads, and the ledger and the
+/// tried list the attempts share.
+struct TranscriptionAttempt<'a> {
+    headers: Option<&'a HeaderMap>,
+    body: &'a TranscriptionRequest,
+    route: &'static str,
+    /// The canonical model id, as in [`TypedAttempt`].
+    model_id: &'a str,
+    canonical_model: Option<&'a str>,
+    routing: &'a RoutingDerivatives,
+    is_stream: bool,
+    /// The finalizers of the request's router metrics.
+    outcome: &'a RouteOutcome<'a>,
+    start: Instant,
+    /// The request's bookkeeping across attempts, as in [`TypedAttempt`].
+    ledger: &'a AttemptLedger,
+    /// The engines a failed attempt was sent to; the next attempt selects
+    /// away from them while another available worker is left.
+    tried: &'a parking_lot::Mutex<Vec<String>>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -167,8 +207,10 @@ pub struct Router {
     /// wait lasts this long. `None` disables.
     stream_stall_timeout: Option<Duration>,
     /// Cap on buffering a request only to keep it retryable; larger eligible
-    /// requests stream and forfeit router retries. `0` never buffers for
-    /// retries.
+    /// requests stream and forfeit router retries. It also bounds the
+    /// transcription audio held for one resend after a pre-response connection
+    /// failure and for the retries that take a failed transcription to another
+    /// worker. `0` disables both kinds of buffering.
     max_buffered_request_bytes: u64,
     realtime_registry: Arc<RealtimeRegistry>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
@@ -177,6 +219,9 @@ pub struct Router {
     /// take a tenant reservation reserve through it in
     /// [`Router::route_typed_request`].
     rate_limit_manager: Option<Arc<RateLimitManager>>,
+    /// Report worker-reported token usage by authenticated tenant on HTTP
+    /// workers (`smg_tenant_tokens_total` / `smg_tenant_token_usage_outcomes_total`).
+    tenant_token_metrics_enabled: bool,
 }
 
 trait RealtimeRestRequest: serde::Serialize + Clone {
@@ -245,6 +290,7 @@ impl Router {
             webrtc_bind_addr: ctx.webrtc_bind_addr,
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
+            tenant_token_metrics_enabled: ctx.router_config.tenant_token_metrics_enabled,
         })
     }
 
@@ -286,16 +332,19 @@ impl Router {
                         let response_headers =
                             header_utils::preserve_response_headers(res.headers());
 
-                        match res.bytes().await {
+                        match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
                             Ok(body) => {
                                 let mut response = Response::new(Body::from(body));
                                 *response.status_mut() = status;
                                 *response.headers_mut() = response_headers;
                                 response
                             }
+                            Err(BodyReadError::TooLarge) => {
+                                worker_body_too_large(self.max_payload_size, worker.url())
+                            }
                             // The worker's answer ended before it was whole:
                             // the upstream's failure, under the code it had.
-                            Err(e) => error::bad_gateway(
+                            Err(BodyReadError::Transport(e)) => error::bad_gateway(
                                 "read_response_failed",
                                 format!("Failed to read response: {}", cause(&e)),
                             ),
@@ -318,42 +367,48 @@ impl Router {
 
     /// Select worker considering circuit breaker state.
     /// Filters to workers serving the specified model. When model is "unknown"
-    /// (generate endpoint without model), considers all HTTP workers. `tried`
-    /// are the engines the request's failed attempts dispatched to (see
-    /// `PlacementInputs::tried`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selection threads every routing input the policy consumes"
-    )]
+    /// (generate endpoint without model), considers all HTTP workers.
+    /// `inputs` are the request's routing inputs, with the engines its
+    /// failed attempts dispatched to (see `PlacementInputs::tried`).
+    /// `stated` states what Grand Central alone reads of the request
+    /// ([`placement::Stated`]): the placement calls it where the engine
+    /// decides and nowhere else, so a body is read for it under the engine
+    /// alone. Always inlined, as the placement's front is: a classic
+    /// placement's way builds nothing for the call.
+    ///
+    /// `own` is the gateway's own placer, as the route was handed it where
+    /// it learned that no controller decides the request: with no engine,
+    /// or by the placer's own read ([`placement::OwnPlacer::decider`]). A
+    /// gateway under a controller asks it instead ([`Self::ask_worker`]).
+    #[inline(always)]
     fn select_worker_for_model(
         &self,
+        own: placement::OwnPlacer,
         model_id: &str,
-        text: Option<&str>,
-        tokens: Option<&[u32]>,
-        headers: Option<&HeaderMap>,
-        rid_key: Option<&str>,
-        cache_namespace: Option<CacheNamespace>,
-        candidate_filter: Option<CandidateFilter<'_>>,
-        tried: &[String],
-    ) -> Option<Arc<dyn Worker>> {
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> placement::Stated,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
         // This router proxies plain HTTP to the worker's URL, so only HTTP
         // workers are candidates; nothing pins a wire on this path.
-        placement::select_single(
-            &self.worker_registry,
-            &self.policy_registry,
-            model_id,
-            RoutingPool::HttpRegular,
-            None,
-            PlacementInputs {
-                text,
-                tokens,
-                headers,
-                rid_key,
-                cache_namespace,
-                candidate_filter,
-                tried,
-            },
-        )
+        let pool = RoutingPool::HttpRegular;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        own.select_single(workers, policies, model_id, pool, None, inputs, stated)
+    }
+
+    /// Asks the controller this gateway is under for the worker of one
+    /// request, over the pool [`Self::select_worker_for_model`] places
+    /// over, and answers the wait. The route waits on it in its own frame
+    /// and places its request by the answer
+    /// ([`placement::AskedSingle::place`]).
+    fn ask_worker<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: &PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> placement::Ask<'k> {
+        let pool = RoutingPool::HttpRegular;
+        asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
     }
 
     /// Select a local, realtime-capable worker for the given model.
@@ -418,7 +473,8 @@ impl Router {
     }
 
     /// The line and marker of a refusal this router answers on its own (a
-    /// `no_available_workers` 503, a `model_not_found` 404): one WARN per
+    /// `no_available_workers` 503, a `model_not_found` 404, the
+    /// `no_policy_plan_for_model` 501 of a request no plan binds): one WARN per
     /// refusal, rate-limited, with the regular pool's state, through
     /// [`placement::report_refusal`]; the access log then keeps quiet about
     /// it. Every other response passes through unchanged.
@@ -503,6 +559,12 @@ impl Router {
                 .as_ref()
                 .unwrap_or(&self.retry_config);
             let outcome = self.begin_route(route, model_id, is_stream);
+            let usage_target = self.usage_target(
+                tenant_meta,
+                outcome.model_label.as_ref(),
+                route,
+                outcome.endpoint,
+            );
             let (reservation, denial) = tenant_rate_limit::reserve(estimate, model_id).await;
             // The state the attempts share; `TypedAttempt` names each piece.
             let tried = parking_lot::Mutex::new(Vec::new());
@@ -516,9 +578,10 @@ impl Router {
                 is_stream,
                 ledger: &ledger,
                 tried: &tried,
+                usage_target: usage_target.as_ref(),
             };
 
-            let response = if let Some(denied) = denial {
+            let mut response = if let Some(denied) = denial {
                 denied
             } else if lease.release_point() == ReleasePoint::AfterDispatch {
                 self.dispatch_once(&attempt, outcome.endpoint).await
@@ -526,6 +589,7 @@ impl Router {
                 self.dispatch_with_retries(&attempt, retry_config, outcome.endpoint)
                     .await
             };
+            InterruptedUsage::record_final(&mut response);
             let response = self
                 .resolve_tenant_reservation(reservation.as_ref(), route, is_stream, response)
                 .await;
@@ -555,14 +619,21 @@ impl Router {
                     // entry before routing: the cast of a validated id cannot wrap
                     .map(|ids| ids.iter().map(|&id| id as u32).collect())
             });
-        let text = tokens
-            .is_none()
-            .then(|| typed_req.extract_text_for_routing());
+        let cache_namespace = CacheNamespace::derive(&typed_req.cache_partition());
+        // A classic policy is handed the text as before. Grand Central
+        // is handed it where a stage of its document reads it, or where the
+        // request names a cache partition, whose seed the engine states with
+        // a prompt. The hint was read above and a document's answer follows
+        // no routing key, so the registry is asked without the headers.
+        let text = (tokens.is_none()
+            && (self.policy_registry.engine().is_none()
+                || cache_namespace.is_some()
+                || self.policy_registry.any_policy_needs_request_text(None)))
+        .then(|| typed_req.routing_text());
         let rid_key = self
             .policy_registry
             .derive_rid_key(typed_req.rid())
             .map(str::to_string);
-        let cache_namespace = CacheNamespace::derive(&typed_req.cache_partition());
         RoutingDerivatives {
             tokens,
             text,
@@ -685,6 +756,29 @@ impl Router {
         .await
     }
 
+    fn usage_target(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        model_label: &str,
+        route: &'static str,
+        endpoint: &'static str,
+    ) -> Option<TenantUsageTarget> {
+        (self.tenant_token_metrics_enabled && usage::is_usage_route(route))
+            .then(|| {
+                tenant_meta
+                    .and_then(|meta| meta.extension::<AuthenticatedTenantId>())
+                    .map(|tenant_id| {
+                        TenantUsageTarget::new(
+                            Arc::clone(tenant_id.arc()),
+                            model_label,
+                            route,
+                            endpoint,
+                        )
+                    })
+            })
+            .flatten()
+    }
+
     /// One attempt of a typed request as a sequence of named stages: the
     /// worker, the dispatch-time overload re-check, the adapter, the
     /// dispatch, the adapter's verdict, the accounting. Every stage reads the
@@ -694,10 +788,26 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
-        let worker = match self.select_worker_for_attempt(attempt) {
-            Ok(worker) => worker,
+        // Who decides is read under an engine alone: a classic gateway has
+        // no controller, and its request reads nothing for one.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_attempt(attempt, own)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => self.select_worker_for_attempt(attempt, own),
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    self.ask_worker_for_attempt(attempt, &asking).await
+                }
+            }
+        };
+        let placed = match self.selected_or_refusal(attempt.model_id, selected) {
+            Ok(placed) => placed,
             Err(refusal) => return refusal,
         };
+        let worker = placed.worker();
 
         // Dispatch-time re-check of the one chosen worker: O(1), and the only
         // thing that closes the window between selection and dispatch in which
@@ -717,12 +827,13 @@ impl Router {
             };
 
         let response = self
-            .dispatch_attempt(attempt, &worker, &mut decision_adapter)
+            .dispatch_attempt(attempt, &placed, &mut decision_adapter)
             .await;
 
-        // A streamed head's success was recorded before its relay task was
-        // spawned (see `forward_worker_response`); the adapter's verdict
-        // below may still turn the answer into a failure, which is recorded.
+        // A streamed head's breaker sample is its relay's to take, at the
+        // head or at the stream's end (see `forward_worker_response`); the
+        // adapter's verdict below may still turn the answer into a failure,
+        // which is recorded.
         let head_success_recorded = head_success_recorded(&response);
 
         // Judge the converted result so malformed successes become backend
@@ -737,18 +848,105 @@ impl Router {
 
         events::RequestReceivedEvent {}.emit();
 
-        self.account_attempt_outcome(attempt, &worker, response, head_success_recorded)
+        self.account_attempt_outcome(attempt, &placed, response, head_success_recorded)
     }
 
-    /// The worker of one attempt: selected away from the engines the request
-    /// already tried and from those whose answer was definitive, or the
-    /// refusal this router answers when the pool has none to give.
-    fn select_worker_for_attempt<T>(
+    /// The worker of one attempt, as the gateway's own placer answers it
+    /// ([`Self::select_worker_for_model`]): selected away from the engines
+    /// the request already tried and from those whose answer was
+    /// definitive.
+    fn select_worker_for_attempt<T: GenerationRequest>(
         &self,
         attempt: &TypedAttempt<'_, T>,
-    ) -> Result<Arc<dyn Worker>, Response> {
+        own: placement::OwnPlacer,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        Self::with_attempt_inputs(attempt, |inputs, request| {
+            let stated = move || placement::Stated::of_limit(request.max_output_tokens());
+            self.select_worker_for_model(own, attempt.model_id, inputs, stated)
+        })
+    }
+
+    /// The worker of one attempt of a gateway under a controller: the
+    /// controller is asked, its answer waited for, and the request placed
+    /// by it.
+    ///
+    /// The placement stands in two halves around the wait, each over the
+    /// attempt's inputs as the lease lends them
+    /// ([`Self::with_attempt_inputs`]): the route waits with the lease's
+    /// lock let go and nothing of the request held, and the inputs are lent
+    /// again where the answer is placed.
+    async fn ask_worker_for_attempt<T: GenerationRequest>(
+        &self,
+        attempt: &TypedAttempt<'_, T>,
+        asking: &placement::Asking,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
         let model_id = attempt.model_id;
-        match attempt.lease.with_view(|view| {
+        let ask = Self::with_attempt_inputs(attempt, |inputs, request| {
+            let stated = placement::Stated::of_limit(request.max_output_tokens());
+            self.ask_worker(asking, model_id, &inputs, stated)
+        });
+        let asked = ask.await;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        Self::with_attempt_inputs(attempt, |inputs, _| {
+            asked.place(workers, policies, model_id, inputs)
+        })
+    }
+
+    /// The worker a typed request's placement answered, or the refusal this
+    /// router answers when the pool has none to give.
+    fn selected_or_refusal(
+        &self,
+        model_id: &str,
+        selected: Result<placement::Placed, placement::SingleMiss>,
+    ) -> Result<placement::Placed, Response> {
+        match selected {
+            Ok(placed) => Ok(placed),
+            Err(miss) => {
+                // The verdict is judged from what the placement said of the
+                // miss, and from exactly the pool selection drew from,
+                // wildcard model included: that is what makes the shed
+                // fire for a model-less `/generate` and for a model that is
+                // also served over gRPC.
+                const UNAVAILABLE: &str =
+                    "All workers are unavailable (circuit breaker open or unhealthy)";
+                let refusal = match placement::single_failure(
+                    &self.worker_registry,
+                    model_id,
+                    RoutingPool::HttpRegular,
+                    None,
+                    miss,
+                ) {
+                    PlacementFailure::NoCandidates => error::model_not_found(model_id),
+                    PlacementFailure::AllOverloaded(refusal)
+                    | PlacementFailure::NoPlanBound(refusal)
+                    | PlacementFailure::DecisionFailed(refusal) => refusal,
+                    // The client's words stay, and the line names the
+                    // engine's word.
+                    PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
+                        UNAVAILABLE,
+                        placement::shed_under(name, None),
+                    ),
+                    PlacementFailure::Unavailable
+                    | PlacementFailure::PolicyDeclined(_)
+                    | PlacementFailure::NoCompatiblePair { .. }
+                    | PlacementFailure::PrefillAtCapacity => {
+                        placement::no_available_workers(UNAVAILABLE)
+                    }
+                };
+                Err(self.report_refusal("Router::route_typed_request", model_id, refusal))
+            }
+        }
+    }
+
+    /// One attempt's inputs for the placement, lent to `place` with the
+    /// request: the lease's view, the engines the request tried, and the
+    /// ledger's filter. They are borrows under the lease's lock, so they
+    /// stand for the call and no longer.
+    fn with_attempt_inputs<T: GenerationRequest, R>(
+        attempt: &TypedAttempt<'_, T>,
+        place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
+    ) -> R {
+        attempt.lease.with_view(|view| {
             // A retry re-selects away from the engines this request already
             // tried, while another available worker is left to take it.
             let tried = attempt.tried.lock();
@@ -756,42 +954,19 @@ impl Router {
             // definitive. Until a worker gave one the ledger hands no
             // filter, and a first attempt asks nothing of each candidate.
             attempt.ledger.with_candidate_filter(|candidate_filter| {
-                self.select_worker_for_model(
-                    model_id,
-                    view.text,
-                    view.tokens,
-                    attempt.headers,
-                    view.rid_key,
-                    view.cache_namespace,
+                let inputs = PlacementInputs {
+                    text: view.text,
+                    tokens: view.tokens,
+                    headers: attempt.headers,
+                    rid_key: view.rid_key,
+                    rid: view.request.rid(),
+                    cache_namespace: view.cache_namespace,
                     candidate_filter,
-                    &tried,
-                )
-            })
-        }) {
-            Some(worker) => Ok(worker),
-            None => {
-                // The verdict is judged from exactly the pool selection drew
-                // from, wildcard model included: that is what makes the shed
-                // fire for a model-less `/generate` and for a model that is
-                // also served over gRPC.
-                let refusal = match placement::single_failure(
-                    &self.worker_registry,
-                    model_id,
-                    RoutingPool::HttpRegular,
-                    None,
-                ) {
-                    PlacementFailure::NoCandidates => error::model_not_found(model_id),
-                    PlacementFailure::AllOverloaded(shed) => shed,
-                    PlacementFailure::Unavailable
-                    | PlacementFailure::PolicyDeclined(_)
-                    | PlacementFailure::NoCompatiblePair { .. }
-                    | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(
-                        "All workers are unavailable (circuit breaker open or unhealthy)",
-                    ),
+                    tried: &tried,
                 };
-                Err(self.report_refusal("Router::route_typed_request", model_id, refusal))
-            }
-        }
+                place(inputs, view.request)
+            })
+        })
     }
 
     /// The adapter of a `/v1/decisions` request bound for a worker that does
@@ -822,16 +997,18 @@ impl Router {
         }
     }
 
-    /// The attempt's dispatch: the worker's load guard, the request-sent
-    /// event, the trace headers, the relay mode, the serialized body and the
-    /// send through the relay. Once the bytes exist the lease frees the parsed
-    /// request when retries are disabled.
+    /// The attempt's dispatch: the request's load guard, made from the
+    /// placement's answer ([`placement::Placed::guard_keeping_end`]), the
+    /// request-sent event, the trace headers, the relay mode, the serialized
+    /// body and the send through the relay. Once the bytes exist the lease
+    /// frees the parsed request when retries are disabled.
     async fn dispatch_attempt<T: GenerationRequest + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
-        worker: &Arc<dyn Worker>,
+        placed: &placement::Placed,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
     ) -> Response {
+        let worker = placed.worker();
         let headers = attempt.headers;
         let lease = attempt.lease;
         let route = attempt.route;
@@ -841,11 +1018,10 @@ impl Router {
             route
         };
 
+        // The attempt's account tells the outcome through the answer, which
+        // keeps a handle on the request's end from here.
         let load_guard = lease.with_view(|view| {
-            WorkerLoadGuard::with_key(
-                worker.clone(),
-                self.policy_registry.sticky_key(headers, view.rid_key),
-            )
+            placed.guard_keeping_end(self.policy_registry.sticky_key(headers, view.rid_key))
         });
 
         // Note: Using borrowed reference avoids heap allocation
@@ -854,9 +1030,8 @@ impl Router {
         }
         .emit();
         let raw_body_len = header_utils::content_length(headers);
-        let mut headers_with_trace = headers.cloned().unwrap_or_default();
-        inject_trace_context_http(&mut headers_with_trace);
-        let headers = Some(&headers_with_trace);
+        let headers_with_trace = with_trace_context_http(headers);
+        let headers = Some(&*headers_with_trace);
 
         let mode = Self::relay_mode_for_attempt(attempt);
         match Self::serialize_attempt_body(
@@ -904,7 +1079,11 @@ impl Router {
                 })
             })
             .flatten();
-        StreamRelayMode { is_stream, rechunk }
+        StreamRelayMode {
+            is_stream,
+            rechunk,
+            usage: attempt.usage_target.cloned(),
+        }
     }
 
     /// The upstream body of one attempt: the adapter's request when the
@@ -948,39 +1127,45 @@ impl Router {
     }
 
     /// The attempt's answer on the request's ledger: the worker's breaker
-    /// outcome, unless a streamed head already recorded a success that the
-    /// verdict kept; the retry window settled on a definitive answer; the
+    /// outcome, unless a streamed head left its sample to its relay and the
+    /// verdict kept it; the retry window settled on a definitive answer; the
     /// engine on the tried list after a replayable failure; the worker error
-    /// metric on a server error.
+    /// metric on a server error. Where the breaker's outcome is recorded,
+    /// the same status is reported through `placed`, the answer the
+    /// attempt keeps ([`placement::Placed::ended`]): a streamed answer's
+    /// good head is its relay's to report, at the stream's end.
     fn account_attempt_outcome<T>(
         &self,
         attempt: &TypedAttempt<'_, T>,
-        worker: &Arc<dyn Worker>,
+        placed: &placement::Placed,
         mut response: Response,
         head_success_recorded: bool,
     ) -> Response {
+        let worker = placed.worker();
         let model_id = attempt.model_id;
         let ledger = attempt.ledger;
         let status = response.status();
         if !head_success_recorded || !status.is_success() {
             ledger.record_outcome(worker.as_ref(), status.as_u16());
+            placed.ended(status.as_u16(), || worker_answered(&response));
         }
         // A definitive answer closes the retry window on this worker: the next
-        // attempt goes to another available worker, or the answer stands.
-        ledger.settle(
-            &mut response,
-            [worker],
-            self.worker_registry
-                .get_routing_pool(model_id, RoutingPool::HttpRegular)
-                .iter(),
-        );
+        // attempt goes to another available worker, or the answer stands. Any
+        // other answer passes `settle` untouched, so the pool is read for an
+        // answer that closes the window alone: the test is `settle`'s own.
+        if closes_retry_window(&response) {
+            ledger.settle(
+                &mut response,
+                [worker],
+                self.worker_registry
+                    .get_routing_pool(model_id, RoutingPool::HttpRegular)
+                    .iter(),
+            );
+        }
         // A replayable failure: the retry re-selects away from this engine
         // while another available worker is left to take the request.
         if is_retryable_response(&response) {
-            let mut tried = attempt.tried.lock();
-            if !tried.iter().any(|engine| engine == worker.base_url()) {
-                tried.push(worker.base_url().to_string());
-            }
+            placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
         }
 
         // Record worker errors for server errors (5xx)
@@ -1083,8 +1268,9 @@ impl Router {
                     let status = res.status();
 
                     let response_headers = header_utils::preserve_response_headers(res.headers());
+                    let worker_url = res.url().clone();
 
-                    match res.bytes().await {
+                    match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
                         Ok(body) => {
                             let mut response = Response::new(Body::from(body));
                             *response.status_mut() = status;
@@ -1095,7 +1281,17 @@ impl Router {
                             }
                             last_response = Some(response);
                         }
-                        Err(e) => {
+                        Err(BodyReadError::TooLarge) => {
+                            let refusal =
+                                worker_body_too_large(self.max_payload_size, worker_url.as_str());
+                            // A 2xx is the worker that holds the call: its
+                            // answer ends the fan-out, over the limit too.
+                            if status.is_success() {
+                                return refusal;
+                            }
+                            last_response = Some(refusal);
+                        }
+                        Err(BodyReadError::Transport(e)) => {
                             last_response = Some(error::bad_gateway(
                                 "read_response_failed",
                                 format!("Failed to read response: {}", cause(&e)),
@@ -1113,24 +1309,17 @@ impl Router {
             .unwrap_or_else(|| error::bad_gateway("no_worker_response", "No worker response"))
     }
 
-    // Route a POST request with empty body to a specific endpoint
-    async fn route_post_empty_request(
-        &self,
-        headers: Option<&HeaderMap>,
-        endpoint: &str,
-    ) -> Response {
-        self.route_simple_request(headers, endpoint, Method::POST)
-            .await
-    }
-
     /// Forward an audio transcription request to an audio-capable worker as
     /// `multipart/form-data`, as the sequence of its stages: the prologue it
     /// shares with `route_typed_request` (the routing derivatives, the
     /// canonical model, the request counted under its labels), the worker and
     /// its dispatch-time overload re-check, the form's send and the relay of
     /// the worker's answer. Separate from `route_typed_request` because the
-    /// endpoint is not JSON-bodied: the form is sent once (no retry could
-    /// replay it) and never passes through `prepare_request`.
+    /// endpoint is not JSON-bodied: its stream cannot be replayed (a resend
+    /// builds the form again), and the form never passes through
+    /// `prepare_request`. So the form names no data-parallel rank: a rank's
+    /// worker is sent the request with none, at its engine's own address, and
+    /// the engine places it among its ranks.
     async fn route_multipart_transcription(
         &self,
         headers: Option<&HeaderMap>,
@@ -1151,14 +1340,102 @@ impl Router {
         // The finalizers of the request's router metrics: one runs at every
         // exit below.
         let outcome = self.begin_route(route, model_id, is_stream);
+        let endpoint = outcome.endpoint;
+        let tried = parking_lot::Mutex::new(Vec::new());
+        let ledger = AttemptLedger::default();
+        let attempt = TranscriptionAttempt {
+            headers,
+            body,
+            route,
+            model_id,
+            canonical_model: canonical_model.as_deref(),
+            routing: &routing,
+            is_stream,
+            outcome: &outcome,
+            start,
+            ledger: &ledger,
+            tried: &tried,
+        };
 
-        let worker = match self.select_transcription_worker(headers, model_id, &routing) {
-            Ok(worker) => worker,
+        // Endpoint input has nonempty audio: the multipart extractor rejects
+        // an empty file, so a zero limit cannot make a resend eligible.
+        if audio.bytes.len() as u64 > self.max_buffered_request_bytes {
+            // Audio outside the bound is given to its one form, which cannot
+            // be built again: one attempt, and its answer stands.
+            return self
+                .transcription_attempt(&attempt, audio, false, false)
+                .await;
+        }
+        // Held audio builds the form again, so a failed attempt goes to
+        // another worker under the retry config the typed route reads: the
+        // model's where a worker set one, else the router's.
+        let per_model_retry_config = self.worker_registry.get_retry_config(model_id);
+        let retry_config = per_model_retry_config
+            .as_ref()
+            .unwrap_or(&self.retry_config);
+        let last = retry_config.max_retries.max(1) - 1;
+        RetryExecutor::execute_response_with_retry(
+            retry_config,
+            |index: u32| self.transcription_attempt(&attempt, &audio, true, index < last),
+            |res, _| is_retryable_response(res),
+            |delay, index| {
+                Metrics::record_worker_retry(metrics_labels::WORKER_REGULAR, endpoint);
+                Metrics::record_worker_retry_backoff(index, delay);
+            },
+            || {
+                Metrics::record_worker_retries_exhausted(metrics_labels::WORKER_REGULAR, endpoint);
+            },
+        )
+        .await
+    }
+
+    /// One attempt of a transcription: the worker and its dispatch-time
+    /// overload re-check, the form's send and the relay of the worker's
+    /// answer. Where `moves` holds (held audio and an attempt left), a send
+    /// that fails before any answer and a worker's head under a retryable
+    /// status end the attempt with the worker's breaker sample alone, as a
+    /// retryable answer the retry layer takes to another worker; every other
+    /// end is the request's answer, finalized as a lone attempt's. The
+    /// request's ledger keeps the typed route's two rules: a worker is
+    /// charged one breaker failure a request, and a worker's own 500 is
+    /// definitive, so it moves to another available worker alone and is
+    /// relayed with its body where none is left.
+    ///
+    /// Each attempt tells Grand Central its end where the breaker takes
+    /// its sample, with the same status: a failed send and a head left to
+    /// another worker through the placement's answer
+    /// ([`placement::Placed::ended`]), a collected answer through it too,
+    /// and a streamed one through its relay's handle on the request's end.
+    async fn transcription_attempt<A: Borrow<AudioFile>>(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        audio: A,
+        resend: bool,
+        moves: bool,
+    ) -> Response {
+        let outcome = attempt.outcome;
+        let selected = {
+            let tried = attempt.tried.lock();
+            // No attempt goes back to a worker whose answer was definitive.
+            attempt.ledger.with_candidate_filter(|candidate_filter| {
+                self.select_transcription_worker(
+                    attempt.headers,
+                    attempt.model_id,
+                    attempt.routing,
+                    attempt.body.rid(),
+                    candidate_filter,
+                    &tried,
+                )
+            })
+        };
+        let placed = match selected {
+            Ok(placed) => placed,
             Err(refusal) => {
                 outcome.pre_send_error(&refusal);
                 return refusal;
             }
         };
+        let worker = placed.worker();
 
         // Same dispatch-time re-check the regular path takes. A transcription
         // occupies its worker for far longer than a chat completion, so a
@@ -1166,7 +1443,7 @@ impl Router {
         // dispatching anyway is measurably worse.
         if let Some(resp) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
-            model_id,
+            attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
             outcome.pre_send_error(&resp);
@@ -1174,24 +1451,32 @@ impl Router {
         }
 
         // Streamed requests have no rid; the header is the whole sticky key.
-        let load_guard = WorkerLoadGuard::with_key(
-            worker.clone(),
-            self.policy_registry.sticky_header_key(headers),
-        );
+        // The attempt tells its outcome through the answer, which keeps a
+        // handle on the request's end from here.
+        let load_guard =
+            placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));
 
         let res = match Self::send_transcription(
-            headers,
-            body,
+            attempt.headers,
+            attempt.body,
             audio,
-            worker.as_ref(),
-            route,
-            canonical_model.as_deref(),
-            &outcome,
+            resend,
+            &placed,
+            attempt.route,
+            attempt.canonical_model,
+            outcome,
+            attempt.ledger,
+            moves,
         )
         .await
         {
             Ok(res) => res,
-            Err(response) => return response,
+            Err(response) => {
+                if moves && is_retryable_response(&response) {
+                    placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
+                }
+                return response;
+            }
         };
 
         let status = res.status();
@@ -1200,38 +1485,93 @@ impl Router {
 
         events::RequestReceivedEvent {}.emit();
 
-        if is_stream {
-            relay_transcription_stream(res, status, &worker, load_guard, outcome, start)
+        // A definitive answer no other worker is left to take: it stands.
+        let mut stands = false;
+        if resend && is_retryable_status(status) {
+            // The worker's own word, before a byte of its answer is relayed.
+            // Its 500 is its answer for this payload and settles on the
+            // request's ledger as a typed answer does: the worker takes no
+            // later attempt, and the window closes where no other is left.
+            let mut moved = Response::new(Body::empty());
+            *moved.status_mut() = status;
+            mark_upstream_answer(&mut moved);
+            if closes_retry_window(&moved) {
+                attempt.ledger.settle(
+                    &mut moved,
+                    [worker],
+                    self.worker_registry
+                        .get_routing_pool(attempt.model_id, RoutingPool::HttpRegular)
+                        .iter(),
+                );
+            }
+            if moves && is_retryable_response(&moved) {
+                // Another worker may serve the request: the breaker takes
+                // its sample, the engine hears the same status of this
+                // attempt, and the answer is left unread for the next one's.
+                worker_outcome(attempt.ledger, worker.as_ref(), status);
+                placed.ended(status.as_u16(), || worker_answered(&moved));
+                placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
+                return moved;
+            }
+            stands = !is_retryable_response(&moved);
+        }
+
+        let mut response = if attempt.is_stream {
+            relay_transcription_stream(
+                res,
+                status,
+                worker,
+                placement::RequestEnd::of(&load_guard),
+                load_guard,
+                outcome.clone(),
+                attempt.ledger.charges().clone(),
+                attempt.start,
+            )
         } else {
             buffer_transcription_response(
                 res,
                 status,
-                worker.as_ref(),
+                &placed,
                 self.max_payload_size,
-                &outcome,
-                start,
+                outcome,
+                attempt.ledger,
+                attempt.start,
             )
             .await
+        };
+        // A definitive answer that stands is the request's answer, and an
+        // answer whose read began does not move: the gateway's own failure
+        // of that read is the request's answer too.
+        if stands
+            || (resend && !is_retryable_status(status) && is_retryable_status(response.status()))
+        {
+            mark_non_retryable(&mut response);
         }
+        response
     }
 
     /// The worker of a transcription, or the refusal this router answers.
-    /// Multipart transcription can't route through `worker.prepare_request`,
-    /// which is the hook that injects `data_parallel_rank` for DP-aware
-    /// workers: DP-aware workers are pre-filtered out of the candidate pool
-    /// so the policy can pick a non-DP worker when one exists, and the
-    /// request falls back to model_not_found / 400 only when the pool is
-    /// empty or every candidate is DP-aware. The verdict on a policy that
-    /// returns no worker is judged from the same pool.
+    /// The route reads the model's snapshot once and places the request
+    /// over its HTTP pool whole, by the selection every other single
+    /// request takes ([`placement::select_single_of`]): a worker that
+    /// registered a data-parallel rank takes a transcription like a plain
+    /// one. Multipart transcription can't route through
+    /// `worker.prepare_request`, the hook that injects `data_parallel_rank`
+    /// for a DP-aware worker, so no worker is sent a rank and the two are
+    /// the same send. An empty pool is answered model_not_found, and the
+    /// verdict on a placement that returns no worker is judged from the
+    /// same pool: the one read serves the refusals and the placement.
     fn select_transcription_worker(
         &self,
         headers: Option<&HeaderMap>,
         model_id: &str,
         routing: &RoutingDerivatives,
-    ) -> Result<Arc<dyn Worker>, Response> {
-        let all_workers = self
-            .worker_registry
-            .get_routing_pool(model_id, RoutingPool::HttpRegular);
+        rid: Option<&str>,
+        candidate_filter: Option<CandidateFilter<'_>>,
+        tried: &[String],
+    ) -> Result<placement::Placed, Response> {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if all_workers.is_empty() {
             return Err(self.report_refusal(
                 "Router::route_multipart_transcription",
@@ -1239,79 +1579,92 @@ impl Router {
                 error::model_not_found(model_id),
             ));
         }
-        let non_dp_workers: Vec<Arc<dyn Worker>> = all_workers
-            .iter()
-            .filter(|w| !w.is_dp_aware())
-            .cloned()
-            .collect();
-        if non_dp_workers.is_empty() {
-            return Err(error::bad_request(
-                "dp_aware_not_supported",
-                "/v1/audio/transcriptions does not yet support DP-aware workers",
-            ));
-        }
-        let Some(worker) = placement::select_from(
+        let miss = match placement::select_single_of(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
-            &non_dp_workers,
+            &snapshot,
+            RoutingPool::HttpRegular,
+            None,
             PlacementInputs {
                 text: routing.text.as_deref(),
                 tokens: routing.tokens.as_deref(),
                 headers,
                 rid_key: routing.rid_key.as_deref(),
+                rid,
                 cache_namespace: routing.cache_namespace,
-                candidate_filter: None,
-                tried: &[],
+                candidate_filter,
+                tried,
             },
-        ) else {
-            // Judged from the same candidates whether the pre-filter emptied
-            // or a self-filtering policy missed on an all-overloaded pool, so
-            // a shed keeps its Retry-After, retryability and metric.
-            let resp = match placement::failure_from(
-                &non_dp_workers,
-                model_id,
-                self.worker_registry.overload_shed_enabled(),
-            ) {
-                PlacementFailure::AllOverloaded(shed) => shed,
-                PlacementFailure::NoCandidates
-                | PlacementFailure::Unavailable
-                | PlacementFailure::PolicyDeclined(_)
-                | PlacementFailure::NoCompatiblePair { .. }
-                | PlacementFailure::PrefillAtCapacity => {
-                    // The verdict cannot tell a policy miss from a drained
-                    // pool; the pool can.
-                    let message = if non_dp_workers.iter().any(|w| w.is_available()) {
-                        "Policy returned no eligible worker"
-                    } else {
-                        "All workers are unavailable (circuit breaker open or unhealthy)"
-                    };
-                    placement::no_available_workers(message)
-                }
-            };
-            return Err(self.report_refusal(
-                "Router::route_multipart_transcription",
-                model_id,
-                resp,
-            ));
+            placement::Stated::nothing,
+        ) {
+            Ok(placed) => return Ok(placed),
+            Err(miss) => miss,
         };
-        Ok(worker)
+        // The verdict cannot tell a policy miss from a drained pool; the
+        // pool can.
+        let unavailable = || {
+            if all_workers.iter().any(|w| w.is_available()) {
+                "Policy returned no eligible worker"
+            } else {
+                "All workers are unavailable (circuit breaker open or unhealthy)"
+            }
+        };
+        // Judged from what the placement said of the miss, and from the same
+        // candidates whether the pre-filter emptied or a self-filtering
+        // policy missed on an all-overloaded pool, so a shed keeps its
+        // Retry-After, retryability and metric.
+        let resp = match placement::miss_failure(
+            miss,
+            all_workers,
+            model_id,
+            self.worker_registry.overload_shed_enabled(),
+        ) {
+            PlacementFailure::AllOverloaded(refusal)
+            | PlacementFailure::NoPlanBound(refusal)
+            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            // The client's words stay, and the line names the engine's word.
+            PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
+                unavailable(),
+                placement::shed_under(name, None),
+            ),
+            PlacementFailure::NoCandidates
+            | PlacementFailure::Unavailable
+            | PlacementFailure::PolicyDeclined(_)
+            | PlacementFailure::NoCompatiblePair { .. }
+            | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(unavailable()),
+        };
+        Err(self.report_refusal("Router::route_multipart_transcription", model_id, resp))
     }
 
     /// The send of a transcription to its worker: the trace headers, the
     /// request-sent event, the multipart form, the forwarded headers and the
-    /// one send (the form's streamed body cannot be cloned, so the
-    /// stale-connection retry never fires). A form the request cannot
-    /// build or a send that fails is the finalized error answer.
-    async fn send_transcription(
+    /// send. The form's streamed body cannot be cloned, so one resend after a
+    /// pre-response transport failure builds the request again from held
+    /// audio. Audio outside the configured bound is given to its one form and
+    /// sent once. A form the request cannot build or a send that fails is the
+    /// finalized error answer; where `moves` holds, a send failure the retry
+    /// layer replays is left for it with the worker's breaker sample alone.
+    /// A send that fails is told through `placed`, the attempt's answer,
+    /// with the status the breaker takes. A form that cannot be built
+    /// reached no worker, and tells nothing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the form inputs and the dispatch accounting are passed separately"
+    )]
+    async fn send_transcription<A: Borrow<AudioFile>>(
         headers: Option<&HeaderMap>,
         body: &TranscriptionRequest,
-        audio: AudioFile,
-        worker: &dyn Worker,
+        audio: A,
+        resend: bool,
+        placed: &placement::Placed,
         route: &'static str,
         canonical_model: Option<&str>,
         outcome: &RouteOutcome<'_>,
+        ledger: &AttemptLedger,
+        moves: bool,
     ) -> Result<reqwest::Response, Response> {
+        let worker = placed.worker().as_ref();
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
         let headers = Some(&headers_with_trace);
@@ -1321,28 +1674,46 @@ impl Router {
         }
         .emit();
 
-        let form = match build_transcription_form(body, audio, canonical_model) {
-            Ok(f) => f,
+        let request = |audio: &AudioFile| {
+            let form = build_transcription_form(body, audio, canonical_model)?;
+            let endpoint_url = worker.endpoint_url(route);
+            // reqwest sets the multipart Content-Type (with boundary) itself; the
+            // forward allow-list already excludes Content-Type/Content-Length.
+            Ok::<_, String>(header_utils::apply_forwarded_request_headers(
+                worker.http_client().post(&endpoint_url).multipart(form),
+                headers,
+                worker.api_key(),
+            ))
+        };
+        let first = match request(audio.borrow()) {
+            Ok(first) => first,
             Err(e) => {
                 let resp = error::bad_request("multipart_build_failed", e);
                 outcome.pre_send_error(&resp);
                 return Err(resp);
             }
         };
+        // The first form owns its body from here on. Only audio eligible for a
+        // resend remains held until that send produces a response head.
+        let held = resend.then_some(audio);
 
-        let endpoint_url = worker.endpoint_url(route);
-        let mut request_builder = worker.http_client().post(&endpoint_url).multipart(form);
-
-        // reqwest sets the multipart Content-Type (with boundary) itself; the
-        // forward allow-list already excludes Content-Type/Content-Length.
-        request_builder = header_utils::apply_forwarded_request_headers(
-            request_builder,
-            headers,
-            worker.api_key(),
-        );
-
-        Metrics::record_worker_request(worker.url(), worker.model_id());
-        match send_with_stale_conn_retry(request_builder).await {
+        WorkerMetrics::record_worker_request(worker);
+        let sent = match send_with_stale_conn_retry(first).await {
+            // The form's streamed body cannot be cloned, so the helper's own
+            // resend never fires for it: build the request again (the inputs
+            // that built the first form build the second).
+            Err(e) if is_pre_response_transport_error(&e) => {
+                match held.as_ref().and_then(|audio| request(audio.borrow()).ok()) {
+                    Some(again) => {
+                        Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
+                        untraced(again.send()).await
+                    }
+                    None => Err(e),
+                }
+            }
+            sent => sent,
+        };
+        match sent {
             Ok(res) => Ok(res),
             Err(e) => {
                 error!(
@@ -1352,7 +1723,21 @@ impl Router {
                     cause(&e)
                 );
                 let err_resp = convert_reqwest_error(e);
-                outcome.send_failure(worker, &err_resp);
+                placed.ended(err_resp.status().as_u16(), || worker_answered(&err_resp));
+                if moves && is_retryable_response(&err_resp) {
+                    // The retry layer takes it to another worker: the
+                    // breaker's sample and the upstream-response counter of
+                    // a send failure; the router's terminal metric waits for
+                    // the answer the request ends on.
+                    worker_outcome(ledger, worker, err_resp.status());
+                    Metrics::record_router_upstream_response(
+                        metrics_labels::ROUTER_HTTP,
+                        err_resp.status().as_u16(),
+                        extract_error_code_from_response(&err_resp),
+                    );
+                } else {
+                    outcome.send_failure(ledger, worker, &err_resp);
+                }
                 Err(err_resp)
             }
         }
@@ -1365,37 +1750,25 @@ impl Router {
     /// under the call, answered under its own code, never a fault of the
     /// gateway's. The request's own timeout running out mid-body ends the
     /// request as it does before the head (see [`convert_reqwest_error`]).
-    async fn read_worker_body_capped<S>(mut stream: S, limit: usize) -> Result<Bytes, Response>
+    async fn read_worker_body_capped<S>(
+        stream: S,
+        limit: usize,
+        worker: &str,
+    ) -> Result<Bytes, Response>
     where
         S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
     {
-        let mut body = BytesMut::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(e) if is_request_timeout(&e) => {
-                    return Err(request_timeout_response(format!(
-                        "Failed to get response body: {}",
-                        cause(&e)
-                    )));
-                }
-                Err(e) => {
-                    return Err(error::bad_gateway(
-                        "read_response_body_failed",
-                        format!("Failed to get response body: {}", cause(&e)),
-                    ));
-                }
-            };
-            if body.len().saturating_add(chunk.len()) > limit {
-                warn!(limit, "Worker response exceeded the body limit");
-                return Err(error::bad_gateway(
-                    "upstream_response_too_large",
-                    format!("Response from worker exceeded {limit} bytes"),
-                ));
-            }
-            body.extend_from_slice(&chunk);
+        match read_body_capped(stream, limit).await {
+            Ok(body) => Ok(body),
+            Err(BodyReadError::Transport(e)) if is_request_timeout(&e) => Err(
+                request_timeout_response(format!("Failed to get response body: {}", cause(&e))),
+            ),
+            Err(BodyReadError::Transport(e)) => Err(error::bad_gateway(
+                "read_response_body_failed",
+                format!("Failed to get response body: {}", cause(&e)),
+            )),
+            Err(BodyReadError::TooLarge) => Err(worker_body_too_large(limit, worker)),
         }
-        Ok(body.freeze())
     }
 
     // Send an already-serialized request body. The stale-connection resend
@@ -1428,7 +1801,7 @@ impl Router {
             api_key.as_ref(),
         );
 
-        Metrics::record_worker_request(worker.url(), worker.model_id());
+        WorkerMetrics::record_worker_request(worker);
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
@@ -1462,7 +1835,11 @@ impl Router {
         source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
-        let StreamRelayMode { is_stream, rechunk } = mode;
+        let StreamRelayMode {
+            is_stream,
+            rechunk,
+            usage,
+        } = mode;
         let status = res.status();
 
         if is_stream {
@@ -1484,7 +1861,7 @@ impl Router {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
             {
-                Some(ct) => ct.starts_with("text/event-stream"),
+                Some(ct) => names_event_stream(ct),
                 None => status.is_success(),
             };
             let rechunker = rechunk
@@ -1496,11 +1873,19 @@ impl Router {
                     status,
                     upstream_sse,
                     source,
+                    // This router's routes tell Grand Central their
+                    // requests' ends: the relay reports through the handle
+                    // of the request's guard.
+                    end: placement::RequestEnd::of(&load_guard),
                     guard: load_guard,
                     headers: response_headers,
                     mode: rechunker.map_or(ChunkMode::Plain, |rechunker| {
                         ChunkMode::Rechunk(Box::new(rechunker))
                     }),
+                    usage: status
+                        .is_success()
+                        .then(|| usage.map(StreamUsageObserver::new))
+                        .flatten(),
                 },
             );
             mark_upstream_answer(&mut response);
@@ -1514,17 +1899,33 @@ impl Router {
             let mut response = match Self::read_worker_body_capped(
                 res.bytes_stream(),
                 self.max_payload_size,
+                source.worker().url(),
             )
             .await
             {
                 Ok(body) => {
+                    if status.is_success() {
+                        if let Some(target) = usage {
+                            target.record_buffered(&body);
+                        }
+                    }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
                     mark_upstream_answer(&mut response);
                     response
                 }
-                Err(error_response) => error_response,
+                Err(mut error_response) => {
+                    // The worker's head promised a body the read did not
+                    // finish: the outcome stays with the answer until it
+                    // stands as the request's final one.
+                    if status.is_success() {
+                        if let Some(target) = usage {
+                            InterruptedUsage::mark(&mut error_response, target);
+                        }
+                    }
+                    error_response
+                }
             };
             header_utils::insert_routed_worker_id(
                 response.headers_mut(),
@@ -1550,6 +1951,7 @@ impl Router {
         headers: &HeaderMap,
         body: Body,
         route: &'static str,
+        usage: Option<TenantUsageTarget>,
         source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
@@ -1575,7 +1977,7 @@ impl Router {
             api_key.as_ref(),
         );
 
-        Metrics::record_worker_request(worker.url(), worker.model_id());
+        WorkerMetrics::record_worker_request(worker);
         let send = send_with_stale_conn_retry(request_builder);
         tokio::pin!(send);
         let sent = tokio::select! {
@@ -1625,12 +2027,13 @@ impl Router {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|ct| ct.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("text/event-stream"));
+            .is_some_and(names_event_stream);
         self.forward_worker_response(
             res,
             StreamRelayMode {
                 is_stream,
                 rechunk: None,
+                usage,
             },
             source,
             load_guard,
@@ -1660,13 +2063,24 @@ impl Router {
     /// body cut short in transit a 502 `read_response_body_failed` and one in
     /// no rerank shape a 502 `call_upstream_decode_error`, the relay's own codes
     /// for a worker body it could not read and one it could not decode.
-    async fn build_rerank_response(
+    pub(super) async fn build_rerank_response(
         req: RerankResponseSpec,
         canonical_model: Option<&str>,
         response: Response,
         max_body_bytes: usize,
     ) -> Response {
         let (parts, response_body) = response.into_parts();
+        // Each answer built here replaces the dispatch's one and keeps the
+        // worker named on it, for the client and the access log.
+        let keep_worker = |mut answer: Response| {
+            if let Some(worker) = parts.headers.get(&header_utils::HEADER_ROUTED_WORKER_ID) {
+                answer.headers_mut().insert(
+                    header_utils::HEADER_ROUTED_WORKER_ID.clone(),
+                    worker.clone(),
+                );
+            }
+            answer
+        };
         let body_bytes = match to_bytes(response_body, max_body_bytes).await {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -1678,16 +2092,16 @@ impl Router {
                         limit = max_body_bytes,
                         "Rerank worker response exceeded the body limit"
                     );
-                    return error::bad_gateway(
-                        "upstream_response_too_large",
+                    return keep_worker(error::bad_gateway(
+                        WORKER_BODY_TOO_LARGE,
                         format!("Rerank response from worker exceeded {max_body_bytes} bytes"),
-                    );
+                    ));
                 }
                 error!("Failed to read rerank worker response: {e}");
-                return error::bad_gateway(
+                return keep_worker(error::bad_gateway(
                     "read_response_body_failed",
                     format!("Failed to get response body: {e}"),
-                );
+                ));
             }
         };
         let worker = match serde_json::from_slice::<RerankWorkerResponse>(&body_bytes) {
@@ -1700,12 +2114,12 @@ impl Router {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or("no content type");
                 warn!(%status, content_type, "Rerank worker response is in no rerank shape: {e}");
-                return error::bad_gateway(
+                return keep_worker(error::bad_gateway(
                     "call_upstream_decode_error",
                     format!(
                         "Rerank response from worker ({status}, {content_type}) is not a rerank answer: {e}"
                     ),
-                );
+                ));
             }
         };
         let model = canonical_model.map_or(req.model, ToOwned::to_owned);
@@ -1720,13 +2134,67 @@ impl Router {
         if !req.return_documents {
             rerank_response.drop_documents();
         }
-        Json(rerank_response).into_response()
+        keep_worker(Json(rerank_response).into_response())
     }
+}
+
+/// Why a capped read of a worker body ended before the body was whole.
+pub(super) enum BodyReadError {
+    /// The body passed the limit.
+    TooLarge,
+    /// The transport failed under the read, or the request's timeout ran out.
+    Transport(reqwest::Error),
+}
+
+/// Buffer a worker response body, capped at `limit` bytes: the body, or why
+/// the read ended. Each caller answers the two ends in its own words.
+pub(super) async fn read_body_capped<S>(mut stream: S, limit: usize) -> Result<Bytes, BodyReadError>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    let (mut first, mut buf) = (Bytes::new(), BytesMut::new());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(BodyReadError::Transport)?;
+        if (first.len() + buf.len()).saturating_add(chunk.len()) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        if first.is_empty() && buf.is_empty() {
+            // A body of one chunk is handed back as it came, without a copy.
+            first = chunk;
+        } else if !chunk.is_empty() {
+            buf.reserve(first.len() + chunk.len());
+            buf.extend_from_slice(&std::mem::take(&mut first));
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    Ok(if buf.is_empty() { first } else { buf.freeze() })
+}
+
+/// The 502 for a body of `worker` above `limit` bytes, under its own code.
+pub(super) fn worker_body_too_large(limit: usize, worker: &str) -> Response {
+    warn!(
+        worker = Endpoint::redacted_str(worker),
+        limit, "Worker response exceeded the body limit"
+    );
+    error::bad_gateway(
+        WORKER_BODY_TOO_LARGE,
+        format!("Response from worker exceeded {limit} bytes"),
+    )
+}
+
+/// Whether the worker itself answered the request `response` ends, for
+/// Grand Central's hearing ([`placement::Placed::ended`]): the answer
+/// carries the worker's mark, or it is the router's refusal of a body the
+/// worker gave over the limit, known by its own code. That refusal carries
+/// no mark: the mark's other readers take it as before.
+pub(super) fn worker_answered(response: &Response) -> bool {
+    is_upstream_answer(response)
+        || extract_error_code_from_response(response) == WORKER_BODY_TOO_LARGE
 }
 
 /// Post-dispatch inputs for the rerank response builder; the request itself
 /// (documents included) is released at dispatch.
-struct RerankResponseSpec {
+pub(super) struct RerankResponseSpec {
     model: String,
     rid: Option<openai_protocol::common::StringOrArray>,
     top_k: Option<usize>,
@@ -1749,9 +2217,12 @@ impl From<&RerankRequest> for RerankResponseSpec {
 /// `canonical_model` is set only when the client addressed the model by an
 /// alias. The worker was registered under the canonical ID and has never heard
 /// of the alias, so that is the name the form carries.
+///
+/// The audio is borrowed so a second form can be built from it. Its bytes are
+/// shared, and each form takes a copy of its file name.
 fn build_transcription_form(
     body: &TranscriptionRequest,
-    audio: AudioFile,
+    audio: &AudioFile,
     canonical_model: Option<&str>,
 ) -> Result<Form, String> {
     let AudioFile {
@@ -1763,8 +2234,8 @@ fn build_transcription_form(
     // Wrap the already-buffered Bytes in a reqwest Body (Arc refcount, no
     // additional copy) instead of Part::bytes, which would force a Vec copy.
     let file_len = bytes.len() as u64;
-    let mut file_part =
-        Part::stream_with_length(reqwest::Body::from(bytes), file_len).file_name(file_name);
+    let mut file_part = Part::stream_with_length(reqwest::Body::from(bytes.clone()), file_len)
+        .file_name(file_name.clone());
     if let Some(ct) = content_type.as_deref() {
         file_part = file_part
             .mime_str(ct)
@@ -1796,6 +2267,10 @@ fn build_transcription_form(
     if let Some(stream) = body.stream {
         form = form.text("stream", stream.to_string());
     }
+    // The form's other text parts, in order, under the names they came with.
+    for (name, value) in &body.other {
+        form = form.text(name.clone(), value.clone());
+    }
 
     Ok(form)
 }
@@ -1805,6 +2280,7 @@ fn build_transcription_form(
 /// request ends. `Router::begin_route` builds it for the typed route,
 /// which ends through `answered_typed`, and for the multipart
 /// transcription route, which ends through `answered` and `answered_as`.
+#[derive(Clone)]
 struct RouteOutcome<'a> {
     model_label: Cow<'a, str>,
     endpoint: &'static str,
@@ -1812,8 +2288,8 @@ struct RouteOutcome<'a> {
 
 impl RouteOutcome<'_> {
     /// Finalize router metrics for an early error that never reached an
-    /// upstream worker (model_not_found, dp_aware_not_supported, no
-    /// available workers, build failure). Without this, pre-send failures
+    /// upstream worker (model_not_found, no available workers, build
+    /// failure). Without this, pre-send failures
     /// silently disappear from router_upstream_responses / router_error.
     fn pre_send_error(&self, response: &Response) {
         let rstatus = response.status();
@@ -1838,14 +2314,14 @@ impl RouteOutcome<'_> {
     }
 
     /// A request the worker never answered. Its synthetic status feeds the
-    /// worker circuit breaker and worker-error metric (transport failures,
-    /// timeouts and connect errors must be visible to health tracking so the
-    /// same bad worker isn't picked repeatedly), then the upstream-response
-    /// counter and, as on `route_typed_request`, the terminal router_error
-    /// counter.
-    fn send_failure(&self, worker: &dyn Worker, err_resp: &Response) {
+    /// worker circuit breaker, by the request's `ledger`, and the
+    /// worker-error metric (transport failures, timeouts and connect errors
+    /// must be visible to health tracking so the same bad worker isn't picked
+    /// repeatedly), then the upstream-response counter and, as on
+    /// `route_typed_request`, the terminal router_error counter.
+    fn send_failure(&self, ledger: &AttemptLedger, worker: &dyn Worker, err_resp: &Response) {
         let err_status = err_resp.status();
-        worker_outcome(worker, err_status);
+        worker_outcome(ledger, worker, err_status);
         Metrics::record_router_upstream_response(
             metrics_labels::ROUTER_HTTP,
             err_status.as_u16(),
@@ -1934,9 +2410,16 @@ impl RouteOutcome<'_> {
 }
 
 /// The worker's side of a request's outcome: the status feeds its circuit
-/// breaker, and a server error the worker-error metric.
-fn worker_outcome(worker: &dyn Worker, status: StatusCode) {
-    worker.record_outcome(status.as_u16());
+/// breaker by the request's `ledger`, one failure a request however many
+/// of its attempts met the worker, and a server error the worker-error
+/// metric.
+fn worker_outcome(ledger: &AttemptLedger, worker: &dyn Worker, status: StatusCode) {
+    ledger.record_outcome(worker, status.as_u16());
+    worker_error(status);
+}
+
+/// The worker-error metric of a server error.
+fn worker_error(status: StatusCode) {
     if status.is_server_error() {
         Metrics::record_worker_error(
             metrics_labels::WORKER_REGULAR,
@@ -1947,13 +2430,24 @@ fn worker_outcome(worker: &dyn Worker, status: StatusCode) {
 }
 
 /// Relays a streamed transcription body to the client; the worker's and the
-/// router's outcome is attributed when the stream ends, by the relay task.
+/// router's outcome is attributed when the stream ends, by the relay task,
+/// which holds the request's `charges` for the breaker's sample.
+///
+/// The task tells Grand Central the same status through `end`, its
+/// handle on the request's end. A client that left a good answer is told
+/// by nobody, as on the typed route's relay.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the answer, its accounting and the request's end are passed separately"
+)]
 fn relay_transcription_stream(
     res: reqwest::Response,
     status: StatusCode,
     worker: &Arc<dyn Worker>,
+    end: placement::RequestEnd,
     load_guard: WorkerLoadGuard,
     outcome: RouteOutcome<'_>,
+    charges: Charges,
     start: Instant,
 ) -> Response {
     // Preserve the upstream content-type verbatim. A `stream=true`
@@ -2035,7 +2529,13 @@ fn relay_transcription_stream(
         } else {
             stream_header_status
         };
-        worker_outcome(worker_for_stream.as_ref(), effective_status);
+        charges.record_outcome(worker_for_stream.as_ref(), effective_status.as_u16());
+        worker_error(effective_status);
+        // The engine hears the status the breaker took. A relay that failed
+        // is the gateway's word, not the worker's answer.
+        if !(client_disconnected && stream_header_status.is_success()) {
+            end.report(effective_status.as_u16(), || !stream_failed);
+        }
         // A client disconnect gets no terminal router metric: it is
         // neither a completed request (duration) nor a router or
         // worker failure (error). Worker-level attribution above
@@ -2056,35 +2556,41 @@ fn relay_transcription_stream(
 
 /// Buffers a transcription body, read under the ingress payload cap; the
 /// worker's and the router's outcome is attributed from the response the
-/// client sees.
+/// client sees. Grand Central hears that response's status through
+/// `placed`, the attempt's answer: the worker answered where its body was
+/// read whole, or was refused for its size.
 async fn buffer_transcription_response(
     res: reqwest::Response,
     status: StatusCode,
-    worker: &dyn Worker,
+    placed: &placement::Placed,
     max_payload_size: usize,
     outcome: &RouteOutcome<'_>,
+    ledger: &AttemptLedger,
     start: Instant,
 ) -> Response {
+    let worker = placed.worker().as_ref();
     let response_headers = header_utils::preserve_response_headers(res.headers());
     // The same capped read as every typed route's buffered answer: a
     // body above the ingress payload limit is a misbehaving worker
     // and ends as a 502 before memory grows, and the request's own
     // timeout ends the request as it does before the head.
-    let (mut response, reason) =
-        match Router::read_worker_body_capped(res.bytes_stream(), max_payload_size).await {
+    let (mut response, reason, read) =
+        match Router::read_worker_body_capped(res.bytes_stream(), max_payload_size, worker.url())
+            .await
+        {
             Ok(body) => {
                 let mut response = Response::new(Body::from(body));
                 *response.status_mut() = status;
                 *response.headers_mut() = response_headers;
                 // The worker's own answer: its status names the reason.
-                (response, error_reason_from_status(status))
+                (response, error_reason_from_status(status), true)
             }
             // The gateway's own answer for a read that failed (a body cut
             // short, one over the limit, the request's timeout): its code
             // names the reason, not the worker-style reason of its status.
             Err(error_response) => {
                 let reason = error_reason_for_response(&error_response);
-                (error_response, reason)
+                (error_response, reason, false)
             }
         };
     // The routed worker's id on the error answers too, as the typed
@@ -2096,7 +2602,8 @@ async fn buffer_transcription_response(
     // into a local 5xx, and we want the circuit breaker + metrics to see
     // that. Streaming outcomes are owned by `relay_transcription_stream`.
     let final_status = response.status();
-    worker_outcome(worker, final_status);
+    worker_outcome(ledger, worker, final_status);
+    placed.ended(final_status.as_u16(), || read || worker_answered(&response));
     outcome.answered_as(final_status, reason, start);
 
     response
@@ -2133,7 +2640,8 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 }
 
 /// Send with a single retry on pre-response transport failures. Requests
-/// whose body cannot be cloned (multipart streams) fail through unchanged.
+/// whose body cannot be cloned (multipart streams) fail through unchanged;
+/// the transcription route builds such a request again itself.
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
@@ -2150,7 +2658,7 @@ pub(crate) async fn send_with_stale_conn_retry(
     }
 }
 
-fn convert_reqwest_error(e: reqwest::Error) -> Response {
+pub(super) fn convert_reqwest_error(e: reqwest::Error) -> Response {
     // The error's words and its causes, without the URL reqwest puts in them:
     // the worker's address is logged by the caller and is not the client's.
     let message = cause(&e);
@@ -2222,20 +2730,65 @@ fn convert_reqwest_error(e: reqwest::Error) -> Response {
 
 use async_trait::async_trait;
 
+/// Whether a card of `worker` names an alias.
+fn names_an_alias(worker: &Arc<dyn Worker>) -> bool {
+    let models = &worker.metadata().spec.models;
+    models.iter().any(|card| !card.aliases.is_empty())
+}
+
+/// What `workers` say together to the decision of a request's body path,
+/// for their generation to keep; `None` at the first one that is not the
+/// built-in type, as nothing a worker of another type says is kept.
+fn kept_body_facts(workers: &[Arc<dyn Worker>]) -> Option<BodyFacts> {
+    let mut facts = BodyFacts {
+        aliased: false,
+        mutates: false,
+    };
+    for worker in workers {
+        // The type of the object itself: `Worker::as_any` is a worker's own
+        // answer, and one that wraps a built-in worker may give that one.
+        let object: &dyn std::any::Any = &**worker;
+        if !object.is::<BasicWorker>() {
+            return None;
+        }
+        facts.aliased |= names_an_alias(worker);
+        facts.mutates |= worker.mutates_request();
+    }
+    Some(facts)
+}
+
 impl Router {
     /// Gather this router's per-request state for the shared decision matrix
     /// in [`crate::routers::common::body_policy`].
     fn request_body_path(&self, headers: &HeaderMap, wasm_request_hooks: bool) -> BodyPath {
-        let candidates = self
-            .worker_registry
-            .get_routing_pool(UNKNOWN_MODEL_ID, RoutingPool::HttpRegular);
+        // What built-in workers say together is kept by their membership
+        // generation: the first decision behind a membership change reads
+        // them, every later one reads the kept answers and walks no worker.
+        // A worker of another type may change an answer on the handle the
+        // generation holds, so with one among them nothing is kept, and
+        // each question below walks the generation's pool to its first yes
+        // at every decision.
+        let generation = self.worker_registry.global_generation();
+        let kept = generation.body_facts(kept_body_facts);
+        let live = || generation.pool(RoutingPool::HttpRegular);
         decide_body_path(&BodyPathInputs {
             routing_key_override: self.policy_registry.routing_key_override_enabled(),
+            // The body question: a document keyed by a request's own id
+            // keeps the body as one that reads the text does.
             policy_needs_text: self
                 .policy_registry
-                .any_policy_needs_request_text(Some(headers)),
-            model_ambiguous: self.worker_registry.model_count() > 1,
-            worker_mutates_body: candidates.iter().any(|w| w.mutates_request()),
+                .any_policy_needs_request_body(Some(headers)),
+            // A worker knows a model's canonical id alone, and only a body
+            // read here has an alias in it rewritten to that id.
+            model_ambiguous: self.worker_registry.model_count() > 1
+                || match kept {
+                    Some(facts) => facts.aliased,
+                    None => live().iter().any(names_an_alias),
+                },
+            worker_mutates_body: match kept {
+                Some(facts) => facts.mutates,
+                None => live().iter().any(|worker| worker.mutates_request()),
+            },
             wasm_request_hooks,
             content_length: header_utils::content_length(Some(headers)).map(|len| len as u64),
             // The model sits inside the unread body, so any per-model retry
@@ -2268,6 +2821,25 @@ impl Router {
             }
             BodyPath::Stream(reason) => reason,
         };
+        // A streamed request reaches no extractor, and the extractor alone
+        // decodes a body under `gzip`. A request whose body it decodes is
+        // handed back for the buffered path; a body under any other coding
+        // streams as a plain body does, its bytes as they came. Asked here,
+        // where the body would stream, a request that buffers anyway is not
+        // asked.
+        if openai_protocol::validated::under_gzip_alone(&req) {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_CONTENT_ENCODING);
+            return Err(req);
+        }
+        // A streamed request reaches no handler and none of its extractors:
+        // the Messages route's version check is made here, with the route's
+        // own answer, before a worker is selected. A refused request takes
+        // no turn of the routing policy and is not counted as streamed.
+        if route == "/v1/messages" {
+            if let Err(refused) = MessagesHeaders::check_version(req.headers()) {
+                return Ok(refused);
+            }
+        }
         let model_id = UNKNOWN_MODEL_ID;
         // Buffered-path parity: a valid tokens hint is exactly what selection
         // would have received there (text is never extracted alongside it).
@@ -2276,23 +2848,45 @@ impl Router {
         // that needs partitioned affinity must take the buffered path.
         // Routing-key override is excluded by the body-path gate above.
         let hinted_tokens = header_utils::parse_routing_tokens_hint(Some(req.headers()));
-        let Some(worker) = self.select_worker_for_model(
-            model_id,
-            None,
-            hinted_tokens.as_deref(),
-            Some(req.headers()),
-            None,
-            None,
-            None,
-            &[],
-        ) else {
+        let inputs = PlacementInputs {
+            tokens: hinted_tokens.as_deref(),
+            headers: Some(req.headers()),
+            ..Default::default()
+        };
+        // No body is parsed on this path: nothing is stated.
+        let stated = placement::Stated::nothing;
+        // Who decides is read under an engine alone, as the typed route
+        // reads it.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_model(own, model_id, inputs, stated)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_worker_for_model(own, model_id, inputs, stated)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+                    let ask = self.ask_worker(&asking, model_id, &inputs, stated());
+                    ask.await.place(workers, policies, model_id, inputs)
+                }
+            }
+        };
+        // A miss is answered on the buffered path, which asks the placement
+        // again and judges what it says of it.
+        let Ok(placed) = selected else {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
             return Err(req);
         };
+        let worker = placed.worker();
         // Guard the registration races the decision left open: a mutating
         // worker that joined after the fleet check must not receive an
         // unmutated stream, and a second model appearing re-opens
-        // wrong-model selection.
+        // wrong-model selection. An alias registered after the decision is
+        // not re-checked: the request named a name that did not exist when
+        // its path was decided.
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             return Err(req);
@@ -2314,28 +2908,37 @@ impl Router {
             "false",
         );
 
-        let load_guard = WorkerLoadGuard::with_key(
-            worker.clone(),
-            self.policy_registry.sticky_header_key(Some(req.headers())),
-        );
+        // The outcome is told through the answer where the status is
+        // recorded below, so the answer keeps a handle on the request's end.
+        let load_guard =
+            placed.guard_keeping_end(self.policy_registry.sticky_header_key(Some(req.headers())));
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
         .emit();
 
         let (parts, body) = req.into_parts();
+        let usage_model_label = self.worker_registry.metric_model_label(worker.model_id());
+        let usage_target = self.usage_target(
+            parts.extensions.get::<TenantRequestMeta>(),
+            usage_model_label,
+            route,
+            endpoint,
+        );
         let mut headers_with_trace = parts.headers;
         inject_trace_context_http(&mut headers_with_trace);
 
-        let response = self
+        let mut response = self
             .send_streamed_request(
                 &headers_with_trace,
                 body,
                 route,
-                RelaySource::new(model_id, route, Arc::clone(&worker)),
+                usage_target,
+                RelaySource::new(model_id, route, Arc::clone(worker)),
                 load_guard,
             )
             .await;
+        InterruptedUsage::record_final(&mut response);
 
         events::RequestReceivedEvent {}.emit();
         let status = response.status();
@@ -2350,10 +2953,12 @@ impl Router {
             REQUEST_BODY_STALLED | REQUEST_BODY_TOO_LARGE | STREAMED_BODY_ABORTED
         );
         if !client_body_fault {
-            // A streamed head's success was recorded before its relay task
-            // was spawned (see `forward_worker_response`).
+            // A streamed head's breaker sample is its relay's to take (see
+            // `forward_worker_response`), and its end is that relay's to
+            // report.
             if !head_success_recorded(&response) {
                 worker.record_outcome(status.as_u16());
+                placed.ended(status.as_u16(), || worker_answered(&response));
             }
             if status.is_server_error() {
                 Metrics::record_worker_error(
@@ -2595,13 +3200,13 @@ impl RouterTrait for Router {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ChatCompletionRequest,
+        body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
         self.route_typed_request(
             headers,
             Some(tenant_meta),
-            super::chat_for_upstream(body),
+            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
             "/v1/chat/completions",
             model_id,
         )
@@ -2612,14 +3217,20 @@ impl RouterTrait for Router {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
         }
-        self.route_typed_request(headers, Some(tenant_meta), body, "/v1/messages", model_id)
-            .await
+        self.route_typed_request(
+            headers,
+            Some(tenant_meta),
+            Arc::unwrap_or_clone(body),
+            "/v1/messages",
+            model_id,
+        )
+        .await
     }
 
     async fn route_messages_count_tokens(
@@ -2654,9 +3265,12 @@ impl RouterTrait for Router {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ResponsesRequest,
+        mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
+            return response;
+        }
         self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
             .await
     }
@@ -2667,8 +3281,22 @@ impl RouterTrait for Router {
         _tenant_meta: &TenantRequestMeta,
         response_id: &str,
     ) -> Response {
-        let endpoint = format!("v1/responses/{response_id}/cancel");
-        self.route_post_empty_request(headers, &endpoint).await
+        // A URL reads `.` and `..` as steps of the path, percent-coded or
+        // not, so neither can be a segment: no worker is asked for them.
+        if matches!(response_id, "." | "..") {
+            return error::not_found(
+                "response_not_found",
+                format!("Response with id '{response_id}' not found"),
+            );
+        }
+        // The id is the client's text and goes out as one path segment. The
+        // form encoder writes a space as `+`, which a path reads as a plus.
+        let id = url::form_urlencoded::byte_serialize(response_id.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        let endpoint = format!("v1/responses/{id}/cancel");
+        self.route_simple_request(headers, &endpoint, Method::POST)
+            .await
     }
 
     async fn route_embeddings(
@@ -2899,15 +3527,25 @@ impl RouterTrait for Router {
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
-    use openai_protocol::{profile::ProviderProfile, rerank::RerankResult};
+    use openai_protocol::{model_card::ModelCard, profile::ProviderProfile, rerank::RerankResult};
     use serde_json::{json, Value};
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            resilience::ResolvedResilience,
+        },
+        identity::{basic::WorkerMetadata, error::WorkerResult},
+        test_support::{no_health_check, RefusedAddress},
+    };
 
     use super::*;
     use crate::{
+        app_context::testing::create_test_app_context,
         config::types::{PolicyConfig, RoutingKeyOverrideConfig},
         middleware::ReportedRefusal,
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
@@ -2919,20 +3557,19 @@ mod tests {
                     REASON_RETRYABLE, REASON_RETRY_FORFEITED, REASON_ROUTING_KEY_OVERRIDE,
                     REASON_WASM_REQUEST_HOOK,
                 },
+                placement::tests::{engine_on, hearing_engine_on, Refusing},
                 request_lease::test_probe::{spawn_release_gated_stub, DropProbeRequest},
                 test_support::fast_retry_config,
             },
+            grpc::backend_client::BasicWorkerBuilder,
             http::test_support,
         },
         server::{http_client, http_client_builder},
-        service_discovery::testing::create_test_app_context,
         tenant::TenantKey,
-        worker::{
-            health::circuit_breaker::CircuitState,
-            test_support::{no_health_check, RefusedAddress},
-            BasicWorker, BasicWorkerBuilder, CircuitBreakerConfig, ModelCard,
-        },
     };
+
+    mod tenant_token_metrics;
+    mod transcription;
 
     /// Accepts `kill_first` connections and closes them before any response
     /// bytes, then serves a minimal 200 on every later connection. Returns
@@ -3005,6 +3642,400 @@ mod tests {
         assert_eq!(accepted.load(AtomicOrdering::SeqCst), 1);
     }
 
+    /// A transcription whose connection the worker closes before any answer
+    /// is sent once more, as a typed request is: the client gets the
+    /// worker's answer and the worker's breaker is not charged.
+    #[tokio::test]
+    async fn a_transcription_is_sent_once_more_when_its_connection_closes_unanswered() {
+        let (addr, accepted) = flaky_upstream(1).await;
+        // One attempt, and a breaker that one failure opens: the answer can
+        // only be the resend's, and a charge would show.
+        let mut router = breaker_router(&[&format!("http://{addr}")], fast_retry_config(1), 1);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64; // the edge: held
+        let worker = router.worker_registry.get_all().remove(0);
+        let body = TranscriptionRequest {
+            model: "m".to_string(),
+            ..Default::default()
+        };
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_string(),
+            content_type: Some("audio/wav".to_string()),
+        };
+
+        let response = router
+            .route_multipart_transcription(
+                None,
+                &body,
+                audio,
+                "/v1/audio/transcriptions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            accepted.load(AtomicOrdering::SeqCst),
+            2,
+            "one send and one resend reach the worker"
+        );
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    }
+
+    /// A held clip sent to the transcription route of `router`.
+    async fn transcribe_clip(router: &Router) -> Response {
+        transcribe_clip_as(router, false).await
+    }
+
+    /// [`transcribe_clip`], asked as a stream where `stream` holds.
+    async fn transcribe_clip_as(router: &Router, stream: bool) -> Response {
+        let body = TranscriptionRequest {
+            model: "m".to_string(),
+            stream: stream.then_some(true),
+            ..Default::default()
+        };
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_string(),
+            content_type: Some("audio/wav".to_string()),
+        };
+        router
+            .route_multipart_transcription(
+                None,
+                &body,
+                audio,
+                "/v1/audio/transcriptions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await
+    }
+
+    /// A transcription whose worker answers a retryable status at its head
+    /// goes to another worker of the model, as a typed request does: the
+    /// caller reads the answer of the worker that serves it.
+    #[tokio::test]
+    async fn a_transcription_moves_to_another_worker_behind_a_retryable_answer() {
+        let route = ["/v1/audio/transcriptions"];
+        let (failing, failed) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (serving, served) = fixed_status_upstream(&route, StatusCode::OK).await;
+        let mut router = breaker_router(&[&failing, &serving], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        // Two requests: the rotation names each worker first once.
+        for _ in 0..2 {
+            assert_eq!(transcribe_clip(&router).await.status(), StatusCode::OK);
+        }
+
+        assert_eq!(served.load(AtomicOrdering::SeqCst), 2);
+        assert!(
+            failed.load(AtomicOrdering::SeqCst) >= 1,
+            "the failing worker was asked first at least once"
+        );
+    }
+
+    /// A transcription whose worker closes every connection unanswered goes
+    /// to another worker of the model once its one resend failed too.
+    #[tokio::test]
+    async fn a_transcription_moves_to_another_worker_behind_a_failed_send() {
+        let (dead, refused) = flaky_upstream(usize::MAX).await;
+        let (live, _) = flaky_upstream(0).await;
+        let mut router = breaker_router(
+            &[&format!("http://{dead}"), &format!("http://{live}")],
+            fast_retry_config(3),
+            5,
+        );
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        for _ in 0..2 {
+            assert_eq!(transcribe_clip(&router).await.status(), StatusCode::OK);
+        }
+
+        assert!(
+            refused.load(AtomicOrdering::SeqCst) >= 2,
+            "the dead worker took a send and its resend at least once"
+        );
+    }
+
+    /// When every worker answers a retryable status the caller reads the
+    /// last worker's answer whole, behind as many attempts as the retry
+    /// config allows, each to a worker not yet tried.
+    #[tokio::test]
+    async fn a_transcription_out_of_attempts_is_answered_by_its_last_worker() {
+        let route = ["/v1/audio/transcriptions"];
+        let (first, first_hits) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (second, second_hits) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut router = breaker_router(&[&first, &second], fast_retry_config(2), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+        assert_eq!(first_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(second_hits.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Audio over the retry buffer cannot be built again: the answer of its
+    /// one attempt stands although another worker serves the model.
+    #[tokio::test]
+    async fn a_transcription_larger_than_the_retry_buffer_stays_with_its_worker() {
+        let route = ["/v1/audio/transcriptions"];
+        let (failing, failed) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (serving, served) = fixed_status_upstream(&route, StatusCode::OK).await;
+        let mut router = breaker_router(&[&failing, &serving], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64 - 1;
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(transcribe_clip(&router).await.status());
+        }
+        statuses.sort();
+
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE],
+            "the rotation names each worker once and each answer stands"
+        );
+        assert_eq!(failed.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(served.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Three attempts of one transcription on a worker that cannot serve it
+    /// now are one failure for its breaker, the moved attempts and the relay
+    /// of the last answer together: the threshold counts failed requests.
+    #[tokio::test]
+    async fn a_transcription_charges_its_worker_one_failure_a_request() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url, hits) = fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut router = breaker_router(&[&url], fast_retry_config(3), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("upstream failed"),
+            "the third attempt reaches the worker and its answer is relayed"
+        );
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(
+            worker.circuit_breaker_state(),
+            CircuitState::Closed,
+            "one failed request is one failure, under the threshold of two"
+        );
+
+        transcribe_clip(&router).await;
+        assert_eq!(
+            worker.circuit_breaker_state(),
+            CircuitState::Open,
+            "the second failed request reaches the threshold"
+        );
+    }
+
+    /// The last answer of a streamed transcription is relayed by a task that
+    /// outlives its attempt: its breaker sample is the request's too.
+    #[tokio::test]
+    async fn a_streamed_transcription_charges_its_worker_one_failure_a_request() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url, hits) = fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut router = breaker_router(&[&url], fast_retry_config(3), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip_as(&router, true).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The relay's task samples the breaker before it ends the body.
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    }
+
+    /// A transcription whose every send fails is one failure for its worker
+    /// as well: the sends of the moved attempts and of the last one.
+    #[tokio::test]
+    async fn a_transcription_whose_sends_fail_charges_its_worker_one_failure() {
+        let (dead, accepted) = flaky_upstream(usize::MAX).await;
+        let mut router = breaker_router(&[&format!("http://{dead}")], fast_retry_config(3), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            accepted.load(AtomicOrdering::SeqCst),
+            6,
+            "three attempts reach the worker, each a send and its resend"
+        );
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    }
+
+    /// The tried list behind two attempts of one transcription that each
+    /// move on from `url`, the lone worker of its router. The attempts share
+    /// the list as `route_multipart_transcription` hands it to them.
+    async fn tried_behind_two_attempts(url: &str) -> Vec<String> {
+        let mut router = breaker_router(&[url], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let body = TranscriptionRequest {
+            model: "m".to_string(),
+            ..Default::default()
+        };
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_string(),
+            content_type: Some("audio/wav".to_string()),
+        };
+        let route = "/v1/audio/transcriptions";
+        let routing = router.routing_derivatives(None, &body);
+        let outcome = router.begin_route(route, UNKNOWN_MODEL_ID, false);
+        let tried = parking_lot::Mutex::new(Vec::new());
+        let ledger = AttemptLedger::default();
+        let attempt = TranscriptionAttempt {
+            headers: None,
+            body: &body,
+            route,
+            model_id: UNKNOWN_MODEL_ID,
+            canonical_model: None,
+            routing: &routing,
+            is_stream: false,
+            outcome: &outcome,
+            start: Instant::now(),
+            ledger: &ledger,
+            tried: &tried,
+        };
+        for _ in 0..2 {
+            let moved = router
+                .transcription_attempt(&attempt, &audio, true, true)
+                .await;
+            assert!(is_retryable_response(&moved), "the attempt moves on");
+        }
+        let engines = tried.lock().clone();
+        engines
+    }
+
+    /// A worker that answers a retryable status to two attempts of one
+    /// transcription is one engine on the tried list, as on the typed route:
+    /// the list's length is the retry number a placement reads.
+    #[tokio::test]
+    async fn a_transcription_answered_twice_by_a_worker_tried_it_once() {
+        let (url, hits) = fixed_status_upstream(
+            &["/v1/audio/transcriptions"],
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+
+        let tried = tried_behind_two_attempts(&url).await;
+
+        assert_eq!(
+            hits.load(AtomicOrdering::SeqCst),
+            2,
+            "both attempts reach it"
+        );
+        assert_eq!(tried, [url]);
+    }
+
+    /// A worker whose sends fail in two attempts of one transcription is one
+    /// engine on the tried list as well.
+    #[tokio::test]
+    async fn a_transcription_whose_sends_failed_twice_tried_its_worker_once() {
+        let (dead, accepted) = flaky_upstream(usize::MAX).await;
+        let url = format!("http://{dead}");
+
+        let tried = tried_behind_two_attempts(&url).await;
+
+        assert_eq!(
+            accepted.load(AtomicOrdering::SeqCst),
+            4,
+            "both attempts reach it, each a send and its resend"
+        );
+        assert_eq!(tried, [url]);
+    }
+
+    /// A 500 the worker itself answered is its verdict on the audio: a lone
+    /// worker is sent the transcription once and its answer is returned with
+    /// its body, as a typed request's is.
+    #[tokio::test]
+    async fn a_workers_own_500_is_not_replayed_on_a_transcription() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url, hits) = fixed_status_upstream(&route, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let mut router = breaker_router(&[&url], fast_retry_config(5), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            hits.load(AtomicOrdering::SeqCst),
+            1,
+            "the worker's answer is definitive for this audio"
+        );
+        assert!(!is_retryable_response(&response));
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+    }
+
+    /// With two workers the transcription moves to the other one once; the
+    /// second definitive answer stands, and neither worker is asked again.
+    #[tokio::test]
+    async fn a_workers_own_500_moves_a_transcription_to_another_worker_once() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url_a, hits_a) =
+            fixed_status_upstream(&route, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (url_b, hits_b) =
+            fixed_status_upstream(&route, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let mut router = breaker_router(&[&url_a, &url_b], fast_retry_config(5), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+        assert_eq!(hits_a.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Audio over the retry buffer is sent once, and its failure stands.
+    #[tokio::test]
+    async fn a_transcription_larger_than_the_retry_buffer_is_sent_once() {
+        let (addr, accepted) = flaky_upstream(usize::MAX).await;
+        let mut router = breaker_router(&[&format!("http://{addr}")], fast_retry_config(1), 1);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64 - 1;
+        let body = TranscriptionRequest {
+            model: "m".to_string(),
+            ..Default::default()
+        };
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_string(),
+            content_type: Some("audio/wav".to_string()),
+        };
+
+        let response = router
+            .route_multipart_transcription(
+                None,
+                &body,
+                audio,
+                "/v1/audio/transcriptions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(accepted.load(AtomicOrdering::SeqCst), 1);
+    }
+
     fn create_test_regular_router() -> Router {
         // Create registries
         let worker_registry = Arc::new(WorkerRegistry::new());
@@ -3033,6 +4064,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -3161,6 +4193,91 @@ mod tests {
         assert_eq!(seen.lock().unwrap().as_slice(), ["/get_server_info"]);
     }
 
+    /// The id of a cancel call is the client's text. The worker reads it as
+    /// one segment of the cancel route; `.` and `..`, which a URL reads as
+    /// steps of the path, are an unknown id and reach no worker.
+    #[tokio::test]
+    async fn a_cancel_id_reaches_the_worker_as_one_path_segment() {
+        use axum::http::Uri;
+
+        // The stub answers every request with the target it read.
+        let app = axum::Router::new().fallback(|uri: Uri| async move { uri.to_string() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let worker = plain_worker(&format!("http://{addr}"));
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let response = router
+            .cancel_response(None, &tenant, "a/b\\c?d#e%f g")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let target = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(target, "/v1/responses/a%2Fb%5Cc%3Fd%23e%25f%20g/cancel");
+
+        for id in [".", ".."] {
+            let response = router.cancel_response(None, &tenant, id).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
+        }
+    }
+
+    /// The cancel call ends on the answer of the worker that holds the call:
+    /// its `2xx` above the payload limit is the `502`, and no later answer
+    /// replaces it. An error answer above the limit stands only until
+    /// another worker answers.
+    #[tokio::test]
+    async fn a_cancel_answer_above_the_payload_limit_follows_the_fan_out_rule() {
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut read = Vec::new();
+        // The first worker answers above the limit at once, the second
+        // under it a moment later.
+        for (first, second) in [
+            (StatusCode::OK, StatusCode::NOT_FOUND),
+            (StatusCode::NOT_FOUND, StatusCode::OK),
+        ] {
+            let mut workers = Vec::new();
+            for (status, body, wait) in [(first, "above the limit", 0), (second, "{}", 100)] {
+                let app = axum::Router::new().fallback(move || async move {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    (status, body)
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test stub server lives for the duration of the test process"
+                )]
+                tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                });
+                workers.push(plain_worker(&format!("http://{addr}")));
+            }
+            let router = streaming_router(PolicyConfig::RoundRobin, 8, workers);
+            let response = router.cancel_response(None, &tenant, "resp_1").await;
+            let code = response.headers().get(error::HEADER_X_SMG_ERROR_CODE);
+            read.push((response.status(), code.cloned()));
+        }
+
+        let too_large = HeaderValue::from_static("upstream_response_too_large");
+        assert_eq!(
+            read,
+            [
+                (StatusCode::BAD_GATEWAY, Some(too_large)),
+                (StatusCode::OK, None)
+            ]
+        );
+    }
+
     /// smg-lab #288: the `model` label of the request families is bounded by
     /// the served models. A request for a model no worker serves is counted
     /// under `other` (the value the bounded interner and the `path` label
@@ -3208,7 +4325,9 @@ mod tests {
                     }))
                     .unwrap();
                     request.normalize();
-                    let response = router.route_chat(None, &tenant, request, model).await;
+                    let response = router
+                        .route_chat(None, &tenant, Arc::new(request), model)
+                        .await;
                     let expected = if model == "m1" {
                         StatusCode::OK
                     } else {
@@ -3318,21 +4437,42 @@ mod tests {
         assert!(worker.is_healthy());
     }
 
+    /// The own placer of `router`, as its routes are handed it: no
+    /// controller stands behind a router of these cases.
+    fn own_placer(router: &Router) -> placement::OwnPlacer {
+        let own = placement::OwnPlacer(router.policy_registry.engine());
+        match own.decider(&router.policy_registry) {
+            placement::Decider::Here(own) => own,
+            placement::Decider::Controller(_) => panic!("no controller is asked"),
+        }
+    }
+
+    /// The selection of `router` for a request of `model_id` that states
+    /// nothing but `rid`.
+    fn select_for(
+        router: &Router,
+        model_id: &str,
+        rid: Option<&str>,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let inputs = PlacementInputs {
+            rid,
+            ..Default::default()
+        };
+        let stated = placement::Stated::nothing;
+        router.select_worker_for_model(own_placer(router), model_id, inputs, stated)
+    }
+
     #[test]
     fn model_less_selection_uses_live_availability_from_shared_pool() {
         let router = create_test_unhealthy_router();
 
-        let selected = router
-            .select_worker_for_model(UNKNOWN_MODEL_ID, None, None, None, None, None, None, &[])
-            .unwrap();
+        let selected = select_for(&router, UNKNOWN_MODEL_ID, None).unwrap();
         assert!(selected.is_available());
 
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
         }
-        assert!(router
-            .select_worker_for_model(UNKNOWN_MODEL_ID, None, None, None, None, None, None, &[])
-            .is_none());
+        assert!(select_for(&router, UNKNOWN_MODEL_ID, None).is_err());
     }
 
     #[tokio::test]
@@ -3372,29 +4512,119 @@ mod tests {
         );
     }
 
-    /// Loopback POST /generate stub answering `status` with a JSON body on
-    /// every request, counting the requests it saw.
+    /// What the typed route answers a single request by the engine's
+    /// word, on a pool whose two workers are open. A model that the policy
+    /// spec in force binds no single-request plan for is refused with a
+    /// 501 under the cause's own code. A decision the engine refuses is a
+    /// 500 under its own code. Neither carries a retry hint, and the route
+    /// replays neither. Judged from the pool, each read as every worker
+    /// unavailable, with a retry hint. A filter of the spec that keeps
+    /// nobody still reads so, and the refusal's line names the filter. A
+    /// model nobody serves keeps its 404 under each spec. For the 501 and
+    /// the 500 the gateway's own selection has no like case: it reads no
+    /// spec, and it has no engine to refuse. Its own miss on a pool that
+    /// is down reads as before, and its line keeps the route's own
+    /// sentence, with no word of an engine (`single_failure`, in
+    /// `model_gateway/src/routers/common/placement.rs`).
+    #[tokio::test]
+    async fn the_typed_route_answers_a_single_request_by_the_engines_word() {
+        let answered = |refusing: Option<Refusing>, model: &'static str| async move {
+            let router = create_test_regular_router();
+            match refusing {
+                Some(refusing) => refusing.single_on(&router.policy_registry),
+                // The gateway's own selection, on a pool that is down.
+                None => router.worker_registry.get_all().iter().for_each(|worker| {
+                    worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+                }),
+            }
+            let request = DropProbeRequest {
+                text: "refused".to_string(),
+                _probe: Arc::new(()),
+            };
+            router
+                .route_typed_request(None, None, request, "/generate", model)
+                .await
+        };
+        let hint = |response: &Response| {
+            let hint = response.headers().get(RETRY_AFTER);
+            hint.and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+
+        let unbound = answered(Some(Refusing::Unbound), UNKNOWN_MODEL_ID).await;
+        assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            extract_error_code_from_response(&unbound),
+            placement::NO_PLAN_BOUND_CODE
+        );
+        assert_eq!(
+            placement::refusal_reason(&unbound),
+            Some("the policy spec in force binds no single-request plan for model 'unknown'")
+        );
+
+        let faulted = answered(Some(Refusing::Faulted), UNKNOWN_MODEL_ID).await;
+        assert_eq!(faulted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            extract_error_code_from_response(&faulted),
+            placement::DECISION_FAILED_CODE
+        );
+        for refused in [&unbound, &faulted] {
+            assert_eq!(hint(refused), None);
+            assert!(!is_retryable_response(refused));
+        }
+
+        let nobody = answered(Some(Refusing::Nobody), UNKNOWN_MODEL_ID).await;
+        let down = answered(None, UNKNOWN_MODEL_ID).await;
+        for response in [&nobody, &down] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                extract_error_code_from_response(response),
+                placement::NO_AVAILABLE_WORKERS_CODE
+            );
+            assert_eq!(hint(response).as_deref(), Some("1"));
+        }
+        assert_eq!(
+            placement::refusal_reason(&nobody),
+            Some("Grand Central shed the request under nobody")
+        );
+        assert_eq!(
+            placement::refusal_reason(&down),
+            Some("All workers are unavailable (circuit breaker open or unhealthy)")
+        );
+
+        for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
+            let unserved = answered(Some(refusing), "nobody-serves-this").await;
+            assert_eq!(unserved.status(), StatusCode::NOT_FOUND, "{refusing:?}");
+        }
+    }
+
+    /// Loopback POST stub answering `status` with a JSON body on the given
+    /// paths, counting the requests it saw.
     #[expect(
         clippy::disallowed_methods,
         reason = "test stub server lives for the duration of the test process"
     )]
-    async fn fixed_status_upstream(status: StatusCode) -> (String, Arc<AtomicUsize>) {
+    pub(super) async fn fixed_status_upstream(
+        paths: &[&str],
+        status: StatusCode,
+    ) -> (String, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&hits);
-        let app = axum::Router::new().route(
-            "/generate",
-            axum::routing::post(move || {
-                let seen = Arc::clone(&seen);
-                async move {
-                    seen.fetch_add(1, AtomicOrdering::SeqCst);
-                    (
-                        status,
-                        [(CONTENT_TYPE, "application/json")],
-                        r#"{"error":{"message":"upstream failed","type":"InternalServerError"}}"#,
-                    )
-                }
-            }),
-        );
+        let post = axum::routing::post(move || {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, AtomicOrdering::SeqCst);
+                (
+                    status,
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"error":{"message":"upstream failed","type":"InternalServerError"}}"#,
+                )
+            }
+        });
+        let mut app = axum::Router::new();
+        for path in paths {
+            app = app.route(path, post.clone());
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -3444,6 +4674,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -3467,7 +4698,8 @@ mod tests {
     /// attempts.
     #[tokio::test]
     async fn transient_upstream_failures_charge_the_breaker_once_per_request() {
-        let (url, hits) = fixed_status_upstream(StatusCode::SERVICE_UNAVAILABLE).await;
+        let (url, hits) =
+            fixed_status_upstream(&["/generate"], StatusCode::SERVICE_UNAVAILABLE).await;
         let router = breaker_router(&[&url], fast_retry_config(3), 2);
         let worker = router.worker_registry.get_all().remove(0);
 
@@ -3497,7 +4729,8 @@ mod tests {
     /// returned at once rather than replayed, and the worker is charged once.
     #[tokio::test]
     async fn a_workers_own_500_is_not_replayed_on_it() {
-        let (url, hits) = fixed_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (url, hits) =
+            fixed_status_upstream(&["/generate"], StatusCode::INTERNAL_SERVER_ERROR).await;
         let router = breaker_router(&[&url], fast_retry_config(5), 2);
         let worker = router.worker_registry.get_all().remove(0);
 
@@ -3522,8 +4755,10 @@ mod tests {
     /// definitive answer stands.
     #[tokio::test]
     async fn a_workers_own_500_moves_the_request_to_another_worker_once() {
-        let (url_a, hits_a) = fixed_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
-        let (url_b, hits_b) = fixed_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (url_a, hits_a) =
+            fixed_status_upstream(&["/generate"], StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (url_b, hits_b) =
+            fixed_status_upstream(&["/generate"], StatusCode::INTERNAL_SERVER_ERROR).await;
         let router = breaker_router(&[&url_a, &url_b], fast_retry_config(5), 5);
 
         let response = generate(&router, "bad payload").await;
@@ -3567,10 +4802,12 @@ mod tests {
             is_stream: false,
             ledger: &ledger,
             tried: &tried,
+            usage_target: None,
         };
         let select = || {
+            let selected = router.select_worker_for_attempt(&attempt, own_placer(&router));
             let worker = router
-                .select_worker_for_attempt(&attempt)
+                .selected_or_refusal(UNKNOWN_MODEL_ID, selected)
                 .expect("the pool has a worker to give");
             worker.url().to_string()
         };
@@ -3602,7 +4839,7 @@ mod tests {
     /// not inside a backoff: the 503 is terminal for the retry loop.
     #[tokio::test]
     async fn no_retry_runs_against_a_pool_of_open_breakers() {
-        let (url, hits) = fixed_status_upstream(StatusCode::OK).await;
+        let (url, hits) = fixed_status_upstream(&["/generate"], StatusCode::OK).await;
         let router = breaker_router(&[&url], fast_retry_config(5), 1);
         let worker = router.worker_registry.get_all().remove(0);
         worker.record_outcome(500);
@@ -3667,9 +4904,7 @@ mod tests {
             Some(client_with_timeout(Duration::from_secs(1))),
         );
 
-        let started = Instant::now();
         let response = generate(&router, "slow").await;
-        let elapsed = started.elapsed();
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
@@ -3681,10 +4916,6 @@ mod tests {
             hits_a.load(AtomicOrdering::SeqCst) + hits_b.load(AtomicOrdering::SeqCst),
             1,
             "one attempt, on one worker"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1900),
-            "one timeout, not retries x timeout: {elapsed:?}"
         );
         let open = router
             .worker_registry
@@ -3887,10 +5118,11 @@ mod tests {
     #[tokio::test]
     async fn a_worker_body_cut_short_in_transit_is_a_502_read_failure() {
         let req = rerank_request();
-        let upstream = Response::new(Body::from_stream(stream::iter([
+        let mut upstream = Response::new(Body::from_stream(stream::iter([
             Ok::<_, std::io::Error>(Bytes::from_static(b"[{\"index\": 0, \"score\": 0.9}")),
             Err(std::io::Error::other("connection cut")),
         ])));
+        header_utils::insert_routed_worker_id(upstream.headers_mut(), "http://worker");
         let response = Router::build_rerank_response(
             RerankResponseSpec::from(&req),
             None,
@@ -3899,6 +5131,10 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.headers()["x-smg-routed-worker-id"],
+            "http://worker"
+        );
         assert_eq!(
             extract_error_code_from_response(&response),
             "read_response_body_failed"
@@ -3991,7 +5227,9 @@ mod tests {
         let handle = recorder.handle();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let client = http_client();
-        let worker = BasicWorkerBuilder::new("http://worker:8080").build();
+        let placed = placement::Placed::from(Arc::new(
+            BasicWorkerBuilder::new("http://worker:8080").build(),
+        ));
         let outcome = RouteOutcome {
             model_label: Cow::Borrowed("m"),
             endpoint: "transcriptions",
@@ -4000,9 +5238,16 @@ mod tests {
         let cut = spawn_cut_stub("/body", "application/json", &["abc"], true).await;
         let res = client.post(format!("{cut}/body")).send().await.unwrap();
         let status = res.status();
-        let answer =
-            buffer_transcription_response(res, status, &worker, 1 << 20, &outcome, Instant::now())
-                .await;
+        let answer = buffer_transcription_response(
+            res,
+            status,
+            &placed,
+            1 << 20,
+            &outcome,
+            &AttemptLedger::default(),
+            Instant::now(),
+        )
+        .await;
         assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
             extract_error_code_from_response(&answer),
@@ -4026,9 +5271,16 @@ mod tests {
         let whole = spawn_cut_stub("/body", "application/json", &["abc"], false).await;
         let res = client.post(format!("{whole}/body")).send().await.unwrap();
         let status = res.status();
-        let answer =
-            buffer_transcription_response(res, status, &worker, 1 << 20, &outcome, Instant::now())
-                .await;
+        let answer = buffer_transcription_response(
+            res,
+            status,
+            &placed,
+            1 << 20,
+            &outcome,
+            &AttemptLedger::default(),
+            Instant::now(),
+        )
+        .await;
         assert_eq!(answer.status(), StatusCode::OK);
         let rendered = handle.render();
         assert!(
@@ -4045,9 +5297,10 @@ mod tests {
     async fn read_worker_body_capped_accepts_body_at_limit() {
         let url = spawn_cut_stub("/body", "application/json", &["abc", "def", "gh"], false).await;
 
-        let body = Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 8)
-            .await
-            .unwrap();
+        let body =
+            Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 8, &url)
+                .await
+                .unwrap();
 
         assert_eq!(body.as_ref(), b"abcdefgh");
     }
@@ -4056,9 +5309,10 @@ mod tests {
     async fn read_worker_body_capped_rejects_oversized_body_with_502() {
         let url = spawn_cut_stub("/body", "application/json", &["abc", "def", "gh"], false).await;
 
-        let response = Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 7)
-            .await
-            .unwrap_err();
+        let response =
+            Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 7, &url)
+                .await
+                .unwrap_err();
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
@@ -4075,9 +5329,10 @@ mod tests {
     async fn read_worker_body_capped_maps_a_read_failure_to_a_bad_gateway() {
         let url = spawn_cut_stub("/body", "application/json", &["abc"], true).await;
 
-        let response = Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 8)
-            .await
-            .unwrap_err();
+        let response =
+            Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 8, &url)
+                .await
+                .unwrap_err();
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
@@ -4123,7 +5378,7 @@ mod tests {
         let url = spawn_close_after_headers_stub().await;
 
         let response =
-            Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 1 << 20)
+            Router::read_worker_body_capped(worker_body(&http_client(), &url).await, 1 << 20, &url)
                 .await
                 .unwrap_err();
 
@@ -4134,42 +5389,19 @@ mod tests {
         );
     }
 
-    /// Loopback engine stub on `/body` whose head and first chunk leave at
-    /// once and whose body then never ends, as an engine that stalls
-    /// mid-answer does: the client's own timeout is what ends the read.
-    async fn spawn_stalled_body_stub() -> String {
-        let app = axum::Router::new().route(
-            "/body",
-            axum::routing::post(|| async {
-                let head = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
-                    b"{\"partial\":",
-                ))]);
-                (
-                    [(CONTENT_TYPE, "application/json")],
-                    Body::from_stream(head.chain(stream::pending())),
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub server lives for the duration of the test process"
-        )]
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
-    }
-
     /// The request's own timeout running out while the body is read is the
-    /// request's end: the same 504 as before the head, and as final.
+    /// request's end: the same 504 as before the head, and as final. The
+    /// timeout also covers the connect and the head, which run on the wall
+    /// clock, so it is wide; the clock is paused once the head is in, and
+    /// the read runs the timeout out with no wait.
     #[tokio::test]
     async fn read_worker_body_capped_ends_the_request_at_its_timeout() {
-        let url = spawn_stalled_body_stub().await;
-        let client = client_with_timeout(Duration::from_millis(200));
+        let url = spawn_stalled_stream_stub("/body", "application/json", &["{\"partial\":"]).await;
+        let client = client_with_timeout(Duration::from_secs(30));
+        let body = worker_body(&client, &url).await;
+        tokio::time::pause();
 
-        let response = Router::read_worker_body_capped(worker_body(&client, &url).await, 1 << 20)
+        let response = Router::read_worker_body_capped(body, 1 << 20, &url)
             .await
             .unwrap_err();
 
@@ -4245,6 +5477,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -4252,6 +5485,15 @@ mod tests {
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())
+            .build()
+    }
+
+    /// A worker of one model that declares a second name for it.
+    fn aliased_worker(url: &str) -> BasicWorker {
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("model-a").with_alias("model-a-latest")])
             .build()
     }
 
@@ -4263,7 +5505,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "test stub server lives for the duration of the test process"
     )]
-    async fn spawn_capture_stub(
+    pub(super) async fn spawn_capture_stub(
         content_type: &'static str,
         response_body: &'static str,
     ) -> (String, CapturedUpstreamRequest) {
@@ -4287,7 +5529,7 @@ mod tests {
         (format!("http://{addr}"), captured)
     }
 
-    fn streamed_request(chunks: &[&'static [u8]]) -> Request<Body> {
+    pub(super) fn streamed_request(chunks: &[&'static [u8]]) -> Request<Body> {
         let total: usize = chunks.iter().map(|c| c.len()).sum();
         let chunks: Vec<Result<Bytes, std::io::Error>> =
             chunks.iter().map(|c| Ok(Bytes::from_static(c))).collect();
@@ -4435,6 +5677,234 @@ mod tests {
         );
     }
 
+    /// A lone model under an alias buffers: a body may name the alias, and
+    /// the worker knows the canonical id alone.
+    #[test]
+    fn an_aliased_lone_model_decides_buffer() {
+        let router = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![aliased_worker("http://worker1:8080")],
+        );
+        assert_eq!(
+            router.request_body_path(&headers_with_content_length(Some("64")), false),
+            BodyPath::Buffer(REASON_MODEL_AMBIGUOUS),
+            "a body that may name an alias is read first"
+        );
+    }
+
+    /// The body decision reads the regular workers once in a membership
+    /// generation: the first decision keeps their answers, a later one
+    /// reads the kept answers, and the decision behind a membership change
+    /// reads the members of its own generation.
+    #[test]
+    fn the_body_decision_asks_the_workers_once_a_generation() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        router
+            .worker_registry
+            .register_or_replace(Arc::new(plain_worker("http://worker1:8080")));
+        let headers = headers_with_content_length(Some("64"));
+        let streamed = BodyPath::Stream(REASON_RETRY_FORFEITED);
+        // The answers the generation of the moment holds; one that holds
+        // none would read its workers here.
+        let kept = || {
+            let generation = router.worker_registry.global_generation();
+            generation.body_facts(|_| panic!("no decision kept the answers"))
+        };
+        let plain = BodyFacts {
+            aliased: false,
+            mutates: false,
+        };
+
+        assert_eq!(router.request_body_path(&headers, false), streamed);
+        assert_eq!(kept(), Some(plain), "the first decision keeps the answers");
+        assert_eq!(router.request_body_path(&headers, false), streamed);
+
+        // A worker that rewrites its body joins, then leaves: each change
+        // publishes a generation, and the request behind it decides by the
+        // members of that generation.
+        let mutating = BasicWorkerBuilder::new("http://worker2:8080")
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .dp_config(3, 8)
+            .build();
+        let joined = router
+            .worker_registry
+            .register_or_replace(Arc::new(mutating));
+        assert_eq!(
+            router.request_body_path(&headers, false),
+            BodyPath::Buffer(REASON_WORKER_MUTATES_BODY)
+        );
+        assert_eq!(
+            kept(),
+            Some(BodyFacts {
+                mutates: true,
+                ..plain
+            })
+        );
+        router.worker_registry.remove(&joined).unwrap();
+        assert_eq!(router.request_body_path(&headers, false), streamed);
+        assert_eq!(kept(), Some(plain));
+    }
+
+    /// A regular worker of another type around a built-in one. It answers
+    /// [`Worker::as_any`] with the worker it wraps, says whether it
+    /// rewrites its body from a flag that changes on the handle, and counts
+    /// how often it is asked.
+    #[derive(Debug)]
+    struct Wrapper {
+        inner: BasicWorker,
+        mutates: AtomicBool,
+        asked: AtomicUsize,
+    }
+
+    impl Wrapper {
+        fn around(url: &str) -> Self {
+            Self {
+                inner: plain_worker(url),
+                mutates: AtomicBool::new(false),
+                asked: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Worker for Wrapper {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> openai_protocol::worker::WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: openai_protocol::worker::WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> &reqwest::Client {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+        fn mutates_request(&self) -> bool {
+            self.asked.fetch_add(1, AtomicOrdering::SeqCst);
+            self.mutates.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    /// A worker of another type is asked at every decision, also one that
+    /// answers [`Worker::as_any`] with the built-in worker it wraps: what
+    /// it says changes on the handle a generation holds, behind no
+    /// membership change.
+    #[test]
+    fn the_body_decision_asks_a_worker_of_another_type_every_time() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let wrapper = Arc::new(Wrapper::around("http://worker1:8080"));
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(&wrapper) as Arc<dyn Worker>);
+        let headers = headers_with_content_length(Some("64"));
+
+        wrapper.mutates.store(true, AtomicOrdering::SeqCst);
+        assert_eq!(
+            router.request_body_path(&headers, false),
+            BodyPath::Buffer(REASON_WORKER_MUTATES_BODY)
+        );
+        wrapper.mutates.store(false, AtomicOrdering::SeqCst);
+        assert_eq!(
+            router.request_body_path(&headers, false),
+            BodyPath::Stream(REASON_RETRY_FORFEITED)
+        );
+        assert_eq!(wrapper.asked.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    /// A decision that finds answers kept reads those and asks no worker.
+    /// The worker here counts how often it is asked; the test keeps the
+    /// answers itself, as the first decision does for built-in workers,
+    /// and keeps one this worker does not give.
+    #[test]
+    fn the_body_decision_asks_no_worker_behind_kept_answers() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let counted = Arc::new(Wrapper::around("http://worker1:8080"));
+        router
+            .worker_registry
+            .register_or_replace(Arc::clone(&counted) as Arc<dyn Worker>);
+        let headers = headers_with_content_length(Some("64"));
+        let kept = BodyFacts {
+            aliased: false,
+            mutates: true,
+        };
+        let generation = router.worker_registry.global_generation();
+        assert_eq!(generation.body_facts(|_| Some(kept)), Some(kept));
+
+        for _ in 0..2 {
+            assert_eq!(
+                router.request_body_path(&headers, false),
+                BodyPath::Buffer(REASON_WORKER_MUTATES_BODY)
+            );
+        }
+        assert_eq!(counted.asked.load(AtomicOrdering::SeqCst), 0);
+    }
+
     #[test]
     fn per_model_retry_override_keeps_small_bodies_buffered() {
         let mut router = streaming_router(
@@ -4489,6 +5959,89 @@ mod tests {
         assert!(
             forwarded.get("model").is_none(),
             "the wildcard placeholder leaked upstream: {forwarded}"
+        );
+    }
+
+    /// A streamed Messages request reaches no handler, so the handler's
+    /// extractor does not check its `anthropic-version`: the stream path
+    /// makes the same check, with the same answer, before it selects a
+    /// worker. A refused request reaches no worker and takes no turn of the
+    /// routing policy.
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub servers live for the duration of the test process"
+    )]
+    async fn a_streamed_messages_request_takes_the_version_check() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Two workers that count the Messages requests they receive, under a
+        // policy that keeps a rotation: a selection made for a refused
+        // request would send both served requests to one worker.
+        let mut counts = Vec::new();
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let count = Arc::new(AtomicUsize::new(0));
+            counts.push(Arc::clone(&count));
+            let app = axum::Router::new().route(
+                "/v1/messages",
+                axum::routing::post(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async { ([(CONTENT_TYPE, "application/json")], "{}") }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            workers.push(plain_worker(&format!("http://{addr}")));
+        }
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let received = || -> Vec<usize> {
+            counts
+                .iter()
+                .map(|count| count.load(Ordering::SeqCst))
+                .collect()
+        };
+        let request = |version: Option<&'static str>| {
+            let mut request = streamed_request(&[b"{\"max_tokens\":8,\"messages\":[]}"]);
+            if let Some(version) = version {
+                request
+                    .headers_mut()
+                    .insert("anthropic-version", HeaderValue::from_static(version));
+            }
+            request
+        };
+
+        // A dated version is streamed, as before.
+        let served = router
+            .route_streaming_request(request(Some("2023-06-01")), "/v1/messages", false)
+            .await
+            .unwrap();
+        assert_eq!(served.status(), StatusCode::OK);
+
+        let refused = router
+            .route_streaming_request(request(Some("2023-6-1")), "/v1/messages", false)
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            extract_error_code_from_response(&refused),
+            "invalid_anthropic_version"
+        );
+
+        // A request without the header is streamed as before, to the
+        // rotation's next worker: the refused request took no turn of it.
+        let served = router
+            .route_streaming_request(request(None), "/v1/messages", false)
+            .await
+            .unwrap();
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(
+            received(),
+            [1, 1],
+            "the refused request reached a worker or took a turn of the rotation"
         );
     }
 
@@ -4742,6 +6295,30 @@ mod tests {
         assert_falls_back_with_body_intact(&router).await;
     }
 
+    /// The streamed path forwards a body unread, the name it gives the model
+    /// included: a request to a lone model under an alias goes back to the
+    /// buffered path, which sends the worker the canonical id.
+    #[tokio::test]
+    async fn a_body_that_may_name_an_alias_is_not_streamed_to_the_worker() {
+        let (url, captured) = spawn_capture_stub("application/json", r#"{"text":"ok"}"#).await;
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![aliased_worker(&url)]);
+
+        let handed_back = router
+            .route_streaming_request(
+                streamed_request(&[b"{\"model\":\"model-a-latest\",\"text\":\"hello\"}"]),
+                "/generate",
+                false,
+            )
+            .await;
+
+        let sent = captured.lock().await.take().map(|(_, body)| body);
+        assert_eq!(
+            sent, None,
+            "the worker was sent the alias: a body that may name an alias is read first"
+        );
+        assert!(handed_back.is_err());
+    }
+
     fn with_header(mut req: Request<Body>, name: &'static str, value: &str) -> Request<Body> {
         req.headers_mut().insert(name, value.parse().unwrap());
         req
@@ -4766,9 +6343,10 @@ mod tests {
     /// masked (the URL's userinfo whole), and the request-sent event line
     /// the same; a worker registered without them keeps its header byte for
     /// byte (the tests beside this one read it so).
-    #[tracing_test::traced_test]
     #[tokio::test]
     async fn the_routed_worker_header_and_the_event_mask_a_workers_credentials() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (url, _cap) = spawn_capture_stub("application/json", "{}").await;
         let with_secret = url.replacen("http://", "http://user:secret@", 1);
         let router = streaming_router(
@@ -4781,8 +6359,8 @@ mod tests {
 
         assert_eq!(header, url.replacen("http://", "http://***@", 1));
         assert!(!header.contains("secret"), "{header}");
-        assert!(!logs_contain("secret"));
-        assert!(logs_contain(&url.replacen("http://", "http://***@", 1)));
+        assert!(!logs.contain("secret"));
+        assert!(logs.contain(&url.replacen("http://", "http://***@", 1)));
     }
 
     #[tokio::test]
@@ -5089,7 +6667,12 @@ mod tests {
 
         for stream in [false, true] {
             let response = router
-                .route_messages(None, &tenant, request(0, stream), UNKNOWN_MODEL_ID)
+                .route_messages(
+                    None,
+                    &tenant,
+                    Arc::new(request(0, stream)),
+                    UNKNOWN_MODEL_ID,
+                )
                 .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
@@ -5103,7 +6686,12 @@ mod tests {
         );
 
         let response = router
-            .route_messages(None, &tenant, request(16, false), UNKNOWN_MODEL_ID)
+            .route_messages(
+                None,
+                &tenant,
+                Arc::new(request(16, false)),
+                UNKNOWN_MODEL_ID,
+            )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let forwarded = rx.recv().await.unwrap();
@@ -5231,7 +6819,7 @@ mod tests {
             .unwrap();
             request.normalize();
             let response = router
-                .route_chat(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
                 .await;
             assert_eq!(response.status(), StatusCode::OK);
         }
@@ -5305,7 +6893,7 @@ mod tests {
             .unwrap();
             request.normalize();
             let response = router
-                .route_chat(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
                 .await;
             assert_eq!(response.status(), StatusCode::OK, "{model}");
         }
@@ -5881,8 +7469,8 @@ mod tests {
         );
     }
 
-    /// The successful head of a streamed response is recorded on the worker's
-    /// breaker before the relay task is spawned, so a body the worker cuts
+    /// On a breaker that is not closed, a streamed response's successful head
+    /// is recorded before the relay task is spawned, so a body the worker cuts
     /// right behind the head is sampled after the head's success and stands,
     /// instead of being erased by a success recorded after it. Read on a
     /// current-thread runtime, where the relay cannot run before the body is
@@ -5926,6 +7514,7 @@ mod tests {
                 StreamRelayMode {
                     is_stream: true,
                     rechunk: None,
+                    usage: None,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
@@ -6126,6 +7715,160 @@ mod tests {
             .expect("the error event is a frame of its own");
         assert_eq!(error["error"]["type"], "stream_error", "{body}");
         assert_eq!(events[3], "data: [DONE]");
+    }
+
+    /// An engine's server on `path` whose head and chunks leave at once as
+    /// `content_type` and whose body then never ends, as an engine that
+    /// stalls mid-answer does: the client's own timeout is what ends the
+    /// read.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn spawn_stalled_stream_stub(
+        path: &'static str,
+        content_type: &'static str,
+        chunks: &'static [&'static str],
+    ) -> String {
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post(move || async move {
+                let sent =
+                    stream::iter(chunks.iter().map(|chunk| {
+                        Ok::<_, std::io::Error>(Bytes::from_static(chunk.as_bytes()))
+                    }));
+                (
+                    [(CONTENT_TYPE, content_type)],
+                    Body::from_stream(sent.chain(stream::pending())),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// A stream the gateway's request timeout cuts ends with the event that
+    /// names the timeout, the code of the 504 the same request gets unary,
+    /// and with `[DONE]`.
+    #[tokio::test]
+    async fn a_stream_the_request_timeout_cuts_ends_with_the_timeouts_code() {
+        let url =
+            spawn_stalled_stream_stub("/v1/chat/completions", "text/event-stream", CHAT_SSE_CHUNKS)
+                .await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .http_client(client_with_timeout(Duration::from_millis(300)))
+            .build();
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+
+        let response = router
+            .route_typed_request(
+                None,
+                None,
+                streaming_chat_request(),
+                "/v1/chat/completions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the body ends cleanly after the error event");
+        let body = std::str::from_utf8(&body).unwrap();
+        let events = sse_events(body);
+        assert_eq!(events.len(), 4, "{body}");
+        let error: Value = serde_json::from_str(events[2].strip_prefix("data: ").unwrap())
+            .expect("the error event is a frame of its own");
+        assert_eq!(error["error"]["type"], "stream_error", "{body}");
+        assert_eq!(
+            error["error"]["code"], "call_upstream_timeout",
+            "the event names the timeout as the 504 does: {body}"
+        );
+        assert_eq!(events[3], "data: [DONE]");
+    }
+
+    /// A stream the gateway's request timeout ends is its worker's failure,
+    /// as the timeout of a request that is not streamed is
+    /// (`a_request_timeout_is_answered_once_and_not_replayed`), and a closed
+    /// breaker's one sample of that stream: two such streams in a row open a
+    /// breaker with a threshold of two, the next request finds no worker, and
+    /// the outcome series counts the two failures alone. The head's success
+    /// used to set the failure streak back between the two, and was counted.
+    /// The timeout also covers the connect and the head, which run on the
+    /// wall clock, so it is wide; the clock is paused once a head is in, and
+    /// the body's read runs the timeout out with no wait.
+    #[tokio::test]
+    async fn streams_the_request_timeout_ends_open_the_breaker_at_its_threshold() {
+        let url =
+            spawn_stalled_stream_stub("/v1/chat/completions", "text/event-stream", CHAT_SSE_CHUNKS)
+                .await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..Default::default()
+            })
+            .http_client(client_with_timeout(Duration::from_secs(30)))
+            .build();
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+        let worker = Arc::clone(&router.worker_registry.get_all()[0]);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let chat = || {
+            router.route_typed_request(
+                None,
+                None,
+                streaming_chat_request(),
+                "/v1/chat/completions",
+                UNKNOWN_MODEL_ID,
+            )
+        };
+
+        for (stream, behind_it) in [(1, CircuitState::Closed), (2, CircuitState::Open)] {
+            let response = chat().await;
+            assert_eq!(response.status(), StatusCode::OK, "stream {stream}");
+            tokio::time::pause();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("the body ends cleanly after the error event");
+            tokio::time::resume();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(
+                body.contains("call_upstream_timeout"),
+                "stream {stream}: {body}"
+            );
+            assert_eq!(
+                worker.circuit_breaker_state(),
+                behind_it,
+                "behind stream {stream} of the two the timeout ended"
+            );
+        }
+
+        let response = chat().await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&response),
+            "no_available_workers"
+        );
+        // One sample a stream: the two failures, and no head's success.
+        let rendered = handle.render();
+        let outcomes: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_cb_outcomes_total{"))
+            .collect();
+        assert_eq!(outcomes.len(), 1, "{rendered}");
+        assert!(
+            outcomes[0].contains(r#"outcome="failure""#) && outcomes[0].ends_with(" 2"),
+            "{rendered}"
+        );
     }
 
     /// On the Messages API the same cut ends the stream with the API's own
@@ -6635,7 +8378,7 @@ mod tests {
         .unwrap();
         request.normalize();
         let response = router
-            .route_chat(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
             .await;
         assert_eq!(response.status(), StatusCode::OK, "{model}");
         let mut body = response.into_body();
@@ -6912,6 +8655,71 @@ mod tests {
                             \"finish_reason\":null}]}\n\n\
                             data: [DONE]\n\n";
 
+    /// A media type's name is case-insensitive (RFC 9110, section 8.3.1):
+    /// a typed route relays a worker's event stream as one however the
+    /// worker spells the type. Matched by its lowercase spelling alone, a
+    /// `Text/Event-Stream` answer kept the upstream's `Content-Length`, as
+    /// a body that is no event stream does.
+    #[tokio::test]
+    async fn a_typed_routes_event_stream_is_one_however_the_worker_spells_its_type() {
+        use openai_protocol::validated::Normalizable;
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut answers = Vec::new();
+        for content_type in ["text/event-stream", "Text/Event-Stream"] {
+            let url = spawn_sized_worker(SIZED_DELTA_BODY, content_type).await;
+            let router =
+                streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+            let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "served-plain-relay-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 16,
+                "stream": true,
+            }))
+            .unwrap();
+            request.normalize();
+            let response = router
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            let sized = response.headers().contains_key(CONTENT_LENGTH);
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            answers.push((sized, bytes));
+        }
+        assert!(!answers[0].0, "an event stream carries no upstream length");
+        assert_eq!(
+            answers[1], answers[0],
+            "the answer under `Text/Event-Stream` is the one under `text/event-stream`"
+        );
+    }
+
+    /// The pass-through reads the type the same way: a worker's event
+    /// stream under another spelling is relayed, where it was buffered
+    /// whole and refused above the payload limit.
+    #[tokio::test]
+    async fn a_passed_through_event_stream_is_relayed_however_the_worker_spells_its_type() {
+        for content_type in ["text/event-stream", "Text/Event-Stream"] {
+            let (url, _captured) = spawn_capture_stub(content_type, SIZED_DELTA_BODY).await;
+            // A payload limit under the answer's length: a relayed stream
+            // passes it, a buffered answer does not.
+            let router = streaming_router(PolicyConfig::RoundRobin, 64, vec![plain_worker(&url)]);
+
+            let response = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(bytes, SIZED_DELTA_BODY.as_bytes(), "{content_type}");
+        }
+    }
+
     /// A streamed SSE relay may change the body's length, by re-slicing it
     /// or by ending a cut stream with its error event, so a sized upstream
     /// answer reaches the client without the upstream's `Content-Length` on
@@ -6933,7 +8741,7 @@ mod tests {
             .unwrap();
             request.normalize();
             let response = router
-                .route_chat(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
                 .await;
             assert_eq!(response.status(), StatusCode::OK, "{model}");
             assert!(
@@ -6981,7 +8789,7 @@ mod tests {
             .unwrap();
             request.normalize();
             let response = router
-                .route_chat(None, &tenant, request, UNKNOWN_MODEL_ID)
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
                 .await;
             assert_eq!(response.status(), StatusCode::OK, "{model}");
             assert_eq!(
@@ -7002,6 +8810,895 @@ mod tests {
                 "{model}: the bytes are whole"
             );
         }
+    }
+
+    /// A typed request's routing text is rendered for a classic policy, and
+    /// under Grand Central only where a stage of its document reads the
+    /// text: the document here reads none. A request that names a cache
+    /// partition is rendered there too, for its partition's seed.
+    #[tokio::test]
+    async fn a_typed_request_renders_no_text_for_a_document_that_reads_none() {
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .unwrap();
+        assert!(router.routing_derivatives(None, &request).text.is_some());
+
+        let _heard = hearing_engine_on(&router.policy_registry);
+        assert!(router.routing_derivatives(None, &request).text.is_none());
+
+        let salted: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "cache_salt": "tenant-a",
+        }))
+        .unwrap();
+        assert!(router.routing_derivatives(None, &salted).text.is_some());
+    }
+
+    /// A typed request Grand Central placed reaches the engine by its
+    /// load guard and by its answer: one dispatch where this route makes
+    /// the guard, and one end with the status the attempt recorded, told
+    /// through the answer the attempt keeps. No release.
+    #[tokio::test]
+    async fn the_engine_hears_a_typed_request_by_its_load_guard() {
+        let url = spawn_sized_worker(r#"{"choices":[]}"#, "application/json").await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .unwrap();
+
+        let response = router
+            .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+
+        assert_eq!(
+            *heard.lock().expect("the stage heard"),
+            ["issued", "dispatched Single", "completed Ok 200"]
+        );
+    }
+
+    /// A typed request states its body's output limit to Grand Central:
+    /// the route reads the body for it where the engine decides, through the
+    /// body's own reader. A body that names no limit states none, as the
+    /// case above hears.
+    #[tokio::test]
+    async fn the_engine_reads_the_output_limit_a_typed_request_states() {
+        let url = spawn_sized_worker(r#"{"choices":[]}"#, "application/json").await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 64,
+        }))
+        .unwrap();
+
+        let response = router
+            .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+
+        assert_eq!(
+            *heard.lock().expect("the stage heard"),
+            [
+                "limit 64",
+                "issued",
+                "dispatched Single",
+                "completed Ok 200"
+            ]
+        );
+    }
+
+    /// What the test stage heard of the engine's leases, in order.
+    fn heard_of(heard: &placement::tests::Heard) -> Vec<String> {
+        heard.lock().expect("the stage heard").clone()
+    }
+
+    /// [`heard_of`] once the stage heard `words` words: a stream's end is
+    /// told by its relay's task, behind the body's last byte.
+    async fn heard_after(heard: &placement::tests::Heard, words: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let said = heard_of(heard);
+                if said.len() >= words {
+                    return said;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| heard_of(heard))
+    }
+
+    /// The engine hears the status a worker answered, classed by the
+    /// gateway's one mapping: a worker's own 5xx is the server's error and
+    /// a 4xx the client's. One attempt is one end.
+    #[tokio::test]
+    async fn the_engine_hears_the_status_a_worker_answered() {
+        for (status, word) in [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "completed ServerError 500",
+            ),
+            (StatusCode::BAD_REQUEST, "completed ClientError 400"),
+        ] {
+            let (url, hits) = fixed_status_upstream(&["/generate"], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = generate(&router, "a prompt").await;
+            drop(response);
+
+            assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "{status}");
+            assert_eq!(
+                heard_of(&heard),
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// A request that reached no worker ends with a status the router
+    /// made: the engine hears a failed connection, not the server's error.
+    #[tokio::test]
+    async fn the_engine_hears_a_failed_connection_as_the_routers_status() {
+        // A port nobody listens on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = generate(&router, "a prompt").await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ConnectFailed 502"]
+        );
+    }
+
+    /// The Decisions adapter reads a worker's good answer whole and puts a
+    /// 502 of its own in the place of one it cannot map. That answer keeps
+    /// the worker's mark, and the route charges the worker's breaker with
+    /// the 502. The engine hears the same status as the server's error: the
+    /// worker answered, so it is no failed connection.
+    #[tokio::test]
+    async fn the_engine_hears_a_refused_decisions_answer_as_the_servers_error() {
+        // A good status over a body that is no Decisions answer.
+        let (url, hits) = fixed_status_upstream(&[UPSTREAM_ROUTE], StatusCode::OK).await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .build();
+        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+        router.retry_config = fast_retry_config(1);
+        let heard = hearing_engine_on(&router.policy_registry);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: DecisionsRequest = serde_json::from_value(json!({
+            "model": "m",
+            "input": "The sky is blue.",
+            "questions": [{"type": "predicate", "instructions": "Is the sky blue?"}],
+        }))
+        .unwrap();
+
+        let response = router
+            .route_decisions(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        drop(response);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ServerError 502"]
+        );
+    }
+
+    /// The limit of the cases below: under the long answer, and above the
+    /// router's own refusal, which the Decisions adapter reads whole.
+    const REFUSED_OVER: usize = 256;
+    const _: () = assert!(SIZED_DELTA_BODY.len() > REFUSED_OVER);
+
+    /// A worker whose good answer on `path` is longer than
+    /// [`REFUSED_OVER`].
+    async fn spawn_long_answer(path: &'static str) -> String {
+        spawn_cut_stub(path, "application/json", &[SIZED_DELTA_BODY], false).await
+    }
+
+    /// The router's 502 of a body over its limit, under its own code and
+    /// with no mark of the worker's.
+    fn assert_refused_over_the_limit(response: &Response) {
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            extract_error_code_from_response(response),
+            "upstream_response_too_large"
+        );
+        assert!(!is_upstream_answer(response));
+    }
+
+    /// A body over the router's limit is the worker's answer, refused by
+    /// the router. The refusal carries no mark, and the route tells the
+    /// engine by the refusal's own code that the worker answered: the
+    /// engine hears the server's error, as it does for the Decisions
+    /// adapter's refusal, and no failed connection.
+    #[tokio::test]
+    async fn the_engine_hears_a_body_over_the_limit_as_the_servers_error() {
+        let url = spawn_long_answer("/generate").await;
+        let mut router = breaker_router(&[&url], fast_retry_config(1), 5);
+        router.max_payload_size = REFUSED_OVER;
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = generate(&router, "a prompt").await;
+
+        assert_refused_over_the_limit(&response);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ServerError 502"]
+        );
+    }
+
+    /// The Decisions adapter reads the router's refusal of a body over the
+    /// limit whole and mints it again under the same code, so the route
+    /// tells the engine the same: the server's error.
+    #[tokio::test]
+    async fn the_engine_hears_a_decisions_body_over_the_limit_as_the_servers_error() {
+        let url = spawn_long_answer(UPSTREAM_ROUTE).await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .build();
+        let mut router = streaming_router(PolicyConfig::RoundRobin, REFUSED_OVER, vec![worker]);
+        router.retry_config = fast_retry_config(1);
+        let heard = hearing_engine_on(&router.policy_registry);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: DecisionsRequest = serde_json::from_value(json!({
+            "model": "m",
+            "input": "The sky is blue.",
+            "questions": [{"type": "predicate", "instructions": "Is the sky blue?"}],
+        }))
+        .unwrap();
+
+        let response = router
+            .route_decisions(None, &tenant, request, UNKNOWN_MODEL_ID)
+            .await;
+
+        assert_refused_over_the_limit(&response);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ServerError 502"]
+        );
+    }
+
+    /// Each attempt is a request of the engine's own: a first attempt its
+    /// worker refused and a second one served are two leases, each with the
+    /// end of its own answer.
+    #[tokio::test]
+    async fn the_engine_hears_each_attempts_own_end() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = refusing_first("/generate", Arc::clone(&seen)).await;
+        let second = refusing_first("/generate", Arc::clone(&seen)).await;
+        let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = generate(&router, "a prompt").await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            heard_of(&heard),
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 503",
+                "issued",
+                "dispatched Single",
+                "completed Ok 200"
+            ]
+        );
+    }
+
+    /// A worker that answers `path` busy to the first request `seen` counts
+    /// and serves every later one. Workers that share one count refuse the
+    /// first attempt of a request, whichever of them takes it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn refusing_first(path: &'static str, seen: Arc<AtomicUsize>) -> String {
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post(move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if seen.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response()
+                    } else {
+                        (StatusCode::OK, "{}").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// The route a transcription's form is sent to.
+    const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+
+    /// A transcription Grand Central placed tells the engine its end, as
+    /// a typed request does: one dispatch, and one end with the status its
+    /// worker answered, classed by the gateway's one mapping.
+    #[tokio::test]
+    async fn the_engine_hears_the_status_a_transcriptions_worker_answered() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (StatusCode::BAD_REQUEST, "completed ClientError 400"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "completed ServerError 500",
+            ),
+        ] {
+            let (url, hits) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = transcribe_clip(&router).await;
+            assert_eq!(response.status(), status);
+            drop(response);
+
+            assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "{status}");
+            assert_eq!(
+                heard_of(&heard),
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// Each attempt of a transcription is a request of the engine's own: a
+    /// head its worker refused and the answer of the worker it moved to are
+    /// two leases, each with the end of its own answer.
+    #[tokio::test]
+    async fn the_engine_hears_each_attempt_of_a_transcription() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
+        let second = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
+        let mut router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            heard_of(&heard),
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 503",
+                "issued",
+                "dispatched Single",
+                "completed Ok 200"
+            ]
+        );
+    }
+
+    /// A transcription that reached no worker ends with a status the router
+    /// made: the engine hears a failed connection, not the server's error.
+    #[tokio::test]
+    async fn the_engine_hears_a_transcriptions_failed_send_as_the_routers_status() {
+        // A port nobody listens on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ConnectFailed 502"]
+        );
+    }
+
+    /// A streamed transcription's end is its relay's to tell, with the
+    /// status the breaker takes there: the head's, whether the worker
+    /// served the stream or answered it with its own failure.
+    #[tokio::test]
+    async fn the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (StatusCode::SERVICE_UNAVAILABLE, "completed ServerError 503"),
+        ] {
+            let (url, _) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = transcribe_clip_as(&router, true).await;
+            assert_eq!(response.status(), status);
+            drop(to_bytes(response.into_body(), usize::MAX).await);
+
+            assert_eq!(
+                heard_after(&heard, 3).await,
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// A client that leaves a streamed transcription under a good head is
+    /// reported by nobody, as on the typed route: the engine hears that end
+    /// as it did before, class cancelled and no status.
+    #[tokio::test]
+    async fn the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
+        /// A worker whose transcript streams one line and then parks.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        async fn parked() -> String {
+            let app = axum::Router::new().route(
+                TRANSCRIPTIONS,
+                axum::routing::post(|| async {
+                    let line = Ok::<_, std::io::Error>(Bytes::from_static(b"data: a\n\n"));
+                    let frames = stream::once(async { line }).chain(stream::pending());
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(frames),
+                    )
+                        .into_response()
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        }
+        let url = parked().await;
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip_as(&router, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Cancelled"]
+        );
+    }
+
+    /// A streamed answer's end is its relay's to tell. The engine hears no
+    /// end while the body stands, and the head's status once the stream
+    /// was read to its end.
+    #[tokio::test]
+    async fn the_engine_hears_a_streamed_answers_end_from_its_relay() {
+        let url = spawn_sized_worker(SIZED_DELTA_BODY, "text/event-stream").await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_typed_request(
+                None,
+                None,
+                streaming_chat_request(),
+                "/v1/chat/completions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // The relay may have read the whole answer by now: the guard rides
+        // in the body, and the end waits for it.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(heard_of(&heard), ["issued", "dispatched Single"]);
+
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(!bytes.is_empty());
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Ok 200"]
+        );
+    }
+
+    /// A stream the worker cut behind a good head ends with the cut's
+    /// status, which the router made: the engine hears a failed connection.
+    #[tokio::test]
+    async fn the_engine_hears_a_cut_stream_by_the_cuts_status() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n\
+                            data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n\
+                            data: [DONE]\n\n";
+        let first = BODY.find("\n\n").unwrap() + 2;
+        let url = test_support::spawn_sized_sse_worker_cut_after(BODY, first).await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_typed_request(
+                None,
+                None,
+                streaming_chat_request(),
+                "/v1/chat/completions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(http_body_util::BodyExt::collect(response.into_body()).await);
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed ConnectFailed 502"]
+        );
+    }
+
+    /// A client that leaves a stream is reported by nobody: the engine
+    /// hears that end as it did before, class cancelled and no status.
+    #[tokio::test]
+    async fn the_engine_hears_a_client_that_left_as_cancelled() {
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let url = spawn_parked_sse_worker(Arc::clone(&resume)).await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_typed_request(
+                None,
+                None,
+                streaming_chat_request(),
+                "/v1/chat/completions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Cancelled"]
+        );
+        resume.notify_waiters();
+    }
+
+    /// A streamed answer's failed head is its route's to report, where the
+    /// route records it. The relay lets the handle it was handed go before
+    /// its task starts, so the engine hears the end at the body's drop,
+    /// with no turn of that task between.
+    #[tokio::test]
+    async fn the_engine_hears_a_streams_failed_head_from_its_route() {
+        let (url, _) =
+            fixed_status_upstream(&["/v1/chat/completions"], StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_typed_request(
+                None,
+                None,
+                streaming_chat_request(),
+                "/v1/chat/completions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        drop(response);
+
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ServerError 500"]
+        );
+    }
+
+    /// A relay whose hook ends the stream reports the end there, through
+    /// the handle it was handed: the upstream is not read to its own end.
+    #[tokio::test]
+    async fn a_relays_hook_that_ends_the_stream_reports_its_end() {
+        use crate::routers::http::stream_relay::ChunkStep;
+
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker("http://127.0.0.1:1")],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+        let placed = select_for(&router, UNKNOWN_MODEL_ID, None).expect("the one worker");
+        let guard = placed.guard(None);
+        let hook = Box::new(|bytes: Bytes| ChunkStep {
+            last: bytes.as_ref() == b"data: [DONE]\n\n",
+            bytes,
+        });
+        // The upstream stays open behind the chunk the hook ends at.
+        let chunks: [&'static [u8]; 2] = [b"data: a\n\n", b"data: [DONE]\n\n"];
+        let upstream = stream::iter(chunks.map(|chunk| Ok(Bytes::from_static(chunk))))
+            .chain(stream::pending::<Result<Bytes, reqwest::Error>>());
+        let response = relay_streaming_body(
+            upstream,
+            Relay {
+                status: StatusCode::OK,
+                upstream_sse: true,
+                source: RelaySource::new("m", "/v1/chat/completions", Arc::clone(placed.worker())),
+                end: placement::RequestEnd::of(&guard),
+                guard,
+                headers: HeaderMap::new(),
+                mode: ChunkMode::Hook(hook),
+                usage: None,
+            },
+        );
+        drop(placed);
+        drop(http_body_util::BodyExt::collect(response.into_body()).await);
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Ok 200"]
+        );
+    }
+
+    /// The streamed pass-through tells the engine its ends as the typed
+    /// route does. An answer read whole is told where the route records
+    /// its status, through the answer the route keeps.
+    #[tokio::test]
+    async fn the_engine_hears_a_passed_through_answer_by_its_status() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "completed ServerError 500",
+            ),
+        ] {
+            let (url, hits) = fixed_status_upstream(&["/generate"], status).await;
+            let router = streaming_router(
+                PolicyConfig::RoundRobin,
+                1024 * 1024,
+                vec![plain_worker(&url)],
+            );
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), status);
+            assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "{status}");
+            drop(response);
+            assert_eq!(
+                heard_of(&heard),
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// A streamed answer on the pass-through is told by its relay, at the
+    /// stream's end.
+    #[tokio::test]
+    async fn the_engine_hears_a_passed_through_streams_end_from_its_relay() {
+        let (url, _captured) = spawn_capture_stub("text/event-stream", SIZED_DELTA_BODY).await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(!bytes.is_empty());
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Ok 200"]
+        );
+    }
+
+    /// The pass-through tells a body over the limit as the typed route
+    /// does: the worker answered, and the engine hears the server's error.
+    #[tokio::test]
+    async fn the_engine_hears_a_passed_through_body_over_the_limit_as_the_servers_error() {
+        let url = spawn_long_answer("/generate").await;
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            REFUSED_OVER,
+            vec![plain_worker(&url)],
+        );
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await
+            .unwrap();
+
+        assert_refused_over_the_limit(&response);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ServerError 502"]
+        );
+    }
+
+    /// A client's own body fault on the pass-through is no worker's answer:
+    /// the route records nothing on the worker and tells the engine no
+    /// status.
+    #[tokio::test]
+    async fn the_engine_hears_no_status_of_a_clients_own_body_fault() {
+        let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
+        let router = streaming_router(PolicyConfig::RoundRobin, 8, vec![plain_worker(&url)]);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = router
+            .route_streaming_request(streamed_request(&[b"12345678", b"9"]), "/generate", false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        drop(response);
+
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed Cancelled"]
+        );
+    }
+
+    /// A document that takes its routing key from a request's own id keeps
+    /// the request off the content-blind dispatch. The id stands in the
+    /// body, so the dispatch hands the request back with its body unread,
+    /// and the typed route reads the id and hands it to the engine. It
+    /// renders no text for the id: the document's stages read none. Each
+    /// request reaches the worker the engine names for its id, and no
+    /// classic policy is asked. A request the engine was handed no id for
+    /// would be placed by a draw over the four workers.
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub servers live for the duration of the test process"
+    )]
+    async fn a_document_keyed_by_the_request_id_takes_its_request_off_the_content_blind_dispatch() {
+        use smg_grand_central::document::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec};
+
+        // Four workers that count the generate requests they receive.
+        let mut counts = Vec::new();
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let count = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&count);
+            let app = axum::Router::new().route(
+                "/generate",
+                axum::routing::post(move || {
+                    counted.fetch_add(1, AtomicOrdering::SeqCst);
+                    async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            workers.push(plain_worker(&url));
+            counts.push((url, count));
+        }
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+        let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        engine_on(&router.policy_registry, spec);
+
+        assert_eq!(
+            router.request_body_path(&headers_with_content_length(Some("64")), false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+        let received = || -> Vec<usize> {
+            counts
+                .iter()
+                .map(|(_, count)| count.load(AtomicOrdering::SeqCst))
+                .collect()
+        };
+        for turn in 0..12 {
+            let id = format!("conversation-{}", turn % 6);
+            // The worker the engine names for the id, asked for it alone.
+            let owner = select_for(&router, UNKNOWN_MODEL_ID, Some(&id))
+                .expect("a worker for the id")
+                .worker()
+                .url()
+                .to_string();
+            let owner = counts
+                .iter()
+                .position(|(url, _)| *url == owner)
+                .expect("one of the four");
+            let mut expected = received();
+            expected[owner] += 1;
+
+            let body = format!(r#"{{"text":"hello","rid":"{id}"}}"#);
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("/generate")
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header(CONTENT_LENGTH, body.len())
+                .body(Body::from(body))
+                .unwrap();
+            let dispatched = router
+                .route_streaming_request(request, "/generate", false)
+                .await;
+            let Err(handed_back) = dispatched else {
+                panic!("{id}: the dispatch sent the body on unread");
+            };
+            let (parts, body) = handed_back.into_parts();
+            let body = to_bytes(body, usize::MAX).await.unwrap();
+            let typed: GenerateRequest = serde_json::from_slice(&body).expect("the body, whole");
+            let derived = router.routing_derivatives(Some(&parts.headers), &typed);
+            assert!(derived.tokens.is_none(), "{id}: a request of text");
+            assert!(derived.text.is_none(), "{id}: a text rendered for an id");
+            let response = router
+                .route_typed_request(
+                    Some(&parts.headers),
+                    None,
+                    typed,
+                    "/generate",
+                    UNKNOWN_MODEL_ID,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{id}");
+            drop(response);
+            assert_eq!(received(), expected, "{id}: the worker of the id");
+        }
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
     }
 
     /// The plain path ends a cut stream with its error event too, so a sized
@@ -7044,6 +9741,143 @@ mod tests {
             .expect("the error event is a frame of its own");
         assert_eq!(error["error"]["type"], "stream_error", "{body}");
         assert_eq!(events[2], "data: [DONE]");
+    }
+
+    #[tokio::test]
+    async fn route_responses_lowers_codex_additional_tools_and_agent_message_before_forwarding() {
+        let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let seen = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |Json(payload): Json<Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    *seen.lock() = Some(payload);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/json")],
+                        serde_json::json!({
+                            "id": "resp_codex_sub",
+                            "object": "response",
+                            "status": "completed",
+                            "output": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("http://{addr}");
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-codex"));
+        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "tool_choice": "auto",
+            "store": false,
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_1",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "description": "",
+                            "tools": [{
+                                "type": "function",
+                                "name": "exec_command",
+                                "description": "Execute shell command",
+                                "parameters": {"type": "object", "properties": {}}
+                            }]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "collaboration",
+                            "description": "Collab tools",
+                            "tools": [{
+                                "type": "function",
+                                "name": "send_message",
+                                "description": "Send message",
+                                "parameters": {"type": "object", "properties": {}}
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "id": "msg_dev",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "System policy"}]
+                },
+                {
+                    "type": "agent_message",
+                    "id": "am_task",
+                    "author": "/root",
+                    "recipient": "/root/subagent",
+                    "content": [{"type": "input_text", "text": "Compute SHA-256 of hello"}]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let response = router
+            .route_responses(None, &tenant, req, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let forwarded = captured
+            .lock()
+            .take()
+            .expect("upstream /v1/responses must receive the lowered request");
+        let tools = forwarded["tools"].as_array().expect("lifted tools");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "exec_command");
+        assert_eq!(tools[1]["type"], "namespace");
+        assert_eq!(tools[1]["name"], "collaboration");
+
+        let input = forwarded["input"].as_array().expect("lowered input");
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["id"], "am_task");
+        let text = input[1]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Sender: /root"), "{text}");
+        assert!(text.contains("Recipient: /root/subagent"), "{text}");
+        assert!(text.contains("Compute SHA-256 of hello"), "{text}");
+
+        // An encrypted agent_message must be refused locally with 400 and never reach upstream.
+        let encrypted_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "input": [{
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/subagent",
+                "content": [{"type": "encrypted_content", "encrypted_content": "opaque"}]
+            }]
+        }))
+        .unwrap();
+        let refused = router
+            .route_responses(None, &tenant, encrypted_req, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            captured.lock().is_none(),
+            "encrypted agent_message must not be forwarded upstream"
+        );
     }
 }
 

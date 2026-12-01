@@ -119,8 +119,10 @@ use serde::Deserialize;
 use symphony::{
     adapt,
     formats::{for_model, groups, table_for, Table},
-    CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Input, ParseError,
-    Parser, Text, TokenSpan,
+    grammar::Options,
+    shape::CallLayout,
+    Bound, CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Grammar,
+    Input, ParseError, Parser, Text, TokenSpan,
 };
 
 const FIXTURES_ENV: &str = "BELLWETHER_FIXTURES";
@@ -468,6 +470,7 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("hermes-4-14b", GenerationPrompt::Plain),
     ("granite-4.1-3b", GenerationPrompt::Plain),
     ("granite-switch-4.1-8b", GenerationPrompt::Plain),
+    ("granite-4.1-3b-llmon-preview", GenerationPrompt::Plain),
     ("ai21-jamba2-3b", GenerationPrompt::Plain),
     ("step-3.5-flash", GenerationPrompt::AlwaysOpensTheThought),
     // Step-5-Preview writes ChatML after a DeepSeek-style beginning-of-sentence marker, the tools
@@ -569,6 +572,19 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // a thought, so the model is never told a call syntax: content alone (bellwether's reference
     // refused every call and reasoning probe, leaving three common cases and two turn shapes).
     ("midashenglm-spatial", GenerationPrompt::Plain),
+    // Checkpoints whose template writes neither a call nor a thought: every reference bellwether
+    // recorded for them is content alone, and the plain table reads it as it stands.
+    ("audio-flamingo-3-hf", GenerationPrompt::Plain),
+    ("bar-2x7b-base", GenerationPrompt::Plain),
+    ("bitcpm-cann-3b-unquantized", GenerationPrompt::Plain),
+    ("caprl-internvl3.5-8b", GenerationPrompt::Plain),
+    ("cogalign-llava-ov-0-5b", GenerationPrompt::Plain),
+    (
+        "deep-ignorance-unfiltered-instruct-test",
+        GenerationPrompt::Plain,
+    ),
+    ("dogr", GenerationPrompt::Plain),
+    ("dots.mocr", GenerationPrompt::Plain),
     // Python calls: Olmo 3 has no thought; LFM2.5's template adds nothing to the turn opener in
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
@@ -586,6 +602,13 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     // A bare JSON list of calls, or content; no thought.
     ("llama-xlam-2-8b-fc-r", GenerationPrompt::Plain),
+    // Command: the prompt ends at the turn opener and the model writes each part's markers itself;
+    // Command R v01's template has none of them, and its answer stands bare.
+    (
+        "command-a-reasoning-08-2025",
+        GenerationPrompt::ModelDecides,
+    ),
+    ("c4ai-command-r-v01", GenerationPrompt::Plain),
     // The Mistral list behind `[TOOL_CALLS]`; Mistral Small 3's template renders no tool call,
     // so its recorded sets hold content alone, and no thought.
     ("mistral-small-24b-instruct-2501", GenerationPrompt::Plain),
@@ -892,6 +915,7 @@ impl Recorded for Table {
             Self::Gemma4 => ("<|channel>thought\n", "<channel|>"),
             Self::K2Horizon => ("<ifm|think>", "</ifm|think>"),
             Self::LongCat => ("<longcat_think>", "</longcat_think>"),
+            Self::Command => ("<|START_THINKING|>", "<|END_THINKING|>"),
             Self::MistralV13 => ("[THINK]", "[/THINK]"),
             _ => ("<think>", "</think>"),
         }
@@ -935,9 +959,9 @@ impl Recorded for Table {
             Self::Qwen3 | Self::Qwen2_5 => KNOWN_DIFFERENCES,
             Self::Qwen3Tagged | Self::Qwen3TaggedDirect => KNOWN_TAGGED_DIFFERENCES,
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
-            // Inkling, Gemma 4, LongCat and the plain table read neither of the probes' Qwen
-            // markers: `</think>` stays reasoning text and the fenced `<tool_call>` block stays
-            // content, as the reference says.
+            // Inkling, Gemma 4, LongCat, gpt-oss and the plain table read neither of the probes'
+            // Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>` block
+            // stays content, as the reference says.
             Self::SeedOss
             | Self::Hy4
             | Self::Olmo3
@@ -951,14 +975,16 @@ impl Recorded for Table {
             | Self::Inkling2
             | Self::Gemma4
             | Self::FunctionGemma
+            | Self::Command
             | Self::Mistral
             | Self::MistralV13
             | Self::LongCat
+            | Self::GptOss
             | Self::Plain => &[],
             // Ling and GLM read `<tool_call>` and `</think>`, so their two probes are the
             // tagged ones' (no call comes of the fence); IQuest, Hy V3 (whose `<tool_call>` opens a
             // call inside its block alone), the DSML tables, Kimi K2, LFM2.5,
-            // MiniMax M2, MiniCPM5, dots3 and Llama Nemotron read `</think>` but not
+            // MiniMax M2, Step 3, MiniCPM5, dots3 and Llama Nemotron read `</think>` but not
             // `<tool_call>`.
             Self::Ling | Self::Glm | Self::Glm4 => KNOWN_TAGGED_DIFFERENCES,
             Self::IQuest
@@ -969,8 +995,10 @@ impl Recorded for Table {
             | Self::DeepSeekV4
             | Self::DeepSeekV4_1
             | Self::KimiK2
+            | Self::Kimi
             | Self::Lfm2_5
             | Self::MinimaxM2
+            | Self::Steptml
             | Self::MiniCpm5
             | Self::Dots3
             | Self::LlamaNemotron => KNOWN_REASONING_PROBE,
@@ -1185,6 +1213,9 @@ const MEASURED_OPENERS: &[(&str, &str)] = &[
         "granite-switch-4.1-8b",
         "<|start_of_role|>assistant<|end_of_role|>",
     ),
+    // The template writes two characters it draws anew at every render before the role
+    // header's close mark, so the replay starts at that mark, the last text every render shares.
+    ("granite-4.1-3b-llmon-preview", "<|close|>"),
     ("laguna-xs.2", "<assistant>"),
     ("spark-x2.6-4b", "<｜start▁of▁sentence｜><|Bot|>"),
     ("a.x-3.1-light", "<|im_start|><|assistant|>"),
@@ -1452,6 +1483,232 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
         root.display()
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The tags a call of the Qwen3 table and of its tagged form stands between, one pair a call.
+const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
+
+/// The texts a call of `format` stands between where every call has a tag of its own, as the
+/// table's tag writes them: the text that opens a call in free text, and the table's terminal
+/// that tag ends with. None for a table whose tag does not open in free text or ends with no
+/// terminal of the table (a call the end of its arguments closes), and for one whose tag is
+/// written from its layout: such a call begins with its lead, which holds the call's name, so
+/// what stands between two of them is no fixed text.
+fn call_tags(format: &Format) -> Option<(String, String)> {
+    if format
+        .layout()
+        .is_some_and(|layout| layout.call != CallLayout::default())
+    {
+        return None;
+    }
+    let tool: Tool = serde_json::from_value(serde_json::json!({
+        "type": "function",
+        "function": {"name": "f"},
+    }))
+    .ok()?;
+    let mut tag = format.grammar_for(&[tool], Options::default())?;
+    // The tags stand last, behind what the table writes before them.
+    while let Grammar::Sequence(parts) = tag {
+        tag = parts.into_iter().next_back()?;
+    }
+    let Grammar::TriggeredTags { triggers, tags, .. } = tag else {
+        return None;
+    };
+    let end = match &tags.first()?.end {
+        Bound::Text(text) => text,
+        Bound::Texts(texts) => texts.first()?,
+    };
+    let close = format
+        .terminal_texts()
+        .filter(|terminal| !terminal.is_empty() && end.ends_with(terminal))
+        .max_by_key(|terminal| terminal.len())?;
+    Some((triggers.into_iter().next()?, close.to_string()))
+}
+
+/// The text between two calls of one turn, read from each recorded model's recorded
+/// `calls-parallel-two` (`parse/common.jsonl`, the reference's `text`: the oracle's rendering of
+/// the assistant turn that made the two calls), or from its rendered
+/// `tools-history-parallel-calls` (`render/common.jsonl`, the reference's `text`: the prompt whose
+/// history holds such a turn) where the tree holds no such recorded turn, is one the tag of a
+/// required turn takes there: the registry's for the model (the layout's text between calls),
+/// that text twice, or nothing, since the tag takes that text after a call once or twice or
+/// leaves it out. The models of every table whose layout says such a text and whose calls each
+/// stand in a tag of their own ([`call_tags`]) are read, the groups with a template of their own
+/// ([`MEASURED_AFTER`]) among them; a turn whose calls stand in one block holds no two such tags
+/// and is not read. Skipped where the tree is not given; a model the tree has not
+/// recorded and a table whose layout says no text between calls are not read; a tree under which
+/// nothing is read fails, and so does a measured group the tree records but this test cannot
+/// read.
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "the skip notice and the count are test diagnostic output"
+)]
+fn every_recorded_models_text_between_two_calls_is_one_its_tag_takes() {
+    let Some(root) = std::env::var_os(FIXTURES_ENV).map(PathBuf::from) else {
+        eprintln!(
+            "skipping: {FIXTURES_ENV} is not set; \
+             point it at the fixtures/ directory of a bellwether checkout"
+        );
+        return;
+    };
+    let (mut read, mut none, mut twice, mut wrong) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (slug, _) in MODELS {
+        let model = model_of(slug);
+        let format = for_model(&model).unwrap_or_else(|| panic!("{slug}: not in the registry"));
+        let Some(expected) = format
+            .layout()
+            .and_then(|layout| layout.between_calls.as_deref())
+        else {
+            continue;
+        };
+        let Some((open, close)) = call_tags(&format) else {
+            continue;
+        };
+        let (open, close) = (open.as_str(), close.as_str());
+        // The recorded turn first: it holds the calls alone, where a rendered prompt shows the
+        // tags in its template's instructions too.
+        let sets = [
+            (
+                "the recorded two calls",
+                "parse",
+                "/parse/calls-parallel-two",
+            ),
+            (
+                "the rendered history of two calls",
+                "render",
+                "/render/tools-history-parallel-calls",
+            ),
+        ]
+        .map(|(source, kind, suffix)| {
+            let sets = sets_of(&root, slug, kind).unwrap_or_else(|e| panic!("{e}"));
+            (source, sets, suffix)
+        });
+        if sets.iter().all(|(_, sets, _)| sets.is_none()) {
+            continue;
+        }
+        let between = sets.into_iter().find_map(|(source, sets, suffix)| {
+            let text = fs::read_to_string(sets?.dir.join("common.jsonl")).ok()?;
+            let text = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|case| case["id"].as_str().is_some_and(|id| id.ends_with(suffix)))
+                .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))?;
+            let between = between_the_last_two_calls(&text, open, close)?;
+            Some((source, between.to_string()))
+        });
+        let Some((source, between)) = between else {
+            // A measured group the tree records must be read: a rendering that cannot be read
+            // as this test reads it would leave its text unchecked without a word.
+            if MEASURED_AFTER.iter().any(|(measured, _)| measured == slug) {
+                wrong.push(format!(
+                    "{slug}: no two calls between {open:?} and {close:?} in the recorded \
+                     calls-parallel-two nor in the rendered tools-history-parallel-calls"
+                ));
+            }
+            continue;
+        };
+        if between.is_empty() {
+            none.push(*slug);
+        } else if between == expected.repeat(2) {
+            twice.push(*slug);
+        } else if between != expected {
+            wrong.push(format!(
+                "{slug} ({}): the template writes {:?} between two calls in {source}, the registry {expected:?}",
+                format.name(),
+                between.chars().take(80).collect::<String>()
+            ));
+        }
+        read.push(*slug);
+    }
+    eprintln!(
+        "{} recorded models' text between two calls read: {}; {} of them write nothing there: {}; \
+         {} write the registry's text twice: {}",
+        read.len(),
+        read.join(", "),
+        none.len(),
+        none.join(", "),
+        twice.len(),
+        twice.join(", ")
+    );
+    assert!(
+        !read.is_empty(),
+        "no text between two calls read under {}: is it the fixtures/ directory?",
+        root.display()
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The text between the last two calls of `text`, each call between the tags `open` and `close`:
+/// what stands between the last call's opening tag and the close before it. None when `text`
+/// holds no two such calls.
+fn between_the_last_two_calls<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let second = text.rfind(open)?;
+    let first = text[..second].rfind(close)?;
+    // The close ends a call of its own: an opening tag stands before it.
+    text[..first]
+        .contains(open)
+        .then(|| &text[first + close.len()..second])
+}
+
+#[test]
+fn the_text_between_two_calls_is_read_between_the_last_calls_tags() {
+    let (open, close) = CALL_TAGS;
+    // The tags a table's calls are read by are its own: these two for the Qwen3 tables.
+    for table in [Table::Qwen3, Table::Qwen3Tagged] {
+        assert_eq!(
+            call_tags(&table.format()),
+            Some((open.to_string(), close.to_string())),
+            "{}",
+            table.name()
+        );
+    }
+    // A table whose tag is written from its layout has no such pair, whatever text it says.
+    for table in [Table::MuseSpark, Table::KimiK2] {
+        assert_eq!(call_tags(&table.format()), None, "{}", table.name());
+    }
+    // Every other table whose layout says that text and whose calls each stand in a tag built
+    // from its markers has its pair, so the fixture case reads its models and skips none of them
+    // without a word; the calls of `mistral_v13` alone end with no terminal of the table.
+    for table in Table::ALL {
+        let format = table.format();
+        let says = format.layout().is_some_and(|layout| {
+            layout.between_calls.is_some() && layout.call == CallLayout::default()
+        });
+        if says && !matches!(table, Table::MistralV13) {
+            assert!(call_tags(&format).is_some(), "{}", table.name());
+        }
+    }
+    let between = |text| between_the_last_two_calls(text, open, close);
+    assert_eq!(
+        between("<tool_call>\n{\"name\": \"a\"}\n</tool_call>\n<tool_call>\n{\"name\": \"b\"}\n</tool_call>"),
+        Some("\n")
+    );
+    assert_eq!(
+        between("<tool_call>\n{\"name\": \"a\"}\n</tool_call><tool_call>\n{\"name\": \"b\"}\n</tool_call>"),
+        Some(""),
+        "a template that writes nothing between two calls"
+    );
+    // A prompt shows the tags in its instructions before the history: the last two calls count.
+    assert_eq!(
+        between(
+            "within <tool_call></tool_call> XML tags:\n<tool_call>\n{}\n</tool_call><|im_end|>\n\
+             <|im_start|>assistant\n<tool_call>\n{\"name\": \"a\"}\n</tool_call>\n\n<tool_call>\n\
+             {\"name\": \"b\"}\n</tool_call><|im_end|>\n"
+        ),
+        Some("\n\n")
+    );
+    assert_eq!(
+        between("<tool_call>\n{\"name\": \"a\"}\n</tool_call>"),
+        None,
+        "one call"
+    );
+    assert_eq!(
+        between("</tool_call>\n<tool_call>\n{}"),
+        None,
+        "a close no call opened"
+    );
 }
 
 /// A slug's recorded sets of one kind under the tree: their directory, and the primary whose sets

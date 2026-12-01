@@ -553,16 +553,31 @@ const PARTS_TEMPLATE: &str = r"{%- for message in messages -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
 
-/// The byte-level vocabulary with `PARTS_TEMPLATE` as its chat template, read
-/// from files the way a checkpoint is.
+/// `PARTS_TEMPLATE` without its branch for a list of parts: a template that
+/// reads string content.
+const STRING_TEMPLATE: &str = r"{%- for message in messages -%}
+{{- '<|' + message['role'] + '|>' -}}
+{%- if message['content'] is string -%}
+{{- message['content'] | trim -}}
+{%- endif -%}
+{{- '<|end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}";
+
 fn parts_template_tokenizer() -> (tempfile::TempDir, HuggingFaceTokenizer) {
+    tokenizer_of_template(PARTS_TEMPLATE)
+}
+
+/// The byte-level vocabulary with `chat_template` as its chat template, read
+/// from files the way a checkpoint is.
+fn tokenizer_of_template(chat_template: &str) -> (tempfile::TempDir, HuggingFaceTokenizer) {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let json = dir.path().join("tokenizer.json");
     common::byte_level_bpe(&common::FEW_MERGES, &[])
         .save(&json, false)
         .expect("the vocabulary file");
     let template = dir.path().join("chat_template.jinja");
-    std::fs::write(&template, PARTS_TEMPLATE).expect("the template file");
+    std::fs::write(&template, chat_template).expect("the template file");
     let tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
         json.to_str().expect("a utf-8 path"),
         Some(template.to_str().expect("a utf-8 path")),
@@ -630,7 +645,7 @@ fn renders_of(tokenizer: &dyn Tokenizer) -> (usize, usize) {
 /// The render of an OpenAI-format template wraps every string content as a
 /// one-item part list first. On a borrowed slice that is a copy of every
 /// message; on a vector the caller hands over it happens in place, the
-/// prompt the same. Today: 211 calls against 136 for the seven messages of
+/// prompt the same. Today: 187 calls against 112 for the seven messages of
 /// a two-turn tool conversation, after a warm-up render; a copy added to
 /// either path moves its count.
 #[test]
@@ -644,14 +659,37 @@ fn an_owned_render_of_an_openai_format_template_wraps_in_place_and_copies_no_mes
     let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (211, 136),
+        (187, 112),
+        "allocation calls of the borrowed and the owned render of seven messages"
+    );
+}
+
+/// The render of a template that reads string content rewrites no message.
+/// A borrowed slice is converted whole into maps of the template engine,
+/// every field of every message; a vector the caller hands over goes to the
+/// template as it stands, each message an object that owns its JSON and
+/// converts a field when the template reads it. Today: 86 calls against 62 for
+/// the seven messages of a two-turn tool conversation, after a warm-up
+/// render.
+#[test]
+fn an_owned_render_of_a_string_format_template_converts_only_the_fields_read() {
+    let (_dir, tokenizer) = tokenizer_of_template(STRING_TEMPLATE);
+    assert_eq!(
+        tokenizer.chat_template_content_format(),
+        llm_tokenizer::chat_template::ChatTemplateContentFormat::String,
+        "the template is detected as the string format"
+    );
+    let (borrowed_calls, owned_calls) = renders_of(&tokenizer);
+    assert_eq!(
+        (borrowed_calls, owned_calls),
+        (86, 62),
         "allocation calls of the borrowed and the owned render of seven messages"
     );
 }
 
 /// The gateway renders through the cached wrapper, whose owned entry must
 /// reach the renderer's for the in-place wrap to hold on the serving path.
-/// Today: 211 calls against 136 through the wrapper, as through the renderer.
+/// Today: 187 calls against 112 through the wrapper, as through the renderer.
 #[test]
 fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (_dir, tokenizer) = parts_template_tokenizer();
@@ -667,7 +705,105 @@ fn the_cached_wrappers_owned_render_wraps_in_place_as_the_renderers_does() {
     let (borrowed_calls, owned_calls) = renders_of(&cached);
     assert_eq!(
         (borrowed_calls, owned_calls),
-        (211, 136),
+        (187, 112),
         "allocation calls of the borrowed and the owned render through the cached wrapper"
+    );
+}
+
+/// A merge more costs a load nine allocator calls: none of them is a block
+/// for the bytes the new token stands for, which the merge table's analysis
+/// reads into one buffer. The opt-in v1 pipeline, when its feature is
+/// compiled in, loads a BPE tokenizer in front of the direct path, so this
+/// pin of the direct path's load is built without that feature.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_merge_more_costs_a_load_no_block_for_its_tokens_bytes() {
+    let pairs: Vec<(String, String)> = ('a'..='j')
+        .flat_map(|x| ('a'..='t').map(move |y| (x.to_string(), y.to_string())))
+        .collect();
+    let more: Vec<(&str, &str)> = common::FEW_MERGES
+        .iter()
+        .copied()
+        .chain(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    let load = |merges: &[(&str, &str)]| {
+        let tokenizer = common::byte_level_bpe(merges, &[]);
+        allocations_during(|| HuggingFaceTokenizer::from_tokenizer(tokenizer)).1
+    };
+    assert_eq!(
+        (load(&more) - load(&common::FEW_MERGES)) / pairs.len(),
+        9,
+        "allocator calls a merge adds to a load"
+    );
+}
+
+/// A token and its merge more cost the load of a file whose BPE section says
+/// `byte_fallback` no string, so fewer than one allocator call each: the
+/// section's vocabulary is listed in one buffer, its merges are resolved as
+/// they are read, and the model of the `tokenizers` crate, which holds every
+/// token's text in two maps and every merge as two strings on the way, is
+/// not built (four calls each when it was). The opt-in v1 pipeline keeps the
+/// reader that builds it, so this pin is built without that feature.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_token_more_costs_the_load_of_a_byte_fallback_file_no_string() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let pairs: Vec<(String, String)> = ('k'..='t')
+        .flat_map(|x| ('a'..='t').map(move |y| (x.to_string(), y.to_string())))
+        .collect();
+    let more: Vec<(&str, &str)> = common::WORD_MARK_MERGES
+        .iter()
+        .copied()
+        .chain(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    let load = |merges: &[(&str, &str)]| {
+        let path = folder.path().join(format!("{}.json", merges.len()));
+        let file = common::word_mark_bpe(merges)
+            .to_string(false)
+            .expect("the file's text");
+        std::fs::write(&path, file).expect("the file");
+        let path = path.to_str().expect("a path of text");
+        allocations_during(|| HuggingFaceTokenizer::from_file(path).expect("the tokenizer"))
+    };
+    let (_, few) = load(&common::WORD_MARK_MERGES);
+    let (ours, many) = load(&more);
+    assert!(
+        many < few + pairs.len(),
+        "{} tokens and their merges added {} allocator calls to a load of {few}",
+        pairs.len(),
+        many.saturating_sub(few)
+    );
+    // The model the accessor builds at its first ask is the file's, as
+    // `tokenizers` reads it alone.
+    let path = folder.path().join(format!("{}.json", more.len()));
+    let file = tokenizers::Tokenizer::from_file(&path).expect("the file by `tokenizers`");
+    assert!(
+        ours.tokenizers_pipeline().get_model() == file.get_model(),
+        "the model built at the first ask is not the file's"
+    );
+}
+
+/// A token more costs the load of a rank file no allocator call: the file's
+/// tokens are read into one buffer, and the load keeps none of them for the
+/// file's own encoder, which reads them back from the decode table.
+#[test]
+fn a_token_more_costs_the_load_of_a_rank_file_no_allocator_call() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let load = |pairs: u8| {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let model: String = (0..=255u8)
+            .map(|byte| vec![byte])
+            .chain((0..pairs).map(|k| vec![b'a' + k / 16, b'a' + k % 16]))
+            .zip(0u32..)
+            .map(|(token, rank)| format!("{} {rank}\n", STANDARD.encode(token)))
+            .collect();
+        std::fs::write(dir.path().join("tiktoken.model"), model).expect("the model");
+        allocations_during(|| TiktokenTokenizer::from_dir(dir.path()).expect("the load")).1
+    };
+    // No subtraction: a load of more tokens may make fewer calls.
+    let (many, few) = (load(240), load(40));
+    assert!(
+        many < few + 200,
+        "a load of 200 tokens more makes {many} allocator calls against {few}"
     );
 }

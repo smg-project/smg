@@ -86,12 +86,20 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     apply_kv_events_default,
     ensure_spawn_start_method,
     on_fault_signal,
-    resolve_tokenizer_dir,
     servicer_switch,
 )
 from smg_grpc_servicer.sglang import METRICS_HOST_ENV, METRICS_PORT_ENV
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
+from smg_grpc_servicer.sglang.model_artifacts import (
+    local_metadata_source,
+    prepare_model_metadata,
+    tokenizer_dir_for,
+)
+from smg_grpc_servicer.sglang.scheduler_metrics import (
+    SchedulerMetricsEndpoint,
+    serve_scheduler_metrics,
+)
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, media_warmup, warmup_inputs, warmup_wire
 
 logger = logging.getLogger(__name__)
@@ -99,6 +107,8 @@ logger = logging.getLogger(__name__)
 SERVICER_IMPL_ENV = "SMG_SGLANG_SERVICER_IMPL"
 HANDSHAKE_PORT_ENV = "SMG_SGLANG_SERVICER_HANDSHAKE_PORT"
 DRAIN_SECS_ENV = "SMG_SGLANG_SERVICER_DRAIN_SECS"
+# How long the engine stays up after the drain's last stream (default 1 s).
+DRAIN_LINGER_SECS_ENV = "SMG_SGLANG_SERVICER_DRAIN_LINGER_SECS"
 STARTUP_TIMEOUT_SECS_ENV = "SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS"
 STARTUP_CEILING_SECS_ENV = "SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS"
 SILENCE_TIMEOUT_SECS_ENV = "SMG_SGLANG_SERVICER_SILENCE_TIMEOUT_SECS"
@@ -446,15 +456,14 @@ def launch_scheduler_ranks(
     return engine
 
 
-def tokenizer_dir_for(server_args: Any) -> str | None:
-    """The local tokenizer directory for the served model, or ``None``."""
-    args = EngineConfigView(server_args).server_args
-    return resolve_tokenizer_dir(str(args.tokenizer_path or args.model_path), args.revision)
-
-
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
+
+
+# The engine's switch under which a decode side asks the bootstrap server for
+# a request's prefill rank instead of deriving it from the room.
+FORCE_QUERY_PREFILL_DP_RANK_ENV = "SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK"
 
 
 def refuse_epd_disaggregation(server_args: Any) -> None:
@@ -472,15 +481,16 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
     fields; :func:`start_bootstrap_server`) on a side of any number of
     scheduler ranks: the Rust servicer places a prefill side's request on the
     rank of its room (``bootstrap_room % dp_size``, where the decode side looks
-    for the KV) and a decode side's on its pinned rank. One prefill shape is
-    refused whatever its load-balance method and environment: several plain
-    data-parallel replicas (``--dp-size N`` without attention DP), where every
-    replica reports attention-DP rank 0 to the engine's KV sender; following
-    the room, the sender fails each request whose room's residue is not 0, and
-    under any other method or the engine's force-query switch it registers
-    rank 0, so the decode side bootstraps against replica 0 for every request
-    that ran elsewhere; attention DP (``--tp-size N --attn-dp-size N``) is the
-    multi-rank prefill shape."""
+    for the KV) and a decode side's on its pinned rank. Plain data-parallel
+    replicas (``--dp-size N`` without attention DP) are such a prefill side
+    only when they follow the room (``auto`` is that on a prefill side): each
+    request then names its replica to the engine's KV sender (to which every
+    replica is attention-DP rank 0) and the decode side derives the replica
+    from the room. Under any other load-balance method the decode side waits
+    for a rank the sender never registers for a named request, so that launch
+    is refused. So is one with the engine's force-query switch on: the value
+    that breaks the shape is the decode side's, which this process cannot
+    see, and its own, read as the engine reads it, stands in for it."""
     args = EngineConfigView(server_args).server_args
     if args.encoder_only:
         raise ServicerConfigError(
@@ -505,13 +515,20 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
         args.disaggregation_mode == "prefill"
         and args.scheduler_count > 1
         and args.attention_dp_width == 1
+        and (
+            args.load_balance_method not in ("auto", "follow_bootstrap_room")
+            or os.environ.get(FORCE_QUERY_PREFILL_DP_RANK_ENV, "").strip().lower()
+            in ("true", "1", "yes", "y")
+        )
     ):
         raise ServicerConfigError(
-            f"a prefill side of {args.scheduler_count} plain data-parallel replicas is not served: "
-            "each replica reports attention-DP rank 0 to the engine's KV sender, which fails every "
-            "request whose bootstrap_room % dp_size is not 0 when it follows the room, and "
-            "registers rank 0 for the decode side's bootstrap under any other load-balance "
-            "method; run attention DP (--tp-size N --attn-dp-size N) or one rank per side"
+            f"a prefill side of {args.scheduler_count} plain data-parallel replicas is served only "
+            "when it follows the room (load_balance_method 'auto' or 'follow_bootstrap_room', here "
+            f"{args.load_balance_method!r}) with {FORCE_QUERY_PREFILL_DP_RANK_ENV} off (read here "
+            "in place of the decode side's, which is the one that matters): otherwise the decode "
+            "side waits for a prefill rank the engine's KV sender never registers for a request "
+            "that names its rank; run attention DP (--tp-size N --attn-dp-size N) or one rank "
+            "per side"
         )
 
 
@@ -552,6 +569,7 @@ class SglangLauncher(RustLauncher):
     ipc_prefix = "sglang-servicer"
     handshake_port_env = HANDSHAKE_PORT_ENV
     drain_secs_env = DRAIN_SECS_ENV
+    drain_linger_secs_env = DRAIN_LINGER_SECS_ENV
     startup_timeout_secs_env = STARTUP_TIMEOUT_SECS_ENV
     startup_ceiling_secs_env = STARTUP_CEILING_SECS_ENV
     silence_timeout_secs_env = SILENCE_TIMEOUT_SECS_ENV
@@ -562,6 +580,9 @@ class SglangLauncher(RustLauncher):
     # The scheduler keeps its own tokenizer for stop strings.
     without_tokenizer = "GetTokenizer will be unavailable"
     warmup_env = WARMUP_ENV
+
+    def prepare(self, args: Any) -> None:
+        prepare_model_metadata(args)
 
     def kv_events_default(self, args: Any) -> str | None:
         return default_kv_events_config(args)
@@ -612,7 +633,7 @@ class SglangLauncher(RustLauncher):
             configure_threads()
             return {
                 "smg_media_processor": {
-                    "model_dir": str(args.model_path),
+                    "model_dir": local_metadata_source(str(args.model_path)),
                     "model_id": str(args.model_path),
                     "encoder_dtype": dtype,
                     "source": "env",
@@ -638,12 +659,27 @@ class SglangLauncher(RustLauncher):
         )
         return {"encode_dispatcher": self.encode}
 
+    # SGLang's scheduler metrics endpoint (``--enable-metrics``), started with
+    # the ranks and closed when the servicer stops; ``None`` without one.
+    scheduler_metrics: SchedulerMetricsEndpoint | None = None
+
     def launch(self, args: Any, handshake_port: int, facts: Mapping[str, Any]) -> Any:
         if self.encode is None:
-            return launch_scheduler_ranks(args, handshake_port=handshake_port)
-        return launch_scheduler_ranks(
-            args, handshake_port=handshake_port, encode_bridge=self.encode
-        )
+            engine = launch_scheduler_ranks(args, handshake_port=handshake_port)
+        else:
+            engine = launch_scheduler_ranks(
+                args, handshake_port=handshake_port, encode_bridge=self.encode
+            )
+        # After the ranks: their launch sets the metrics directory.
+        self.scheduler_metrics = serve_scheduler_metrics(args)
+        return engine
+
+    async def serve(self, args: Any) -> int:
+        try:
+            return await super().serve(args)
+        finally:
+            if self.scheduler_metrics is not None:
+                self.scheduler_metrics.close()
 
     # The media request's material, built with the inputs for a
     # language-side worker whose frontend dispatches to the encoders; ``None``

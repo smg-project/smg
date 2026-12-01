@@ -38,6 +38,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use parking_lot::RwLock;
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
     service::{RunningService, ServiceError},
@@ -54,7 +55,8 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     config::{
-        BuiltinToolType, McpConfig, McpProxyConfig, McpServerConfig, McpTransport, Prompt, Resource,
+        ArgMappingConfig, BuiltinToolType, McpConfig, McpProxyConfig, McpServerConfig,
+        McpTransport, Prompt, Resource,
     },
     handler::{HandlerRequestContext, RefreshRequest, SmgClientHandler},
     metrics::McpMetrics,
@@ -153,6 +155,48 @@ async fn resources_of<S: rmcp::service::Service<RoleClient>>(
     }
 }
 
+/// The argument mapping a tool config sets.
+fn arg_mapping_of(config: &ArgMappingConfig) -> ArgMapping {
+    let mut mapping = ArgMapping::new();
+    for (from, to) in &config.renames {
+        mapping = mapping.with_rename(from, to);
+    }
+    for (key, value) in &config.defaults {
+        mapping = mapping.with_default(key, value.clone());
+    }
+    for (key, value) in &config.overrides {
+        mapping = mapping.with_override(key, value.clone());
+    }
+    mapping
+}
+
+/// Puts a server's tool listing into the inventory in place: the listing
+/// goes in (a tool of the same name is overwritten), then what the server no
+/// longer lists goes out with the aliases that target it. A reader finds
+/// every tool both listings hold at every moment; an empty listing leaves
+/// the server without tools. A tool goes in with the argument mapping
+/// `config` sets on the tool itself, so a call never finds it without; a
+/// tool with an alias carries its mapping on the alias.
+fn swap_server_tools(inventory: &ToolInventory, config: &McpServerConfig, tools: Vec<ToolEntry>) {
+    let listed: HashSet<String> = tools
+        .iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    for mut entry in tools {
+        let direct = config
+            .tools
+            .as_ref()
+            .and_then(|configs| configs.get(entry.tool_name()))
+            .filter(|tool_config| tool_config.alias.is_none())
+            .and_then(|tool_config| tool_config.arg_mapping.as_ref());
+        if let Some(mapping) = direct {
+            entry.arg_mapping = Some(arg_mapping_of(mapping));
+        }
+        inventory.insert_entry(entry);
+    }
+    inventory.retain_server_tool_entries(&config.name, &listed);
+}
+
 /// Puts a server's prompts into the inventory.
 fn install_prompts(inventory: &ToolInventory, server_key: &str, prompts: Vec<(String, Prompt)>) {
     for (name, prompt) in prompts {
@@ -212,8 +256,9 @@ fn register_alias(
     Ok(())
 }
 
-/// Applies a server config's tool settings (aliases and argument mappings) to
-/// the server's entries in the inventory.
+/// Applies a server config's aliases, each with its argument mapping, to the
+/// server's entries in the inventory. A tool without an alias took its
+/// mapping when its listing went in (`swap_server_tools`).
 fn apply_tool_configs(inventory: &ToolInventory, config: &McpServerConfig) {
     let Some(tools) = &config.tools else {
         return;
@@ -227,21 +272,9 @@ fn apply_tool_configs(inventory: &ToolInventory, config: &McpServerConfig) {
             );
             continue;
         }
-        let arg_mapping = tool_config.arg_mapping.as_ref().map(|cfg| {
-            let mut mapping = ArgMapping::new();
-            for (from, to) in &cfg.renames {
-                mapping = mapping.with_rename(from, to);
-            }
-            for (key, value) in &cfg.defaults {
-                mapping = mapping.with_default(key, value.clone());
-            }
-            for (key, value) in &cfg.overrides {
-                mapping = mapping.with_override(key, value.clone());
-            }
-            mapping
-        });
         // If there's an alias, register it
         if let Some(alias_name) = &tool_config.alias {
+            let arg_mapping = tool_config.arg_mapping.as_ref().map(arg_mapping_of);
             if let Err(e) =
                 register_alias(inventory, alias_name, &config.name, tool_name, arg_mapping)
             {
@@ -254,12 +287,6 @@ fn apply_tool_configs(inventory: &ToolInventory, config: &McpServerConfig) {
                     "Registered alias '{}' → '{}:{}'",
                     alias_name, config.name, tool_name
                 );
-            }
-        } else if let Some(mapping) = arg_mapping {
-            // No alias but has arg_mapping - update entry directly
-            if let Some(mut entry) = inventory.get_entry(&config.name, tool_name) {
-                entry.arg_mapping = Some(mapping);
-                inventory.insert_entry(entry);
             }
         }
     }
@@ -365,6 +392,16 @@ fn sse_unsupported(server_name: &str) -> McpError {
     ))
 }
 
+/// Responses checks a label at intake; a Messages server `name` is free text:
+/// empty, an address or a line break that would split a log line is `unnamed`.
+pub(super) fn printable_label(label: &str) -> &str {
+    if label.is_empty() || label.contains("://") || label.contains(char::is_control) {
+        "unnamed"
+    } else {
+        label
+    }
+}
+
 /// Type alias for MCP client with handler.
 type McpClientWithHandler = RunningService<RoleClient, SmgClientHandler>;
 
@@ -379,14 +416,18 @@ struct ServerEntry {
     list_error: Option<String>,
 }
 
-/// A dynamic server as its connect leaves it: the key (its URL) that names
-/// the connection, and why its tools could not be listed (`None` when they
+/// A dynamic server as its connect leaves it: its URL (`server_key`, the
+/// name its tools are listed under), the key its connection is pooled under
+/// (`pool_key`), and why its tools could not be listed (`None` when they
 /// were). The caller keeps the outcome with its binding; the pool keeps it
 /// with the connection for a later hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedServer {
     pub server_key: String,
     pub list_error: Option<String>,
+    /// The key the connection is pooled under. A binding of this server
+    /// carries it, and a tool call takes its connection by it.
+    pub pool_key: PoolKey,
 }
 
 /// Internal result type for approval-checked execution.
@@ -531,6 +572,11 @@ pub struct McpOrchestrator {
     /// handler, which must see a server's current client after a recovery
     /// re-inserts it.
     static_servers: Arc<DashMap<String, ServerEntry>>,
+    /// The connected server that answers each builtin tool type, with the tool it names: what
+    /// a walk of `static_servers` would find, kept by type so a lookup takes no walk (a walk
+    /// allocates once per shard). Written where an entry goes into `static_servers`, emptied
+    /// where that map is; the first server registered for a type keeps it.
+    builtin_servers: RwLock<Vec<(BuiltinToolType, String, String)>>,
     /// Tool inventory with qualified names.
     tool_inventory: Arc<ToolInventory>,
     /// Approval manager for interactive and policy-only modes.
@@ -592,6 +638,7 @@ impl McpOrchestrator {
 
         let orchestrator = Self {
             static_servers: Arc::new(DashMap::new()),
+            builtin_servers: RwLock::new(Vec::new()),
             tool_inventory,
             approval_manager,
             connection_pool,
@@ -646,6 +693,7 @@ impl McpOrchestrator {
 
         Self {
             static_servers: Arc::new(DashMap::new()),
+            builtin_servers: RwLock::new(Vec::new()),
             tool_inventory: Arc::new(ToolInventory::new()),
             approval_manager,
             connection_pool: Arc::new(McpConnectionPool::new()),
@@ -690,12 +738,19 @@ impl McpOrchestrator {
     }
 
     /// Connect a static server and put its entry in place: the connection,
-    /// the inventory load, the tool configurations, then the entry under the
-    /// server's name, replacing whatever entry the name held. A recovery runs
-    /// this beside the dropped entry, which stays in the map, settings and
-    /// visibility flags included, until the new connection replaces it (a
-    /// server registered after start-up has no other copy of them); an
-    /// attempt that fails changes nothing.
+    /// its three listings, then one write-back under the name's guard: the
+    /// tools swapped in place, the prompts and the resources replaced, the
+    /// tool configurations, and the entry, replacing whatever entry the name
+    /// held. Nothing of the server's changes while the listings are on their
+    /// way, so through a recovery a reader finds the tools both listings
+    /// hold; a tool listing that failed leaves the server without tools and
+    /// the failure on its entry. A refresh writes back under the same guard,
+    /// after checking the connection there, so a refresh that listed on the
+    /// dropped connection lands before this write-back or not at all. A
+    /// recovery runs this beside the dropped entry, which stays in the map,
+    /// settings and visibility flags included, until the new connection
+    /// replaces it (a server registered after start-up has no other copy of
+    /// them); an attempt that fails changes nothing.
     async fn establish_static_server(&self, config: &McpServerConfig) -> McpResult<()> {
         info!("Connecting to static server '{}'", config.name);
 
@@ -706,30 +761,42 @@ impl McpOrchestrator {
 
         let client = self.connect_server_impl(config, (*handler).clone()).await?;
         let client = Arc::new(client);
-        self.tool_inventory.clear_server_tools(&config.name);
 
-        // Load tools from server
-        let list_error = self.load_server_inventory(&config.name, &client).await;
+        let key = config.name.as_str();
+        let (tools, list_error) = match tools_of(client.as_ref(), key, ToolCategory::Static).await {
+            Ok(tools) => (tools, None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
+        let prompts = prompts_of(client.as_ref(), key).await;
+        let resources = resources_of(client.as_ref(), key).await;
 
+        // The write-back: nothing awaits between the guard and the entry.
+        let slot = self.static_servers.entry(config.name.clone());
+        swap_server_tools(&self.tool_inventory, config, tools);
+        self.tool_inventory.clear_server_prompts(key);
+        if let Some(prompts) = prompts {
+            install_prompts(&self.tool_inventory, key, prompts);
+        }
+        self.tool_inventory.clear_server_resources(key);
+        if let Some(resources) = resources {
+            install_resources(&self.tool_inventory, key, resources);
+        }
         self.apply_tool_configs(config);
-
         // Store server entry with config for builtin lookups
-        self.static_servers.insert(
-            config.name.clone(),
-            ServerEntry {
-                client,
-                handler,
-                config: config.clone(),
-                list_error,
-            },
-        );
+        slot.insert(ServerEntry {
+            client,
+            handler,
+            config: config.clone(),
+            list_error,
+        });
 
         self.metrics.record_connection_opened();
+        self.index_builtin_server(config);
         info!("Connected to static server '{}'", config.name);
         Ok(())
     }
 
-    /// Apply tool configurations from server config (aliases and arg mappings).
+    /// Apply tool configurations from server config (aliases with their arg mappings).
     fn apply_tool_configs(&self, config: &McpServerConfig) {
         apply_tool_configs(&self.tool_inventory, config);
     }
@@ -790,31 +857,6 @@ impl McpOrchestrator {
         }
     }
 
-    /// Load tools, prompts, and resources from a server into the inventory;
-    /// the tool listing's failure when it failed (the server's entry keeps it).
-    async fn load_server_inventory(
-        &self,
-        server_key: &str,
-        client: &Arc<McpClientWithHandler>,
-    ) -> Option<String> {
-        let list_error = match tools_of(client.as_ref(), server_key, ToolCategory::Static).await {
-            Ok(entries) => {
-                for entry in entries {
-                    self.tool_inventory.insert_entry(entry);
-                }
-                None
-            }
-            Err(message) => Some(message),
-        };
-        if let Some(prompts) = prompts_of(client.as_ref(), server_key).await {
-            install_prompts(&self.tool_inventory, server_key, prompts);
-        }
-        if let Some(resources) = resources_of(client.as_ref(), server_key).await {
-            install_resources(&self.tool_inventory, server_key, resources);
-        }
-        list_error
-    }
-
     /// Spawn background handler for inventory refresh requests.
     fn spawn_refresh_handler(&self, mut rx: mpsc::Receiver<RefreshRequest>) {
         let token = self.shutdown_token.clone();
@@ -846,13 +888,14 @@ impl McpOrchestrator {
                         if let Some((client, config)) = found {
                             // The tool listing first: when it fails nothing
                             // changes and the other two listings are not
-                            // made. Each kind is cleared only when its own
-                            // listing succeeded, so a prompt or resource
-                            // listing that fails keeps what the server had.
-                            // The tool clear drops the aliases that targeted
-                            // the server, so the rebuild is what a connect
-                            // does: the tools, then the config's aliases and
-                            // argument mappings.
+                            // made. Prompts and resources are cleared only
+                            // when their own listing succeeded, so one that
+                            // fails keeps what the server had. The tools are
+                            // swapped in place, each with the argument
+                            // mapping its config sets, so a reader finds
+                            // every tool both listings hold, whole. The
+                            // config's aliases go over the result, as at a
+                            // connect.
                             let key = request.server_key.as_str();
                             let Ok(tools) =
                                 tools_of(client.as_ref(), key, ToolCategory::Static).await
@@ -864,17 +907,17 @@ impl McpOrchestrator {
                             // The write-back is this connection's: a recovery
                             // during the listings replaced the entry (or a
                             // removal dropped it), and its own load's tools
-                            // and outcome stand, not a stale listing's.
-                            match static_servers.get_mut(key) {
-                                Some(mut entry) if Arc::ptr_eq(&entry.client, &client) => {
-                                    entry.list_error = None;
-                                }
+                            // and outcome stand, not a stale listing's. A
+                            // recovery writes back under this guard too, so
+                            // the check holds until this listing is in. The
+                            // entry stays held while the listing goes in and
+                            // its error is cleared last: a reader that finds
+                            // no listing error finds the tools.
+                            let mut server = match static_servers.get_mut(key) {
+                                Some(entry) if Arc::ptr_eq(&entry.client, &client) => entry,
                                 _ => continue,
-                            }
-                            tool_inventory.clear_server_tool_entries(key);
-                            for entry in tools {
-                                tool_inventory.insert_entry(entry);
-                            }
+                            };
+                            swap_server_tools(&tool_inventory, &config, tools);
                             if let Some(prompts) = prompts {
                                 tool_inventory.clear_server_prompts(key);
                                 install_prompts(&tool_inventory, key, prompts);
@@ -884,6 +927,8 @@ impl McpOrchestrator {
                                 install_resources(&tool_inventory, key, resources);
                             }
                             apply_tool_configs(&tool_inventory, &config);
+                            server.list_error = None;
+                            drop(server);
                             info!(
                                 "Refreshed '{}'; the inventory now holds {} tools",
                                 key,
@@ -920,12 +965,16 @@ impl McpOrchestrator {
             None
         };
 
-        // First, search connected static servers (dynamically registered via connect_static_server).
-        // This handles servers registered after orchestrator initialization.
-        for entry in self.static_servers.iter() {
-            if let Some(result) = extract_builtin(&entry.config) {
-                return Some(result);
-            }
+        // A connected server first, one registered after start-up included: read by type from
+        // the index its registration wrote, with no walk of the server map.
+        let connected = self
+            .builtin_servers
+            .read()
+            .iter()
+            .find(|(held, ..)| *held == builtin_type)
+            .map(|(_, server, tool)| (server.clone(), tool.clone()));
+        if connected.is_some() {
+            return connected;
         }
 
         // Fallback to initial config servers (handles edge cases where servers
@@ -937,6 +986,20 @@ impl McpOrchestrator {
         }
 
         None
+    }
+
+    /// Record a connected server as the answer for its builtin type, unless an earlier server
+    /// holds the type. A recovery puts a server's own settings back, so it changes nothing here.
+    fn index_builtin_server(&self, config: &McpServerConfig) {
+        let (Some(builtin_type), Some(tool_name)) =
+            (config.builtin_type, &config.builtin_tool_name)
+        else {
+            return;
+        };
+        let mut index = self.builtin_servers.write();
+        if !index.iter().any(|(held, ..)| *held == builtin_type) {
+            index.push((builtin_type, config.name.clone(), tool_name.clone()));
+        }
     }
 
     /// Returns the set of server names that have `builtin_type` configured.
@@ -979,6 +1042,38 @@ impl McpOrchestrator {
         names
     }
 
+    /// Whether a server of this name is configured as internal: the answer
+    /// [`Self::internal_server_names`] holds for the name, read by key.
+    pub(crate) fn is_internal_server(&self, name: &str) -> bool {
+        self.static_servers
+            .get(name)
+            .is_some_and(|entry| entry.config.internal)
+            || self
+                .config
+                .servers
+                .iter()
+                .any(|server| server.internal && server.name == name)
+    }
+
+    /// Whether a server of this name has `builtin_type` configured: the
+    /// answer [`Self::builtin_server_names`] holds for the name, read by key.
+    pub(crate) fn is_builtin_server(&self, name: &str) -> bool {
+        self.static_servers
+            .get(name)
+            .is_some_and(|entry| entry.config.builtin_type.is_some())
+            || self
+                .config
+                .servers
+                .iter()
+                .any(|server| server.builtin_type.is_some() && server.name == name)
+    }
+
+    /// Whether the pool holds a connection under `key`: the request's own, or
+    /// one pooled since under the same key.
+    pub(crate) fn is_pooled(&self, key: &PoolKey) -> bool {
+        self.connection_pool.contains(key)
+    }
+
     /// Execute a single tool using an already-resolved qualified binding.
     ///
     /// This path does not perform tool-name reverse lookup. Callers must provide
@@ -1003,11 +1098,30 @@ impl McpOrchestrator {
         server_label: &str,
         request_ctx: &McpRequestContext<'_>,
     ) -> ToolExecutionResult {
+        let entry = self.tool_inventory.get_entry(server_key, &input.tool_name);
+        self.execute_resolved_entry_result(entry, input, server_key, server_label, request_ctx)
+            .await
+    }
+
+    /// The same for the entry a caller read under `server_key` and the
+    /// tool's name: the entry it checked is the entry that runs.
+    pub(crate) async fn execute_resolved_entry_result(
+        &self,
+        entry: Option<ToolEntry>,
+        input: ToolExecutionInput,
+        server_key: &str,
+        server_label: &str,
+        request_ctx: &McpRequestContext<'_>,
+    ) -> ToolExecutionResult {
         let start = Instant::now();
         let arguments_str = input.arguments.to_string();
 
         let qualified = QualifiedToolName::new(server_key, &input.tool_name);
-        let entry = self.tool_inventory.get_entry(server_key, &input.tool_name);
+        let named = if request_ctx.pool_key.is_some() {
+            printable_label(server_label)
+        } else {
+            server_label
+        };
 
         match entry {
             Some(entry) => match self
@@ -1016,6 +1130,7 @@ impl McpOrchestrator {
                     qualified,
                     &input.call_id,
                     input.arguments,
+                    named,
                     request_ctx,
                 )
                 .await
@@ -1038,9 +1153,13 @@ impl McpOrchestrator {
                 }
             },
             None => {
+                let server = match &request_ctx.pool_key {
+                    Some(key) if key.url == server_key => named,
+                    _ => server_key,
+                };
                 let err = format!(
                     "Tool '{}' not found on server '{}'",
-                    input.tool_name, server_key
+                    input.tool_name, server
                 );
                 ToolExecutionResult::Executed(ToolExecutionOutput {
                     call_id: input.call_id,
@@ -1063,6 +1182,7 @@ impl McpOrchestrator {
         qualified: QualifiedToolName,
         call_id: &str,
         arguments: Value,
+        server_label: &str,
         request_ctx: &McpRequestContext<'_>,
     ) -> ToolExecutionResult {
         self.active_executions.fetch_add(1, Ordering::SeqCst);
@@ -1073,7 +1193,13 @@ impl McpOrchestrator {
         let call_start_time = Instant::now();
 
         let result = match self
-            .execute_tool_with_approval_raw_internal(entry, call_id, arguments, request_ctx)
+            .execute_tool_with_approval_raw_internal(
+                entry,
+                call_id,
+                arguments,
+                server_label,
+                request_ctx,
+            )
             .await
         {
             Ok(ApprovalExecutionResult::Success(raw_result)) => {
@@ -1131,6 +1257,7 @@ impl McpOrchestrator {
         entry: &ToolEntry,
         call_id: &str,
         arguments: Value,
+        server_label: &str,
         request_ctx: &McpRequestContext<'_>,
     ) -> McpResult<ApprovalExecutionResult> {
         let elicitation_id = Self::approval_elicitation_id(entry.tool_name(), call_id);
@@ -1156,7 +1283,14 @@ impl McpOrchestrator {
                     return Err(McpError::ToolDenied(entry.tool_name().to_string()));
                 }
                 self.metrics.record_approval_granted();
-                let result = self.execute_tool_with_reconnect(entry, arguments).await?;
+                let result = self
+                    .execute_tool_with_reconnect(
+                        entry,
+                        arguments,
+                        server_label,
+                        request_ctx.pool_key.as_ref(),
+                    )
+                    .await?;
                 Ok(ApprovalExecutionResult::Success(result))
             }
             ApprovalOutcome::Pending {
@@ -1175,7 +1309,14 @@ impl McpOrchestrator {
                 match rx.await {
                     Ok(ApprovalDecision::Approved) => {
                         self.metrics.record_approval_granted();
-                        let result = self.execute_tool_with_reconnect(entry, arguments).await?;
+                        let result = self
+                            .execute_tool_with_reconnect(
+                                entry,
+                                arguments,
+                                server_label,
+                                request_ctx.pool_key.as_ref(),
+                            )
+                            .await?;
                         Ok(ApprovalExecutionResult::Success(result))
                     }
                     Ok(ApprovalDecision::Denied { reason }) => {
@@ -1191,7 +1332,14 @@ impl McpOrchestrator {
         &self,
         entry: &ToolEntry,
         arguments: Value,
+        server_label: &str,
+        pool_key: Option<&PoolKey>,
     ) -> McpResult<CallToolResult> {
+        // A pool key is its own address's: a tool that targets another server
+        // by now (an alias retargeted since its session was made) is called
+        // without it.
+        let pool_key = pool_key.filter(|key| key.url == Self::target_server_key(entry));
+
         // One deadline for the whole call: the first attempt and a replay
         // after reconnection share the configured bound instead of each
         // starting a fresh one. Reconnection itself runs under the
@@ -1209,7 +1357,13 @@ impl McpOrchestrator {
             .map(|e| Arc::clone(&e.client));
 
         match self
-            .execute_tool_impl(entry, arguments.clone(), Self::remaining(deadline))
+            .execute_tool_impl(
+                entry,
+                arguments.clone(),
+                Self::remaining(deadline),
+                server_label,
+                pool_key,
+            )
             .await
         {
             Ok(result) => Ok(result),
@@ -1218,10 +1372,21 @@ impl McpOrchestrator {
                 // with side effects gets an unknown outcome whether or not
                 // the connection comes back.
                 let replayable = Self::replayable(entry);
-                let recovery = self.recover_after_disconnect(&name, initial_client).await;
+                // A pooled connection is not recovered: the reconnection is
+                // the configured servers'.
+                let recovery = match pool_key {
+                    Some(_) => Err(McpError::ServerDisconnected(name.clone())),
+                    None => self.recover_after_disconnect(&name, initial_client).await,
+                };
                 Self::after_recovery(replayable, recovery, &name, entry.tool_name())?;
-                self.execute_tool_impl(entry, arguments, Self::remaining(deadline))
-                    .await
+                self.execute_tool_impl(
+                    entry,
+                    arguments,
+                    Self::remaining(deadline),
+                    server_label,
+                    pool_key,
+                )
+                .await
             }
             Err(e) => Err(e),
         }
@@ -1439,6 +1604,8 @@ impl McpOrchestrator {
         entry: &ToolEntry,
         mut arguments: Value,
         bound: Option<Duration>,
+        server_label: &str,
+        pool_key: Option<&PoolKey>,
     ) -> McpResult<CallToolResult> {
         // The server the call reaches is the one the recovery is keyed by;
         // the tool and the argument mapping come from the alias's target or
@@ -1464,7 +1631,8 @@ impl McpOrchestrator {
         }
 
         // Execute on server
-        self.execute_on_server(target_server, request, bound).await
+        self.execute_on_server(target_server, request, bound, server_label, pool_key)
+            .await
     }
 
     /// Coerce argument types based on tool schema.
@@ -1538,6 +1706,8 @@ impl McpOrchestrator {
         server_key: &str,
         request: CallToolRequestParams,
         bound: Option<Duration>,
+        server_label: &str,
+        pool_key: Option<&PoolKey>,
     ) -> McpResult<CallToolResult> {
         // Every call is bounded: a hung server must not hold a tool loop open
         // forever, and a call that outlives the bound is reported as unknown
@@ -1545,6 +1715,37 @@ impl McpOrchestrator {
         // budget; the message reports the configured value.
         let configured_secs = self.config.pool.call_timeout;
         let tool = request.name.to_string();
+
+        // A call made for a binding with a pool key uses the connection
+        // pooled under that key (made with its own caller's credentials) and
+        // no other, whatever is held under the server's name; when the pool
+        // holds none under the key, the call reads the server as not found.
+        if let Some(key) = pool_key {
+            // The tools of an address are one list for every key pooled
+            // under it, so a call on an address pooled under more than one
+            // key stays refused.
+            if matches!(
+                self.connection_pool.get_unique_by_url(server_key),
+                UrlLookup::Ambiguous
+            ) {
+                warn!(
+                    "Refusing tool execution on '{}': multiple pooled connections share this \
+                     URL with different credentials/tenants; cannot select one safely",
+                    server_label
+                );
+                return Err(McpError::ServerAccessDenied(format!(
+                    "ambiguous MCP connection for '{server_label}': multiple credentials or \
+                     tenants are pooled for this URL"
+                )));
+            }
+            let Some(client) = self.connection_pool.get(key) else {
+                return Err(McpError::ServerNotFound(server_label.to_string()));
+            };
+            // Note: Pooled connections trigger Disconnected but
+            // recovery logic is currently scoped to static servers.
+            let result = Self::bounded(bound, client.call_tool(request)).await;
+            return Self::map_call_result(server_label, &tool, configured_secs, result);
+        }
 
         // Clone the client out of the map so no shard guard is held across
         // the call: reconnection removes entries from the same map.
@@ -1555,30 +1756,6 @@ impl McpOrchestrator {
         if let Some(client) = static_client {
             let result = Self::bounded(bound, client.call_tool(request)).await;
             return Self::map_call_result(server_key, &tool, configured_secs, result);
-        }
-
-        match self.connection_pool.get_unique_by_url(server_key) {
-            UrlLookup::Found(client) => {
-                // Note: Pooled connections trigger Disconnected but
-                // recovery logic is currently scoped to static servers.
-                let result = Self::bounded(bound, client.call_tool(request)).await;
-                return Self::map_call_result(server_key, &tool, configured_secs, result);
-            }
-            UrlLookup::Ambiguous => {
-                // Multiple pooled connections share this URL under different
-                // credentials/tenants. Picking one would run the call over
-                // another caller's authenticated connection, so fail closed.
-                warn!(
-                    "Refusing tool execution on '{}': multiple pooled connections share this \
-                     URL with different credentials/tenants; cannot select one safely",
-                    server_key
-                );
-                return Err(McpError::ServerAccessDenied(format!(
-                    "ambiguous MCP connection for '{server_key}': multiple credentials or \
-                     tenants are pooled for this URL"
-                )));
-            }
-            UrlLookup::NotFound => {}
         }
 
         Err(McpError::ServerNotFound(server_key.to_string()))
@@ -1664,8 +1841,7 @@ impl McpOrchestrator {
     /// The key is based on the transport URL, making it suitable for connection pooling.
     pub fn server_key(config: &McpServerConfig) -> String {
         match &config.transport {
-            McpTransport::Streamable { url, .. } => url.clone(),
-            McpTransport::Sse { url, .. } => url.clone(),
+            McpTransport::Streamable { url, .. } | McpTransport::Sse { url, .. } => url.clone(),
             McpTransport::Stdio { command, args, .. } => {
                 format!("{}:{}", command, args.join(" "))
             }
@@ -1714,14 +1890,19 @@ impl McpOrchestrator {
         // transient refusal does not stand until eviction, and a caller
         // arriving during another's listing takes no pending listing for a
         // success.
-        let pooled = self.connection_pool.get(&pool_key);
+        let mut pooled = self.connection_pool.get(&pool_key);
+        // A pooled connection whose transport is closed answers no call: it
+        // leaves the pool, and this caller connects anew.
+        if let Some(closed) = pooled.take_if(|client| client.is_transport_closed()) {
+            self.connection_pool.remove(&pool_key, &closed);
+        }
         if pooled.is_some() && self.connection_pool.is_listed(&pool_key) {
             return Ok(ConnectedServer {
                 server_key,
                 list_error: None,
+                pool_key,
             });
         }
-        let opened = pooled.is_none();
 
         // Connect via the pool
         let inventory_clone = Arc::clone(&self.tool_inventory);
@@ -1767,32 +1948,39 @@ impl McpOrchestrator {
             }
         };
 
-        // The tools go to the inventory by URL; the listing's outcome stays
-        // with this connection (its pool key) and goes to the caller's binding.
-        let list_error = match tools_of(client.as_ref(), &server_key, ToolCategory::Dynamic).await {
-            Ok(entries) => {
-                for entry in entries {
-                    inventory_clone.insert_entry(entry);
-                }
-                None
-            }
-            Err(message) => Some(message),
-        };
-        self.connection_pool.set_listing(
+        // The tools go to the inventory by URL, while this connection is
+        // still pooled under its key; the listing's outcome stays with this
+        // connection (its pool key) and goes to the caller's binding.
+        let (entries, list_error) =
+            match tools_of(client.as_ref(), &server_key, ToolCategory::Dynamic).await {
+                Ok(entries) => (entries, None),
+                Err(message) => (Vec::new(), Some(message)),
+            };
+        let still_pooled = self.connection_pool.set_listing(
             &pool_key,
             &client,
             match &list_error {
                 Some(message) => Listing::Failed(message.clone()),
                 None => Listing::Listed,
             },
+            || {
+                for entry in entries {
+                    inventory_clone.insert_entry(entry);
+                }
+            },
         );
-
-        if opened {
-            self.metrics.record_connection_opened();
+        if !still_pooled {
+            debug!(
+                "Dynamic server '{}' (tenant: {:?}) left the pool during its listing - its \
+                 tools stay out of the inventory",
+                pool_key.url, pool_key.tenant_id
+            );
         }
+
         Ok(ConnectedServer {
             server_key,
             list_error,
+            pool_key,
         })
     }
 
@@ -1814,14 +2002,9 @@ impl McpOrchestrator {
     /// List tools for specific servers: the servers in the order given, each
     /// server's tools in its listing order (the inventory's maps keep neither),
     /// an entry without a position after the listed ones, the name settling
-    /// ties. One walk of the inventory, cloning only these servers' entries.
+    /// ties. Read by server key, cloning only these servers' entries.
     pub fn list_tools_for_servers(&self, server_keys: &[String]) -> Vec<ToolEntry> {
-        // For small server lists (typical case: 1-5), linear scan is faster than HashSet
-        let server_rank = |server_key: &str| server_keys.iter().position(|s| s == server_key);
-
-        let mut ranked = self
-            .tool_inventory
-            .entries_keyed(|entry| server_rank(entry.server_key()));
+        let mut ranked = self.tool_inventory.entries_of_servers(server_keys);
         ranked.sort_by(|(rank_a, a), (rank_b, b)| {
             (rank_a, a.position.is_none(), a.position, a.tool_name()).cmp(&(
                 rank_b,
@@ -1872,8 +2055,10 @@ impl McpOrchestrator {
             .and_then(|entry| entry.list_error.clone())
     }
 
-    /// Whether a configured server is held under `server_key`: connected at
-    /// startup (an optional server whose connect failed is not held).
+    /// Whether a configured server is held under `server_key`: one that
+    /// connected, at construction or by a later registration, and is held
+    /// until shutdown, a dropped transport included (a server whose first
+    /// connect failed, or whose registration is still retrying, is not held).
     pub fn has_static_server(&self, server_key: &str) -> bool {
         self.static_servers.contains_key(server_key)
     }
@@ -1969,6 +2154,7 @@ impl McpOrchestrator {
             self.metrics.record_connection_closed();
         }
         self.static_servers.clear();
+        self.builtin_servers.write().clear();
         self.connection_pool.clear();
 
         self.tool_inventory.clear_all();
@@ -1987,6 +2173,10 @@ pub struct McpRequestContext<'a> {
     pub tenant_ctx: TenantContext,
     pub approval_mode: ApprovalMode,
     pub forwarded_headers: HashMap<String, String>,
+    /// The pool key a call is made with: a server named by `server_url` is
+    /// called on the connection pooled under it (`ConnectedServer::pool_key`).
+    /// A session sets it from its binding; `None` calls a configured server.
+    pub pool_key: Option<PoolKey>,
     /// Dynamic tools added for this request only.
     dynamic_tools: DashMap<QualifiedToolName, ToolEntry>,
     /// Dynamic server clients for this request.
@@ -2007,6 +2197,7 @@ impl<'a> McpRequestContext<'a> {
             tenant_ctx,
             approval_mode,
             forwarded_headers,
+            pool_key: None,
             dynamic_tools: DashMap::new(),
             dynamic_clients: DashMap::new(),
         }
@@ -2172,917 +2363,9 @@ impl Drop for ReconnectionLockLease<'_> {
 }
 
 #[cfg(test)]
-mod integration_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn test_reconnection_logic_flow() {
-        let _orchestrator = McpOrchestrator::new_test();
-        let name = "test-server";
-
-        // simulate a server in the registry
-        let manager = ReconnectionManager {
-            base_delay: Duration::from_millis(1),
-            max_retries: 3,
-            ..Default::default()
-        };
-
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_clone = Arc::clone(&attempts);
-
-        let result = manager
-            .reconnect(name, || {
-                let count = attempts_clone.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if count < 1 {
-                        Err(McpError::Transport("Handshake failed".to_string()))
-                    } else {
-                        Ok(())
-                    }
-                }
-            })
-            .await;
-
-        assert!(result.is_ok());
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-}
+#[path = "../../tests/unit/core/orchestrator/integration_tests.rs"]
+mod integration_tests;
 
 #[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, time::Duration};
-
-    use tokio::time::timeout;
-
-    use super::*;
-    use crate::{
-        annotations::ToolAnnotations,
-        core::config::{
-            test_support::sse_server, ArgMappingConfig, ResponseFormatConfig, Tool as McpTool,
-            ToolConfig,
-        },
-    };
-
-    fn create_test_tool(name: &str) -> McpTool {
-        use std::sync::Arc;
-
-        McpTool::new(
-            Cow::Owned(name.to_string()),
-            Cow::Owned(format!("Test tool: {name}")),
-            Arc::new(serde_json::Map::new()),
-        )
-    }
-    /// The tools of the request's servers come in the request's server order,
-    /// then each server's listing order (the position the listing recorded),
-    /// an entry without a position last, however the inventory's maps hash
-    /// them.
-    #[test]
-    fn tools_are_listed_in_the_servers_listing_order() {
-        let orchestrator = McpOrchestrator::new_test();
-        let listed = [
-            "echo",
-            "sleep",
-            "fail",
-            "big",
-            "nested",
-            "multi",
-            "rpc_error",
-            "zeta",
-        ];
-        for (position, name) in listed.iter().enumerate() {
-            orchestrator.tool_inventory().insert_entry(
-                ToolEntry::from_server_tool("s1", create_test_tool(name)).with_position(position),
-            );
-        }
-        // made otherwise than by the listing (no position): last, whatever its name
-        orchestrator
-            .tool_inventory()
-            .insert_entry(ToolEntry::from_server_tool("s1", create_test_tool("aaa")));
-        for (position, name) in ["second", "first"].iter().enumerate() {
-            orchestrator.tool_inventory().insert_entry(
-                ToolEntry::from_server_tool("s2", create_test_tool(name)).with_position(position),
-            );
-        }
-        let names = |keys: &[&str]| -> Vec<String> {
-            let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
-            orchestrator
-                .list_tools_for_servers(&keys)
-                .iter()
-                .map(|entry| format!("{}/{}", entry.server_key(), entry.tool_name()))
-                .collect()
-        };
-
-        let mut s1: Vec<String> = listed.iter().map(|name| format!("s1/{name}")).collect();
-        s1.push("s1/aaa".to_string());
-        let s2 = ["s2/second".to_string(), "s2/first".to_string()];
-        assert_eq!(names(&["s1"]), s1);
-        assert_eq!(names(&["s2", "s1"]), [&s2[..], &s1[..]].concat());
-        assert_eq!(names(&["s1", "s2"]), [&s1[..], &s2[..]].concat());
-        assert!(names(&["s3"]).is_empty());
-    }
-
-    #[test]
-    fn approval_elicitation_id_is_keyed_by_call_id() {
-        assert_eq!(
-            McpOrchestrator::approval_elicitation_id("order", "call_1"),
-            "tool-order-call_1"
-        );
-        assert_ne!(
-            McpOrchestrator::approval_elicitation_id("order", "call_1"),
-            McpOrchestrator::approval_elicitation_id("order", "call_2")
-        );
-        assert_eq!(
-            McpOrchestrator::approval_elicitation_id("order", ""),
-            "tool-order"
-        );
-    }
-
-    #[test]
-    fn only_side_effect_free_tools_are_replayed() {
-        let mut entry = ToolEntry::new(
-            QualifiedToolName::new("srv", "order"),
-            create_test_tool("order"),
-        );
-        assert!(!McpOrchestrator::replayable(&entry));
-
-        // Read-only tools rarely carry the idempotency hint; they cannot
-        // double-execute anything, so they are replayed.
-        entry.annotations.read_only = true;
-        assert!(McpOrchestrator::replayable(&entry));
-
-        entry.annotations.read_only = false;
-        entry.annotations.idempotent = true;
-        assert!(McpOrchestrator::replayable(&entry));
-    }
-
-    #[test]
-    fn a_tool_listed_read_only_or_idempotent_is_replayable() {
-        // The server's own hints, as tools/list carries them, decide replay
-        // without any hand-set annotation; a listing that declares neither
-        // (a title alone, or read-only false) is no declaration.
-        let listed = |hints: rmcp::model::ToolAnnotations| {
-            let mut tool = create_test_tool("lookup");
-            tool.annotations = Some(hints);
-            ToolEntry::from_server_tool("srv", tool)
-        };
-        let hints = rmcp::model::ToolAnnotations::new;
-        assert!(McpOrchestrator::replayable(&listed(
-            hints().read_only(true)
-        )));
-        assert!(McpOrchestrator::replayable(&listed(
-            hints().idempotent(true)
-        )));
-        assert!(!McpOrchestrator::replayable(&listed(
-            hints().read_only(false)
-        )));
-        assert!(!McpOrchestrator::replayable(&listed(
-            rmcp::model::ToolAnnotations::with_title("Look up")
-        )));
-
-        let unhinted = ToolEntry::from_server_tool("srv", create_test_tool("order"));
-        assert!(!McpOrchestrator::replayable(&unhinted));
-    }
-
-    #[test]
-    fn a_server_is_rebuilt_from_what_it_was_connected_with() {
-        // A server registered after start-up is not in the configuration's
-        // list; its entry's settings are what recovery reads first.
-        let late = sse_server("late", "http://localhost:1/sse");
-        let configured = vec![sse_server("listed", "http://localhost:2/sse")];
-        let found = McpOrchestrator::recovery_config(Some(late), &[], "late");
-        assert_eq!(found.expect("the entry's settings").name, "late");
-        let found = McpOrchestrator::recovery_config(None, &configured, "listed");
-        assert_eq!(found.expect("the configuration's entry").name, "listed");
-        assert!(matches!(
-            McpOrchestrator::recovery_config(None, &configured, "late"),
-            Err(McpError::ServerNotFound(name)) if name == "late"
-        ));
-        // Both hold the name: the settings the entry was connected with win
-        // (a configured server that failed its optional connect at start-up
-        // and was registered later with other settings recovers the live one).
-        let connected = sse_server("listed", "http://localhost:3/sse");
-        let found = McpOrchestrator::recovery_config(Some(connected), &configured, "listed")
-            .expect("the entry's settings");
-        assert!(matches!(
-            found.transport,
-            McpTransport::Sse { ref url, .. } if url == "http://localhost:3/sse"
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_failed_connection_attempt_leaves_the_server_map_as_it_was() {
-        // The entry is written last, by a connection that came up: an attempt
-        // that fails (nothing listens on the port) leaves the map, and the
-        // visibility it answers for, as they were.
-        let orchestrator = McpOrchestrator::new_test();
-        let mut late = sse_server("late", "http://127.0.0.1:1/mcp");
-        late.transport = McpTransport::Streamable {
-            url: "http://127.0.0.1:1/mcp".to_string(),
-            token: None,
-            headers: HashMap::new(),
-        };
-        late.internal = true;
-        orchestrator
-            .establish_static_server(&late)
-            .await
-            .expect_err("nothing listens on the port");
-        assert!(!orchestrator.static_servers.contains_key("late"));
-        assert!(orchestrator.internal_server_names().is_empty());
-    }
-
-    #[test]
-    fn a_non_replayable_call_is_unknown_whether_or_not_recovery_succeeds() {
-        let failed = || Err(McpError::ConnectionFailed("handshake".to_string()));
-
-        assert!(matches!(
-            McpOrchestrator::after_recovery(false, failed(), "srv", "order"),
-            Err(McpError::OutcomeUnknown { .. })
-        ));
-        assert!(matches!(
-            McpOrchestrator::after_recovery(false, Ok(()), "srv", "order"),
-            Err(McpError::OutcomeUnknown { .. })
-        ));
-
-        // A replayable call surfaces the recovery error itself, and proceeds
-        // to the replay once the connection is back.
-        assert!(matches!(
-            McpOrchestrator::after_recovery(true, failed(), "srv", "order"),
-            Err(McpError::ConnectionFailed(_))
-        ));
-        assert!(McpOrchestrator::after_recovery(true, Ok(()), "srv", "order").is_ok());
-    }
-
-    #[tokio::test]
-    async fn an_expired_call_maps_to_the_timeout_error() {
-        let pending = std::future::pending::<Result<CallToolResult, ServiceError>>();
-        let result = McpOrchestrator::bounded(Some(Duration::from_millis(5)), pending).await;
-        assert!(result.is_err(), "the bound must fire");
-
-        let mapped = McpOrchestrator::map_call_result("srv", "order", 7, result);
-        assert!(matches!(mapped, Err(McpError::CallTimeout { secs: 7, .. })));
-    }
-
-    #[test]
-    fn a_passed_deadline_leaves_no_budget() {
-        assert_eq!(McpOrchestrator::remaining(None), None);
-        let passed = Instant::now() - Duration::from_secs(1);
-        assert_eq!(
-            McpOrchestrator::remaining(Some(passed)),
-            Some(Duration::ZERO)
-        );
-        let ahead = Instant::now() + Duration::from_secs(60);
-        assert!(McpOrchestrator::remaining(Some(ahead))
-            .is_some_and(|left| left > Duration::from_secs(50)));
-    }
-
-    #[tokio::test]
-    async fn test_orchestrator_graceful_shutdown_flow() {
-        let orchestrator = McpOrchestrator::new_test();
-        let tenant = TenantContext::new("test-tenant");
-        let ctx = orchestrator.create_request_context(
-            "req-shutdown-test",
-            tenant,
-            ApprovalMode::Interactive,
-        );
-
-        let hints = ToolAnnotations::new();
-        let params = ApprovalParams {
-            request_id: "req-shutdown-test",
-            server_key: "test-server",
-            elicitation_id: "elicit-1",
-            tool_name: "test_tool",
-            hints: &hints,
-            message: "Allow tool execution?",
-            tenant_ctx: &ctx.tenant_ctx,
-        };
-
-        // Use the approval manager directly to simulate a real pending state
-        let outcome = orchestrator
-            .approval_manager()
-            .handle_approval(ApprovalMode::Interactive, params)
-            .await
-            .expect("Failed to create pending approval");
-
-        let rx = match outcome {
-            ApprovalOutcome::Pending { rx, .. } => rx,
-            ApprovalOutcome::Decided(_) => {
-                panic!("Expected the outcome to be Pending for interactive mode")
-            }
-        };
-
-        let shutdown_result = timeout(Duration::from_secs(5), orchestrator.shutdown()).await;
-        assert!(shutdown_result.is_ok(), "Orchestrator shutdown timed out");
-
-        let decision = rx
-            .await
-            .expect("The approval channel should have received a response before closing");
-        match decision {
-            ApprovalDecision::Denied { reason } => {
-                assert_eq!(
-                    reason, "System shutdown",
-                    "Denial reason should be 'System shutdown'"
-                );
-            }
-            ApprovalDecision::Approved => {
-                panic!("Expected the tool call to be Denied, but it was Approved")
-            }
-        }
-
-        assert_eq!(
-            orchestrator.active_executions.load(Ordering::SeqCst),
-            0,
-            "Active execution counter must be zero"
-        );
-        assert_eq!(
-            orchestrator.pending_approval_count(),
-            0,
-            "Pending approvals were not cleared"
-        );
-        assert!(
-            orchestrator.list_servers().is_empty(),
-            "Server registry was not cleared"
-        );
-        assert_eq!(
-            orchestrator.tool_inventory().counts().0,
-            0,
-            "Tool inventory was not cleared"
-        );
-    }
-
-    #[test]
-    fn test_orchestrator_creation() {
-        let orchestrator = McpOrchestrator::new_test();
-        assert!(orchestrator.list_servers().is_empty());
-    }
-
-    #[test]
-    fn test_request_context_creation() {
-        let orchestrator = McpOrchestrator::new_test();
-        let ctx = orchestrator.create_request_context(
-            "req-1",
-            TenantContext::new("tenant-1"),
-            ApprovalMode::PolicyOnly,
-        );
-
-        assert_eq!(ctx.request_id, "req-1");
-        assert_eq!(ctx.tenant_ctx.tenant_id.as_str(), "tenant-1");
-        assert!(ctx.forwarded_headers.is_empty());
-    }
-
-    #[test]
-    fn test_handler_context() {
-        let orchestrator = McpOrchestrator::new_test();
-        let ctx = orchestrator.create_request_context(
-            "req-1",
-            TenantContext::new("tenant-1"),
-            ApprovalMode::Interactive,
-        );
-
-        let handler_ctx = ctx.handler_context();
-        assert_eq!(handler_ctx.request_id, "req-1");
-        assert_eq!(handler_ctx.approval_mode, ApprovalMode::Interactive);
-        assert!(handler_ctx.forwarded_headers.is_empty());
-    }
-
-    #[test]
-    fn test_tool_inventory_access() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // Insert a test tool
-        let tool = create_test_tool("test_tool");
-        let entry = ToolEntry::from_server_tool("test_server", tool);
-        orchestrator.tool_inventory.insert_entry(entry);
-
-        assert!(orchestrator.has_tool("test_server", "test_tool"));
-        assert!(!orchestrator.has_tool("other_server", "test_tool"));
-    }
-
-    #[test]
-    fn test_alias_registration() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // Insert target tool
-        let tool = create_test_tool("brave_web_search");
-        let entry = ToolEntry::from_server_tool("brave", tool);
-        orchestrator.tool_inventory.insert_entry(entry);
-
-        // Register alias
-        let result = orchestrator.register_alias("web_search", "brave", "brave_web_search", None);
-
-        assert!(result.is_ok());
-        assert!(orchestrator
-            .tool_inventory
-            .resolve_alias("web_search")
-            .is_some());
-    }
-
-    #[test]
-    fn test_alias_registration_missing_target() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        let result =
-            orchestrator.register_alias("web_search", "missing_server", "missing_tool", None);
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_arg_mapping() {
-        let mapping = ArgMapping::new()
-            .with_rename("query", "search_query")
-            .with_default("limit", serde_json::json!(10));
-
-        let args = serde_json::json!({
-            "query": "rust programming"
-        });
-
-        let result = McpOrchestrator::apply_arg_mapping(args, &mapping);
-
-        let obj = result.as_object().unwrap();
-        assert!(obj.contains_key("search_query"));
-        assert!(!obj.contains_key("query"));
-        assert_eq!(obj.get("limit"), Some(&serde_json::json!(10)));
-    }
-
-    #[test]
-    fn test_arg_mapping_overrides_take_precedence() {
-        let mapping = ArgMapping::new()
-            .with_default("enable_source", serde_json::json!(true))
-            .with_override("enable_brave", serde_json::json!(false));
-
-        let args = serde_json::json!({
-            "query": "rust programming",
-            "enable_brave": true
-        });
-
-        let result = McpOrchestrator::apply_arg_mapping(args, &mapping);
-
-        let obj = result.as_object().unwrap();
-        assert_eq!(obj.get("enable_source"), Some(&serde_json::json!(true)));
-        assert_eq!(obj.get("enable_brave"), Some(&serde_json::json!(false)));
-    }
-
-    #[test]
-    fn test_apply_tool_configs_sets_direct_arg_mapping() {
-        let orchestrator = McpOrchestrator::new_test();
-        orchestrator
-            .tool_inventory
-            .insert_entry(ToolEntry::from_server_tool(
-                "web-search",
-                create_test_tool("search_web"),
-            ));
-
-        let mut tools = HashMap::new();
-        tools.insert(
-            "search_web".to_string(),
-            ToolConfig {
-                alias: None,
-                response_format: Some(ResponseFormatConfig::WebSearchCall),
-                arg_mapping: Some(ArgMappingConfig {
-                    renames: HashMap::new(),
-                    defaults: HashMap::from([(
-                        "enable_source".to_string(),
-                        serde_json::json!(true),
-                    )]),
-                    overrides: HashMap::from([(
-                        "enable_brave".to_string(),
-                        serde_json::json!(false),
-                    )]),
-                }),
-            },
-        );
-
-        let config = McpServerConfig {
-            tools: Some(tools),
-            ..sse_server("web-search", "http://localhost:8080/sse")
-        };
-
-        orchestrator.apply_tool_configs(&config);
-
-        let entry = orchestrator
-            .tool_inventory
-            .get_entry("web-search", "search_web")
-            .expect("tool entry should exist");
-        let mapping = entry.arg_mapping.expect("direct arg mapping should be set");
-        assert_eq!(
-            mapping.defaults,
-            vec![("enable_source".to_string(), serde_json::json!(true))]
-        );
-        assert_eq!(
-            mapping.overrides,
-            vec![("enable_brave".to_string(), serde_json::json!(false))]
-        );
-    }
-
-    #[test]
-    fn test_metrics_access() {
-        let orchestrator = McpOrchestrator::new_test();
-        let metrics = orchestrator.metrics();
-
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.total_calls, 0);
-    }
-
-    #[test]
-    fn test_determine_approval_mode() {
-        // OpenAI Responses API supports MCP approval
-        assert_eq!(
-            McpOrchestrator::determine_approval_mode(true),
-            ApprovalMode::Interactive
-        );
-
-        // Other APIs don't support MCP approval
-        assert_eq!(
-            McpOrchestrator::determine_approval_mode(false),
-            ApprovalMode::PolicyOnly
-        );
-    }
-
-    #[test]
-    fn test_pending_approval_count() {
-        let orchestrator = McpOrchestrator::new_test();
-        assert_eq!(orchestrator.pending_approval_count(), 0);
-    }
-
-    #[test]
-    fn test_call_tool_by_name_finds_unique_tool() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // Insert a tool on server1
-        let tool = create_test_tool("unique_tool");
-        let entry = ToolEntry::from_server_tool("server1", tool);
-        orchestrator.tool_inventory.insert_entry(entry);
-
-        // Check that the tool is found in inventory
-        let tools = orchestrator.tool_inventory.list_tools();
-        let matching: Vec<_> = tools
-            .into_iter()
-            .filter(|(name, server_key, _)| name == "unique_tool" && server_key == "server1")
-            .collect();
-
-        assert_eq!(matching.len(), 1);
-        assert_eq!(matching[0].1, "server1");
-    }
-
-    #[test]
-    fn test_call_tool_by_name_collision_detection() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // Insert same tool name on two different servers
-        let tool1 = create_test_tool("shared_tool");
-        let entry1 = ToolEntry::from_server_tool("server1", tool1);
-        orchestrator.tool_inventory.insert_entry(entry1);
-
-        let tool2 = create_test_tool("shared_tool");
-        let entry2 = ToolEntry::from_server_tool("server2", tool2);
-        orchestrator.tool_inventory.insert_entry(entry2);
-
-        // Check collision: both servers allowed
-        let tools = orchestrator.tool_inventory.list_tools();
-        let allowed_servers = ["server1", "server2"];
-        let matching: Vec<_> = tools
-            .into_iter()
-            .filter(|(name, server_key, _)| {
-                name == "shared_tool" && allowed_servers.contains(&server_key.as_str())
-            })
-            .collect();
-
-        // Should find 2 matches (collision)
-        assert_eq!(matching.len(), 2);
-    }
-
-    #[test]
-    fn test_call_tool_by_name_no_collision_with_single_server() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // Insert same tool name on two different servers
-        let tool1 = create_test_tool("shared_tool");
-        let entry1 = ToolEntry::from_server_tool("server1", tool1);
-        orchestrator.tool_inventory.insert_entry(entry1);
-
-        let tool2 = create_test_tool("shared_tool");
-        let entry2 = ToolEntry::from_server_tool("server2", tool2);
-        orchestrator.tool_inventory.insert_entry(entry2);
-
-        // Check no collision: only one server allowed
-        let tools = orchestrator.tool_inventory.list_tools();
-        let allowed_servers = ["server1"];
-        let matching: Vec<_> = tools
-            .into_iter()
-            .filter(|(name, server_key, _)| {
-                name == "shared_tool" && allowed_servers.contains(&server_key.as_str())
-            })
-            .collect();
-
-        // Should find only 1 match (no collision)
-        assert_eq!(matching.len(), 1);
-        assert_eq!(matching[0].1, "server1");
-    }
-
-    /// A dynamic server (no static entry, none configured) whose transport
-    /// dropped is answered as the disconnect it is, not the configured-server
-    /// lookup's "not found", and no reconnection lock is kept under its key.
-    #[tokio::test]
-    async fn a_dynamic_servers_dropped_transport_is_a_disconnect_and_leaves_no_lock() {
-        let orchestrator = McpOrchestrator::new_test();
-        let key = "https://tools.example/mcp";
-        let err = orchestrator
-            .recover_after_disconnect(key, None)
-            .await
-            .expect_err("a dynamic server has no static recovery");
-        assert!(
-            matches!(&err, McpError::ServerDisconnected(name) if name == key),
-            "{err:?}"
-        );
-        assert!(orchestrator.reconnection_locks.is_empty());
-    }
-
-    /// A static server's reconnection lock leaves the map with the last
-    /// lease out: a lease waiting on the first keeps the entry, the last one
-    /// removes it, and a waiter dropped before it acquires (a cancelled
-    /// request) leaves nothing behind.
-    #[tokio::test]
-    async fn a_reconnection_lock_leaves_the_map_with_its_last_holder() {
-        let orchestrator = McpOrchestrator::new_test();
-        let locks = &orchestrator.reconnection_locks;
-
-        let first = ReconnectionLockLease::take(locks, "srv").await;
-        let mut second = Box::pin(ReconnectionLockLease::take(locks, "srv"));
-        assert!(futures::poll!(second.as_mut()).is_pending());
-        drop(first);
-        assert!(locks.contains_key("srv"), "a waiting lease keeps the entry");
-        drop(second.await);
-        assert!(locks.is_empty(), "the last lease out removes the entry");
-
-        let first = ReconnectionLockLease::take(locks, "srv").await;
-        let mut cancelled = Box::pin(ReconnectionLockLease::take(locks, "srv"));
-        assert!(futures::poll!(cancelled.as_mut()).is_pending());
-        drop(cancelled);
-        assert!(locks.contains_key("srv"), "the holder keeps the entry");
-        drop(first);
-        assert!(locks.is_empty(), "a cancelled waiter leaves nothing behind");
-    }
-
-    /// The callers that dropped during one outage are one wave: the first
-    /// runs the recovery cycle, the ones queued behind it read the cycle
-    /// that ran while they waited and answer the disconnect without a cycle
-    /// of their own.
-    #[tokio::test]
-    async fn one_recovery_cycle_serves_every_caller_queued_behind_it() {
-        let mut config = McpConfig::default();
-        let mut listed = sse_server("listed", "http://127.0.0.1:1/mcp");
-        listed.transport = McpTransport::Streamable {
-            url: "http://127.0.0.1:1/mcp".to_string(),
-            token: None,
-            headers: HashMap::new(),
-        };
-        config.servers.push(listed);
-        let orchestrator = Arc::new(McpOrchestrator::new_test_with_config(config));
-
-        // The test holds the lock while the wave queues up behind it; its own
-        // clone of the entry outlives the leases, so the count can be read.
-        let held = ReconnectionLockLease::take(&orchestrator.reconnection_locks, "listed").await;
-        let state = Arc::clone(
-            orchestrator
-                .reconnection_locks
-                .get("listed")
-                .expect("the held entry")
-                .value(),
-        );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test concurrency: the four callers are the test's own tasks, each joined below"
-        )]
-        let waiters: Vec<_> = (0..4)
-            .map(|_| {
-                let orchestrator = Arc::clone(&orchestrator);
-                tokio::spawn(
-                    async move { orchestrator.recover_after_disconnect("listed", None).await },
-                )
-            })
-            .collect();
-        // the map's entry, this clone, the held lease and the four waiters
-        for _ in 0..10_000 {
-            if Arc::strong_count(&state) >= 7 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(Arc::strong_count(&state), 7, "four callers queued");
-        drop(held);
-
-        for waiter in waiters {
-            let outcome = waiter.await.expect("the caller's task ran");
-            assert!(outcome.is_err(), "nothing listens on the port");
-        }
-        assert_eq!(
-            state.cycles.load(Ordering::SeqCst),
-            1,
-            "one cycle for the wave"
-        );
-
-        // The wave has drained: the next caller starts a cycle of its own, so a
-        // server whose first recovery failed is still retried.
-        assert!(orchestrator
-            .recover_after_disconnect("listed", None)
-            .await
-            .is_err());
-        assert_eq!(
-            state.cycles.load(Ordering::SeqCst),
-            2,
-            "a later caller's own cycle"
-        );
-    }
-
-    /// The client captured before a call, and the recovery after its drop,
-    /// are keyed by the server the call reaches: an alias's target, else
-    /// the entry's own server, as the disconnect error names it.
-    #[test]
-    fn a_calls_recovery_is_keyed_by_the_server_it_reaches() {
-        let plain = ToolEntry::new(
-            QualifiedToolName::new("brave", "web_search"),
-            create_test_tool("web_search"),
-        );
-        assert_eq!(McpOrchestrator::target_server_key(&plain), "brave");
-
-        let alias = ToolEntry::new(
-            QualifiedToolName::new(ALIAS_SERVER_KEY, "search"),
-            create_test_tool("web_search"),
-        )
-        .with_alias(AliasTarget {
-            target: QualifiedToolName::new("brave", "web_search"),
-            arg_mapping: None,
-        });
-        assert_eq!(McpOrchestrator::target_server_key(&alias), "brave");
-    }
-
-    #[test]
-    fn test_call_tool_by_name_tool_not_found() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // Insert a tool
-        let tool = create_test_tool("existing_tool");
-        let entry = ToolEntry::from_server_tool("server1", tool);
-        orchestrator.tool_inventory.insert_entry(entry);
-
-        // Search for non-existent tool
-        let tools = orchestrator.tool_inventory.list_tools();
-        let allowed_servers = ["server1"];
-        let matching: Vec<_> = tools
-            .into_iter()
-            .filter(|(name, server_key, _)| {
-                name == "nonexistent_tool" && allowed_servers.contains(&server_key.as_str())
-            })
-            .collect();
-
-        // Should find 0 matches
-        assert_eq!(matching.len(), 0);
-    }
-
-    #[test]
-    fn test_find_builtin_server_web_search() {
-        // Create config with a server configured for web_search_preview
-        let config = McpConfig {
-            servers: vec![McpServerConfig {
-                builtin_type: Some(BuiltinToolType::WebSearchPreview),
-                builtin_tool_name: Some("brave_web_search".to_string()),
-                ..sse_server("brave", "https://mcp.brave.com/sse")
-            }],
-            ..Default::default()
-        };
-
-        let orchestrator = McpOrchestrator::new_test_with_config(config);
-
-        // Should find the brave server for web_search_preview
-        let result = orchestrator.find_builtin_server(BuiltinToolType::WebSearchPreview);
-        assert!(result.is_some());
-
-        let (server_key, tool_name) = result.unwrap();
-        assert_eq!(server_key, "brave");
-        assert_eq!(tool_name, "brave_web_search");
-
-        // Should NOT find a server for code_interpreter
-        let result = orchestrator.find_builtin_server(BuiltinToolType::CodeInterpreter);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_find_builtin_server_with_custom_response_format() {
-        // Create config with custom response_format for the tool
-        let mut tools = HashMap::new();
-        tools.insert(
-            "my_search".to_string(),
-            ToolConfig {
-                alias: None,
-                response_format: Some(ResponseFormatConfig::Passthrough), // Override default
-                arg_mapping: None,
-            },
-        );
-
-        let config = McpConfig {
-            servers: vec![McpServerConfig {
-                tools: Some(tools),
-                builtin_type: Some(BuiltinToolType::WebSearchPreview),
-                builtin_tool_name: Some("my_search".to_string()),
-                ..sse_server("custom-search", "http://localhost:3000/sse")
-            }],
-            ..Default::default()
-        };
-
-        let orchestrator = McpOrchestrator::new_test_with_config(config);
-
-        let result = orchestrator.find_builtin_server(BuiltinToolType::WebSearchPreview);
-        assert!(result.is_some());
-
-        let (server_key, tool_name) = result.unwrap();
-        assert_eq!(server_key, "custom-search");
-        assert_eq!(tool_name, "my_search");
-    }
-
-    #[test]
-    fn test_find_builtin_server_no_config() {
-        let orchestrator = McpOrchestrator::new_test();
-
-        // No servers configured for any builtin type
-        assert!(orchestrator
-            .find_builtin_server(BuiltinToolType::WebSearchPreview)
-            .is_none());
-        assert!(orchestrator
-            .find_builtin_server(BuiltinToolType::CodeInterpreter)
-            .is_none());
-        assert!(orchestrator
-            .find_builtin_server(BuiltinToolType::FileSearch)
-            .is_none());
-    }
-
-    /// Every client of the crate names `identity` as the content coding it
-    /// accepts, so a server that compresses every request naming no coding
-    /// answers this one in the clear and the body parses. Without the header
-    /// the server sends a gzip body, which the client, built without decoders,
-    /// cannot read.
-    #[tokio::test]
-    async fn every_client_names_identity_so_a_server_compressing_unasked_answers_in_the_clear() {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-            sync::mpsc,
-            thread,
-        };
-        // `{"ok":true}` under gzip: what the server sends a request that names no coding.
-        const GZIPPED_BODY: &[u8] = &[
-            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcf,
-            0x56, 0xb2, 0x2a, 0x29, 0x2a, 0x4d, 0xad, 0x05, 0x00, 0x90, 0x5f, 0xd4, 0xa7, 0x0b,
-            0x00, 0x00, 0x00,
-        ];
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = mpsc::channel::<String>();
-        thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut head = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = socket.read(&mut buf).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                head.extend_from_slice(&buf[..n]);
-                if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let head = String::from_utf8_lossy(&head).into_owned();
-            let names_identity = head
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("accept-encoding: identity"));
-            let _ = tx.send(head);
-            let response_head: &[u8] = if names_identity {
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"
-            } else {
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 31\r\nConnection: close\r\n\r\n"
-            };
-            let body: &[u8] = if names_identity {
-                b"{\"ok\":true}"
-            } else {
-                GZIPPED_BODY
-            };
-            let _ = socket
-                .write_all(response_head)
-                .and_then(|()| socket.write_all(body));
-        });
-
-        let client = build_http_client(None, Some("token"), &HashMap::new()).unwrap();
-        let response = client.get(format!("http://{addr}/")).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body, serde_json::json!({ "ok": true }));
-        let head = rx.recv().unwrap();
-        assert!(
-            head.lines()
-                .any(|line| line.eq_ignore_ascii_case("accept-encoding: identity")),
-            "the request head names no identity coding:\n{head}"
-        );
-    }
-}
+#[path = "../../tests/unit/core/orchestrator/tests.rs"]
+mod tests;

@@ -66,6 +66,8 @@ enum FetchSettings {
         sample_fps_bits: u64,
         max_long_side_pixel: Option<u32>,
         sampling: FrameSampling,
+        /// The loader rate's bits, compared as the sampling rate's are.
+        loader_fps_bits: Option<u64>,
         sglang: bool,
     },
     Audio,
@@ -81,6 +83,7 @@ impl FetchSettings {
             sample_fps,
             max_long_side_pixel,
             sampling,
+            loader_fps,
         } = *cfg;
         Self::Video {
             min_frames,
@@ -88,6 +91,7 @@ impl FetchSettings {
             sample_fps_bits: sample_fps.to_bits(),
             max_long_side_pixel,
             sampling,
+            loader_fps_bits: loader_fps.map(f64::to_bits),
             sglang,
         }
     }
@@ -291,8 +295,9 @@ impl AsyncMultiModalTracker {
         self
     }
 
-    /// Plan M3 image geometry from source headers and resize once at lazy decode.
-    /// Video fetching and other model families retain their existing policy.
+    /// Plan M3 image geometry from source headers and resize once at lazy decode,
+    /// and carry the aligned size of a clip's frames in its identity. Video
+    /// fetching and other model families retain their existing policy.
     pub fn with_minimax_image_resize(mut self, enabled: bool) -> Self {
         self.minimax_image_resize = enabled;
         self
@@ -311,8 +316,12 @@ impl AsyncMultiModalTracker {
         self
     }
 
-    /// Sample videos that name no `fps` at this rate (the model's reference
-    /// default) instead of the connector default.
+    /// Sample videos that name no `fps` at this rate (the caller's default for
+    /// its clips: a rate the request or the server's start states, else the
+    /// model's reference default) instead of the connector default. Under
+    /// [`FrameSampling::UpTo`] it is also the rate stated for the engine's
+    /// loader: a clip gives at most `floor(duration x rate)` frames, one at
+    /// least.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
@@ -555,6 +564,7 @@ impl AsyncMultiModalTracker {
             self.video_frame_sampling,
         )?;
         let sglang = self.minimax_sglang_resize;
+        let aligned = self.minimax_image_resize;
         let key = FetchSettings::video(&cfg, sglang);
         if sglang {
             // Native MiniMax applies Pillow once, after source-resolution decode.
@@ -577,6 +587,10 @@ impl AsyncMultiModalTracker {
                     hash.update(clip.hash.as_bytes());
                     hash.update(&max_long_side_pixel.unwrap_or(0).to_le_bytes());
                     clip.hash = hash.finalize().to_hex().to_string();
+                } else if aligned {
+                    // The processor sizes this family's frames by the aligned
+                    // rule: the identity carries that size, as an image's does.
+                    minimax_resize::clip(Arc::make_mut(&mut clip), max_long_side_pixel);
                 }
                 Ok(TrackedMedia::Video(clip))
             },
@@ -683,9 +697,14 @@ fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
         || url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "data")
 }
 
-/// The fetch settings for one video: the request's `fps` when given (and
-/// valid), else the model's default, else the connector default; plus the
-/// long-side cap when given and the model's frame placement.
+/// The fetch settings for one video: the part's `fps` when given (and
+/// valid), else the caller's default for its clips
+/// ([`AsyncMultiModalTracker::with_default_video_sample_fps`]), else the
+/// connector default; plus the
+/// long-side cap when given and the model's frame placement. Under
+/// [`FrameSampling::UpTo`] the caller's default is also the rate stated for
+/// the engine's loader ([`VideoFetchConfig::loader_fps`]), which reads the
+/// rate of a request and never a part's own.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -704,6 +723,9 @@ fn video_fetch_config(
             }
         }
     }
+    if matches!(sampling, FrameSampling::UpTo { .. }) {
+        cfg.loader_fps = default_sample_fps.filter(|rate| sample_fps_in_range(*rate));
+    }
     if let Some(cap) = max_long_side_pixel {
         validate_video_long_side_cap(cap)?;
         cfg.max_long_side_pixel = Some(cap);
@@ -712,19 +734,25 @@ fn video_fetch_config(
 }
 
 /// Lowest sampling rate MiniMax-M3 accepts for a video clip.
-pub const MIN_SAMPLE_FPS: f64 = 0.2;
+pub(crate) const MIN_SAMPLE_FPS: f64 = 0.2;
 /// Highest sampling rate MiniMax-M3 accepts for a video clip.
-pub const MAX_SAMPLE_FPS: f64 = 5.0;
+pub(crate) const MAX_SAMPLE_FPS: f64 = 5.0;
 /// Smallest per-frame long-side cap MiniMax-M3 accepts.
-pub const MIN_VIDEO_LONG_SIDE: u32 = 150;
+pub(crate) const MIN_VIDEO_LONG_SIDE: u32 = 150;
 /// Largest per-frame long-side cap MiniMax-M3 accepts.
-pub const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+pub(crate) const MAX_VIDEO_LONG_SIDE: u32 = 3584;
 /// Vision patch factor the per-frame cap must align to.
-pub const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
+pub(crate) const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
+
+/// Whether `value` is a rate a video clip can be sampled at: a finite number
+/// inside the accepted range, bounds included.
+pub fn sample_fps_in_range(value: f64) -> bool {
+    value.is_finite() && (MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&value)
+}
 
 /// Reject a sampling rate outside M3's accepted range.
 fn validate_sample_fps(value: f64) -> MultiModalResult<f64> {
-    if !value.is_finite() || !(MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&value) {
+    if !sample_fps_in_range(value) {
         return Err(MediaConnectorError::InvalidSampleFps {
             value,
             min: MIN_SAMPLE_FPS,
@@ -784,6 +812,32 @@ mod video_param_tests {
                 "{bad_default}"
             );
         }
+    }
+
+    /// The engine's default loader reads the rate of a request and never a
+    /// part's own: under the budget sampler the caller's default is the
+    /// loader's rate, and no other placement carries one.
+    #[test]
+    fn the_callers_default_rate_is_the_loaders_under_the_budget_sampler() {
+        let budget = FrameSampling::UpTo { max_frames: 32 };
+        let stated = video_fetch_config(None, None, Some(1.0), budget).unwrap();
+        assert_eq!(stated.loader_fps, Some(1.0));
+
+        let beside_a_part_rate = video_fetch_config(Some(0.5), None, Some(1.0), budget).unwrap();
+        assert_eq!(beside_a_part_rate.sample_fps, 0.5);
+        assert_eq!(beside_a_part_rate.loader_fps, Some(1.0));
+
+        let part_rate_alone = video_fetch_config(Some(0.5), None, None, budget).unwrap();
+        assert_eq!(part_rate_alone.loader_fps, None);
+
+        // A default out of range beside a part's rate is answered as before:
+        // it states no loader rate and refuses nothing.
+        let out_of_range = video_fetch_config(Some(0.5), None, Some(100.0), budget).unwrap();
+        assert_eq!(out_of_range.loader_fps, None);
+
+        let other_placement =
+            video_fetch_config(None, None, Some(1.0), FrameSampling::Even).unwrap();
+        assert_eq!(other_placement.loader_fps, None);
     }
 
     /// The rate a request names, and the model's own default, reach the picks
@@ -1031,7 +1085,8 @@ mod repeat_tests {
     }
 
     /// Only native SGLang defers the cap to its Pillow processor; vLLM still
-    /// receives decoder-scaled frames. Explicit caps survive both paths. Runs
+    /// receives decoder-scaled frames, and the aligned resize makes their size
+    /// part of the clip's identity. Explicit caps survive every path. Runs
     /// where ffmpeg and ffprobe are installed, skips elsewhere.
     #[tokio::test]
     async fn minimax_video_cap_is_deferred_only_for_sglang() {
@@ -1064,9 +1119,11 @@ mod repeat_tests {
         assert!(status.success());
         let bytes = std::fs::read(path).unwrap();
         let mut identities = std::collections::HashSet::new();
-        for sglang in [false, true] {
+        for (sglang, aligned) in [(false, false), (true, false), (false, true)] {
             for cap in [None, Some(168), Some(224)] {
-                let mut tracker = tracker().with_minimax_sglang_resize(sglang);
+                let mut tracker = tracker()
+                    .with_minimax_sglang_resize(sglang)
+                    .with_minimax_image_resize(aligned);
                 tracker
                     .push_part(MediaContentPart::VideoUrl {
                         url: format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into(),
@@ -1084,7 +1141,7 @@ mod repeat_tests {
                     identities.insert(clip.hash.clone()),
                     "runtime and cap identify different pixels"
                 );
-                if !sglang {
+                if !sglang && !aligned {
                     assert_eq!(
                         clip.hash,
                         hash_video_with_sampling(&bytes, 1.0, cap, FrameSampling::default())

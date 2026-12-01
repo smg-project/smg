@@ -82,44 +82,55 @@ impl StructuredOutputsBackendConfig {
 }
 
 /// The constraint kinds a backend compiles, by the names the request's
-/// `constraint` carries: a JSON schema, a regular expression, an EBNF
-/// grammar, a structural tag. A kind outside the set is refused before the
-/// engine, which would fail the request at grammar compile after admitting
-/// it.
+/// `constraint` carries: a JSON schema, a bare JSON object, a regular
+/// expression, an EBNF grammar, a choice, a structural tag. A kind outside
+/// the set is refused before the engine, which would fail the request at
+/// grammar compile after admitting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstraintKinds {
     pub json_schema: bool,
+    /// A bare JSON object (`json_object`), which a backend can lack while it
+    /// compiles a JSON schema.
+    pub json_object: bool,
     pub regex: bool,
     pub ebnf: bool,
+    /// A choice among literal strings, which a backend can compile while it
+    /// compiles no EBNF grammar.
+    pub choice: bool,
     pub structural_tag: bool,
 }
 
 impl ConstraintKinds {
-    /// Every kind: the backends that compile all four, and a backend this
+    /// Every kind: the backends that compile them all, and a backend this
     /// adapter does not judge.
     pub const ALL: Self = Self {
         json_schema: true,
+        json_object: true,
         regex: true,
         ebnf: true,
+        choice: true,
         structural_tag: true,
     };
 
     /// No kind: an engine with its grammar backend disabled.
     pub const NONE: Self = Self {
         json_schema: false,
+        json_object: false,
         regex: false,
         ebnf: false,
+        choice: false,
         structural_tag: false,
     };
 
-    /// Whether the backend compiles `constraint`'s kind. A bare JSON object
-    /// is the backend's builtin JSON schema; a choice is the grammar xgrammar
-    /// compiles it as.
+    /// Whether the backend compiles `constraint`'s kind, each kind by its
+    /// own flag.
     fn compiles(self, constraint: ConstraintRef<'_>) -> bool {
         match constraint {
-            ConstraintRef::JsonSchema(_) | ConstraintRef::JsonObject => self.json_schema,
+            ConstraintRef::JsonSchema(_) => self.json_schema,
+            ConstraintRef::JsonObject => self.json_object,
             ConstraintRef::Regex(_) => self.regex,
-            ConstraintRef::Ebnf(_) | ConstraintRef::Choice => self.ebnf,
+            ConstraintRef::Ebnf(_) => self.ebnf,
+            ConstraintRef::Choice => self.choice,
             ConstraintRef::StructuralTag(_) => self.structural_tag,
         }
     }
@@ -129,8 +140,10 @@ impl ConstraintKinds {
     fn named(self) -> String {
         let names: Vec<&str> = [
             (self.json_schema, "JSON schemas"),
+            (self.json_object, "bare JSON objects"),
             (self.regex, "regular expressions"),
             (self.ebnf, "EBNF grammars"),
+            (self.choice, "choices"),
             (self.structural_tag, "structural tags"),
         ]
         .into_iter()
@@ -231,6 +244,62 @@ impl ConstraintRef<'_> {
     }
 }
 
+/// The JSON schema to send in place of a structural tag that is a JSON
+/// answer's schema alone, where the engine's backend is not the one the tag
+/// is spelled for; `None` for every other constraint and support, which
+/// leaves the constraint as it came. Every wire applies it on its request
+/// path, before the refusal below reads the constraint that is sent.
+///
+/// A structural tag is spelled for xgrammar, the one backend that compiles
+/// the triggered-tags format, and a JSON answer's schema comes wrapped in a
+/// tag of that one node where the white space between its tokens is bounded.
+/// An engine pinned to another backend, or one whose backend compiles a JSON
+/// schema and no structural tag, fails such a tag at grammar compile or is
+/// refused it below, and enforces the schema itself: it gets the schema, as
+/// it does where nothing bounds the white space, and the bound only the tag
+/// carries is dropped. Under the engine's default (`Auto`), under xgrammar
+/// pinned and under a backend this adapter does not know the tag goes on; a
+/// disabled backend refuses it as the tag it is. The tag is the schema alone
+/// when its `format` is a `json_schema` node in the plain JSON style that
+/// excludes nothing: a call's tag, and an answer's tag with anything around
+/// its schema, stay tags. The schema is written with its keys in the order
+/// the tag carries them, the order a grammar writes an object's properties
+/// in.
+pub(crate) fn answer_schema_in_place_of_tag(
+    constraint: Option<ConstraintRef<'_>>,
+    support: StructuredOutputsSupport,
+) -> Option<String> {
+    let Some(ConstraintRef::StructuralTag(tag)) = constraint else {
+        return None;
+    };
+    let another_backend = match support.backend {
+        StructuredOutputsBackendConfig::Pinned(backend) => {
+            backend != StructuredOutputBackend::Xgrammar
+        }
+        StructuredOutputsBackendConfig::Auto | StructuredOutputsBackendConfig::Other => false,
+        StructuredOutputsBackendConfig::Disabled => return None,
+    };
+    if !support.kinds.json_schema || (support.kinds.structural_tag && !another_backend) {
+        return None;
+    }
+    let tag: serde_json::Value = serde_json::from_str(tag).ok()?;
+    let format = tag.get("format")?;
+    let plain_json = format.get("style").is_none_or(|style| style == "json");
+    let excludes_nothing = format
+        .get("excludes")
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if format.get("type")? != "json_schema" || !plain_json || !excludes_nothing {
+        return None;
+    }
+    let schema = format.get("json_schema")?.to_string();
+    tracing::debug!(
+        backend = support.backend.name(),
+        "a structural tag that is a JSON answer's schema alone goes to the engine as that schema"
+    );
+    Some(schema)
+}
+
 /// Refuse, before the engine, a constraint its grammar backend cannot
 /// enforce; `Ok` for a request without one, and for one the backend compiles
 /// whole. Every wire applies it on its request path, with the support the
@@ -243,16 +312,22 @@ impl ConstraintRef<'_> {
 /// bare engine abort (INTERNAL) when it does not; the refusal here is the
 /// caller's error on either. A kind outside what the backend compiles ([`ConstraintKinds`]) is
 /// refused: the engine would admit the request and fail it at grammar
-/// compile. Under xgrammar (`Auto`, or pinned) a JSON schema with a feature
+/// compile; so is, under the guidance backend, a structural tag without the
+/// `structures` and `triggers` that backend reads one by, the triggered-tags
+/// format among them. Under xgrammar (`Auto`, or pinned) a JSON schema with a feature
 /// xgrammar's converter drops is refused, as the request's own schema or
 /// inside a structural tag alike (its `json_schema` elements go through the
 /// same converter): xgrammar compiles such a schema with the keyword dropped
 /// and the engine answers off the schema with a 200, which is why an engine's
 /// own frontend refuses it under an xgrammar backend (a 400); a backend that
 /// enforces such a schema itself takes the constraint
-/// as is, and so does one this adapter does not know. The message names the
-/// constraint's source, the keyword, where it stands and, in a tag, the tags
-/// around it by their `begin` (a call's opens with the tool's name).
+/// as is, and so does one this adapter does not know. The caller sends the
+/// refusal as [`smg_grpc_client::constraint_refused_status`], whose trailer a
+/// router answers as the request's 400. The message names the
+/// constraint's source and why the engine cannot enforce it; for a feature
+/// xgrammar drops it names the keyword, where it stands and, in a tag, the
+/// tags around it by their `begin` (a call's `begin` can carry the tool's
+/// name).
 pub fn refuse_unenforceable_constraint(
     constraint: Option<ConstraintRef<'_>>,
     support: StructuredOutputsSupport,
@@ -276,6 +351,17 @@ pub fn refuse_unenforceable_constraint(
             support.kinds.named()
         ));
     }
+    if support.backend == StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Guidance)
+        && matches!(constraint, ConstraintRef::StructuralTag(tag) if !guidance_reads_structural_tag(tag))
+    {
+        // The backend goes by `guidance` on one engine and by `llguidance`, the library
+        // under it, on the others: this refusal says both.
+        return Err(format!(
+            "{source} cannot be enforced: `guidance (llguidance)`, the structured-output \
+             backend this engine runs, compiles a structural tag by its `structures` and \
+             `triggers` only"
+        ));
+    }
     if !support.backend.is_xgrammar() {
         return Ok(());
     }
@@ -288,6 +374,15 @@ pub fn refuse_unenforceable_constraint(
         Some(feature) => Err(xgrammar_cannot_enforce(source, &feature)),
         None => Ok(()),
     }
+}
+
+/// Whether `tag` has the top-level `structures` and `triggers` the guidance
+/// backend reads a structural tag by: one without both always fails at
+/// grammar compile, one with them is the engine's to judge. Text that is no
+/// JSON object reads as a tag without them.
+fn guidance_reads_structural_tag(tag: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(tag)
+        .is_ok_and(|tag| tag.get("structures").is_some() && tag.get("triggers").is_some())
 }
 
 /// The refusal of a schema feature xgrammar drops: the source, the keyword,
@@ -395,45 +490,62 @@ mod tests {
     }
 
     /// A kind the backend does not compile is refused, naming the backend
-    /// and what it compiles; the kinds it compiles pass.
+    /// and what it compiles; the kinds it compiles pass. Each kind goes by
+    /// its own flag: a choice passes where no EBNF grammar does and is
+    /// refused where the flag is clear, and so a bare JSON object beside a
+    /// JSON schema.
     #[test]
     fn a_kind_outside_the_backends_set_is_refused() {
-        let outlines = StructuredOutputsSupport::new(
-            Pinned(StructuredOutputBackend::Outlines),
-            ConstraintKinds {
-                json_schema: true,
-                regex: true,
-                ebnf: false,
-                structural_tag: false,
-            },
-        );
-        for constraint in [
-            ConstraintRef::Ebnf("root ::= \"a\""),
-            ConstraintRef::StructuralTag(r#"{"format":{}}"#),
-            ConstraintRef::Choice,
+        let grammar = ConstraintRef::Ebnf("root ::= \"a\"");
+        let tag = ConstraintRef::StructuralTag(r#"{"format":{}}"#);
+        let schema = ConstraintRef::JsonSchema(MULTIPLE_OF);
+        let regex = ConstraintRef::Regex("[0-9]+");
+        for (kinds, named, refused, passes) in [
+            (
+                ConstraintKinds {
+                    json_schema: true,
+                    regex: true,
+                    choice: true,
+                    ..ConstraintKinds::NONE
+                },
+                "JSON schemas, regular expressions and choices",
+                [grammar, tag, ConstraintRef::JsonObject],
+                [schema, regex, ConstraintRef::Choice],
+            ),
+            (
+                ConstraintKinds {
+                    json_schema: true,
+                    json_object: true,
+                    regex: true,
+                    ..ConstraintKinds::NONE
+                },
+                "JSON schemas, bare JSON objects and regular expressions",
+                [grammar, tag, ConstraintRef::Choice],
+                [schema, regex, ConstraintRef::JsonObject],
+            ),
         ] {
-            let refused =
-                refuse_unenforceable_constraint(Some(constraint), outlines).expect_err("refused");
-            assert!(
-                refused.contains(
-                    "`outlines`, the structured-output backend this engine runs, compiles JSON \
-                     schemas and regular expressions only"
-                ),
-                "{constraint:?}: {refused}"
-            );
+            let outlines =
+                StructuredOutputsSupport::new(Pinned(StructuredOutputBackend::Outlines), kinds);
+            for constraint in refused {
+                let refusal = refuse_unenforceable_constraint(Some(constraint), outlines)
+                    .expect_err("refused");
+                assert!(
+                    refusal.contains(&format!(
+                        "`outlines`, the structured-output backend this engine runs, compiles \
+                         {named} only"
+                    )),
+                    "{constraint:?}: {refusal}"
+                );
+            }
+            for constraint in passes {
+                assert_eq!(
+                    refuse_unenforceable_constraint(Some(constraint), outlines),
+                    Ok(()),
+                    "{constraint:?} under {named}"
+                );
+            }
         }
-        for constraint in [
-            ConstraintRef::JsonSchema(MULTIPLE_OF),
-            ConstraintRef::Regex("[0-9]+"),
-            ConstraintRef::JsonObject,
-        ] {
-            assert_eq!(
-                refuse_unenforceable_constraint(Some(constraint), outlines),
-                Ok(()),
-                "{constraint:?}"
-            );
-        }
-        // One kind reads without a conjunction, three with the serial form.
+        // One kind reads without a conjunction, more with the serial form.
         assert_eq!(
             ConstraintKinds {
                 json_schema: true,
@@ -448,8 +560,46 @@ mod tests {
                 ..ConstraintKinds::ALL
             }
             .named(),
-            "JSON schemas, regular expressions and EBNF grammars"
+            "JSON schemas, bare JSON objects, regular expressions, EBNF grammars and choices"
         );
+    }
+
+    /// The guidance backend reads a structural tag by its `structures` and
+    /// `triggers`: a tag without both, the triggered-tags format among them,
+    /// is refused, naming the backend and the two keys; a tag in that
+    /// spelling passes, and every other backend takes either tag.
+    #[test]
+    fn a_structural_tag_the_guidance_backend_cannot_read_is_refused() {
+        let by_structures = crate::test_support::structures_call_tag();
+        let guidance = StructuredOutputsSupport::from(Pinned(StructuredOutputBackend::Guidance));
+        for tag in [
+            r#"{"format":{"type":"triggered_tags","triggers":["<w>"],"tags":[]}}"#,
+            r#"{"type":"structural_tag","structures":[]}"#,
+            r#"{"type":"structural_tag","triggers":["<w>"]}"#,
+            r#"["structures","triggers"]"#,
+        ] {
+            let tag_ref = Some(ConstraintRef::StructuralTag(tag));
+            let refused = refuse_unenforceable_constraint(tag_ref, guidance).expect_err("refused");
+            assert!(
+                refused.contains(
+                    "`guidance (llguidance)`, the structured-output backend this engine runs, \
+                     compiles a structural tag by its `structures` and `triggers` only"
+                ),
+                "{tag}: {refused}"
+            );
+        }
+        let read = Some(ConstraintRef::StructuralTag(&by_structures));
+        assert_eq!(refuse_unenforceable_constraint(read, guidance), Ok(()));
+        for backend in [Auto, Pinned(StructuredOutputBackend::Xgrammar), Other] {
+            for tag in [by_structures.as_str(), r#"{"format":{}}"#] {
+                let tag_ref = Some(ConstraintRef::StructuralTag(tag));
+                assert_eq!(
+                    refuse_unenforceable_constraint(tag_ref, backend.into()),
+                    Ok(()),
+                    "{backend:?}: {tag}"
+                );
+            }
+        }
     }
 
     /// Under xgrammar, pinned or as the engine's default, a schema with a
@@ -507,11 +657,18 @@ mod tests {
                 );
             }
         }
-        for backend in [Pinned(StructuredOutputBackend::Guidance), Other] {
+        // The guidance backend reads a tag by its `structures` and `triggers` alone.
+        let by_structures = format!(
+            r#"{{"structures":[{{"begin":"<w>","schema":{MULTIPLE_OF},"end":"</w>"}}],"triggers":["<w>"]}}"#
+        );
+        for (backend, tag) in [
+            (Pinned(StructuredOutputBackend::Guidance), &by_structures),
+            (Other, &tag),
+        ] {
             let support = StructuredOutputsSupport::from(backend);
             for constraint in [
                 ConstraintRef::JsonSchema(MULTIPLE_OF),
-                ConstraintRef::StructuralTag(&tag),
+                ConstraintRef::StructuralTag(tag),
             ] {
                 assert_eq!(
                     refuse_unenforceable_constraint(Some(constraint), support),
@@ -520,6 +677,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The tag of a JSON answer's schema alone goes as that schema to a
+    /// backend pinned to another name than the one tags are spelled for and
+    /// to a backend that compiles a schema and no tag; it stays a tag under
+    /// the default, under xgrammar pinned, under an unknown backend and
+    /// under a disabled one, and so does every tag that is more than that
+    /// schema.
+    #[test]
+    fn an_answer_tag_goes_as_its_schema_only_where_the_backend_takes_no_such_tag() {
+        use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputBackend::{
+            Guidance, LmFormatEnforcer, Outlines, Xgrammar,
+        };
+
+        use crate::test_support::{answer_tag, call_tag, ANSWER_SCHEMA};
+
+        let schema_and_no_tag = ConstraintKinds {
+            structural_tag: false,
+            ..ConstraintKinds::ALL
+        };
+        let no_schema = ConstraintKinds {
+            json_schema: false,
+            ..ConstraintKinds::ALL
+        };
+        let tag = answer_tag();
+        let sent = |tag: &str, support: StructuredOutputsSupport| {
+            answer_schema_in_place_of_tag(Some(ConstraintRef::StructuralTag(tag)), support)
+        };
+        for support in [
+            Pinned(Guidance).into(),
+            Pinned(Outlines).into(),
+            Pinned(LmFormatEnforcer).into(),
+            StructuredOutputsSupport::new(Pinned(Xgrammar), schema_and_no_tag),
+            StructuredOutputsSupport::new(Other, schema_and_no_tag),
+        ] {
+            assert_eq!(
+                sent(&tag, support).as_deref(),
+                Some(ANSWER_SCHEMA),
+                "{support:?}"
+            );
+        }
+        for support in [
+            Auto.into(),
+            Pinned(Xgrammar).into(),
+            Other.into(),
+            Disabled.into(),
+            StructuredOutputsSupport::new(Pinned(Guidance), no_schema),
+        ] {
+            assert_eq!(sent(&tag, support), None, "{support:?}");
+        }
+        let guidance: StructuredOutputsSupport = Pinned(Guidance).into();
+        let bound = r#","max_whitespace_cnt":32"#;
+        let styled = tag.replace(bound, r#","style":"qwen_xml""#);
+        let excluding = tag.replace(bound, r#","excludes":["</answer>"]"#);
+        for more_than_the_schema in [call_tag(), styled, excluding] {
+            assert_eq!(
+                sent(&more_than_the_schema, guidance),
+                None,
+                "{more_than_the_schema}"
+            );
+        }
+        let schema = Some(ConstraintRef::JsonSchema(ANSWER_SCHEMA));
+        assert_eq!(answer_schema_in_place_of_tag(schema, guidance), None);
     }
 
     /// A connection nobody configured keeps what its wire ran before: the

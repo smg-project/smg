@@ -391,19 +391,54 @@ fn inferred(text: &str) -> String {
 /// The JSON a Python literal stands for, written with `json.dumps`'s separators, or `None` when
 /// `text` is not one. The literals a template's `{{ value }}` writes for a JSON value: `None`,
 /// `True`, `False`, numbers, strings in single or double quotes with Python's escapes, lists,
-/// tuples and dicts, with trailing commas allowed. Anything else, a bare word or an apostrophe in
+/// tuples and dicts, with trailing commas allowed. Two `\u` escapes that spell the halves of a
+/// surrogate pair are the one character, which is how the JSON `json.dumps` writes for them reads
+/// back; a half without the other is not a literal. Anything else, a bare word or an apostrophe in
 /// prose among them, is not a literal.
 pub(crate) fn python_literal(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::Python)
+}
+
+/// [`python_literal`] for a literal a JSON writer wrote parts of, a dict whose values a grammar
+/// writes as JSON: a double-quoted string the strict JSON read takes is that JSON string, its
+/// bytes kept, so JSON's own escapes read as JSON has them (an escaped slash is the slash). Any
+/// other string is Python's.
+pub(crate) fn literal_with_json_strings(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::JsonBytes)
+}
+
+/// [`python_literal`] for a literal whose values a template wrote with `tojson`: in a
+/// double-quoted string the one escape JSON has and Python does not, the escaped slash, is the
+/// slash. Every string is still decoded and written again, so a literal without that escape
+/// reads as [`python_literal`] reads it.
+pub(crate) fn literal_with_json_slashes(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::JsonSlash)
+}
+
+fn literal(text: &str, double_quoted: DoubleQuoted) -> Option<String> {
     let mut reader = Literal {
         bytes: text.as_bytes(),
         text,
         at: 0,
         out: String::with_capacity(text.len()),
         depth: 0,
+        double_quoted,
     };
     reader.value()?;
     reader.skip_space();
     (reader.at == text.len()).then_some(reader.out)
+}
+
+/// How a literal's double-quoted strings are read; a single-quoted one is always Python's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoubleQuoted {
+    /// As Python's ([`python_literal`]).
+    Python,
+    /// As Python's, but for `\/`, which is the slash ([`literal_with_json_slashes`]).
+    JsonSlash,
+    /// As a JSON string, its bytes kept, before it is read as Python's
+    /// ([`literal_with_json_strings`]).
+    JsonBytes,
 }
 
 /// A reader over one Python literal, writing its JSON as it goes.
@@ -414,6 +449,7 @@ struct Literal<'a> {
     out: String,
     /// Containers open around the value being read; past [`DEEPEST`] the literal is refused.
     depth: usize,
+    double_quoted: DoubleQuoted,
 }
 
 /// The deepest nesting the reader follows: `serde_json`'s own limit, which the result has to pass
@@ -486,6 +522,18 @@ impl Literal<'_> {
 
     fn string(&mut self) -> Option<()> {
         let quote = *self.bytes.get(self.at)?;
+        if self.double_quoted == DoubleQuoted::JsonBytes && quote == b'"' {
+            // One JSON string, read strictly: where the text opens with one, its bytes are its
+            // JSON and stand as written. A string the read refuses is read as Python's below.
+            let mut strings =
+                serde_json::Deserializer::from_str(&self.text[self.at..]).into_iter::<String>();
+            if let Some(Ok(_)) = strings.next() {
+                let end = self.at + strings.byte_offset();
+                self.out.push_str(&self.text[self.at..end]);
+                self.at = end;
+                return Some(());
+            }
+        }
         self.at += 1;
         let mut value = String::new();
         loop {
@@ -533,11 +581,28 @@ impl Literal<'_> {
                         _ => 8,
                     };
                     let hex = self.text.get(self.at..self.at + digits)?;
-                    let code = u32::from_str_radix(hex, 16).ok()?;
-                    value.push(char::from_u32(code)?);
+                    let mut code = u32::from_str_radix(hex, 16).ok()?;
                     self.at += digits;
+                    // JSON's spelling of a character past the basic plane, two `\u` halves, which
+                    // `json.dumps` writes back as they came and a JSON reader takes as the one
+                    // character. A half without the other right behind it is no character and
+                    // is refused below.
+                    if escaped == 'u' && (0xd800..=0xdbff).contains(&code) {
+                        let low = self
+                            .text
+                            .get(self.at..self.at + 6)
+                            .and_then(|next| next.strip_prefix("\\u"))
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .filter(|low| (0xdc00..=0xdfff).contains(low))?;
+                        self.at += 6;
+                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    value.push(char::from_u32(code)?);
                 }
                 '\\' | '\'' | '"' => value.push(escaped),
+                '/' if self.double_quoted == DoubleQuoted::JsonSlash && quote == b'"' => {
+                    value.push('/');
+                }
                 // A backslash before a line ending is the continuation Python drops; Python reads
                 // `\r\n` and a lone `\r` as line endings too.
                 '\n' => {}
@@ -758,7 +823,12 @@ pub(crate) fn json_prefix(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json::PartialJsonError;
+    use crate::{
+        engine::Engine,
+        formats::olmo3,
+        json::PartialJsonError,
+        testing::{arguments, drive, weather_declared},
+    };
 
     #[test]
     fn a_declared_string_is_its_text_exactly() {
@@ -1144,6 +1214,61 @@ mod tests {
             "an exponent with no digits"
         );
         assert_eq!(json(r"1e", None), string("1e"));
+    }
+
+    #[test]
+    fn a_surrogate_pair_written_as_two_escapes_is_the_one_character() {
+        // A model that keeps JSON's habit inside a Python literal writes a character past the
+        // basic plane as two `\u` halves. `json.dumps` writes the two back as they came and a
+        // JSON reader takes them as the one character; a half without the other right behind it
+        // is no character, and the text stays the string it was.
+        let pairs = [
+            (r"'\ud83d\ude00'", "\"\u{1f600}\""),
+            (
+                r"{'emoji': '\ud83d\ude00', 'ok': True}",
+                "{\"emoji\": \"\u{1f600}\", \"ok\": true}",
+            ),
+            (r#"["\uD83D\uDE00", 'a']"#, "[\"\u{1f600}\", \"a\"]"),
+            (r"'\ud800\udc00'", "\"\u{10000}\""),
+            (r"'\udbff\udfff'", "\"\u{10ffff}\""),
+            // Strict JSON keeps the bytes the model wrote.
+            (r#""\ud83d\ude00""#, r#""\ud83d\ude00""#),
+        ];
+        let halves = [
+            r"'\ud83d'",
+            r"'\ude00'",
+            r"'\ud83d\u0041'",
+            r"'\ud83d \ude00'",
+            r"'\ude00\ud83d'",
+            r"'\ud83d\U0000de00'",
+        ];
+        // A pythonic table asks the literal reader before the JSON one, so there a pair between
+        // double quotes is decoded as every other escape is.
+        let calls = [
+            r"get_weather(city='\ud83d\ude00')",
+            r#"get_weather(city="\ud83d\ude00")"#,
+        ];
+        let through_a_table = calls.map(|call| {
+            let output = format!("<function_calls>\n{call}\n</function_calls>");
+            arguments(&drive(
+                &mut Engine::new(olmo3(), weather_declared()),
+                "<|im_start|>assistant\n",
+                &[output.as_str()],
+            ))
+        });
+        let decoded = "{\"city\": \"\u{1f600}\"}".to_string();
+        assert_eq!(
+            (
+                pairs.map(|(text, _)| json(text, None)),
+                halves.map(|text| json(text, None)),
+                through_a_table,
+            ),
+            (
+                pairs.map(|(_, expected)| expected.to_string()),
+                halves.map(string),
+                [decoded.clone(), decoded],
+            ),
+        );
     }
 
     #[test]

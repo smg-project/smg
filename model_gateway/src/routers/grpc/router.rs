@@ -16,7 +16,9 @@ use openai_protocol::{
     },
     responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
+    UNKNOWN_MODEL_ID,
 };
+use smg_worker::identity::basic::WorkerType;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -52,10 +54,15 @@ use crate::{
     middleware::TenantRequestMeta,
     observability::metrics::metrics_labels,
     routers::{
-        common::json_response, error, grpc::regular::symphony::template::Templates, RouterTrait,
+        common::{
+            json_response,
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+        },
+        error,
+        grpc::regular::symphony::template::Templates,
+        RouterTrait,
     },
     tenant::storage_tenant,
-    worker::{RoutingPool, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID},
 };
 
 /// The gRPC family router: one router over the gRPC request pipelines, built for one `Mode`.
@@ -84,6 +91,9 @@ pub struct GrpcRouter {
     responses_context: Option<ResponsesContext>,
     harmony_responses_context: Option<ResponsesContext>,
     retry_config: RetryConfig,
+    /// The router config's `max_buffered_request_bytes`: a transcription
+    /// whose audio is larger gets one attempt, as on the HTTP router.
+    max_buffered_request_bytes: u64,
 }
 
 impl GrpcRouter {
@@ -111,15 +121,15 @@ impl GrpcRouter {
         // What can fail here is the operator's own setting, so the router
         // stops rather than coming up with media handling quietly switched
         // off and every media request failing later for no stated reason.
-        let multimodal = Some(Arc::new(
-            MultimodalComponents::new(
-                ctx.multimodal_config_registry.clone(),
-                ctx.router_config.mm_per_request_image_limit,
-                ctx.router_config.multimodal_max_inflight_bytes,
-                mm_settings(),
-            )
-            .map_err(|e| format!("multimodal components: {e:#}"))?,
-        ));
+        let mut multimodal = MultimodalComponents::new(
+            ctx.multimodal_config_registry.clone(),
+            ctx.router_config.mm_per_request_image_limit,
+            ctx.router_config.multimodal_max_inflight_bytes,
+            mm_settings(),
+        )
+        .map_err(|e| format!("multimodal components: {e:#}"))?;
+        multimodal.pixels_go_to = mode.pixels_go_to();
+        let multimodal = Some(Arc::new(multimodal));
 
         // Create shared components for pipeline
         let shared_components = Arc::new(SharedComponents {
@@ -133,7 +143,8 @@ impl GrpcRouter {
                 ctx.configured_reasoning_parser.clone(),
                 &tool_parser_factory,
                 &reasoning_parser_factory,
-            ),
+            )
+            .reading_by_alias(Arc::clone(&ctx.by_alias)),
             multimodal,
             tokenizer_autoload: !ctx.router_config.disable_tokenizer_autoload,
             tokenizer_load_failures: ctx.tokenizer_load_failures.clone(),
@@ -180,7 +191,8 @@ impl GrpcRouter {
             queue_timeout,
         )
         .with_request_timeout(request_timeout)
-        .with_grouped_dp_sticky(grouped_dp_sticky);
+        .with_grouped_dp_sticky(grouped_dp_sticky)
+        .with_prepared_input(ctx.router_config.is_sglang_epd());
         // Deps for the parser-free endpoints (completion/embeddings/classify/
         // decisions/transcription).
         let pair_deps = PipelineDeps::pair(
@@ -191,7 +203,8 @@ impl GrpcRouter {
             queue_timeout,
         )
         .with_request_timeout(request_timeout)
-        .with_grouped_dp_sticky(grouped_dp_sticky);
+        .with_grouped_dp_sticky(grouped_dp_sticky)
+        .with_prepared_input(ctx.router_config.is_sglang_epd());
 
         // Present in every mode: chat/generate, messages, completion.
         let pipeline = RequestPipeline::build(Endpoint::Chat, mode, &configured_deps)
@@ -270,12 +283,14 @@ impl GrpcRouter {
             responses_context,
             harmony_responses_context,
             retry_config: ctx.router_config.effective_retry_config(),
+            max_buffered_request_bytes: ctx.router_config.max_buffered_request_bytes,
         })
     }
 
     /// The per-model retry override registered by a worker, else the router
     /// default. Applied at every retrying endpoint
-    /// (chat/generate/messages/completion) in every mode.
+    /// (chat/generate/messages/completion) in every mode, and at a
+    /// transcription, which Regular mode alone serves.
     ///
     /// Retry overrides are keyed by canonical model ID, so `model_id` must
     /// already be canonical (e.g. via [`Self::resolve_canonical_model_id`]) --
@@ -337,7 +352,7 @@ impl GrpcRouter {
     /// their state machines, not a copy of the 1 KiB request per hop.
     fn chat_request_for_pipeline(
         &self,
-        body: ChatCompletionRequest,
+        mut body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Result<(Arc<ChatCompletionRequest>, String, &RequestPipeline), Response> {
         if let Err(response) = super::validate_text_only_output(&body) {
@@ -367,9 +382,10 @@ impl GrpcRouter {
         // would no-op and otherwise leave the alias sitting in the body for
         // response metadata and parser selection to read.
         let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        let mut canonical_body = body;
-        canonical_body.model.clone_from(&model_id_cloned);
-        Ok((Arc::new(canonical_body), model_id_cloned, pipeline))
+        if body.model != model_id_cloned {
+            Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
+        }
+        Ok((body, model_id_cloned, pipeline))
     }
 
     /// Main route_chat implementation, over the request
@@ -738,7 +754,7 @@ impl GrpcRouter {
     /// per hop.
     fn messages_request_for_pipeline(
         &self,
-        body: CreateMessageRequest,
+        mut body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> (Arc<CreateMessageRequest>, String, MessagesTools) {
         debug!("Processing messages request for model: {}", model_id);
@@ -747,14 +763,16 @@ impl GrpcRouter {
         // doc comment. Rewrite the body's `model` field to match; see
         // `chat_request_for_pipeline`.
         let model_id_cloned = self.resolve_canonical_model_id(model_id);
-        let mut canonical_body = body;
+        // The handler's `Arc` is the only handle at this point, so this
+        // borrows the request in place.
+        let canonical_body = Arc::make_mut(&mut body);
         canonical_body.model.clone_from(&model_id_cloned);
-        // The tools leave the request here, while it is still owned: converted
-        // once, by value, into the chat tools the pipeline carries beside the
-        // request; the request's own `tools` reads `None` from here on, and
-        // whether it was set travels with them.
-        let tools = MessagesTools::take_from(&mut canonical_body);
-        (Arc::new(canonical_body), model_id_cloned, tools)
+        // The tools leave the request here, before the pipeline shares it:
+        // converted once, by value, into the chat tools the pipeline carries
+        // beside the request; the request's own `tools` reads `None` from
+        // here on, and whether it was set travels with them.
+        let tools = MessagesTools::take_from(canonical_body);
+        (body, model_id_cloned, tools)
     }
 
     /// Main route_messages implementation, over the request
@@ -850,7 +868,8 @@ impl GrpcRouter {
     /// failed for good will not get one on its own (503 without); a served
     /// model with no tokenizer when the gateway does not load tokenizers
     /// itself is a gateway fault (500), as is a prompt that does not encode;
-    /// a prompt that does not render is a 400.
+    /// a prompt that does not render is a 400, and a 500 where the model's
+    /// chat template failed on its own account whatever the request holds.
     /// `record_media` says whether the prompt's media counts in the
     /// per-request media series: the `max_tokens: 0` answer is a Messages
     /// request, a token count is not.
@@ -886,6 +905,7 @@ impl GrpcRouter {
             &*tokenizer,
             prompt.messages,
             record_media,
+            !tools.is_empty(),
         )
         .await?;
         message_utils::count_input_tokens(
@@ -898,8 +918,16 @@ impl GrpcRouter {
         .await
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
-                debug!(model = %model_id, error = %e, "the request does not render");
-                error::bad_request("process_messages_failed", e)
+                // A failure that is the template's own whatever the request
+                // holds is the deployment's to fix and gets a line an
+                // operator reads; any other render failure may be the
+                // client's.
+                if e.is_template_failure() {
+                    tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
+                } else {
+                    debug!(model = %model_id, error = %e, "the request does not render");
+                }
+                e.answer()
             }
             message_utils::CountError::Encode(e) => {
                 tracing::error!(model = %model_id, error = %e, "tokenization failed");
@@ -1183,7 +1211,7 @@ impl RouterTrait for GrpcRouter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ChatCompletionRequest,
+        body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
         match self.chat_request_for_pipeline(body, model_id) {
@@ -1272,19 +1300,31 @@ impl RouterTrait for GrpcRouter {
                 "Audio transcriptions not implemented",
             );
         };
-        // One dispatch, no retry loop, as before.
+        // Canonicalize once, up front -- see `resolve_canonical_model_id`'s
+        // doc comment. Rewrite the body's `model` field to match; see
+        // `chat_request_for_pipeline`.
+        let model_id = self.resolve_canonical_model_id(model_id);
+        let mut canonical_body = body.clone();
+        canonical_body.model.clone_from(&model_id);
+        // A failed attempt moves to another worker under the model's retry
+        // settings, as a chat's does: the transcript is read whole, so no
+        // early answer closes the retry window. Audio larger than
+        // `max_buffered_request_bytes` gets one attempt, as on the HTTP
+        // router: a retry holds the built request beside the one it sends.
+        let retried = audio.bytes.len() as u64 <= self.max_buffered_request_bytes;
         self.execute_reserved(
-            model_id.to_string(),
-            |model_id, rate_limit_cell, _retry_config| async move {
+            model_id,
+            |model_id, rate_limit_cell, retry_config| async move {
                 pipeline
                     .execute_transcription(
-                        Arc::new(body.clone()),
+                        Arc::new(canonical_body),
                         Arc::new(audio),
                         headers.cloned(),
                         model_id,
                         Arc::clone(&self.shared_components),
                         Some(tenant_meta.clone()),
                         Some(rate_limit_cell),
+                        retried.then_some(&retry_config),
                     )
                     .await
             },
@@ -1307,7 +1347,7 @@ impl RouterTrait for GrpcRouter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CreateMessageRequest,
+        body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
         let (body, model_id, tools) = self.messages_request_for_pipeline(body, model_id);
@@ -1374,4 +1414,5 @@ fn clear_unapplied_reasoning_keys(body: &mut ResponsesRequest) {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/router/tests.rs"]
 mod tests;

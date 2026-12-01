@@ -40,6 +40,7 @@ from smg_grpc_servicer.rust_lifecycle import (
 from smg_grpc_servicer.sglang.compat import get_disaggregation_types
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
+from smg_grpc_servicer.sglang.model_artifacts import prepare_model_metadata
 from smg_grpc_servicer.sglang.request_manager import GrpcRequestManager, init_request_tracing
 from smg_grpc_servicer.sglang.rust import (
     KV_EVENTS_ENV,
@@ -179,13 +180,14 @@ async def serve_grpc(
             if on_request_manager_ready is not None:
                 # The state of every launch on the Rust servicer, so a note; a
                 # warning when the launch asked for the sidecar's own /metrics
-                # (--enable-metrics), which nothing serves then.
+                # (--enable-metrics), whose frontend series it does not get.
                 asked_for_metrics = bool(getattr(server_args, "enable_metrics", False))
                 (logger.warning if asked_for_metrics else logger.info)(
                     "The Rust servicer has no request manager to wire SGLang's HTTP sidecar "
-                    "to (its /metrics, admin and profiling endpoints stay off); its own "
-                    "metrics endpoint is --metrics-port / %s; the Python servicer "
-                    "(--servicer-impl python / %s=python) keeps the sidecar",
+                    "to (its admin and profiling endpoints stay off); under --enable-metrics "
+                    "the launcher serves the scheduler's metrics on the sidecar's port; the "
+                    "frontend's request metrics are the servicer's own, on --metrics-port / %s; "
+                    "the Python servicer (--servicer-impl python / %s=python) keeps the sidecar",
                     METRICS_PORT_ENV,
                     SERVICER_IMPL_ENV,
                 )
@@ -201,6 +203,7 @@ async def serve_grpc(
         # is refused here as on the Rust path.
         if default_kv_events_config(server_args) is not None:
             announce_kv_events_default("SGLang", KV_EVENTS_ENV, logger)
+        prepare_model_metadata(server_args)
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any scheduler or engine work, not a traceback.

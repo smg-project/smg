@@ -1,3 +1,4 @@
+mod built;
 mod segment;
 mod structural;
 
@@ -986,6 +987,41 @@ fn the_loader_reads_a_named_template_list_and_a_template_file_stands_alone() {
             .unwrap(),
         "f"
     );
+}
+
+/// The order of a request's media follows the template the request renders
+/// through, and a declared tools list picks the `tool_use` template of a
+/// named pair also where it holds no tool. The `default` template here has
+/// a branch for the `developer` role and the `tool_use` one has none, so
+/// only a request that declares a list has its developer message merged to
+/// the front.
+#[test]
+fn a_declared_empty_tools_list_orders_the_media_by_the_tool_use_template() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    let tool_use = "{% for message in messages %}{{ message['content'] }}{% endfor %}";
+    let default = "{% for message in messages %}{% if message['role'] == 'developer' %}<dev>\
+                   {% endif %}{{ message['content'] }}{% endfor %}";
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "default", "template": default},
+            {"name": "tool_use", "template": tool_use}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+
+    let roles = ["user", "developer"];
+    assert_eq!(tokenizer.rendered_message_order(&roles, None), None);
+    for declared in [0, 1] {
+        assert_eq!(
+            tokenizer.rendered_message_order(&roles, Some(declared)),
+            Some(vec![1, 0])
+        );
+    }
 }
 
 /// A multimodal checkpoint may ship the processor's legacy

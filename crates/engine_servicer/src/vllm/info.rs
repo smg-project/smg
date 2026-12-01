@@ -4,6 +4,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use engine_zmq_adapter::ZmqDialect;
 use openai_protocol::worker::SchedulerLoadSnapshot;
 use smg_grpc_client::vllm_proto as vllm;
 use tonic::Status;
@@ -113,12 +114,15 @@ pub(super) async fn server_info(state: &State) -> vllm::GetServerInfoResponse {
     let mut info = server_facts(state);
     // Advertised only while the backend answers and the engine takes
     // multimodal input (a `--language-model-only` engine must not draw media
-    // references), as the Python servicer advertises it.
+    // references), as the Python servicer advertises it. The per-item hints
+    // ride the same gate; only smg's pipeline applies them, and the Python
+    // servicer, whose processors do not, never advertises them.
     if let Some(gate) = state.media.as_ref() {
         if state.model.supports_vision && gate.processor.probe().await {
             info.mm_processor = gate.processor.name().to_string();
             info.mm_media_ref_schemes = gate.processor.schemes();
             info.mm_processor_source = gate.processor.source().to_string();
+            info.mm_item_hints = gate.processor.applies_item_hints();
         }
     }
     info
@@ -126,9 +130,9 @@ pub(super) async fn server_info(state: &State) -> vllm::GetServerInfoResponse {
 
 fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
     let ready = state.shared.ready();
-    // The ranks this servicer serves (the gateway expands the worker into
-    // that many under `--dp-aware`): the connected engines, as `GetLoads`
-    // counts them, not the handshake's figure.
+    // The ranks this servicer serves (the gateway registers the worker as
+    // that many rank workers): the connected engines, as `GetLoads` counts
+    // them, not the handshake's figure.
     let data_parallel_size =
         i32::try_from(state.shared.rank_count(state.model.data_parallel_size)).unwrap_or(i32::MAX);
     let model = &state.model;
@@ -173,6 +177,11 @@ fn server_facts(state: &State) -> vllm::GetServerInfoResponse {
         engine_reasoning_parser: model.engine_reasoning_parser.clone(),
         constrained_decoding_start: model.constrained_decoding_start.clone(),
         structural_tag_vocabulary: model.structural_tag_vocabulary.clone(),
+        // The cache partition fields the adapter's translation reads.
+        cache_partition_fields: ZmqDialect::Vllm
+            .cache_partition_fields()
+            .unwrap_or_default()
+            .to_string(),
         ..Default::default()
     }
 }
@@ -206,6 +215,8 @@ fn reported_entry(
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
         cache_hit_rate: estimate.cache_hit_rate,
+        // The engine's own report states no named value.
+        values: Vec::new(),
     }
 }
 

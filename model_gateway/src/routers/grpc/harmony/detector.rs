@@ -1,6 +1,8 @@
 //! Harmony model detection
 
-use crate::worker::{Worker, WorkerRegistry};
+use smg_worker::identity::basic::Worker;
+
+use crate::routers::common::snapshot::{WorkerRegistry, WorkerRegistryExt};
 
 /// Harmony model detector
 ///
@@ -34,12 +36,10 @@ impl HarmonyDetector {
 
     /// Check if a model name contains "gpt-oss" (case-insensitive).
     pub fn is_harmony_model(model_name: &str) -> bool {
-        // Case-insensitive substring search without heap allocation
-        // More efficient than to_lowercase() which allocates a new String
-        model_name
-            .as_bytes()
-            .windows(7) // "gpt-oss".len()
-            .any(|window| window.eq_ignore_ascii_case(b"gpt-oss"))
+        // The row of the family's table in the Symphony registry says the part of an id that
+        // marks it; the search is case-insensitive and allocates nothing.
+        symphony::formats::table_for_card::<&str>(&[], None, model_name)
+            == Some(symphony::formats::Table::GptOss)
     }
 
     /// Check if any worker for the given model is a Harmony/GPT-OSS worker.
@@ -70,17 +70,19 @@ impl HarmonyDetector {
 /// `routers::grpc::is_harmony_card`) so that the Python binding reads a
 /// checkpoint's `config.json` by the rule serving reads a worker's cards by.
 pub fn is_harmony_card(architectures: &[String], hf_model_type: Option<&str>, id: &str) -> bool {
-    architectures.iter().any(|arch| arch == "GptOssForCausalLM")
-        || hf_model_type == Some("gpt_oss")
-        || HarmonyDetector::is_harmony_model(id)
+    symphony::formats::table_for_card(architectures, hf_model_type, id)
+        == Some(symphony::formats::Table::GptOss)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::identity::basic::{ConnectionMode, WorkerType};
+
     use super::*;
-    use crate::worker::{BasicWorkerBuilder, ConnectionMode, ModelCard, WorkerType};
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
     fn builder() -> BasicWorkerBuilder {
         builder_at("grpc://127.0.0.1:1")

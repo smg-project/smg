@@ -500,6 +500,63 @@ impl Fields {
     }
 }
 
+/// A key of the tagged map, told in place from its text or its bytes: no
+/// owned copy of a key is made.
+enum MapKey {
+    Type,
+    BlockHashes,
+    ParentBlockHash,
+    TokenIds,
+    BlockSize,
+    LoraId,
+    LoraName,
+    CacheSalt,
+    ExtraKeys,
+    Tail(usize),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for MapKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = MapKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: de::Error>(self, key: &str) -> Result<MapKey, E> {
+                Ok(match key {
+                    "type" => MapKey::Type,
+                    "block_hashes" => MapKey::BlockHashes,
+                    "parent_block_hash" => MapKey::ParentBlockHash,
+                    "token_ids" => MapKey::TokenIds,
+                    "block_size" => MapKey::BlockSize,
+                    "lora_id" => MapKey::LoraId,
+                    "lora_name" => MapKey::LoraName,
+                    "cache_salt" => MapKey::CacheSalt,
+                    "extra_keys" => MapKey::ExtraKeys,
+                    other => TAIL_KEYS
+                        .iter()
+                        .position(|name| *name == other)
+                        .map_or(MapKey::Other, MapKey::Tail),
+                })
+            }
+
+            fn visit_bytes<E: de::Error>(self, key: &[u8]) -> Result<MapKey, E> {
+                match std::str::from_utf8(key) {
+                    Ok(key) => self.visit_str(key),
+                    Err(_) => Err(E::invalid_value(de::Unexpected::Bytes(key), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_string(KeyVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for WireEvent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct EventVisitor;
@@ -513,23 +570,23 @@ impl<'de> Deserialize<'de> for WireEvent {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireEvent, A::Error> {
                 let mut fields = Fields::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => fields.event_type = map.next_value::<Loose>()?.text(),
-                        "block_hashes" => fields.block_hashes = Some(map.next_value()?),
-                        "parent_block_hash" => fields.parent_block_hash = Some(map.next_value()?),
-                        "token_ids" => fields.token_ids = Some(map.next_value()?),
-                        "block_size" => fields.block_size = Some(map.next_value()?),
-                        "lora_id" => fields.lora_id = Some(map.next_value()?),
-                        "lora_name" => fields.lora_name = Some(map.next_value()?),
-                        "cache_salt" => fields.cache_salt = Some(map.next_value()?),
-                        "extra_keys" => fields.extra_keys = Some(map.next_value()?),
-                        other => match TAIL_KEYS.iter().position(|name| *name == other) {
-                            Some(slot) => fields.tail[slot] = Some(map.next_value()?),
-                            None => {
-                                map.next_value::<IgnoredAny>()?;
-                            }
-                        },
+                while let Some(key) = map.next_key::<MapKey>()? {
+                    match key {
+                        MapKey::Type => fields.event_type = map.next_value::<Loose>()?.text(),
+                        MapKey::BlockHashes => fields.block_hashes = Some(map.next_value()?),
+                        MapKey::ParentBlockHash => {
+                            fields.parent_block_hash = Some(map.next_value()?);
+                        }
+                        MapKey::TokenIds => fields.token_ids = Some(map.next_value()?),
+                        MapKey::BlockSize => fields.block_size = Some(map.next_value()?),
+                        MapKey::LoraId => fields.lora_id = Some(map.next_value()?),
+                        MapKey::LoraName => fields.lora_name = Some(map.next_value()?),
+                        MapKey::CacheSalt => fields.cache_salt = Some(map.next_value()?),
+                        MapKey::ExtraKeys => fields.extra_keys = Some(map.next_value()?),
+                        MapKey::Tail(slot) => fields.tail[slot] = Some(map.next_value()?),
+                        MapKey::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
                     }
                 }
                 Ok(fields.into_event())
@@ -1507,4 +1564,5 @@ fn vllm_keys(keys: Option<&[ExtraKey]>, index: usize) -> Result<Option<Vec<VllmE
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/kv_wire/tests/mod.rs"]
 mod tests;

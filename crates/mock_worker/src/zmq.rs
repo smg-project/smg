@@ -542,7 +542,7 @@ pub async fn serve_until(
     let (mut input, output) = mock.split();
     let engine = cfg
         .realistic
-        .then(|| Engine::spawn_named(cfg.engine.clone(), name.clone(), true));
+        .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
     // The rank's KV-event publisher, numbered after the gRPC workers and
     // stamping the batches with the rank this engine advertised.
     let publisher = engine.as_ref().and_then(|engine| {
@@ -1024,6 +1024,7 @@ async fn forward_request(
     while let Some(event) = gen_rx.recv().await {
         let load = engine
             .as_ref()
+            .filter(|engine| !engine.load_muted())
             .map(|engine| to_scheduler_stats(&engine.load()));
         match event {
             GenEvent::Token { token_id, .. } => {
@@ -1087,12 +1088,16 @@ async fn scripted_request(
         num_cached_tokens: answer.cached_tokens,
         ..Default::default()
     };
+    if !answer.stall.is_zero() {
+        tokio::time::sleep(answer.stall).await;
+    }
     for (n, frame) in frames.into_iter().enumerate() {
         if n > 0 && !answer.delay.is_zero() {
             tokio::time::sleep(answer.delay).await;
         }
         let load = engine
             .as_ref()
+            .filter(|engine| !engine.load_muted())
             .map(|engine| to_scheduler_stats(&engine.load()));
         let new_logprobs = top_logprobs
             .filter(|_| !frame.ids.is_empty() && frame.logprobs.len() == frame.ids.len())
@@ -1403,7 +1408,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use crate::engine::EngineParams;
+    use crate::engine::{fleet_engines, EngineParams};
 
     fn test_config() -> Config {
         Config {
@@ -1747,6 +1752,93 @@ mod tests {
             first.new_token_ids.is_empty(),
             "no output tokens: {first:?}"
         );
+    }
+
+    /// The rank `--worker-kv-tokens` names, by its engine index, runs its
+    /// engine with its own KV pool.
+    #[tokio::test]
+    async fn the_rank_an_override_names_runs_its_engine_with_its_own_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (
+            endpoint("hs.sock"),
+            endpoint("in.sock"),
+            endpoint("out.sock"),
+        );
+        // An index no other test's rank takes: the fleet registry is
+        // process-wide.
+        let index = 4_217;
+        let name = format!("zmq:{index}");
+        let cfg = Config {
+            engine: EngineParams {
+                kv_capacity_tokens: 131_072,
+                ..EngineParams::default()
+            },
+            worker_kv_tokens: [(name.clone(), 65_536)].into(),
+            ..test_config()
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "serve loops until the test drops its handles"
+        )]
+        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), index));
+        let _transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+            .await
+            .expect("frontend handshake");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let engine = loop {
+            let found = fleet_engines()
+                .into_iter()
+                .find(|engine| engine.name() == name);
+            if let Some(engine) = found {
+                break engine;
+            }
+            assert!(Instant::now() < deadline, "the rank's engine did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(engine.load().max_total_num_tokens, 65_536);
+    }
+
+    /// A rank under the load-mute hook sends its outputs without scheduler
+    /// stats; cleared, they ride its outputs again.
+    #[tokio::test]
+    async fn a_load_mute_withholds_a_ranks_scheduler_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (
+            endpoint("hs.sock"),
+            endpoint("in.sock"),
+            endpoint("out.sock"),
+        );
+        // An index no other test's rank takes: the fleet registry is
+        // process-wide.
+        let index = 4_218;
+        let name = format!("zmq:{index}");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "serve loops until the test drops its handles"
+        )]
+        let _engine = tokio::spawn(serve(Arc::new(test_config()), handshake.clone(), index));
+        let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
+            .await
+            .expect("frontend handshake");
+        let client = EngineCoreClient::new(transport);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let engine = loop {
+            let found = fleet_engines()
+                .into_iter()
+                .find(|engine| engine.name() == name);
+            if let Some(engine) = found {
+                break engine;
+            }
+            assert!(Instant::now() < deadline, "the rank's engine did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        for (on, stated) in [(true, false), (false, true)] {
+            engine.fault_load_mute(on);
+            prompt(&client, &format!("mute-{on}"), index).await;
+            assert_eq!(client.engine_load(index).is_some(), stated, "on: {on}");
+        }
     }
 
     /// A decode rank declares its role, binds no bootstrap port, and

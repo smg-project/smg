@@ -1,0 +1,747 @@
+//! The operators' snapshot (design 5.1 and 8): the control scope's read of
+//! what this replica holds, a slice at a time, under the header every
+//! snapshot carries. This build serves seven slices: the worker rows, their
+//! health, their load reports, the leases in flight, the spec's status,
+//! the gateways, and the cache index's summary.
+//!
+//! **A slice asked for and not served is refused by its name, never
+//! answered empty.** An empty slice reads as a controller that holds
+//! nothing of the kind. A request that names no slice asks for every one,
+//! so it is refused too until every slice is served.
+//!
+//! One answer of zeros is not that refusal's case. The cache index's
+//! summary reads five zeros for a holder of worker objects that was handed
+//! no KV tables. The stock controller hands its holder the tables, so its
+//! zeros say an index that holds nothing. A host that hands none reads the
+//! same zeros, and they say nothing of an index.
+//!
+//! The answer is redacted ([`snapshot`]). Identifiers in clear are
+//! an admin's to ask and this build holds no role, so that request is
+//! refused by its name: it is never answered redacted in silence.
+//!
+//! The rows are bounded twice: by the caller's `limit`, and by the bytes
+//! of a watch's page whatever the caller asked, so the answer fits a frame.
+//! `truncated` says that a bound left a row out. The rows come in the order
+//! of their registration keys, so a cut answer names the same rows at each
+//! call while the rows stand.
+//!
+//! The health and the loads slices tell of the workers the worker rows
+//! name: the same models, the same order, the same limit. A health row is
+//! what a decision reads of the worker object at the take
+//! ([`records::object_stated`]), with the count of the gateways whose veto
+//! stands on the worker; the worker rows keep the status the log told. A
+//! load sample is the worker's report as a decision's record states it
+//! ([`load_row`]): the report's ranks summed, aged at the take. A worker
+//! the load monitor holds no report of has none. A row whose object left
+//! since the rows were read is in neither slice: a worker row with no
+//! health row means that, and never a cut. A health row's `probe_failures`
+//! and `since_ms` are not told: both read zero.
+//!
+//! **One page's bytes bound a worker's parts together** ([`rows`]): its
+//! worker row, its health row and its sample are measured as one row, so
+//! the answer fits a frame whatever slices are asked, and every slice asked
+//! ends at the same worker.
+//!
+//! The two slices are this replica's own state since it took the lead: its
+//! load monitor's reports, the vetoes its sessions told, its engine's
+//! verdicts. None of it is the log's. The day a standby serves the worker
+//! rows, these two slices do not ride along.
+//!
+//! **The leases slice tells each side in flight**: a side that is issued
+//! or dispatched, a row a side, so a pair's lease is two rows of one id. A
+//! side that is chosen, completed or released is not told. The rows come
+//! the longest on file first ([`MemoryStore::longest_on_file`]), and a cut
+//! keeps those. With models named, they are the sides on the workers that
+//! serve one.
+//!
+//! [`LEASE_ROWS`] rows and half a page's bytes bound the slice apart from
+//! the worker rows, so the answer fits a frame with both asked. The leases
+//! are this replica's own state too: no entry of the log carries a lease.
+//!
+//! **The gateways slice tells each gateway the presence table holds**
+//! ([`gateway_rows`]): one whose session stands, and one inside its grace
+//! period. The rows come by the gateways' names, bytewise, and `limit`
+//! keeps the first of that order. A quarter of a page's bytes bounds the
+//! slice ([`GATEWAYS_BYTES`]). Models name no gateway: the slice tells
+//! every gateway whatever models are asked. A row's `leases` is not told:
+//! it reads zero, and the leases slice names each lease's gateway.
+//!
+//! The gateways are this replica's own state too: no entry of the log
+//! carries a presence row. The day a standby serves the worker rows, the
+//! leases and the gateways do not ride along either.
+//!
+//! **The cache index's summary is five counts and no row**
+//! ([`kv_summary`]): the indexes the workers' cache events write, their
+//! rows, their blocks, and how many rows are live or resyncing. With models
+//! named it tells those models' indexes. It never sets `truncated`. Each
+//! replica's streams feed its own tables, a standby's too: the summary is
+//! what this replica's streams wrote, and no entry of the log carries a
+//! block.
+//!
+//! The rows come by one of three roads ([`read`]). A cut kept at the log's
+//! last watched write is shared with no copy, as a watch's start shares it
+//! ([`Feed::rows_at_head`](super::watch_workers::Feed::rows_at_head)).
+//! Where another call is let in or a watch is open, the first read at a
+//! place cuts every row from the worker objects and keeps the copy, and
+//! each read that starts there shares it: calls that come together take the
+//! holder's turn once a write, as watches do. A call with no limit and no
+//! models takes that road too, alone or not: it would copy every row
+//! anyway, and a call let in while it runs shares the copy. The last call
+//! out lets the copy go where no watch is open to share it
+//! ([`Readers::snapshot`]): a copy of every row is held only while a reader
+//! can share it. Any other call that is alone with no watch open reads the
+//! rows it may tell and keeps nothing ([`Objects::rows_serving`]): its
+//! limit's worth, or every row its models serve where it states no limit.
+//!
+//! A copy holds two locks, one after the other taken. The holder's turn
+//! is held for the rows: a registration call's write, a standby's applier
+//! and a door's read of a row wait for the copy there. The store's
+//! membership lock is held inside it for the log's place and one status a
+//! row: a status tell and the store's other writes of that lock wait for
+//! that alone. No decision takes either. Whatever waits does so on the
+//! thread that brought it.
+//!
+//! The health and the loads slices take two more, each alone and neither
+//! under another. The store's health lock is held for one pass over the
+//! standing vetoes: a session's veto frame waits there, and no decision
+//! takes that lock. The holder's entries are read under their lock, shared,
+//! for one object at a time and once a row, whichever of the two slices is
+//! asked. A row's writer waits for one object's read, and the readers of
+//! the entries, a list's columns among them, share it.
+//!
+//! **The leases slice alone takes a lock a decision takes**: the turn of
+//! each file of leases, one file at a time, for one pass over a bounded
+//! part of it. That file's deciding thread waits for the pass at its next
+//! issue, as does a session's frame that is applied in place, and nothing
+//! of another file waits. The call is an operator's: no timer, no watch
+//! and no health read asks the slice.
+//!
+//! A file past the bound is read that far, and the answer says
+//! `truncated`. Each call reads from the table's start, in the table's
+//! order, and no call goes on where another stopped. That order is no
+//! order of age. The rows are then the longest on file of the part read: a
+//! side in the rest is not told, however long it waits.
+//!
+//! The lease rows name their gateways from the presence table, behind the
+//! last file's turn. Its lock is taken once for each gateway among the
+//! rows, for one row's name.
+//!
+//! The gateways slice takes that lock once, and one lock more behind it,
+//! neither under another. The presence table's is held for a copy of each
+//! row's plain fields. A `Hello`, a session's end, a veto frame, a
+//! `SpecAck`, the table's sweep and a read of the spec's acknowledgements
+//! wait there. So does a decide stream at its open, and at its first
+//! request under a new term.
+//!
+//! That read applies the take's rule first, as a `Hello`, a decide
+//! stream's read and the sweep do: behind a take it starts each gone
+//! gateway's period again. Then it copies and writes nothing.
+//!
+//! The lock of the open decide streams' counts is held for a copy of them:
+//! a decide stream's open and its end wait there. No decision of a placed
+//! stream takes either lock. The rows are built, ordered and measured
+//! outside both.
+//!
+//! The summary takes the KV tables' table lock for one copy of the lanes'
+//! ids and nothing else. Then it finds a lane under that lock and reads it
+//! under the lane's own, a lane at a time and never one under the other. A
+//! request decided under a document that reads a block takes that table
+//! lock once, for its model's block size: it can wait for the one copy. A
+//! cache event's batch waits for one lane's read.
+//!
+//! **One snapshot is taken at a time, off the runtime's workers**
+//! ([`in_turn`]): one operator's copy is made at a time, and the take itself
+//! holds no thread a stream of the listener runs on. A watch's open and a
+//! standby's base copy by themselves, in no turn.
+//!
+//! No standby is restored from the answer: redacted, and cut where a bound
+//! bit, it names no place of the log.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use prost::encoding::message;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use tonic::Status;
+
+use super::{
+    decide::Streams,
+    gateways::{Gateways, Seen},
+    generations::Generations,
+    watch_workers::Readers,
+    wire,
+};
+use crate::{
+    document::operator::snapshot::{self, Rows, WorkerRowsQuery},
+    engine::{
+        records,
+        view::{SignalSource, WorkerId},
+    },
+    load::load_row,
+    plugins::grpc::view,
+    service::proto::{self, snapshot_request::Slice},
+    store::{memory::SideOnFile, GatewayId, MemoryStore},
+    worker_host::{Members, Objects},
+};
+
+/// Every slice of the contract, in its order.
+const SLICES: [Slice; 9] = [
+    Slice::Workers,
+    Slice::Health,
+    Slice::Loads,
+    Slice::Sessions,
+    Slice::Leases,
+    Slice::Spec,
+    Slice::Plugins,
+    Slice::KvIndex,
+    Slice::Gateways,
+];
+
+/// The refusal of identifiers in clear.
+const PLAIN: &str =
+    "plain_identifiers: identifiers in clear are an admin's to ask, and this build holds no role";
+
+/// The refusal of the spec slice by a controller that was given no spec
+/// source, in the spec calls' own words.
+const NO_SOURCE: &str =
+    "slices: SLICE_SPEC is not served by a controller started with no spec source";
+
+/// How many snapshots may wait their turn behind the one that is taken: a
+/// call past them is told to ask again.
+pub(crate) const SNAPSHOTS_WAITING: usize = 32;
+
+/// The lease rows one answer holds at most, whatever is asked. A row
+/// measures 346 bytes at its largest, with a gateway's name of 253 bytes
+/// and every number at its widest: 3,000 such rows are under
+/// [`LEASES_BYTES`].
+const LEASE_ROWS: usize = 3_000;
+
+/// The bytes the lease rows of one answer measure at most: half a page's.
+/// A page of worker rows with their health and their loads, the leases and
+/// the spec's status together stay under the 4 MiB of a frame.
+const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
+
+/// The bytes the gateway rows of one answer measure at most: a quarter of
+/// a page's. A page of worker rows with their health and their loads is
+/// 2 MiB, the leases 1 MiB and the gateways 512 KiB. That leaves 512 KiB
+/// of a frame's 4 MiB to the spec's status, the header and a first worker
+/// row past its page.
+const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;
+
+/// Whether this build serves `slice`: the worker rows, their health, their
+/// load reports, the leases in flight, the spec's status, the gateways and
+/// the cache index's summary.
+const fn served(slice: Slice) -> bool {
+    matches!(
+        slice,
+        Slice::Workers
+            | Slice::Health
+            | Slice::Loads
+            | Slice::Leases
+            | Slice::Spec
+            | Slice::KvIndex
+            | Slice::Gateways
+    )
+}
+
+/// The bit of `slice` in a set of slices: its number in the contract.
+fn bit(slice: Slice) -> u32 {
+    1 << i32::from(slice)
+}
+
+/// The slices `keep` keeps, by the contract's names and in its order.
+fn names(keep: impl Fn(Slice) -> bool) -> String {
+    SLICES
+        .into_iter()
+        .filter(|slice| keep(*slice))
+        .map(|slice| slice.as_str_name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Takes a snapshot off the runtime's workers, in the turn of `readers`
+/// ([`Readers::snapshot`]), which is held until the take ends. The
+/// readers let their kept cut go when the last place goes back, including
+/// where a caller leaves while it waits.
+pub(super) async fn in_turn<T: Send + 'static>(
+    readers: &Arc<Readers>,
+    take: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Status> {
+    let Some(held) = readers.snapshot().await else {
+        return Err(Status::resource_exhausted(format!(
+            "{SNAPSHOTS_WAITING} snapshots wait their turn: ask again later"
+        )));
+    };
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        take()
+    })
+    .await
+    .map_err(|join| Status::internal(format!("the snapshot did not end: {join}")))
+}
+
+/// What a snapshot's caller asked for, once the request holds this build's
+/// rules ([`asked`]).
+#[derive(Debug)]
+pub(crate) struct SnapshotQuery {
+    workers: bool,
+    health: bool,
+    loads: bool,
+    leases: bool,
+    spec: bool,
+    gateways: bool,
+    kv_index: bool,
+    rows: WorkerRowsQuery,
+}
+
+/// What the health, the loads, the leases, the gateways and the cache
+/// index's summary read beside the rows. They are the worker objects and
+/// their KV tables, the store's standing vetoes and its files of leases,
+/// and the load monitor's reports. The presence table and the open decide
+/// streams' counts stand beside them.
+pub(crate) struct Held<'a> {
+    pub(crate) objects: &'a Objects<Members>,
+    pub(crate) store: &'a MemoryStore,
+    pub(crate) loads: &'a LoadSnapshot,
+    pub(crate) gateways: &'a Gateways,
+    pub(crate) streams: &'a Streams,
+}
+
+impl SnapshotQuery {
+    /// Whether the leases are asked by models: the take then reads every
+    /// row that serves one, for the set of their workers.
+    fn leases_by_models(&self) -> bool {
+        self.leases && !self.rows.models.is_empty()
+    }
+
+    /// The refusal of the spec slice, by its name, where the controller was
+    /// given no spec source (`bound` says whether it was). The handler
+    /// reads it ahead of the turn, as it reads each rule of the request: a
+    /// refused call takes no place.
+    pub(crate) fn sourced(&self, bound: bool) -> Result<(), Status> {
+        if self.spec && !bound {
+            return Err(Status::unimplemented(NO_SOURCE));
+        }
+        Ok(())
+    }
+}
+
+/// What `request` asks for, or the refusal of a field by its name, the
+/// fields in the contract's order. A number that names no slice is the
+/// caller's error. A slice this build does not serve, and identifiers in
+/// clear, are this build's: `UNIMPLEMENTED`. The models are held to a
+/// watch's bounds: the list is read at each row.
+pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, Status> {
+    let mut named = 0;
+    for &number in &request.slices {
+        match Slice::try_from(number) {
+            Ok(slice) if slice != Slice::Unspecified => named |= bit(slice),
+            _ => {
+                return Err(Status::invalid_argument(format!(
+                    "slices: {number} names no slice"
+                )));
+            }
+        }
+    }
+    let every = request.slices.is_empty();
+    if every {
+        named = SLICES.into_iter().fold(0, |set, slice| set | bit(slice));
+    }
+    let unserved = names(|slice| named & bit(slice) != 0 && !served(slice));
+    if !unserved.is_empty() {
+        let none = if every {
+            "none named is every slice, and "
+        } else {
+            ""
+        };
+        return Err(Status::unimplemented(format!(
+            "slices: {none}this build does not serve {unserved}: it serves {}",
+            names(served)
+        )));
+    }
+    if let Some(why) = WorkerRowsQuery::refused(&request.models) {
+        return Err(Status::invalid_argument(format!("models: {why}")));
+    }
+    if request.plain_identifiers {
+        return Err(Status::unimplemented(PLAIN));
+    }
+    Ok(SnapshotQuery {
+        workers: named & bit(Slice::Workers) != 0,
+        health: named & bit(Slice::Health) != 0,
+        loads: named & bit(Slice::Loads) != 0,
+        leases: named & bit(Slice::Leases) != 0,
+        spec: named & bit(Slice::Spec) != 0,
+        gateways: named & bit(Slice::Gateways) != 0,
+        kv_index: named & bit(Slice::KvIndex) != 0,
+        rows: WorkerRowsQuery {
+            models: request.models,
+            // Zero leaves the bound of a page's bytes alone.
+            limit: match request.limit {
+                0 => usize::MAX,
+                limit => usize::try_from(limit).unwrap_or(usize::MAX),
+            },
+        },
+    })
+}
+
+/// The rows of one take, by the cheapest road that keeps calls that come
+/// together at one copy a write. The readers of the feed say whether the
+/// take shares a cut ([`Readers::cut`]): one kept at the log's head, with
+/// no copy, or the one taken and kept where another call is let in or a
+/// watch is open. A call with no limit and no models shares it too: it
+/// would copy every row anyway, and a call let in while it runs shares the
+/// copy. Any other call that is alone with no watch open reads the rows it
+/// may tell and keeps nothing. Each read is the worker objects': their
+/// holder cuts it. Where the leases are asked by models the lone read
+/// keeps to no limit: every row that serves a model is read, for the set
+/// of the leases' workers ([`serving`]).
+pub(crate) fn read(
+    asked: &SnapshotQuery,
+    readers: &Readers,
+    (objects, store): (&Objects<Members>, &MemoryStore),
+) -> Rows {
+    let every = asked.rows.limit == usize::MAX && asked.rows.models.is_empty();
+    if let Some(cut) = readers.cut(every, objects, store) {
+        return Rows::Shared(cut);
+    }
+    let limit = if asked.leases_by_models() {
+        usize::MAX
+    } else {
+        asked.rows.limit
+    };
+    let (rows, serving) = objects.rows_serving(store, &asked.rows.models, limit);
+    Rows::Told(rows, serving)
+}
+
+/// The snapshot `asked` for, as this replica holds it at `now` under
+/// `term`: the header, then each slice asked. The rows are `read`'s. It is
+/// called once where the worker rows, their health or their loads are
+/// asked, or the leases by models, and never else: the slices tell of one
+/// read. The leases are read first ([`lease_rows`]), and the gateways last
+/// ([`gateway_rows`]): they read no worker row. The cache index is summed
+/// behind them ([`kv_summary`]), and reads no worker row either.
+///
+/// The spec slice of a controller with no spec source is refused ahead of
+/// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
+/// of the source, before a row is copied. The header's generation is the
+/// spec slice's own where that slice is told: one read. The answer names
+/// no place of the log, no id table and no document: it is no base a
+/// standby starts from.
+pub(crate) fn taken(
+    asked: &SnapshotQuery,
+    term: u64,
+    controller_id: &str,
+    read: impl FnOnce() -> Rows,
+    held: &Held<'_>,
+    generations: &Generations,
+    now: Instant,
+) -> Result<proto::Snapshot, Status> {
+    let spec = if asked.spec {
+        let status = generations
+            .status()
+            .ok_or_else(|| Status::unimplemented(NO_SOURCE))?;
+        Some(wire::spec_status(status))
+    } else {
+        None
+    };
+    let of_workers = asked.workers || asked.health || asked.loads;
+    let read = (of_workers || asked.leases_by_models()).then(read);
+    // The leases' workers are read ahead of every turn of a file.
+    let told = read.as_ref().filter(|_| asked.leases_by_models());
+    let told = told.map(|read| serving(asked, read));
+    let (leases, cut) = if asked.leases {
+        lease_rows(asked, told.as_ref(), held, now)
+    } else {
+        Default::default()
+    };
+    let (workers, health, loads, truncated) = match read {
+        Some(read) if of_workers => rows(asked, read, held, now),
+        _ => Default::default(),
+    };
+    let (gateways, shed) = if asked.gateways {
+        gateway_rows(asked, held, now)
+    } else {
+        Default::default()
+    };
+    Ok(proto::Snapshot {
+        term,
+        generation: spec
+            .as_ref()
+            .map_or_else(|| generations.generation(), |spec| spec.generation),
+        controller_id: controller_id.to_owned(),
+        workers,
+        health,
+        loads,
+        leases,
+        spec,
+        gateways,
+        kv_index: asked.kv_index.then(|| kv_summary(asked, held)),
+        truncated: truncated || cut || shed,
+        ..proto::Snapshot::default()
+    })
+}
+
+/// The cache index's summary: the indexes of the models asked, and every
+/// index where none is asked, as the worker objects' KV tables sum them.
+/// Five counts and no row: no bound cuts it, and it never says
+/// `truncated`. A holder that was handed no tables tells five zeros.
+///
+/// The tables' table lock is held for one copy of the lanes' ids. Then each
+/// lane is found under it and read under the lane's own lock, with the
+/// table's free.
+fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
+    let tables = held.objects.kv_tables();
+    let summed = tables.map(|tables| tables.summary(&asked.rows.models));
+    let summed = summed.unwrap_or_default();
+    proto::KvIndexSummary {
+        blocks: summed.blocks,
+        workers: summed.lanes,
+        ranks_live: summed.live,
+        ranks_resyncing: summed.resyncing,
+        models: summed.indexes,
+    }
+}
+
+/// The rows of the gateways slice: each gateway the presence table holds
+/// at `now`, by its name, bytewise. They are the caller's limit of them at
+/// most, and they stop short of [`GATEWAYS_BYTES`] whatever a name
+/// measures. Whether a bound left a gateway out comes with them. Models
+/// name no gateway.
+///
+/// Two locks are taken, each alone: the table's for a copy of its rows'
+/// plain fields ([`Gateways::seen`]), then the open decide streams'
+/// ([`Streams::held`]). The rows are ordered, built and measured behind
+/// both.
+fn gateway_rows(
+    asked: &SnapshotQuery,
+    held: &Held<'_>,
+    now: Instant,
+) -> (Vec<proto::GatewayRow>, bool) {
+    let mut seen = held.gateways.seen(now);
+    let streams = held.streams.held();
+    // One name has one key, so no two rows of a table tie by name. The key
+    // stands behind the name all the same, for an order that is whole.
+    seen.sort_unstable_by(|one, other| {
+        let (one, other) = (
+            (&one.subject, one.gateway.0),
+            (&other.subject, other.gateway.0),
+        );
+        one.cmp(&other)
+    });
+    let mut cut = seen.len() > asked.rows.limit;
+    let mut rows = Vec::with_capacity(seen.len().min(asked.rows.limit));
+    let mut bytes = 0_usize;
+    for gateway in seen.into_iter().take(asked.rows.limit) {
+        let row = gateway_row(gateway, &streams, now);
+        bytes = bytes.saturating_add(message::encoded_len(13, &row));
+        if bytes > GATEWAYS_BYTES {
+            cut = true;
+            break;
+        }
+        rows.push(row);
+    }
+    (rows, cut)
+}
+
+/// A gateway as the gateways slice tells it at `now`. The row holds its
+/// name in clear, the generation its latest session last accepted and the
+/// decide streams it holds open at this replica. It holds what its latest
+/// `Hello` said of its zone and its protocol. Its idle time counts from
+/// the end of its last session, and reads zero while one stands. `leases`
+/// is not told: it reads zero.
+fn gateway_row(seen: Seen, streams: &FxHashMap<GatewayId, u32>, now: Instant) -> proto::GatewayRow {
+    proto::GatewayRow {
+        acknowledged_generation: seen.accepted,
+        decide_streams: streams.get(&seen.gateway).copied().unwrap_or(0),
+        leases: 0,
+        idle_ms: seen
+            .gone
+            .map_or(0, |gone| wire::millis(now.saturating_duration_since(gone))),
+        protocol: seen.protocol,
+        gateway_id: seen.subject,
+        zone: seen.zone,
+    }
+}
+
+/// The workers that serve a model `asked` names, out of the rows one take
+/// read: the leases told are the sides on them. A shared cut holds every
+/// row, and a lone read told every row that serves one ([`read`]).
+fn serving(asked: &SnapshotQuery, read: &Rows) -> FxHashSet<WorkerId> {
+    match read {
+        Rows::Shared(cut) => {
+            let serving = cut.rows.iter().filter(|row| asked.rows.serves(row));
+            serving.map(|row| row.id).collect()
+        }
+        Rows::Told(rows, _) => rows.iter().map(|row| row.id).collect(),
+    }
+}
+
+/// The rows of the leases slice: the sides in flight on file, the longest
+/// on file first. They are the caller's limit of them and [`LEASE_ROWS`]
+/// at most, on the workers `told` where models are named. The rows stop
+/// short of [`LEASES_BYTES`] too, whatever a name measures. Whether a
+/// bound left a side out comes with them.
+///
+/// The files' turns are taken here and nowhere else in a take: each alone,
+/// for one pass ([`MemoryStore::longest_on_file`]). The names are read
+/// behind the last turn, once for each gateway among the rows
+/// ([`gateway_name`]).
+fn lease_rows(
+    asked: &SnapshotQuery,
+    told: Option<&FxHashSet<WorkerId>>,
+    held: &Held<'_>,
+    now: Instant,
+) -> (Vec<proto::LeaseRow>, bool) {
+    let most = asked.rows.limit.min(LEASE_ROWS);
+    let (sides, mut cut) = held.store.longest_on_file(most, told);
+    let mut rows = Vec::with_capacity(sides.len());
+    let mut bytes = 0_usize;
+    let mut names = FxHashMap::<GatewayId, String>::default();
+    for side in &sides {
+        let name = names
+            .entry(side.gateway)
+            .or_insert_with(|| gateway_name(side.gateway, held.gateways));
+        let row = lease_row(side, name.clone(), now);
+        bytes = bytes.saturating_add(message::encoded_len(8, &row));
+        if bytes > LEASES_BYTES {
+            cut = true;
+            break;
+        }
+        rows.push(row);
+    }
+    (rows, cut)
+}
+
+/// The name the leases slice tells `gateway` by: the subject the presence
+/// table holds, and its fingerprint where the table holds no row of it.
+/// That form is no gateway's name, since a name holds no blank. One hold
+/// of the table's lock.
+fn gateway_name(gateway: GatewayId, gateways: &Gateways) -> String {
+    gateways
+        .subject(gateway)
+        .unwrap_or_else(|| format!("fingerprint {:016x}", gateway.0))
+}
+
+/// A side in flight as the leases slice tells it at `now`, under its
+/// gateway's name ([`gateway_name`]). The request is named by the
+/// fingerprint of its id, the most significant byte first: the store keeps
+/// no id in clear.
+///
+/// The age counts from the instant the side's lease was issued, a pair's
+/// decode side from its prefill's. A side that waits for its dispatch
+/// tells what is left of its dispatch deadline.
+fn lease_row(side: &SideOnFile, gateway_id: String, now: Instant) -> proto::LeaseRow {
+    let left = side.waits_until.map_or(Duration::ZERO, |deadline| {
+        deadline.saturating_duration_since(now)
+    });
+    proto::LeaseRow {
+        lease: Some(wire::lease(&side.lease, left)),
+        gateway_id,
+        request_id: side.request.to_be_bytes().to_vec(),
+        worker_id: side.worker.0,
+        dp_rank: u32::from(side.dp_rank),
+        age_ms: wire::millis(now.saturating_duration_since(side.issued_at)),
+        dispatched: side.waits_until.is_none(),
+    }
+}
+
+/// What one take tells of the worker rows: the rows, their health, their
+/// load samples, and whether a bound left a worker out.
+type Told = (
+    Vec<proto::WorkerRow>,
+    Vec<proto::HealthRow>,
+    Vec<proto::LoadSample>,
+    bool,
+);
+
+/// The rows of the slices `asked` for, a worker at a time: its worker row,
+/// its health row and its load sample, each where its slice is asked. A
+/// controller page keeps one bound on their encoded bytes together. A
+/// worker's parts are measured as one row, so every slice ends at the same
+/// worker and the answer fits a frame. The vetoes are counted where the
+/// health is asked, and never else.
+///
+/// A worker's object is read once for its health row and its sample, and
+/// only where one of the two is asked. A row then takes the entries' lock
+/// once, and both parts are of one object. A row whose object left has
+/// neither.
+fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Told {
+    let vetoing = asked.health.then(|| held.store.vetoing(now));
+    let (page, truncated) = snapshot::worker_rows_page_with(&asked.rows, read, now, |row| {
+        let worker = asked.workers.then(|| wire::snapshot_row(&row, now));
+        let parts = (asked.health || asked.loads).then(|| {
+            held.objects.read_object(row.id, |object| {
+                let health = vetoing.as_ref().map(|vetoing| {
+                    health_row(row.id, object, vetoing.get(&row.id).copied().unwrap_or(0))
+                });
+                let load = asked
+                    .loads
+                    .then(|| load_sample(row.id, object, held.loads, now));
+                (health, load.flatten())
+            })
+        });
+        let (health, load) = parts.flatten().unwrap_or_default();
+        // Each part under its slice's field of the answer.
+        let framed = worker
+            .as_ref()
+            .map_or(0, |told| message::encoded_len(4, told))
+            + health
+                .as_ref()
+                .map_or(0, |told| message::encoded_len(5, told))
+            + load
+                .as_ref()
+                .map_or(0, |told| message::encoded_len(6, told));
+        ((worker, health, load), framed)
+    });
+    let mut told: Told = (Vec::new(), Vec::new(), Vec::new(), truncated);
+    for (worker, health, load) in page {
+        told.0.extend(worker);
+        told.1.extend(health);
+        told.2.extend(load);
+    }
+    told
+}
+
+/// The row of the health slice for the worker `id`. It holds what a
+/// decision reads of its `object` now ([`records::object_stated`]) in the
+/// contract's bits, and how many gateways hold a veto on the worker
+/// (`vetoing`). `probe_failures` and `since_ms` are not told: both read
+/// zero.
+fn health_row(id: WorkerId, object: &dyn Worker, vetoing: u32) -> proto::HealthRow {
+    let (health, _) = records::object_stated(object);
+    proto::HealthRow {
+        worker_id: id.0,
+        health: view::health_bits(health),
+        vetoing_gateways: vetoing,
+        ..proto::HealthRow::default()
+    }
+}
+
+/// The sample of the loads slice for the worker `id`. It is the report of
+/// its `object` as a decision's record states it ([`load_row`], under the
+/// role the object's registration states): the report's ranks summed, aged
+/// at `now`. `None` where the load monitor holds no report of the worker.
+fn load_sample(
+    id: WorkerId,
+    object: &dyn Worker,
+    loads: &LoadSnapshot,
+    now: Instant,
+) -> Option<proto::LoadSample> {
+    let (report, sampled_at) = loads.report_or_kept(object.url())?;
+    let role = records::stated_role(&object.metadata().spec);
+    let load = load_row(report, role, now, sampled_at, SignalSource::Poll);
+    Some(proto::LoadSample {
+        worker_id: id.0,
+        // One sample a worker, under no rank: the report's ranks summed.
+        dp_rank: 0,
+        load: Some(view::load(&load)),
+        resident_counted: load.resident_counted,
+    })
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/controller/snapshot/tests.rs"]
+mod tests;

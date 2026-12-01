@@ -1,17 +1,26 @@
 //! Inkling2 native still-image preprocessing, without training-only virtual resizing.
 //!
-//! Features retain separate F32 divide/subtract/divide normalization until the
-//! common BF16 wire conversion. Grid cells are pixel-major RGB patches with two
-//! identical temporal slices; every cell produces one language-model token.
+//! Features retain separate F32 divide/subtract/divide normalization; a
+//! float wire whose dtype is known before preprocessing takes each level of
+//! it from the processor's own per-byte table (narrowed for bfloat16 and
+//! float16), any other destination in the common wire conversion. Grid
+//! cells are pixel-major RGB patches with two identical temporal slices; every
+//! cell produces one language-model token.
+
+use std::collections::{HashMap, TryReserveError};
 
 use image::{DynamicImage, GenericImageView};
 use ndarray::{ArrayD, IxDyn};
 use serde_json::{json, Value};
 
-use crate::vision::{
-    preprocessor_config::PreProcessorConfig,
-    processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
-    transforms::TransformError,
+use crate::{
+    buffer_pool,
+    encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    vision::{
+        preprocessor_config::PreProcessorConfig,
+        processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        transforms::TransformError,
+    },
 };
 
 const PATCH_SIZE: usize = 40;
@@ -30,40 +39,43 @@ impl Inkling2ImageProcessor {
         Self
     }
 
-    /// The processor for `config`, which must be the checkpoint's exact
-    /// native policy (see [`Self::validate_config`]); any other config is
-    /// refused here, before a request.
-    pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Result<Self, TransformError> {
+    /// The processor for `config`, which must be one of the checkpoint's
+    /// two forms of the fixed policy (see [`Self::validate_config`]); any
+    /// other config is refused here, before a request.
+    pub(crate) fn from_preprocessor_config(
+        config: &PreProcessorConfig,
+    ) -> Result<Self, TransformError> {
         Self::validate_config(config)?;
         Ok(Self)
     }
 
-    /// Require the checkpoint's fixed native preprocessing policy.
+    /// Require the checkpoint's fixed preprocessing policy, in either form:
     ///
-    /// Missing native fields, training virtual-size controls, and generic
-    /// normalization/resize overrides fail rather than changing image semantics.
+    /// - the native `image_preprocessing.json`;
+    /// - the `Inkling2ImageProcessor` section of the released
+    ///   `processor_config.json` (Transformers): 40x40 patches, RGB
+    ///   conversion, `1/255` rescale and mean/std 0.5. A field it leaves out
+    ///   takes the Transformers class default, which is the same value.
+    ///
+    /// Both forms describe the same images. The processor sends the wire
+    /// format the engine expects in either case. Missing fields, training
+    /// virtual-size controls, and other normalization or resize settings fail
+    /// rather than change the image semantics.
     pub fn validate_config(config: &PreProcessorConfig) -> Result<(), TransformError> {
-        let patch = config.patch_size.as_ref();
-        let expected = json!({
-            "include_extra_column": false,
-            "rescale_image_frac": null,
-            "rescale_image_max_upscaled_long_edge": null,
-            "stretch_to_padded_grid": false,
-            "overlay_rgba_images_on_checkerboard": true,
-            "requires_image_grid_thw": true
-        });
-        let native_extra = Value::Object(config.extra.clone().into_iter().collect());
-        let has_override = config.do_convert_rgb.is_some()
-            || config.do_normalize.is_some()
-            || config.do_pad.is_some()
-            || config.do_rescale.is_some()
+        if Self::is_native_policy(config) || Self::is_transformers_policy(config) {
+            return Ok(());
+        }
+        Err(TransformError::ShapeError(
+            "Inkling2 requires its native image_preprocessing.json or the released processor_config.json Inkling2ImageProcessor section; resize, virtual-size and normalization overrides are unsupported".to_string(),
+        ))
+    }
+
+    /// Whether a generic field that neither policy form sets is present.
+    fn has_generic_override(config: &PreProcessorConfig) -> bool {
+        config.do_pad.is_some()
             || config.do_resize.is_some()
             || config.do_center_crop.is_some()
-            || config.image_mean.is_some()
-            || config.image_std.is_some()
-            || config.rescale_factor.is_some()
             || config.resampling.is_some()
-            || config.size.is_some()
             || config.crop_size.is_some()
             || config.merge_size.is_some()
             || config.min_pixels.is_some()
@@ -78,46 +90,74 @@ impl Inkling2ImageProcessor {
             || config.slice_end_token.is_some()
             || config.vision_start_token.is_some()
             || config.vision_end_token.is_some()
-            || config
+    }
+
+    fn is_native_policy(config: &PreProcessorConfig) -> bool {
+        let expected = json!({
+            "include_extra_column": false,
+            "rescale_image_frac": null,
+            "rescale_image_max_upscaled_long_edge": null,
+            "stretch_to_padded_grid": false,
+            "overlay_rgba_images_on_checkerboard": true,
+            "requires_image_grid_thw": true
+        });
+        let native_extra = Value::Object(config.extra.clone().into_iter().collect());
+        config
+            .patch_size
+            .as_ref()
+            .is_some_and(|size| size.height == Some(40) && size.width == Some(40))
+            && config.temporal_patch_size == Some(TEMPORAL_PATCH_SIZE)
+            && native_extra == expected
+            && !Self::has_generic_override(config)
+            && config.do_convert_rgb.is_none()
+            && config.do_normalize.is_none()
+            && config.do_rescale.is_none()
+            && config.image_mean.is_none()
+            && config.image_std.is_none()
+            && config.rescale_factor.is_none()
+            && config.size.is_none()
+            && config
                 .image_processor_type
                 .as_deref()
-                .is_some_and(|name| name != "Inkling2ImageProcessor");
-        if patch.is_none_or(|size| size.height != Some(40) || size.width != Some(40))
-            || config.temporal_patch_size != Some(TEMPORAL_PATCH_SIZE)
-            || native_extra != expected
-            || has_override
-        {
-            return Err(TransformError::ShapeError(
-                "Inkling2 requires its exact native image_preprocessing.json; resize, virtual-size and normalization overrides are unsupported".to_string(),
-            ));
-        }
-        Ok(())
+                .is_none_or(|name| name == "Inkling2ImageProcessor")
+    }
+
+    fn is_transformers_policy(config: &PreProcessorConfig) -> bool {
+        let half = |values: &Option<Vec<f64>>| {
+            values
+                .as_deref()
+                .is_none_or(|values| values == [0.5, 0.5, 0.5])
+        };
+        let size = HashMap::from([("height".to_string(), 40), ("width".to_string(), 40)]);
+        config.image_processor_type.as_deref() == Some("Inkling2ImageProcessor")
+            && config.do_convert_rgb.is_none_or(|on| on)
+            && config.do_normalize.is_none_or(|on| on)
+            && config.do_rescale.is_none_or(|on| on)
+            && half(&config.image_mean)
+            && half(&config.image_std)
+            && config
+                .rescale_factor
+                .is_none_or(|factor| factor == 1.0 / 255.0)
+            && config.size.as_ref().is_none_or(|value| *value == size)
+            && config.patch_size.is_none()
+            && config.temporal_patch_size.is_none()
+            && config.extra.is_empty()
+            && !Self::has_generic_override(config)
     }
 
     fn normalized(raw: f32, channel: usize) -> f32 {
         let scaled = raw / 255.0_f32;
         (scaled - MEAN[channel]) / STD[channel]
     }
-}
 
-impl VisionPreProcessor for Inkling2ImageProcessor {
-    fn default_mean(&self) -> [f64; 3] {
-        super::inkling::INKLING_IMAGE_MEAN
-    }
-
-    fn default_std(&self) -> [f64; 3] {
-        super::inkling::INKLING_IMAGE_STD
-    }
-
-    /// Transparent pixels are composited over the native checkerboard here,
-    /// so the frame must reach the processor with its alpha channel.
-    fn keeps_alpha(&self) -> bool {
-        true
-    }
-
-    fn preprocess(
-        &self,
+    /// The pipeline of both outputs, the float tensor and the wire: `take`
+    /// gives the storage of the batch's elements, `level` the elements a raw
+    /// value of a channel is written as, `finish` the encoder input.
+    fn batch<E: Copy, const N: usize>(
         images: &[&DynamicImage],
+        take: impl FnOnce(usize) -> Result<Vec<E>, TransformError>,
+        level: impl Fn(f32, usize) -> [E; N],
+        finish: impl FnOnce(Vec<E>, usize) -> Result<EncoderInput, TransformError>,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let mut counts = Vec::with_capacity(images.len());
         let mut sizes = Vec::with_capacity(images.len());
@@ -146,43 +186,145 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
             total = next_total;
         }
 
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(total * PATCH_VALUES)
-            .map_err(|error| {
-                TransformError::ShapeError(format!("Inkling2 patch allocation failed: {error}"))
-            })?;
-        let padding = std::array::from_fn::<_, 3, _>(|channel| Self::normalized(-1.0, channel));
+        let mut output = take(N * total * PATCH_VALUES)?;
+        let padding = std::array::from_fn::<_, 3, _>(|channel| level(-1.0, channel));
+        let table: [[[E; N]; 256]; 3] = std::array::from_fn(|channel| {
+            std::array::from_fn(|value| level(value as f32, channel))
+        });
         for image in images {
-            let rgba = image.to_rgba8();
-            let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-            let raw = rgba.as_raw();
+            if let Some(rgba) = image.as_rgba8() {
+                // An RGBA image is read where it stands, by a walk of its own:
+                // the walk below keeps its shape for an RGB image.
+                let rgba = rgba.as_raw().as_chunks::<4>().0;
+                let (width, height) = (image.width() as usize, image.height() as usize);
+                let mut block = [[[0u8; 4]; PATCH_SIZE]; PATCH_SIZE];
+                for patch_y in 0..height.div_ceil(PATCH_SIZE) {
+                    for patch_x in 0..width.div_ceil(PATCH_SIZE) {
+                        let start = output.len();
+                        let columns = patch_x * PATCH_SIZE..((patch_x + 1) * PATCH_SIZE).min(width);
+                        let rows = patch_y * PATCH_SIZE..((patch_y + 1) * PATCH_SIZE).min(height);
+                        for (row, y) in block.iter_mut().zip(rows) {
+                            row[..columns.len()].copy_from_slice(
+                                &rgba[y * width + columns.start..y * width + columns.end],
+                            );
+                        }
+                        for y in patch_y * PATCH_SIZE..(patch_y + 1) * PATCH_SIZE {
+                            let copied = if y < height { columns.len() } else { 0 };
+                            let row = &block[y - patch_y * PATCH_SIZE][..copied];
+                            for (x, &[red, green, blue, alpha]) in columns.clone().zip(row) {
+                                // An opaque pixel composites to itself.
+                                let [red, green, blue] = if alpha == u8::MAX {
+                                    [red, green, blue]
+                                } else {
+                                    let alpha = u32::from(alpha);
+                                    let background =
+                                        if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
+                                    [red, green, blue].map(|value| {
+                                        ((u32::from(value) * alpha
+                                            + background * (255 - alpha)
+                                            + 127)
+                                            / 255) as u8
+                                    })
+                                };
+                                output.extend_from_slice(
+                                    [
+                                        table[0][usize::from(red)],
+                                        table[1][usize::from(green)],
+                                        table[2][usize::from(blue)],
+                                    ]
+                                    .as_flattened(),
+                                );
+                            }
+                            for _ in copied..PATCH_SIZE {
+                                output.extend_from_slice(padding.as_flattened());
+                            }
+                        }
+                        output.extend_from_within(
+                            start..start + N * PATCH_VALUES / TEMPORAL_PATCH_SIZE,
+                        );
+                    }
+                }
+                continue;
+            }
+            // An RGB image is read where it stands: `to_rgba8` would copy it
+            // whole at four bytes a pixel.
+            let rgb = image.as_rgb8().map(|rgb| rgb.as_raw().as_chunks::<3>().0);
+            let rgba = rgb.is_none().then(|| image.to_rgba8());
+            let rgba = rgba
+                .as_ref()
+                .map_or(&[][..], |rgba| rgba.as_raw().as_chunks::<4>().0);
+            let (width, height) = (image.width() as usize, image.height() as usize);
+            let mut block = [[[0u8; 3]; PATCH_SIZE]; PATCH_SIZE];
             for patch_y in 0..height.div_ceil(PATCH_SIZE) {
                 for patch_x in 0..width.div_ceil(PATCH_SIZE) {
                     let start = output.len();
-                    for y in patch_y * PATCH_SIZE..(patch_y + 1) * PATCH_SIZE {
-                        for x in patch_x * PATCH_SIZE..(patch_x + 1) * PATCH_SIZE {
-                            if y >= height || x >= width {
-                                output.extend_from_slice(&padding);
-                                continue;
-                            }
-                            let pixel = &raw[(y * width + x) * 4..][..4];
-                            let alpha = u32::from(pixel[3]);
-                            let background = if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
-                            for (channel, value) in pixel[..3].iter().enumerate() {
-                                let value =
-                                    (u32::from(*value) * alpha + background * (255 - alpha) + 127)
-                                        / 255;
-                                output.push(Self::normalized(value as f32, channel));
-                            }
+                    // The patch's columns that lie on the image: a run of its
+                    // pixels, then padding to the patch's width.
+                    let columns = patch_x * PATCH_SIZE..((patch_x + 1) * PATCH_SIZE).min(width);
+                    // The patch's pixels are copied out first: a decoder may
+                    // leave the frame out of the cache, and these short copies
+                    // let its misses overlap.
+                    if let Some(rgb) = rgb {
+                        let rows = patch_y * PATCH_SIZE..((patch_y + 1) * PATCH_SIZE).min(height);
+                        for (row, y) in block.iter_mut().zip(rows) {
+                            row[..columns.len()].copy_from_slice(
+                                &rgb[y * width + columns.start..y * width + columns.end],
+                            );
                         }
                     }
-                    output.extend_from_within(start..start + PATCH_VALUES / TEMPORAL_PATCH_SIZE);
+                    for y in patch_y * PATCH_SIZE..(patch_y + 1) * PATCH_SIZE {
+                        let on_image = if y < height {
+                            y * width + columns.start..y * width + columns.end
+                        } else {
+                            0..0
+                        };
+                        let copied = if rgb.is_some() { on_image.len() } else { 0 };
+                        for &[red, green, blue] in &block[y - patch_y * PATCH_SIZE][..copied] {
+                            output.extend_from_slice(
+                                [
+                                    table[0][usize::from(red)],
+                                    table[1][usize::from(green)],
+                                    table[2][usize::from(blue)],
+                                ]
+                                .as_flattened(),
+                            );
+                        }
+                        let with_alpha = if rgb.is_none() {
+                            &rgba[on_image.clone()]
+                        } else {
+                            &[]
+                        };
+                        for (x, &[red, green, blue, alpha]) in columns.clone().zip(with_alpha) {
+                            // An opaque pixel composites to itself.
+                            let [red, green, blue] = if alpha == u8::MAX {
+                                [red, green, blue]
+                            } else {
+                                let alpha = u32::from(alpha);
+                                let background = if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
+                                [red, green, blue].map(|value| {
+                                    ((u32::from(value) * alpha + background * (255 - alpha) + 127)
+                                        / 255) as u8
+                                })
+                            };
+                            output.extend_from_slice(
+                                [
+                                    table[0][usize::from(red)],
+                                    table[1][usize::from(green)],
+                                    table[2][usize::from(blue)],
+                                ]
+                                .as_flattened(),
+                            );
+                        }
+                        for _ in on_image.len()..PATCH_SIZE {
+                            output.extend_from_slice(padding.as_flattened());
+                        }
+                    }
+                    output
+                        .extend_from_within(start..start + N * PATCH_VALUES / TEMPORAL_PATCH_SIZE);
                 }
             }
         }
-        let tensor = ArrayD::from_shape_vec(IxDyn(&[total, 2, 40, 40, 3]), output)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        let tensor = finish(output, total)?;
         let tokens_per_item = counts.iter().map(|&count| count as i64).collect();
         Ok(PreprocessedEncoderInputs::new(tensor, counts, sizes)
             .with_extra(
@@ -197,6 +339,92 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
                 "vision_original_thw",
                 ModelSpecificValue::int_2d(original, images.len(), 3),
             ))
+    }
+}
+
+/// A refused reserve of the batch's storage, reported alike by both outputs.
+fn refused(error: TryReserveError) -> TransformError {
+    TransformError::ReserveRefused(format!("Inkling2 patch allocation failed: {error}"))
+}
+
+impl VisionPreProcessor for Inkling2ImageProcessor {
+    fn default_mean(&self) -> [f64; 3] {
+        super::inkling::INKLING_IMAGE_MEAN
+    }
+
+    fn default_std(&self) -> [f64; 3] {
+        super::inkling::INKLING_IMAGE_STD
+    }
+
+    /// Transparent pixels are composited over the native checkerboard here,
+    /// so the frame must reach the processor with its alpha channel.
+    fn keeps_alpha(&self) -> bool {
+        true
+    }
+
+    fn preprocess(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        Self::batch(
+            images,
+            |elements| {
+                let mut output = Vec::new();
+                output.try_reserve_exact(elements).map_err(refused)?;
+                Ok(output)
+            },
+            |raw, channel| [Self::normalized(raw, channel)],
+            |output, total| {
+                ArrayD::from_shape_vec(IxDyn(&[total, 2, 40, 40, 3]), output)
+                    .map(EncoderInput::from)
+                    .map_err(|error| TransformError::ShapeError(error.to_string()))
+            },
+        )
+    }
+
+    /// The float dtypes are written in one pass into a buffer of the pool: a
+    /// byte maps to the bytes of its level on the wire, so neither the float
+    /// tensor nor the pass that writes it out is made. A `float32` wire holds
+    /// the levels of the float tensor themselves, each as its four bytes.
+    /// `None` for a byte wire (the pipeline emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        // Mean and std in byte units: a byte's level is this norm's in both
+        // narrow dtypes, and not in float32, where the norm approximates the
+        // levels the wire holds.
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: MEAN.map(|mean| mean * 255.0),
+            divisor: STD.map(|std| std * 255.0),
+            channel_block: 1,
+        };
+        let take = |elements: usize| buffer_pool::take_empty(elements).map_err(refused);
+        let finish = |wire: Vec<u8>, total: usize| {
+            EncoderInput::wire(wire, dtype, vec![total, 2, 40, 40, 3], norm)
+                .map_err(TransformError::ShapeError)
+        };
+        let narrow: fn(f32) -> u16 = match dtype {
+            EncoderDtype::BFloat16 => f32_to_bf16_bits,
+            EncoderDtype::Float16 => f32_to_f16_bits,
+            EncoderDtype::Float32 => {
+                return Some(Self::batch(
+                    images,
+                    take,
+                    |raw, channel| Self::normalized(raw, channel).to_le_bytes(),
+                    finish,
+                ));
+            }
+            EncoderDtype::Uint8 => return None,
+        };
+        Some(Self::batch(
+            images,
+            take,
+            |raw, channel| narrow(Self::normalized(raw, channel)).to_le_bytes(),
+            finish,
+        ))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -374,6 +602,37 @@ mod tests {
     }
 
     #[test]
+    fn inkling2_rgba_walk_agrees_with_the_rgb_walk_and_the_converted_copy() {
+        // Three patch rows with ragged edges. One pixel past the first patch
+        // row is partly transparent, where the checkerboard phase by the
+        // image's row and by the row inside the patch differ.
+        let rgb = pixels(81, 81, false);
+        let mut rgba = rgb.to_rgba8();
+        rgba.get_pixel_mut(9, 48).0[3] = 128;
+        let deep = image::ImageBuffer::from_fn(81, 81, |x, y| {
+            Rgba(rgba.get_pixel(x, y).0.map(|value| u16::from(value) * 257))
+        });
+        let bits = |image: DynamicImage| -> Vec<u32> {
+            let output = Inkling2ImageProcessor::new()
+                .preprocess(&[&image])
+                .expect("native image");
+            let data = output.encoder_input.flat_f32();
+            data.iter().map(|value| value.to_bits()).collect()
+        };
+        let mut expected = bits(rgb);
+        // (105, 172, 239) at alpha 128 over the background 153.
+        for (channel, value) in [129_u8, 163, 196].into_iter().enumerate() {
+            let level = ((f32::from(value) / 255.0_f32 - MEAN[channel]) / STD[channel]).to_bits();
+            let at = 3 * PATCH_VALUES + (8 * PATCH_SIZE + 9) * 3 + channel;
+            expected[at] = level;
+            expected[at + PATCH_VALUES / 2] = level;
+        }
+        let in_place = bits(DynamicImage::ImageRgba8(rgba));
+        assert_eq!(in_place, expected);
+        assert_eq!(bits(DynamicImage::ImageRgba16(deep)), in_place);
+    }
+
+    #[test]
     fn inkling2_rejects_missing_native_policy_and_unsupported_overrides() {
         assert!(Inkling2ImageProcessor::validate_config(&PreProcessorConfig::default()).is_err());
         assert!(
@@ -404,6 +663,73 @@ mod tests {
         assert!(Inkling2ImageProcessor::validate_config(&wrong).is_err());
     }
 
+    /// The `image_processor` section of the released `processor_config.json`.
+    fn released_section() -> Value {
+        json!({
+            "do_convert_rgb": true,
+            "do_normalize": true,
+            "do_rescale": true,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_processor_type": "Inkling2ImageProcessor",
+            "image_std": [0.5, 0.5, 0.5],
+            "rescale_factor": 0.00392156862745098,
+            "size": {"height": 40, "width": 40}
+        })
+    }
+
+    #[test]
+    fn inkling2_accepts_the_released_transformers_section() {
+        let section = PreProcessorConfig::from_value(released_section()).expect("section");
+        Inkling2ImageProcessor::from_preprocessor_config(&section).unwrap();
+        // Transformers fills a field the section leaves out from the class
+        // defaults, which are the same values.
+        let minimal = PreProcessorConfig::from_value(
+            json!({"image_processor_type": "Inkling2ImageProcessor"}),
+        )
+        .expect("minimal section");
+        Inkling2ImageProcessor::validate_config(&minimal).unwrap();
+    }
+
+    #[test]
+    fn inkling2_rejects_changed_transformers_sections() {
+        for (key, value) in [
+            ("image_processor_type", json!("CLIPImageProcessor")),
+            ("do_convert_rgb", json!(false)),
+            ("do_normalize", json!(false)),
+            ("do_rescale", json!(false)),
+            ("image_mean", json!([0.48145466, 0.4578275, 0.40821073])),
+            ("image_std", json!([0.26862954, 0.26130258, 0.27577711])),
+            ("rescale_factor", json!(1.0)),
+            ("size", json!({"height": 20, "width": 20})),
+            ("do_resize", json!(true)),
+            ("patch_size", json!(40)),
+            ("temporal_patch_size", json!(2)),
+            ("overlay_rgba_images_on_checkerboard", json!(true)),
+        ] {
+            let mut section = released_section();
+            section[key] = value;
+            let config = PreProcessorConfig::from_value(section).expect("section");
+            assert!(
+                Inkling2ImageProcessor::validate_config(&config).is_err(),
+                "{key}"
+            );
+        }
+        let mut untyped = released_section();
+        untyped
+            .as_object_mut()
+            .expect("object")
+            .remove("image_processor_type");
+        let config = PreProcessorConfig::from_value(untyped).expect("section");
+        assert!(Inkling2ImageProcessor::validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn inkling2_native_policy_rejects_transformers_fields() {
+        let mut mixed = config();
+        mixed.image_mean = Some(vec![0.5, 0.5, 0.5]);
+        assert!(Inkling2ImageProcessor::validate_config(&mixed).is_err());
+    }
+
     #[test]
     fn inkling2_empty_batch_and_invalid_dimensions_are_explicit() {
         let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
@@ -416,5 +742,77 @@ mod tests {
             .preprocess_video(&[pixels(1, 1, false)], &VideoClipOptions::sampled_at(1.0))
             .is_err());
         assert!(processor.keeps_alpha());
+    }
+
+    #[test]
+    fn inkling2_wire_is_the_float_tensor_written_in_both_narrow_dtypes() {
+        let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
+        let images = [&pixels(83, 121, false), &pixels(57, 80, true)];
+        let two_pass = processor.preprocess(&images).unwrap();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            let narrow = |level: f32| match dtype {
+                EncoderDtype::BFloat16 => f32_to_bf16_bits(level),
+                _ => f32_to_f16_bits(level),
+            };
+            let wire = processor.preprocess_wire(&images, dtype).unwrap().unwrap();
+            assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+            assert_eq!(
+                integers(&wire, "vision_grid_thw"),
+                integers(&two_pass, "vision_grid_thw")
+            );
+            assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+            // The norm the wire names gives every byte its level.
+            let levels = wire.encoder_input.pixel_norm().unwrap().table_f32();
+            for (channel, levels) in levels.iter().enumerate() {
+                for (value, &level) in levels.iter().enumerate() {
+                    assert_eq!(
+                        narrow(level),
+                        narrow(Inkling2ImageProcessor::normalized(value as f32, channel)),
+                        "{dtype} channel {channel} byte {value}"
+                    );
+                }
+            }
+            assert!(
+                wire.encoder_input.into_bytes_as(dtype).unwrap()
+                    == two_pass.encoder_input.write_as(dtype),
+                "{dtype}: the wire differs from the float tensor's bytes"
+            );
+        }
+        assert!(processor
+            .preprocess_wire(&images, EncoderDtype::Uint8)
+            .is_none());
+    }
+
+    #[test]
+    fn inkling2_float32_wire_is_the_float_tensor_written_out() {
+        let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
+        // Both walks (RGB and RGBA), each image with padded cells.
+        let images = [&pixels(83, 121, false), &pixels(57, 80, true)];
+        let two_pass = processor.preprocess(&images).unwrap();
+        let wire = processor
+            .preprocess_wire(&images, EncoderDtype::Float32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+        assert_eq!(
+            integers(&wire, "vision_grid_thw"),
+            integers(&two_pass, "vision_grid_thw")
+        );
+        assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+        // A wire, so no float tensor was made on the way.
+        assert!(matches!(
+            wire.encoder_input,
+            EncoderInput::Wire {
+                dtype: EncoderDtype::Float32,
+                ..
+            }
+        ));
+        assert!(
+            wire.encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap()
+                == two_pass.encoder_input.write_as(EncoderDtype::Float32),
+            "float32: the wire differs from the float tensor's bytes"
+        );
     }
 }

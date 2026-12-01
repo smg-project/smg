@@ -13,9 +13,9 @@ use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg::{
     app_context::AppContext,
     config::{RouterConfig, RouterConfigBuilder},
-    routers::{RouterFactory, RouterTrait},
-    worker::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType},
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
 };
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{body::Body, server::NamedService, transport::Server};
@@ -65,6 +65,30 @@ pub async fn serve_mock_worker_with(
     tokio::spawn(mock_worker::grpc::serve_with_listener(
         Arc::new(configure(port)),
         listener,
+    ));
+    port
+}
+
+/// [`serve_mock_worker_with`] for a worker that answers a bootstrap port:
+/// `bootstrap` is handed over bound, on the port `configure` numbers for the
+/// worker, so the number stays taken from the caller's bind on.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test helper - the spawned mock server task is fire-and-forget for the test \
+              process's lifetime"
+)]
+pub async fn serve_mock_worker_with_bootstrap(
+    bootstrap: TcpListener,
+    configure: impl FnOnce(u16) -> mock_worker::config::Config,
+) -> u16 {
+    let (listener, port) = ephemeral_listener().await;
+    // As above: this engine starts from fresh overrides.
+    mock_worker::overrides::fresh_for_port(port);
+    tokio::spawn(mock_worker::grpc::serve_with_listeners_until(
+        Arc::new(configure(port)),
+        listener,
+        bootstrap,
+        std::future::pending(),
     ));
     port
 }

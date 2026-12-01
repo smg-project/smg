@@ -41,7 +41,7 @@ repos:
     hooks:
       - id: codespell
         additional_dependencies: ['tomli']
-        args: ['-L', 'cann,thi,makro,wil,rouge,PRIS,hel,te,ans,ser,wit,WIT,implementors,caf,nin,Nin,doubleclick,allocatedp,notin,NotIn,ure,preformed,Nd']
+        args: ['-L', 'cann,thi,makro,wil,rouge,PRIS,hel,te,ans,ser,wit,WIT,implementors,caf,nin,Nin,doubleclick,allocatedp,notin,NotIn,ure,preformed,Nd,atmost,AtMost,InForce']
         exclude: |
           (?x)^(
             Cargo\.lock|
@@ -76,6 +76,14 @@ repos:
         name: clippy
         description: Lint Rust code with clippy
         entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: unit-test-layout
+        name: Unit tests under tests/unit
+        description: In a package that holds a tests/unit folder, no unit test stands under src and each file under tests/unit is named by a pointer or by a module of a named file
+        entry: python3 scripts/check_unit_test_layout.py
         language: system
         types: [rust]
         pass_filenames: false

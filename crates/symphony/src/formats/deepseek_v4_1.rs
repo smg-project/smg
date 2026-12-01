@@ -70,8 +70,10 @@ mod tests {
     use crate::{
         ids::CallIds,
         testing::{
-            an_invoke_outside_a_block_reads_as_the_engines_do, arguments_of, bytes, calls, content,
-            dropped, reasoning, weather_tools,
+            a_call_terminal_ends_an_invoke_whose_arguments_are_json,
+            an_invoke_outside_a_block_reads_as_the_engines_do,
+            an_invoke_whose_arguments_are_json_reads_as_the_engines_do, arguments_of, bytes, calls,
+            content, dropped, reasoning, weather_tools,
         },
     };
 
@@ -133,6 +135,60 @@ mod tests {
             )
             .expect("end");
         out.into_owned().drain()
+    }
+
+    #[test]
+    fn dsml_tag_whitespace_keeps_valid_arguments_and_all_source_bytes() {
+        for invoke_space in ["", " ", "  ", "\t", "\n"] {
+            for attribute_space in ["", " ", "  ", "\t", "\n"] {
+                let text = format!(
+                    "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\"{invoke_space}>\n<｜DSML｜ parameter name=\"message\" string=\"true\"{attribute_space}>fixture</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"count\"  string=\"false\"{attribute_space}>2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+                );
+                let cuts: Vec<usize> = text
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain([text.len()])
+                    .collect();
+                for split in cuts {
+                    let events = run("<｜Assistant｜><think>", &[&text[..split], &text[split..]]);
+                    assert_eq!(bytes(&events), text);
+                    assert_eq!(
+                        arguments_of(&events, 0),
+                        r#"{"message": "fixture", "count": 2}"#
+                    );
+                    assert!(
+                        !events.iter().any(|e| matches!(e, Event::Malformed { .. })),
+                        "{invoke_space:?} {attribute_space:?} {split}: {events:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dsml_non_whitespace_tag_tails_still_refuse_the_call() {
+        let text = "</think><｜DSML｜ calls><｜DSML｜ invoke name=\"f\"xx><｜DSML｜ parameter name=\"value\" string=\"true\">fixture</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let events = run("<｜Assistant｜><think>", &[text]);
+        assert_eq!(bytes(&events), text);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Malformed {
+                why: crate::MalformedReason::TagTail,
+                ..
+            }
+        )));
+        assert!(serde_json::from_str::<serde_json::Value>(&arguments_of(&events, 0)).is_err());
+        let missing_separator = "</think><｜DSML｜ calls><｜DSML｜ invoke name=\"f\"><｜DSML｜ parameter name=\"value\"string=\"true\">fixture</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let events = run("<｜Assistant｜><think>", &[missing_separator]);
+        assert_eq!(bytes(&events), missing_separator);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Malformed {
+                why: crate::MalformedReason::TagTail,
+                ..
+            }
+        )));
+        assert!(serde_json::from_str::<serde_json::Value>(&arguments_of(&events, 0)).is_err());
     }
 
     #[test]
@@ -265,7 +321,7 @@ mod tests {
         assert_eq!(arguments_of(&events, 0), r#"{"x": 1"#);
         assert!(events.iter().any(|event| matches!(
             event,
-            Event::ToolCallEnd { index: 0, source } if source.text.is_empty()
+            Event::ToolCallEnd { index: 0, source, .. } if source.text.is_empty()
         )));
         assert!(matches!(
             events.last(),
@@ -1069,6 +1125,37 @@ mod tests {
             "</｜DSML｜ calls>",
             "<｜Assistant｜></think>",
             "<｜Assistant｜><think>",
+        );
+    }
+
+    /// An invoke whose arguments the model wrote as one JSON object in place of the parameter
+    /// tags (the shared [`an_invoke_whose_arguments_are_json_reads_as_the_engines_do`] lists the
+    /// shapes) gives the object as the call's arguments, as one serving engine's own parser for
+    /// the family reads it; the V4 table's notes say why.
+    #[test]
+    fn an_invoke_whose_arguments_are_one_json_object_reads_as_the_engines_own_parsers_read_it() {
+        an_invoke_whose_arguments_are_json_reads_as_the_engines_do(
+            run,
+            "<｜DSML｜ invoke name=\"",
+            "</｜DSML｜ invoke>",
+            "<｜DSML｜ calls>",
+            "</｜DSML｜ calls>",
+            "<｜Assistant｜></think>",
+        );
+    }
+
+    /// The invoke's close, the next invoke's opening or the block's close inside a string of an
+    /// invoke's JSON object ends the call there, as it does inside a parameter's value: the shared
+    /// [`a_call_terminal_ends_an_invoke_whose_arguments_are_json`] says what is read.
+    #[test]
+    fn a_call_terminal_inside_a_string_of_an_invokes_json_object_ends_the_call_there() {
+        a_call_terminal_ends_an_invoke_whose_arguments_are_json(
+            run,
+            "<｜DSML｜ invoke name=\"",
+            "</｜DSML｜ invoke>",
+            "<｜DSML｜ calls>",
+            "</｜DSML｜ calls>",
+            "<｜Assistant｜></think>",
         );
     }
 

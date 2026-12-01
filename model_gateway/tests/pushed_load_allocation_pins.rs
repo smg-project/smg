@@ -28,12 +28,16 @@ use smg::{
     config::PolicyConfig,
     observability::metrics::{start_prometheus, PrometheusConfig},
     policies::PolicyRegistry,
-    worker::{
-        load::monitor::WorkerMonitor, registry::WorkerRegistry, BasicWorkerBuilder, ConnectionMode,
-        Worker, WorkerType,
+    routers::{
+        common::snapshot::{WorkerMonitor, WorkerRegistry},
+        grpc::backend_client::BasicWorkerBuilder,
     },
 };
 use smg_grpc_client::common_proto::EngineLoad;
+use smg_worker::{
+    identity::basic::{ConnectionMode, Worker, WorkerType},
+    metrics::writers::Metrics,
+};
 
 thread_local! {
     /// Allocation and reallocation calls this thread made.
@@ -81,22 +85,26 @@ fn install_recorder() {
 }
 
 /// A monitor with nothing spawned, as the gateway holds it before the event
-/// loop starts; the pin drives `apply_pushed_load` directly, as the KV-event
-/// subscription does for every record its stream carries.
-fn monitor() -> Arc<WorkerMonitor> {
+/// loop starts, and its registry; the pin drives `apply_pushed_load`
+/// directly, as the KV-event subscription does for every record its stream
+/// carries.
+fn monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     let registry = Arc::new(WorkerRegistry::new());
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
-    Arc::new(WorkerMonitor::new(
-        registry,
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
         policy_registry,
         1,
         false,
         false,
-    ))
+    ));
+    (registry, monitor)
 }
 
-fn worker(url: &str) -> Arc<dyn Worker> {
-    Arc::new(
+/// A `Ready` worker `registry` holds, as the worker of a stream is: a record
+/// of any other starts no report.
+fn worker(registry: &WorkerRegistry, url: &str) -> Arc<dyn Worker> {
+    let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Http)
@@ -106,7 +114,12 @@ fn worker(url: &str) -> Arc<dyn Worker> {
                 ..Default::default()
             })
             .build(),
-    )
+    );
+    assert!(
+        registry.register(Arc::clone(&worker)).is_some(),
+        "the registry takes the worker"
+    );
+    worker
 }
 
 /// A heartbeat-shaped record: the core figures with the telemetry an engine
@@ -138,18 +151,21 @@ fn record(running: u32, sample: u64) -> EngineLoad {
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_for_a_rank_on_file_allocates_nothing() {
     install_recorder();
-    let monitor = monitor();
+    let (registry, monitor) = monitor();
     let t0 = Instant::now();
 
-    let single = worker("http://engine-a:8000");
+    let single = worker(&registry, "http://engine-a:8000");
     // The worker's first record makes its entries, builds its rank's gauge
     // handles and starts the publisher.
-    monitor.apply_pushed_load(&single, 0, &record(2, 1), t0);
+    let ((), first) = allocations_during(|| {
+        monitor.apply_pushed_load(&single, 0, &record(2, 1), t0);
+    });
+    assert!(first > 0, "the worker's first record starts its report");
     let ((), one_rank) = allocations_during(|| {
         monitor.apply_pushed_load(&single, 0, &record(3, 2), t0 + Duration::from_millis(1));
     });
 
-    let two_ranks = worker("http://engine-b:8000");
+    let two_ranks = worker(&registry, "http://engine-b:8000");
     monitor.apply_pushed_load(&two_ranks, 0, &record(2, 1), t0);
     let ((), second_rank) = allocations_during(|| {
         monitor.apply_pushed_load(&two_ranks, 1, &record(5, 2), t0 + Duration::from_millis(1));
@@ -172,6 +188,30 @@ async fn a_record_for_a_rank_on_file_allocates_nothing() {
     );
 }
 
+/// The records of a batch the index applied (its blocks, its age, its
+/// disposition, the worker's index-blocks gauge and the apply time) go
+/// through handles kept per worker: after a worker's first batch they build
+/// no key and allocate nothing.
+#[test]
+fn a_batchs_records_for_a_worker_on_file_allocate_nothing() {
+    const WORKER: &str = "grpc://engine-a:9000";
+    install_recorder();
+    let batch = |blocks: usize| {
+        Metrics::record_kv_event_blocks(WORKER, "stored", blocks);
+        Metrics::record_kv_event_lag(WORKER, 0.002);
+        Metrics::record_kv_event_batch(WORKER, "applied");
+        Metrics::set_kv_index_blocks(WORKER, blocks);
+        Metrics::record_kv_event_apply(WORKER, 0.000_05);
+    };
+    batch(1);
+    let ((), calls) = allocations_during(|| batch(2));
+    eprintln!("applied batch: {calls} allocation calls for its five records");
+    assert_eq!(
+        calls, 0,
+        "a batch's records for a worker on file: no key, no label list"
+    );
+}
+
 /// The cost of one pushed record for a rank on file, for the Numbers table:
 /// `PUSHED_RECORDS` records (200,000 by default) through `apply_pushed_load`
 /// with the gateway's recorder installed, the allocation calls and the time
@@ -187,8 +227,8 @@ async fn cost_per_pushed_record() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(200_000);
     install_recorder();
-    let monitor = monitor();
-    let worker = worker("http://engine-a:8000");
+    let (registry, monitor) = monitor();
+    let worker = worker(&registry, "http://engine-a:8000");
     let t0 = Instant::now();
     monitor.apply_pushed_load(&worker, 0, &record(2, 0), t0);
     let start = Instant::now();

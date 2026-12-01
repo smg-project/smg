@@ -38,7 +38,7 @@ change, and the setup with the base's spread. Paste it.
 | `make perf-build` | nothing: the release binaries. The gateway is built alone (`cargo build --release -p smg --bin smg`), then the mock engine, the client and the driver, because building the gateway together with another package changes its binary through feature unification; `perf-base` uses the same line | copies the gateway under `target/gateway-perf/head/` |
 | `make perf-base` | the base revision's gateway binary, `target/gateway-perf/base/smg` | `gateway-perf base <rev> <out>`: a detached worktree of `PERF_BASE_REV` built into its own target directory (a full release build; sccache shortens it) |
 | `make perf-bed` | the bed comes up and answers: one request per path, the first response shown, the scripted answers' hit and miss counts | `gateway-perf bed smoke` (`bed up` / `bed down` keep one running for `grpc_stress/cell.sh` or by hand) |
-| `make perf-alloc` | allocation calls per request, KiB requested per request (the allocator's size classes, small and large), allocations of 16 KiB and above per request, RSS after the window (whole, anonymous and file-backed) and the peak | jemalloc's exit statistics: the gateway is started with `_RJEM_MALLOC_CONF=stats_print:true,stats_print_opts:Jaxe` and prints them at its clean shutdown; no special build |
+| `make perf-alloc` | allocation calls per request, KiB requested per request (the allocator's size classes, small and large), allocations of 16 KiB and above per request, RSS after the window (whole, anonymous and file-backed) and the peak | jemalloc's exit statistics: the gateway is started with `_RJEM_MALLOC_CONF=stats_print:true,stats_print_opts:axe` and prints them at its clean shutdown; no special build |
 | `make perf-cpu` | user instructions per request, instructions (user + kernel), cycles, context switches, from `perf stat -p <gateway pid>` over the window; CPU time per request (utime + stime) always | hardware counters need `perf`, a kernel that allows them (`kernel.perf_event_paranoid` at 2 or below for a process of your own) and hardware that exposes them (a virtual machine often does not: the run then says so and keeps the CPU-time column) |
 | `make perf-mem` | RSS after each of several windows on ONE gateway, the growth per 10,000 requests, the peak (`VmHWM`) after a burst window at twice the rate, the allocator's live bytes | `PERF_MEM_PATHS` (default `stream`, the path that holds the most per request), `--windows`, `--burst` |
 | `make perf-live` | an open-loop ramp: offered rate against achieved rate, TTFT and end-to-end p50/p99, errors, gateway CPU per request and RSS per step, and the capacity | a fresh gateway per step; the capacity rule below; the base too when its binary exists |
@@ -52,6 +52,12 @@ invocation; each target writes under it, `<stamp>/perf-cpu`, `<stamp>/perf-alloc
 --mock-cores 8-15 --gen-cores 16-23 --port-base 29700`), `TOKENIZER`, `PERF_GATES` (a
 `bench_gate` TOML for the verdict column). `target/release/gateway-perf <mode> --help` lists
 the rest; the driver finds the bed script under `--repo` (the current directory by default).
+
+One binary under two settings: `--base-gw-args` gives the base side gateway flags of its
+own, and the head keeps `--gw-args`. With the same file as `--base` and `--head` the two
+sides differ by their flags alone: `gateway-perf alloc --base target/release/smg --head
+target/release/smg --base-gw-args '<flags>' --gw-args '<flags>'`. The setup column then
+names both lists, and every cell of `cells.json` carries the flags its gateway ran under.
 
 ## The paths
 
@@ -229,7 +235,7 @@ to 8 cores, over the five paths ((max - min) / median of the per-side repeats):
 |---|---|---|
 | user instructions per request | 0.08 - 0.17 % | the judgement; 2 % is a change |
 | allocation calls per request | 0.08 - 0.22 % | the judgement; 2 % is a change (the tools path's per-process modes stay under it) |
-| KiB requested per request | 0.01 - 0.02 % | the judgement; 2 % is a change |
+| KiB requested per request | 0.00 - 0.12 % | the judgement; 2 % is a change |
 | anonymous RSS after the window | 0.0 - 5.7 % (the pull-request job's cell: 4,000 requests, three paths; 95 of 96 per-side samples, one at 10.4 %) | 10 % is a change |
 | RSS after the window, whole | 1.3 - 2.6 % with both files cached alike; it carries the file part | report only |
 | file-backed RSS after the window | follows the page cache of the measured file and where the linker put the code that runs | report only |

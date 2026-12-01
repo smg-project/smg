@@ -1,0 +1,1009 @@
+//! The stages a build knows by name (design 4.5): the stock build's
+//! filters, scorers and pickers, and the ones a host adds in code. A
+//! document names a stage; the validator resolves every name here, once,
+//! when the document becomes an engine. No decision reads the catalog.
+//!
+//! One namespace covers the three kinds. The engine keeps the names it
+//! refuses under: a host's stage is taken under one of them, and the
+//! validator refuses a document that names it. At the name it answers
+//! [`SpecError::BadStage`]. A built-in whose parameters are a
+//! struct of the spec (every scorer, the `best-with-temperature` picker) is
+//! held by name and built by the validator from what the document wrote.
+//! A factory that takes no parameters builds a stage at registration to
+//! check its name and again for each use during validation. A factory that
+//! takes parameters builds during validation from each entry that names it.
+//! Where one of those builds answers another name than the stage is
+//! registered under, the validator refuses the document. Under a name the
+//! engine refuses under neither builds during validation. Each validated
+//! policy owns its stages.
+//!
+//! A stage in code is the host's own binary, trusted as a built-in is: no
+//! sandbox and no budget. A policy that must change without a rebuild is a
+//! plugin.
+//!
+//! The catalog also holds the plugins its host loaded
+//! ([`StageRegistry::plugin`]), in the stages' namespace. A document names
+//! one in its `plugins` block and at a place of a profile, and the
+//! validator asks here for the stage of that place. A document states no
+//! source of a plugin: what the catalog holds is all a document can name.
+
+use std::{
+    convert::Infallible,
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+use crate::plugins::shared::{BuildHold, Loaded};
+use crate::{
+    document::spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
+    engine::{
+        decision::KEPT,
+        framework::{Filter, Picker, Scorer},
+    },
+    load::{
+        load_report_reader::LoadReportReader,
+        signals::{column_named, SignalColumn},
+    },
+    policies::{
+        manual::Manual,
+        passthrough::Passthrough,
+        power_of_two::{PowerOfTwo, PowerOfTwoCountFirst},
+        random::Random,
+        round_robin::RoundRobin,
+    },
+    stages::{
+        filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+        pickers::{Best, CountFirst},
+    },
+    tracking::dispatch_credit::{DispatchCredit, SentSettings},
+};
+
+/// Builds one stage: once at its registration, then once for each place a
+/// document names it in each engine. Under a name the engine refuses under
+/// ([`KEPT`]) no place of a document builds it.
+type Factory<T> = Box<dyn Fn() -> Box<T> + Send + Sync>;
+
+type ScorerFactory =
+    dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Scorer>, StageError> + Send + Sync;
+type ScorerBuild = Build<dyn Scorer, Box<ScorerFactory>>;
+pub(crate) type FilterFactory =
+    dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Filter>, StageError> + Send + Sync;
+type FilterBuild = Build<dyn Filter, Box<FilterFactory>>;
+pub(crate) type PickerFactory =
+    dyn Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync;
+type PickerBuild = Build<dyn Picker, Box<PickerFactory>>;
+
+/// One engine build's hold on a plugin the catalog holds, whatever the
+/// plugin's kind: the stage of each place the build's document names the
+/// plugin at. A filter and a picker fail as the document's word says. A
+/// scorer has no such word: it scores flat under either.
+pub(crate) trait PluginHold {
+    /// Whether the plugin's row lists a lifecycle event. A scorer's stage
+    /// or a picker's is told the events, and a filter's is told none.
+    fn listens(&self) -> bool;
+    /// Whether the plugin said, when it was loaded, that it serves a stage
+    /// of `kind`.
+    fn serves(&self, kind: StageKind) -> bool;
+    fn filter(&self, failure: PluginFailure) -> Box<dyn Filter>;
+    fn scorer(&self) -> Box<dyn Scorer>;
+    fn picker(&self, failure: PluginFailure) -> Box<dyn Picker>;
+}
+
+/// Takes one build's hold on a plugin: once for each validation of a
+/// document that names the plugin.
+type PluginHolder = Box<dyn Fn() -> Box<dyn PluginHold> + Send + Sync>;
+
+/// How a held name becomes a stage.
+enum Build<T: ?Sized, F = Infallible> {
+    /// By the validator, from the parameters the document writes under the
+    /// name.
+    Typed,
+    /// By its factory.
+    Factory(Factory<T>),
+    /// By its factory, once the validator has read the parameters.
+    With(F),
+}
+
+/// What the validator gets for a name the catalog holds.
+pub(crate) enum Found<T: ?Sized, F = Infallible> {
+    /// A built-in with typed parameters: the validator builds it.
+    Typed,
+    /// The stage, built for the engine under validation.
+    Built(Box<T>),
+    /// The factory the validator calls with the parameters.
+    With(F),
+    /// A host's stage under a name the engine refuses under ([`KEPT`]):
+    /// the validator refuses the document that names it, and the lookup
+    /// runs no factory for it.
+    Kept,
+    /// A plain factory's stage that answers another name than the one it
+    /// is held under, with the name it answered: the lookup drops the
+    /// stage, and the validator refuses the document that names it.
+    Misnamed(&'static str),
+}
+
+/// The parameters and profile state available to a stage's factory.
+/// The factory borrows the parameters for the call. A stage owns any
+/// parameters it keeps.
+pub struct StageBuild<'a> {
+    // No field holds the view's header list, so no factory reads it. The
+    // keep of a profile's stages across a new header list rests on that
+    // (`AppliedSpec::keep_from`).
+    written: &'a Map<String, Value>,
+    sent_settings: SentSettings,
+    sent: &'a mut SentSlot,
+    reports: LoadReportReader,
+    /// The document's signals, resolved, in name order.
+    signals: &'a [SignalColumn],
+    resolved_signal: bool,
+}
+
+impl<'a> StageBuild<'a> {
+    /// The stage `build` makes under a context of its own, held to its own
+    /// word on the signal cells: its needs (`needs`) set them exactly where
+    /// its factory resolved a signal ([`Self::signal_column`]). A stage
+    /// that kept a column and does not say so would be handed no cells and
+    /// read no value, in silence. One that says so and kept none would
+    /// have a host hand cells nothing reads. The one maker of a context: a
+    /// stage of any kind a factory builds comes through here.
+    pub(crate) fn built<S: ?Sized>(
+        written: &'a Map<String, Value>,
+        sent_settings: SentSettings,
+        sent: &'a mut SentSlot,
+        reports: LoadReportReader,
+        signals: &'a [SignalColumn],
+        build: impl FnOnce(&mut Self) -> Result<Box<S>, StageError>,
+        needs: impl FnOnce(&S) -> Needs,
+    ) -> Result<Box<S>, StageError> {
+        let mut context = Self {
+            written,
+            sent_settings,
+            sent,
+            reports,
+            signals,
+            resolved_signal: false,
+        };
+        let stage = build(&mut context)?;
+        Self::held_to_cells(
+            context.resolved_signal,
+            needs(&stage),
+            "resolve one or leave the need unset",
+        )?;
+        Ok(stage)
+    }
+
+    /// A stage's own word on the signal cells, held to what its build
+    /// resolved. `resolved` says whether a factory resolved a signal under
+    /// its context. It is false for a stage the catalog built with no
+    /// context: that stage resolved no column of this document, so it
+    /// declares no cells. `remedy` ends the refusal of such a need with
+    /// what the stage's author can do, which differs by how the stage is
+    /// registered.
+    pub(crate) fn held_to_cells(
+        resolved: bool,
+        needs: Needs,
+        remedy: &'static str,
+    ) -> Result<(), StageError> {
+        match (resolved, needs.signal_cells) {
+            (true, false) => Err(StageError::other(
+                "the stage keeps a signal's column: its needs must set signal_cells",
+            )),
+            (false, true) => Err(StageError::other(format!(
+                "the stage's needs set signal_cells and its build resolved no signal: {remedy}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl StageBuild<'_> {
+    /// Reads the parameters into `T`. A bare name supplies an empty map.
+    /// The validator removes a scorer's `weight`, so it appears in
+    /// neither `T`'s input nor [`Self::written`]; a filter's map and a
+    /// picker's are handed whole. Put
+    /// `#[serde(deny_unknown_fields)]` on `T`: otherwise a misspelled
+    /// parameter is ignored, a field with a default takes it, and a
+    /// required field is reported missing.
+    pub fn params<T: DeserializeOwned>(&self) -> Result<T, StageError> {
+        serde_json::from_value(Value::Object(self.written.clone())).map_err(StageError::from)
+    }
+
+    /// The document's parameter map, a scorer's with `weight` removed,
+    /// the keys of every map in order: the order of the canonical bytes,
+    /// whatever order the document wrote them in.
+    pub fn written(&self) -> &Map<String, Value> {
+        self.written
+    }
+
+    /// The profile's count of sends, under its `sent_ttl_ms` and its
+    /// `sent_report_delay_ms`. The profiles of a document that set the same
+    /// two read one count: the first call hands an earlier profile's count
+    /// where one stands under them, and makes one otherwise. A read by any
+    /// of those profiles' decisions lets go the sends the row's report
+    /// covers, for all of them.
+    pub fn dispatch_credit(&mut self) -> Arc<DispatchCredit> {
+        profile_sent(self.sent, self.sent_settings)
+    }
+
+    /// The view's reading of a row's load report, for a stage that reads
+    /// one: a report older than the document's `view.max_report_age_ms`
+    /// reads as none, as it does for the built-in stages. A stage that
+    /// reads `row.load` itself sees the report at any age. The value is
+    /// `Copy`, and asking for it makes nothing.
+    pub fn load_report_reader(&self) -> LoadReportReader {
+        self.reports
+    }
+
+    /// The column of a signal the document declares, by its name. A name
+    /// the document does not declare is refused at the stage's entry. A
+    /// stage that keeps a column says so in its needs
+    /// ([`Needs::signal_cells`](crate::document::Needs::signal_cells)), and a stage
+    /// that keeps none does not: the validator refuses either mismatch, so
+    /// a host hands the cells to the profiles that read them and to no
+    /// other.
+    pub fn signal_column(&mut self, name: &str) -> Result<SignalColumn, StageError> {
+        let column = column_named(self.signals, name).ok_or_else(|| {
+            StageError::other(format!("{name} is not a signal the document declares"))
+        })?;
+        self.resolved_signal = true;
+        Ok(column.clone())
+    }
+}
+
+/// A profile's slot for its count of sends while its stages are built.
+#[derive(Default)]
+pub(crate) struct SentSlot {
+    /// The count the profile's stages read, from the first ask on.
+    pub(crate) asked: Option<Arc<DispatchCredit>>,
+    /// The count of an earlier profile of the document under the same
+    /// `sent_ttl_ms` and `sent_report_delay_ms`. The engine tells every
+    /// count each send it counts, so two counts under one pair of settings
+    /// would be told the same sends. A report or a time limit ends a send
+    /// only at a read, and a profile that decides no request would give a
+    /// count of its own no read from its decisions.
+    pub(crate) shared: Option<Arc<DispatchCredit>>,
+}
+
+/// The count of sends in a profile's slot: the slot's shared one, or one
+/// made at the first ask under the profile's `sent_ttl_ms` and its
+/// `sent_report_delay_ms`. A factory's context and a typed stage both ask
+/// here, so a profile holds one count.
+pub(crate) fn profile_sent(slot: &mut SentSlot, settings: SentSettings) -> Arc<DispatchCredit> {
+    let SentSlot { asked, shared } = slot;
+    Arc::clone(asked.get_or_insert_with(|| {
+        shared
+            .clone()
+            .unwrap_or_else(|| Arc::new(DispatchCredit::new(settings)))
+    }))
+}
+
+/// Why a factory refuses what the document wrote. It displays as the
+/// refusal reads in a document's error, without the stage's path.
+#[derive(Debug)]
+pub struct StageError(StageRefusal);
+
+#[derive(Debug)]
+enum StageRefusal {
+    Field {
+        field: String,
+        value: String,
+        reason: &'static str,
+    },
+    Other(String),
+}
+
+impl StageError {
+    /// Refuses `value` in `field`, with `reason` describing what it must be.
+    pub fn bad(field: &str, value: impl fmt::Display, reason: &'static str) -> Self {
+        Self(StageRefusal::Field {
+            field: field.to_owned(),
+            value: value.to_string(),
+            reason,
+        })
+    }
+
+    /// Refuses the stage's parameters in the factory's own words.
+    pub fn other(reason: impl Into<String>) -> Self {
+        Self(StageRefusal::Other(reason.into()))
+    }
+
+    pub(crate) fn at(self, path: &str) -> SpecError {
+        match self.0 {
+            StageRefusal::Field {
+                field,
+                value,
+                reason,
+            } => SpecError::BadField {
+                path: format!("{path}.{field}"),
+                value,
+                reason,
+            },
+            StageRefusal::Other(reason) => SpecError::BadStage {
+                path: path.to_owned(),
+                reason,
+            },
+        }
+    }
+}
+
+impl From<serde_json::Error> for StageError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::other(error.to_string())
+    }
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            StageRefusal::Field {
+                field,
+                value,
+                reason,
+            } => write!(f, "{field} = {value} is not {reason}"),
+            StageRefusal::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for StageError {}
+
+/// What a stage is in a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StageKind {
+    Filter,
+    Scorer,
+    Picker,
+}
+
+impl fmt::Display for StageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Filter => "filter",
+            Self::Scorer => "scorer",
+            Self::Picker => "picker",
+        })
+    }
+}
+
+/// A registration the registry refuses.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StageRegistryError {
+    /// The name is held already, by a built-in or by an earlier
+    /// registration of any kind.
+    #[error("stage name {name:?} is already a {held}'s")]
+    Held { name: &'static str, held: StageKind },
+    /// The stage answers another name than the one it is registered under:
+    /// a document, a shed's reason and the stage itself are to say one name.
+    #[error("the {kind} registered as {name:?} answers the name {answers:?}")]
+    Misnamed {
+        kind: StageKind,
+        name: &'static str,
+        answers: &'static str,
+    },
+    /// The name is held already, by a plugin the catalog was handed.
+    #[error("stage name {name:?} is already a plugin's")]
+    HeldByPlugin { name: &'static str },
+}
+
+/// The stages a build knows by name. [`StageRegistry::builtin`] is the stock
+/// build's; a host adds its own under new names and hands the catalog to
+/// the validator ([`crate::document::PolicySpec::validate_in`]).
+///
+/// A host's stage is taken under a name the engine refuses requests under
+/// by itself, such as [`BINDING`](crate::engine::BINDING) or
+/// [`TARGET_WORKER`](crate::engine::TARGET_WORKER), and validation refuses
+/// a document that names it: at the name it answers
+/// [`SpecError::BadStage`]. A host asks
+/// [`refuses_under`](crate::engine::refuses_under) of a name before it
+/// ships a stage under it.
+///
+/// A stage answers the name it is registered under at every build. A
+/// registration asks a factory that takes no parameter once. Validation
+/// refuses a document that names a stage whose build answers another
+/// name.
+///
+/// A running engine keeps a profile's stages from one document to the next
+/// (`InProcess::apply`) only where both were validated over the stock
+/// table, or over one table of the host's own as it stood at both
+/// validations. A host that builds its table anew for each document keeps
+/// nothing.
+///
+/// A host can hand the catalog a judge of its own ([`Self::judged_by`]):
+/// the validator asks it of every document, ahead of its own checks. A
+/// judge builds no stage and moves nothing of the keep.
+pub struct StageRegistry {
+    filters: Vec<(&'static str, FilterBuild)>,
+    scorers: Vec<(&'static str, ScorerBuild)>,
+    pickers: Vec<(&'static str, PickerBuild)>,
+    /// The plugins the host loaded and handed over, by the name each was
+    /// loaded under ([`Self::plugin`]).
+    plugins: Vec<(&'static str, PluginHolder)>,
+    /// Whether the host states each request's tenant
+    /// ([`Self::stating_tenants`]).
+    states_tenants: bool,
+    /// Whether the host states each request's priority band
+    /// ([`Self::stating_priorities`]).
+    states_priorities: bool,
+    /// Whether the host lends its hash ring to every request a ring
+    /// places ([`Self::lending_rings`]).
+    lends_rings: bool,
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand. The standalone controller does not: it tells a lease's
+    /// words off a file of leases, at its gateways' word. Such a file
+    /// keeps a word for each side of a pair, so a sessions rule that keeps
+    /// a request from its profile runs there. A canary needs the decision
+    /// in a host's own hand, and is in no build of that host.
+    lifecycle: bool,
+    /// Whether the host hands the engine the profile a request names
+    /// (`Self::naming_profiles`, in a build with the `in-process` feature).
+    names_profiles: bool,
+    /// The host's own judge of a document, where it handed one
+    /// ([`Self::judged_by`]).
+    judge: Option<Judge>,
+    /// Zero while the table holds the stock stages alone. Else a number
+    /// no other table of the process has, taken anew at each stage a host
+    /// adds. Two tables under one number build the same stage under each
+    /// name, so an engine may keep stages built over the other
+    /// ([`Engine::keep_from`](crate::engine::Engine::keep_from)).
+    pub(crate) own: u64,
+}
+
+/// A host's own judge of a document ([`StageRegistry::judged_by`]).
+type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
+
+/// The number the next table that takes a stage of a host's own goes under.
+static OWN_TABLES: AtomicU64 = AtomicU64::new(1);
+
+/// A built-in that takes no parameter: its factory builds it.
+fn of<T: ?Sized + 'static, F>(build: fn() -> Box<T>) -> Build<T, F> {
+    Build::Factory(Box::new(build))
+}
+
+impl StageRegistry {
+    /// The stock build's stages, in the order the spec lists them
+    /// ([`crate::document::FILTERS`], [`crate::document::SCORERS`],
+    /// [`crate::document::PICKERS`]).
+    pub fn builtin() -> Self {
+        Self {
+            filters: vec![
+                ("healthy", of(|| Box::new(Healthy))),
+                ("not-overloaded", of(|| Box::new(NotOverloaded))),
+                ("has-capacity", of(|| Box::new(HasCapacity))),
+                ("has-room", of(|| Box::new(HasRoom))),
+                ("not-tried", of(|| Box::new(NotTried))),
+            ],
+            // Every scorer takes its weight, and most take more: each is
+            // built from its typed parameters.
+            scorers: SCORERS.iter().map(|&name| (name, Build::Typed)).collect(),
+            pickers: vec![
+                ("best", of(|| Box::new(Best))),
+                ("round-robin", of(|| Box::new(RoundRobin::new()))),
+                ("random", of(|| Box::new(Random))),
+                ("power-of-two", of(|| Box::new(PowerOfTwo))),
+                ("count-first", of(|| Box::new(CountFirst))),
+                (
+                    "power-of-two-count-first",
+                    of(|| Box::new(PowerOfTwoCountFirst)),
+                ),
+                ("passthrough", of(|| Box::new(Passthrough))),
+                ("manual", of(|| Box::new(Manual))),
+                ("best-with-temperature", Build::Typed),
+            ],
+            plugins: Vec::new(),
+            states_tenants: false,
+            states_priorities: false,
+            lends_rings: false,
+            lifecycle: true,
+            names_profiles: false,
+            judge: None,
+            own: 0,
+        }
+    }
+
+    /// The catalog of a host that states each request's tenant. The host
+    /// owes one thing for the word: the tenant its own check of the caller
+    /// resolved for a request stands in the request it hands the engine
+    /// (`PlaceRequest::tenant`, or [`RequestFacts::tenant`] where the host
+    /// makes the facts itself).
+    ///
+    /// The validator takes a binding that states `match.tenant` over this
+    /// catalog, and a binding's canary by `tenants`. Over any other it
+    /// refuses each field as not in this build: under a host that states
+    /// no tenant such a binding, or such a canary, would take no request.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the tenant its
+    /// client's frame states, and a frame that states none is of no tenant.
+    ///
+    /// [`RequestFacts::tenant`]: crate::engine::RequestFacts::tenant
+    #[must_use]
+    pub fn stating_tenants(mut self) -> Self {
+        self.states_tenants = true;
+        self
+    }
+
+    /// Whether the host states each request's tenant.
+    pub(crate) fn states_tenants(&self) -> bool {
+        self.states_tenants
+    }
+
+    /// The catalog of a host that states each request's priority band. The
+    /// host owes one thing for the word: a request's band stands in the
+    /// request it hands the engine (`PlaceRequest::priority`, or
+    /// [`RequestFacts::priority`] where the host makes the facts itself).
+    /// A request of no class is in band zero.
+    ///
+    /// The validator takes a binding that states `match.priority` over
+    /// this catalog. Over any other it refuses the field as not in this
+    /// build: under a host that states no band every request is in band
+    /// zero.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the band its
+    /// client's frame states, and a frame that states none is in band zero.
+    ///
+    /// [`RequestFacts::priority`]: crate::engine::RequestFacts::priority
+    #[must_use]
+    pub fn stating_priorities(mut self) -> Self {
+        self.states_priorities = true;
+        self
+    }
+
+    /// Whether the host states each request's priority band.
+    pub(crate) fn states_priorities(&self) -> bool {
+        self.states_priorities
+    }
+
+    /// The catalog of a host that lends its hash ring to every request a
+    /// ring places. The host owes one thing for the word: a request whose
+    /// profile places by a ring carries the host's ring and its place on
+    /// it (`PlaceRequest::ring`, or [`RequestFacts::ring`] with its places
+    /// where the host makes the facts itself). The prefix form of the ring
+    /// then keys a prompt by its heads, cut in tokens, and reads no block.
+    ///
+    /// Over this catalog the validator holds no prefix depth to the view's
+    /// blocks in a profile the lent ring places: each scorer of the
+    /// profile that reads a ring is of the prefix form at one depth, and
+    /// no binding names the profile as a shadow. There it takes a depth
+    /// or a boundary that holds no whole block of the view's size, and one
+    /// past the blocks a request carries. Any other profile keys by its
+    /// own blocks: one whose rings are cut at two depths is stated no
+    /// place, and a shadow is lent none beside a live profile of another
+    /// depth. The validator holds such a profile's depths to the blocks,
+    /// as it holds every profile's over any other catalog: a ring that
+    /// counts in blocks has no key at such a depth. It holds a shadow by
+    /// its name alone and compares no two profiles: a shadow at its live
+    /// profile's own depth is held too, though the engine would lend it
+    /// the ring. The routing settings read the same word
+    /// ([`RoutingSettings::policy_document_in`]): under it a prefix ring
+    /// stands beside any block size another policy names.
+    ///
+    /// The price of a word not kept: a request that comes with no ring is
+    /// placed on the stage's own, which counts in blocks. Under a depth
+    /// that holds no whole block it has no key, and the profile's next
+    /// stage places it. A controller keeps its own ring, and its catalog
+    /// does not say the word.
+    ///
+    /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
+    /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in
+    #[must_use]
+    pub fn lending_rings(mut self) -> Self {
+        self.lends_rings = true;
+        self
+    }
+
+    /// Whether the host lends its hash ring to every request a ring
+    /// places.
+    pub(crate) fn lends_rings(&self) -> bool {
+        self.lends_rings
+    }
+
+    /// The catalog of a host that judges a document itself, ahead of the
+    /// validator's own checks. `judge` refuses a document for a reason of
+    /// the host's own: a field no request of that host can hold, or one
+    /// its settings leave out. A later call replaces the judge.
+    ///
+    /// The validator asks the judge first, at every door that validates
+    /// over this catalog, and answers a refusal as it answers its own. The
+    /// doors are a start and a relabel ([`PolicySpec::validate_in`]), the
+    /// operator door's apply, enforce, dry run and roll back, a record's
+    /// entry, the dry run of a host with no store, and a document a
+    /// controller pushes. At each one the refusal is in the judge's words
+    /// and the document in force stays.
+    ///
+    /// What a judge may assume: the document is as it was read, and nothing
+    /// of it is checked yet. The judge is asked on any thread and more than
+    /// once a document: of the standing document again, of a record and of
+    /// a rollback too. It reads the document against its host's settings.
+    /// It waits for nothing and takes no lock a request holds. A judge that
+    /// panics is held where a door holds a document's fault, as a stage's
+    /// check that panics is.
+    ///
+    /// A judge builds no stage, so the table keeps its number: an engine
+    /// keeps a profile's stages from one document to the next over a
+    /// judged table as over that table with no judge. No request reads the
+    /// catalog, and a table with no judge pays one test a validation.
+    #[must_use]
+    pub fn judged_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        self.judge = Some(Box::new(judge));
+        self
+    }
+
+    /// The host's own word on `document`, where the catalog holds a judge:
+    /// the validator's first question. A table that was handed no judge
+    /// takes every document here.
+    pub(crate) fn judged(&self, document: &PolicySpec) -> Result<(), SpecError> {
+        self.judge.as_ref().map_or(Ok(()), |judge| judge(document))
+    }
+
+    /// The table with one more stage of a host's own: under a number of
+    /// its own from here on.
+    fn added(&mut self) -> &mut Self {
+        self.own = OWN_TABLES.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// The catalog of a host that tells a lease's words off a file of
+    /// leases, as the standalone controller does: the validator refuses a
+    /// canary through it, by the field's name. A sessions rule that keeps
+    /// a request from its profile and a stage that needs the lifecycle's
+    /// calls are in its build, as in any host's.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn without_lifecycle(mut self) -> Self {
+        self.lifecycle = false;
+        self
+    }
+
+    /// Whether the host makes the lifecycle's calls by the decision in its
+    /// own hand, and not off a file of leases.
+    pub(crate) fn makes_lifecycle_calls(&self) -> bool {
+        self.lifecycle
+    }
+
+    /// The catalog of a host that hands the engine the profile a request
+    /// names. The host owes one thing for the word: it places a request
+    /// that names a profile with `InProcess::place_overriding`, and hands
+    /// that call the name.
+    ///
+    /// The validator takes a binding that says `override: allowed` over
+    /// this catalog. Over any other it refuses the word as not in this
+    /// build, so no host takes a word it does not keep. A build without
+    /// the `in-process` feature has no call that takes a name, and no
+    /// catalog that says so.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn naming_profiles(mut self) -> Self {
+        self.names_profiles = true;
+        self
+    }
+
+    /// Whether the host hands the engine the profile a request names.
+    pub(crate) fn names_profiles(&self) -> bool {
+        self.names_profiles
+    }
+
+    /// Adds a filter under `name`: a document names it as it names a
+    /// built-in. It takes no parameter: a map written under its name is
+    /// refused. Refused when the name is held or is not the filter's own.
+    /// Validation refuses a document that names it where a later build
+    /// answers another name.
+    /// Built with no context, the filter resolves no signal: validation
+    /// refuses one whose needs set `signal_cells`
+    /// ([`Self::filter_with`] resolves one).
+    pub fn filter<F>(
+        &mut self,
+        name: &'static str,
+        factory: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn() -> Box<dyn Filter> + Send + Sync + 'static,
+    {
+        self.admit(StageKind::Filter, name, || factory().name())?;
+        self.filters.push((name, Build::Factory(Box::new(factory))));
+        Ok(self.added())
+    }
+
+    /// Adds a filter that reads parameters under `name`: a document writes
+    /// `{ name: { .. } }`, and a bare name supplies an empty map. Returns
+    /// [`StageRegistryError::Held`] when any stage already holds the name.
+    ///
+    /// The factory runs once for each place the document names the filter
+    /// at every validation, including a start, an apply, and a dry run.
+    /// It must have no effect outside the filter it returns.
+    ///
+    /// Under a name the engine refuses requests under the factory runs at
+    /// no place: validation refuses a document that names the filter.
+    pub fn filter_with<F>(
+        &mut self,
+        name: &'static str,
+        build: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Filter>, StageError> + Send + Sync + 'static,
+    {
+        self.free(name)?;
+        self.filters.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a scorer under `name`; a document gives it a weight, `{ name:
+    /// { weight } }`, or names it bare at weight one. Refused when the name
+    /// is held or is not the scorer's own. Validation refuses a document
+    /// that names it where a later build answers another name. Built with
+    /// no context, the scorer resolves no signal: validation refuses one
+    /// whose needs set `signal_cells` ([`Self::scorer_with`] resolves one).
+    pub fn scorer<F>(
+        &mut self,
+        name: &'static str,
+        factory: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn() -> Box<dyn Scorer> + Send + Sync + 'static,
+    {
+        self.admit(StageKind::Scorer, name, || factory().name())?;
+        self.scorers.push((name, Build::Factory(Box::new(factory))));
+        Ok(self.added())
+    }
+
+    /// Adds a scorer that reads parameters beside `weight` under `name`.
+    /// A bare name supplies an empty map. Returns [`StageRegistryError::Held`]
+    /// when any stage already holds the name.
+    ///
+    /// The factory runs once for each place the document names the scorer
+    /// at every validation, including a start, an apply, and a dry run.
+    /// It must have no effect outside the scorer it returns.
+    ///
+    /// Under a name the engine refuses requests under the factory runs at
+    /// no place: validation refuses a document that names the scorer.
+    pub fn scorer_with<F>(
+        &mut self,
+        name: &'static str,
+        build: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Scorer>, StageError> + Send + Sync + 'static,
+    {
+        self.free(name)?;
+        self.scorers.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a picker under `name`. It takes no parameter: a map written
+    /// under its name is refused. Refused when the name is held or is not
+    /// the picker's own. Validation refuses a document that names it where
+    /// a later build answers another name. Built with no context, the
+    /// picker resolves no signal: validation refuses one whose needs set
+    /// `signal_cells` ([`Self::picker_with`] resolves one).
+    pub fn picker<F>(
+        &mut self,
+        name: &'static str,
+        factory: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn() -> Box<dyn Picker> + Send + Sync + 'static,
+    {
+        self.admit(StageKind::Picker, name, || factory().name())?;
+        self.pickers.push((name, Build::Factory(Box::new(factory))));
+        Ok(self.added())
+    }
+
+    /// Adds a picker that reads parameters under `name`: a document writes
+    /// `pick: { name: { .. } }`, and a bare name supplies an empty map.
+    /// Returns [`StageRegistryError::Held`] when any stage already holds the
+    /// name.
+    ///
+    /// The factory runs once for each profile that names the picker at
+    /// every validation, including a start, an apply, and a dry run. It
+    /// must have no effect outside the picker it returns.
+    ///
+    /// Under a name the engine refuses requests under the factory runs for
+    /// no profile: validation refuses a document that names the picker.
+    pub fn picker_with<F>(
+        &mut self,
+        name: &'static str,
+        build: F,
+    ) -> Result<&mut Self, StageRegistryError>
+    where
+        F: Fn(&mut StageBuild<'_>) -> Result<Box<dyn Picker>, StageError> + Send + Sync + 'static,
+    {
+        self.free(name)?;
+        self.pickers.push((name, Build::With(Box::new(build))));
+        Ok(self.added())
+    }
+
+    /// Adds a loaded plugin under the name it was loaded under. A document
+    /// names it in its `plugins` block and at one place of a profile, under
+    /// `filter`, `score` or `pick`: the place says which stage the plugin
+    /// serves. Refused when a stage or a plugin holds the name.
+    ///
+    /// The stages are the adapters a host builds in code
+    /// ([`PluginFilter`](crate::plugins::shared::PluginFilter),
+    /// [`PluginScorer`](crate::plugins::shared::PluginScorer) and
+    /// [`PluginPicker`](crate::plugins::shared::PluginPicker)), with no
+    /// fallback stage: where the plugin does not answer, the document's
+    /// `failure` word decides. Each validation takes one hold on the
+    /// plugin, so the profiles of one engine share one observer of the
+    /// lifecycle. A scorer's stage or a picker's is told the events the
+    /// plugin's row lists, and a filter's is told none: validation refuses
+    /// a document that names such a plugin under `filter` alone.
+    ///
+    /// Validation refuses a document that names a plugin under a name the
+    /// engine refuses requests under. It also refuses one that names a
+    /// plugin at a place of a kind the plugin said it does not serve when
+    /// it was loaded.
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub fn plugin<P: Loaded>(&mut self, plugin: &Arc<P>) -> Result<&mut Self, StageRegistryError> {
+        let name = plugin.name();
+        self.free(name)?;
+        let plugin = Arc::clone(plugin);
+        let hold = move || -> Box<dyn PluginHold> {
+            let asked = Arc::clone(&plugin);
+            let serves = Box::new(move |kind| asked.serves(kind));
+            Box::new(BuildHold(
+                plugin.hold(),
+                !plugin.observes().is_empty(),
+                serves,
+            ))
+        };
+        self.plugins.push((name, Box::new(hold)));
+        Ok(self.added())
+    }
+
+    /// The filters' names: the built-ins in the spec's order, then the
+    /// added ones in theirs.
+    pub fn filters(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.filters.iter().map(|(name, _)| *name)
+    }
+
+    /// The scorers' names, ordered as [`Self::filters`] is.
+    pub fn scorers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.scorers.iter().map(|(name, _)| *name)
+    }
+
+    /// The pickers' names, ordered as [`Self::filters`] is.
+    pub fn pickers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.pickers.iter().map(|(name, _)| *name)
+    }
+
+    /// The plugins' names, in the order the host handed them over.
+    pub fn plugins(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.plugins.iter().map(|(name, _)| *name)
+    }
+
+    /// One build's hold on the plugin held under `name`, if one is.
+    pub(crate) fn plugin_hold(&self, name: &str) -> Option<Box<dyn PluginHold>> {
+        let (_, hold) = self.plugins.iter().find(|(held, _)| *held == name)?;
+        Some(hold())
+    }
+
+    /// Whether `name` is free: no stage of any kind holds it, and no
+    /// plugin. The refusal names its holder.
+    fn free(&self, name: &'static str) -> Result<(), StageRegistryError> {
+        if self.plugins().any(|held| held == name) {
+            return Err(StageRegistryError::HeldByPlugin { name });
+        }
+        match self.held(name) {
+            Some(held) => Err(StageRegistryError::Held { name, held }),
+            None => Ok(()),
+        }
+    }
+
+    /// The kind that holds `name`, if any does.
+    fn held(&self, name: &str) -> Option<StageKind> {
+        if self.filters().any(|held| held == name) {
+            Some(StageKind::Filter)
+        } else if self.scorers().any(|held| held == name) {
+            Some(StageKind::Scorer)
+        } else if self.pickers().any(|held| held == name) {
+            Some(StageKind::Picker)
+        } else {
+            None
+        }
+    }
+
+    /// A registration's two checks, in this order: the name is free in every
+    /// kind, and it is the name the stage answers. A held name builds no
+    /// stage.
+    fn admit(
+        &self,
+        kind: StageKind,
+        name: &'static str,
+        answers: impl FnOnce() -> &'static str,
+    ) -> Result<(), StageRegistryError> {
+        self.free(name)?;
+        let answers = answers();
+        if answers != name {
+            return Err(StageRegistryError::Misnamed {
+                kind,
+                name,
+                answers,
+            });
+        }
+        Ok(())
+    }
+
+    /// The filter a document names, or how the validator builds it.
+    pub(crate) fn find_filter(&self, name: &str) -> Option<Found<dyn Filter, &FilterFactory>> {
+        find(&self.filters, name, Filter::name, Box::as_ref)
+    }
+
+    /// The scorer a document names, or how the validator builds it.
+    pub(crate) fn find_scorer(&self, name: &str) -> Option<Found<dyn Scorer, &ScorerFactory>> {
+        find(&self.scorers, name, Scorer::name, Box::as_ref)
+    }
+
+    /// The picker a document names, or how the validator builds it.
+    pub(crate) fn find_picker(&self, name: &str) -> Option<Found<dyn Picker, &PickerFactory>> {
+        find(&self.pickers, name, Picker::name, Box::as_ref)
+    }
+}
+
+/// What `held`, the stages of one kind, holds under `name`: the one lookup
+/// behind the three kinds. A name the engine refuses under ([`KEPT`]) that
+/// a stage of the kind holds answers [`Found::Kept`], ahead of any build:
+/// no factory runs for it. One that no stage of the kind holds answers
+/// `None`, as any other name does. A plain factory's stage is asked its
+/// name (`answers`) at every build, as a registration asks it once: one
+/// that answers another name than the one it is held under is dropped
+/// here ([`Found::Misnamed`]).
+fn find<'a, T: ?Sized, B, F>(
+    held: &'a [(&'static str, Build<T, B>)],
+    name: &str,
+    answers: impl FnOnce(&T) -> &'static str,
+    factory_ref: impl FnOnce(&'a B) -> F,
+) -> Option<Found<T, F>> {
+    let (under, build) = held.iter().find(|(held, _)| *held == name)?;
+    if KEPT.contains(&name) {
+        return Some(Found::Kept);
+    }
+    Some(match build {
+        Build::Typed => Found::Typed,
+        Build::Factory(factory) => {
+            let stage = factory();
+            match answers(&stage) {
+                said if said == *under => Found::Built(stage),
+                said => Found::Misnamed(said),
+            }
+        }
+        Build::With(factory) => Found::With(factory_ref(factory)),
+    })
+}
+
+/// The names by kind, the plugins' names, what the host says of itself, and
+/// the table's number. The host says whether it states a request's tenant
+/// and its priority band, whether it lends its ring, whether it makes the
+/// lifecycle's calls and whether it hands the engine a profile's name. A
+/// factory has nothing to print.
+impl fmt::Debug for StageRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StageRegistry")
+            .field("filters", &self.filters().collect::<Vec<_>>())
+            .field("scorers", &self.scorers().collect::<Vec<_>>())
+            .field("pickers", &self.pickers().collect::<Vec<_>>())
+            .field("plugins", &self.plugins().collect::<Vec<_>>())
+            .field("states_tenants", &self.states_tenants)
+            .field("states_priorities", &self.states_priorities)
+            .field("lends_rings", &self.lends_rings)
+            .field("lifecycle", &self.lifecycle)
+            .field("names_profiles", &self.names_profiles)
+            .field("judged", &self.judge.is_some())
+            .field("own", &self.own)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/stages/registry/tests.rs"]
+mod tests;

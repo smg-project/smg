@@ -12,14 +12,18 @@
 //! length for its prefix, the packed field's length for its prefix, then the
 //! varints a byte at a time), about nine instructions per id per walk. Here
 //! the request id, the prompt text and the ids are taken out of the owned
-//! request. The ids get one length walk and one tight pass into a per-thread
+//! request. One walk of the ids tells whether any is wider than three bytes
+//! (none is in a vocabulary under 2^21): if none is, each id is one
+//! four-byte write, else the list gets one length walk and one tight pass.
+//! Either way the bytes go into a per-thread
 //! scratch. The writer puts the request id and the prompt's text and ids in
 //! prost's field order into a buffer reserved to the frame's length (one
 //! walk of the few other fields gives it), the text copied once, straight
 //! from the request; prost writes the prompt message's other fields (none
 //! on most wires) and then the request's behind them, straight into the
 //! buffer. The frame is byte for byte prost's. The scratch holds the packed
-//! ids alone and keeps the size of the largest prompt it packed, up to a
+//! ids alone and keeps the room of the largest prompt it packed (three bytes
+//! an id and one, where none was wider than three), up to a
 //! cap; neither the text nor any other field (a structured-output
 //! constraint may be many kilobytes) passes through it. A
 //! request with media never reaches the writer: its one entry refuses it by
@@ -34,23 +38,24 @@
 //! reservation: `encode` would only walk the message's length for a
 //! capacity check that cannot fail against a buffer that grows on demand.
 //! An embedding request carries the same prompt message; the writer has no
-//! arm for it, so its ids keep prost's three walks. Decoding is prost's own
-//! decoder, unchanged. tonic builds the encode buffer itself; the tests
-//! below drive the codec through tonic's own request body, as a client call
-//! does.
+//! arm for it, so its ids keep prost's three walks. tonic builds the encode
+//! buffer itself; the tests below drive the codec through tonic's own request
+//! body, as a client call does.
+//!
+//! A response is decoded by prost from the frame's own bytes
+//! ([`FrameDecoder`]), not through tonic's view of its receive buffer.
 
 use std::{any::Any, cell::RefCell, marker::PhantomData};
 
 use prost::{
-    bytes::{BufMut, BytesMut},
+    bytes::{Buf, BufMut, BytesMut},
     encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType},
     Message,
 };
 use tonic::{
-    codec::{BufferSettings, Codec, EncodeBuf, Encoder},
+    codec::{BufferSettings, Codec, DecodeBuf, Decoder, EncodeBuf, Encoder},
     Status,
 };
-use tonic_prost::{ProstCodec, ProstDecoder};
 
 use crate::{mlx_proto, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto};
 
@@ -82,14 +87,43 @@ where
     type Encode = T;
     type Decode = U;
     type Encoder = SizedProstEncoder<T>;
-    type Decoder = ProstDecoder<U>;
+    type Decoder = FrameDecoder<U>;
 
     fn encoder(&mut self) -> Self::Encoder {
         SizedProstEncoder { _pd: PhantomData }
     }
 
     fn decoder(&mut self) -> Self::Decoder {
-        ProstCodec::<T, U>::raw_decoder(BufferSettings::default())
+        FrameDecoder::default()
+    }
+}
+
+/// prost's decoding, read from the frame's own bytes. tonic hands a decoder
+/// a view of its receive buffer bounded to the frame, and prost reads a
+/// message through it a field at a time: every varint, string and packed id
+/// pays the view's bound check and the buffer's cursor move. The frame is
+/// one contiguous run of that buffer, so it is split off first (no copy:
+/// the split a `bytes` field of the message takes anyway) and prost reads
+/// the split, where a read moves one pointer. The message, and the status
+/// of a frame prost refuses, are the stock decoder's.
+#[derive(Debug, Clone, Default)]
+pub struct FrameDecoder<U> {
+    _pd: PhantomData<U>,
+}
+
+impl<U: Message + Default> Decoder for FrameDecoder<U> {
+    type Item = U;
+    type Error = Status;
+
+    fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        let frame = buf.copy_to_bytes(buf.remaining());
+        U::decode(frame)
+            .map(Some)
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+
+    fn buffer_settings(&self) -> BufferSettings {
+        BufferSettings::default()
     }
 }
 
@@ -147,8 +181,9 @@ impl ReserveBuf for BytesMut {
 }
 
 thread_local! {
-    /// The one-pass writer's scratch: the ids' varint bytes, kept per thread at
-    /// the size of the largest prompt it packed, up to [`SCRATCH_CAP`]. Nothing
+    /// The one-pass writer's scratch: the ids' varint bytes, kept per thread
+    /// with the room of the largest prompt it packed (three bytes an id and
+    /// one, where none was wider than three), up to [`SCRATCH_CAP`]. Nothing
     /// else of a request enters it: the writer copies the prompt text from the
     /// request into the frame, and prost writes every other field there.
     static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -176,8 +211,32 @@ fn string_field_len(tag: u32, value: &str) -> usize {
     }
 }
 
-/// The ids' packed bytes: one walk for the length, one pass for the bytes.
+/// The ids' packed bytes. No id of a vocabulary under 2^21 is wider than
+/// three bytes: each is then one four-byte write with no branch on its
+/// width, into three bytes an id and one to spare, cut to what was written.
+/// A list with a wider id takes one walk for the length and one pass for the
+/// bytes.
 fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
+    if ids.iter().fold(0, |all, &id| all | id) < 1 << 21 {
+        let room = ids.len() * 3 + 1;
+        packed.clear();
+        packed.resize(room, 0);
+        let mut out = packed.as_mut_slice();
+        for &id in ids {
+            let width = 1 + usize::from(id >= 1 << 7) + usize::from(id >= 1 << 14);
+            // Seven bits a byte: the bits past the first seven move up by
+            // one, then those past the first fifteen.
+            let spread = id + (id & !0x7f);
+            let spread = spread + (spread & !0x7fff);
+            // The continuation bits by width.
+            let word = spread | [0, 0, 0x80, 0x8080][width];
+            out[..4].copy_from_slice(&word.to_le_bytes());
+            out = &mut std::mem::take(&mut out)[width..];
+        }
+        let spare = out.len();
+        packed.truncate(room - spare);
+        return;
+    }
     let len: usize = ids
         .iter()
         .map(|&id| encoded_len_varint(u64::from(id)))
@@ -236,7 +295,8 @@ fn put_ids(tag: u32, packed: &[u8], buf: &mut impl BufMut) {
 /// remainder behind them, straight into the buffer. Inside the prompt
 /// message the text and the ids come in tag order, then the message's other
 /// fields, which prost writes in place as well. The bytes are prost's own;
-/// the ids cost one length walk and one write instead of three walks and a
+/// the ids cost one walk and one pass of writes (one walk more where an id
+/// is wider than three bytes) instead of three walks and a
 /// byte at a time; the text and every other field are each copied once, into
 /// the frame. The scratch keeps its size for the next request, up to
 /// [`SCRATCH_CAP`].
@@ -464,17 +524,29 @@ pub(crate) fn reserves_for<T: 'static>(item: &T) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
+        fmt::Debug,
         pin::pin,
         task::{Context, Poll},
     };
 
-    use futures::{future::ready, stream};
+    use futures::{future::ready, stream, Stream};
     use prost::bytes::Bytes;
-    use tonic::{codec::EncodeBody, codegen::Body};
+    use tonic::{
+        codec::{CompressionEncoding, EncodeBody},
+        codegen::{
+            http::{HeaderMap, HeaderValue, StatusCode},
+            Body,
+        },
+        Code,
+    };
+    use tonic_prost::ProstCodec;
 
     use super::*;
     use crate::{
-        common_proto::Modality,
+        common_proto::{
+            kv_cache_event::Data, EngineLoad, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
+            Modality,
+        },
         mlx_proto, sglang_proto, tokenspeed_encoder_proto, tokenspeed_proto,
         tokenspeed_scheduler::tokenspeed_proto::{tensor_data::Payload, TensorData},
         trtllm_proto, vllm_proto,
@@ -500,15 +572,359 @@ mod tests {
         assert_eq!(tensor().encode_to_vec(), expected);
     }
 
+    /// An event batch as an engine publishes it: one store of `blocks` blocks
+    /// of 16 ids under a parent, with the load record that rides it.
+    fn event_batch(blocks: u32) -> KvEventBatch {
+        KvEventBatch {
+            sequence_number: 1234,
+            timestamp: 1_763_280_000.125,
+            events: vec![KvCacheEvent {
+                event_id: 5678,
+                data: Some(Data::Stored(KvBlocksStored {
+                    blocks: (0..blocks)
+                        .map(|block| KvBlock {
+                            block_hash: -6_548_723_112_998_741_231 + i64::from(block),
+                            token_ids: (0..16).map(|id| 1000 + 7919 * id + block).collect(),
+                            block_size: 16,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    parent_block_hash: Some(3_874_665_120_098_432_117),
+                    ..Default::default()
+                })),
+            }],
+            dp_rank: Some(0),
+            load: Some(EngineLoad {
+                running_requests: 3,
+                waiting_requests: 1,
+                token_usage: 0.25,
+                gen_throughput: 100.0,
+                max_running_requests: 4096,
+                age_ms: 2,
+                sample: 99,
+                cache_hit_rate: Some(0.5),
+                num_used_tokens: Some(1024),
+                max_total_num_tokens: Some(2_097_152),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// One token's chunk of a generate stream.
+    fn generate_chunk() -> Box<tokenspeed_proto::GenerateResponse> {
+        Box::new(tokenspeed_proto::GenerateResponse {
+            request_id: "chatcmpl-0123456789abcdef0123456789abcdef".to_string(),
+            response: Some(tokenspeed_proto::generate_response::Response::Chunk(
+                tokenspeed_proto::GenerateStreamChunk {
+                    token_ids: vec![12345],
+                    prompt_tokens: 80,
+                    completion_tokens: 17,
+                    cached_tokens: 64,
+                    ..Default::default()
+                },
+            )),
+        })
+    }
+
+    /// A gRPC frame with the header's compressed flag and length as given.
+    fn frame(flag: u8, len: usize, payload: &[u8]) -> Bytes {
+        let mut frame = vec![flag];
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        Bytes::from(frame)
+    }
+
+    /// The status that ended a response stream, if one did.
+    type Ended = Option<(Code, String)>;
+
+    /// What a response body of `chunks` yields through `decoder`, read as a
+    /// client call reads it: the messages in order, and how the stream ended.
+    fn received<D>(
+        decoder: D,
+        chunks: &[Bytes],
+        encoding: Option<CompressionEncoding>,
+    ) -> (Vec<D::Item>, Ended)
+    where
+        D: Decoder<Error = Status> + Send + 'static,
+    {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        let frames: Vec<_> = chunks
+            .iter()
+            .cloned()
+            .map(http_body::Frame::data)
+            .chain(std::iter::once(http_body::Frame::trailers(trailers)))
+            .map(Ok::<_, Status>)
+            .collect();
+        let body = http_body_util::StreamBody::new(stream::iter(frames));
+        let mut responses = pin!(tonic::Streaming::new_response(
+            decoder,
+            body,
+            StatusCode::OK,
+            encoding,
+            None,
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut messages = Vec::new();
+        loop {
+            match responses.as_mut().poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(message))) => messages.push(message),
+                Poll::Ready(Some(Err(status))) => {
+                    return (messages, Some((status.code(), status.message().to_owned())))
+                }
+                Poll::Ready(None) => return (messages, None),
+                Poll::Pending => panic!("a ready body never pends"),
+            }
+        }
+    }
+
+    /// The same bytes through prost's own decoder and through the frame
+    /// decoder: the messages and the stream's end are equal, and returned.
+    fn through_both<U>(chunks: &[Bytes], encoding: Option<CompressionEncoding>) -> (Vec<U>, Ended)
+    where
+        U: Message + Default + PartialEq + Debug + Send + 'static,
+    {
+        let stock = received(
+            ProstCodec::<(), U>::raw_decoder(BufferSettings::default()),
+            chunks,
+            encoding,
+        );
+        let ours = received(FrameDecoder::<U>::default(), chunks, encoding);
+        assert_eq!(ours, stock);
+        ours
+    }
+
+    /// `messages` as one response stream, however the transport cuts its
+    /// bytes: in two at every offset, and a byte at a time.
+    fn decodes_alike_however_cut<U>(messages: Vec<U>)
+    where
+        U: Message + Default + PartialEq + Clone + Debug + Send + 'static,
+    {
+        let bytes: Vec<u8> = messages.iter().flat_map(prost_frame).collect();
+        for cut in 0..=bytes.len() {
+            let (head, tail) = bytes.split_at(cut);
+            let chunks = [Bytes::copy_from_slice(head), Bytes::copy_from_slice(tail)];
+            assert_eq!(
+                through_both::<U>(&chunks, None),
+                (messages.clone(), None),
+                "cut at {cut}"
+            );
+        }
+        let single: Vec<Bytes> = bytes.iter().map(|&byte| Bytes::from(vec![byte])).collect();
+        assert_eq!(through_both::<U>(&single, None), (messages, None));
+    }
+
+    /// Whole messages, an empty one among them, however the transport cuts
+    /// their bytes (a frame header, a varint and a packed id each cut in
+    /// two): a generate stream's, and an event stream's.
+    #[test]
+    fn frames_cut_at_every_offset_decode_as_prosts_decoder_reads_them() {
+        decodes_alike_however_cut(vec![generate_chunk(), Box::default(), generate_chunk()]);
+        decodes_alike_however_cut(vec![
+            event_batch(1),
+            KvEventBatch::default(),
+            event_batch(3),
+        ]);
+    }
+
+    /// `message` cut short at every length, each cut sent as one frame: how
+    /// many of the cuts prost refused, and of how many.
+    fn refused_cuts<U>(message: &U) -> (usize, usize)
+    where
+        U: Message + Default + PartialEq + Debug + Send + 'static,
+    {
+        let payload = message.encode_to_vec();
+        let refused = (0..payload.len())
+            .filter(|&cut| {
+                let (head, _) = payload.split_at(cut);
+                through_both::<U>(&[frame(0, cut, head)], None).1.is_some()
+            })
+            .count();
+        (refused, payload.len())
+    }
+
+    /// A frame prost refuses ends the stream with prost's own status: a
+    /// message cut short (a varint, a fixed-width field and a
+    /// length-delimited field each cut in two), a wire type that does not
+    /// exist, a length that runs past the frame, and text that is not UTF-8.
+    #[test]
+    fn a_frame_prost_refuses_ends_the_stream_with_prosts_status() {
+        for (refused, cuts) in [
+            refused_cuts(&generate_chunk()),
+            refused_cuts(&event_batch(2)),
+        ] {
+            assert!(refused > cuts / 2, "{refused} of {cuts} cuts refused");
+        }
+        for malformed in [
+            &[0x0f][..],
+            &[0x1a, 0x7f, 0x01][..],
+            &[0x0a, 0x02, 0xff, 0xfe][..],
+        ] {
+            let chunks = [frame(0, malformed.len(), malformed)];
+            let (messages, ended) =
+                through_both::<Box<tokenspeed_proto::GenerateResponse>>(&chunks, None);
+            assert!(messages.is_empty(), "{malformed:?}");
+            assert_eq!(
+                ended.map(|(code, _)| code),
+                Some(Code::Internal),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    /// The largest message tonic's receive limit admits decodes as prost's
+    /// decoder reads it; a byte more is refused before either decoder sees
+    /// it, with one status.
+    #[test]
+    fn a_message_at_the_receive_limit_decodes_and_a_byte_more_is_refused() {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let message = |id_len: usize| tokenspeed_proto::GenerateResponse {
+            request_id: "r".repeat(id_len),
+            response: None,
+        };
+        let largest = message(LIMIT - 5);
+        assert_eq!(largest.encoded_len(), LIMIT);
+        let chunks = [Bytes::from(prost_frame(&largest))];
+        let (messages, ended) = through_both::<tokenspeed_proto::GenerateResponse>(&chunks, None);
+        assert_eq!(ended, None);
+        assert!(messages == [largest]);
+
+        let chunks = [Bytes::from(prost_frame(&message(LIMIT - 4)))];
+        let (messages, ended) = through_both::<tokenspeed_proto::GenerateResponse>(&chunks, None);
+        assert!(messages.is_empty());
+        assert_eq!(ended.map(|(code, _)| code), Some(Code::OutOfRange));
+    }
+
+    /// The header's compressed flag is tonic's to read, the same in front of
+    /// either decoder: set with no encoding agreed, or set to a value that
+    /// does not exist, it ends the stream with one status; with gzip agreed
+    /// the inflated frame decodes as prost's decoder reads it.
+    #[test]
+    fn the_compressed_flag_is_read_as_the_stock_codec_reads_it() {
+        let batch = event_batch(2);
+        let payload = batch.encode_to_vec();
+        for flag in [1, 2] {
+            let chunks = [frame(flag, payload.len(), &payload)];
+            let (messages, ended) = through_both::<KvEventBatch>(&chunks, None);
+            assert!(messages.is_empty(), "flag {flag}");
+            assert_eq!(
+                ended.map(|(code, _)| code),
+                Some(Code::Internal),
+                "flag {flag}"
+            );
+        }
+        let gzip = Some(CompressionEncoding::Gzip);
+        let codec = ProstCodec::<KvEventBatch, KvEventBatch>::default();
+        let deflated = encoded_wire_bytes(codec, batch.clone(), gzip);
+        assert_eq!(
+            deflated.first(),
+            Some(&1),
+            "the encoder set the compressed flag"
+        );
+        assert_eq!(
+            through_both::<KvEventBatch>(&[Bytes::from(deflated)], gzip),
+            (vec![batch], None)
+        );
+    }
+
+    /// The cost of one decoded frame, for the Numbers table: `DECODED_FRAMES`
+    /// frames (20,000 by default) of an event batch and of a generate chunk
+    /// through prost's own decoder and through the frame decoder; run with
+    /// `--ignored` under a counter that names the two.
+    #[test]
+    #[ignore = "a cost, not a check"]
+    fn cost_per_decoded_frame() {
+        let frames: usize = std::env::var("DECODED_FRAMES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20_000);
+        let batches = vec![Bytes::from(prost_frame(&event_batch(1))); frames];
+        let (decoded, _) = through_both::<KvEventBatch>(&batches, None);
+        assert_eq!(decoded.len(), frames);
+        let chunks = vec![Bytes::from(prost_frame(&generate_chunk())); frames];
+        let (decoded, _) = through_both::<Box<tokenspeed_proto::GenerateResponse>>(&chunks, None);
+        assert_eq!(decoded.len(), frames);
+    }
+
+    /// The cost of packing a prompt's ids, for the Numbers table: `PACK_LOOPS`
+    /// calls (100 by default) of [`pack_ids`] on `PACK_IDS` ids (3,500) of
+    /// the widths `PACK_MIX` names: `two` or `three` bytes an id, `four` or
+    /// five, `text` (3 ids in 100 of one byte, 68 of two, 29 of three, in a
+    /// drawn order) or `wide` (the text mix with one id in 100 of four or
+    /// five bytes); run with `--ignored` under a counter, at two loop counts.
+    #[test]
+    #[ignore = "a cost, not a check"]
+    fn cost_per_packed_id() {
+        let number = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(default)
+        };
+        let mix = std::env::var("PACK_MIX").unwrap_or_else(|_| "text".to_string());
+        assert!(
+            ["two", "three", "four", "text", "wide"].contains(&mix.as_str()),
+            "PACK_MIX names no mix: {mix}"
+        );
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |low: u32, high: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            low + (state >> 33) as u32 % (high - low)
+        };
+        let ids: Vec<u32> = (0..number("PACK_IDS", 3_500))
+            .map(|_| match (mix.as_str(), draw(0, 100)) {
+                ("two", _) => draw(1 << 7, 1 << 14),
+                ("three", _) => draw(1 << 14, 150_000),
+                ("four", _) | ("wide", 99) => draw(1 << 21, u32::MAX),
+                (_, 0..=2) => draw(0, 1 << 7),
+                (_, 3..=70) => draw(1 << 7, 1 << 14),
+                _ => draw(1 << 14, 150_000),
+            })
+            .collect();
+        let loops = number("PACK_LOOPS", 100);
+        let mut packed = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..loops {
+            pack_ids(std::hint::black_box(&ids), &mut packed);
+            bytes += std::hint::black_box(&packed).len();
+        }
+        let len: usize = ids
+            .iter()
+            .map(|&id| encoded_len_varint(u64::from(id)))
+            .sum();
+        assert_eq!(bytes, len * loops);
+    }
+
     /// What tonic puts on the wire for one message through `codec`: the data
     /// frames of the client request body it builds, in order.
-    fn wire_bytes<C, T>(mut codec: C, message: T) -> Vec<u8>
+    fn wire_bytes<C, T>(codec: C, message: T) -> Vec<u8>
+    where
+        C: Codec<Encode = T>,
+        T: Send + 'static,
+    {
+        encoded_wire_bytes(codec, message, None)
+    }
+
+    /// [`wire_bytes`] under the compression `encoding` names.
+    fn encoded_wire_bytes<C, T>(
+        mut codec: C,
+        message: T,
+        encoding: Option<CompressionEncoding>,
+    ) -> Vec<u8>
     where
         C: Codec<Encode = T>,
         T: Send + 'static,
     {
         let source = stream::once(ready(Ok::<T, Status>(message)));
-        let mut body = pin!(EncodeBody::new_client(codec.encoder(), source, None, None));
+        let mut body = pin!(EncodeBody::new_client(
+            codec.encoder(),
+            source,
+            encoding,
+            None
+        ));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut bytes = Vec::new();
         loop {
@@ -634,6 +1050,7 @@ mod tests {
                 items: vec![vllm_proto::MediaRef {
                     modality: Modality::Image as i32,
                     url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+                    ..Default::default()
                 }],
             }),
             ..Default::default()
@@ -808,6 +1225,19 @@ mod tests {
         });
     }
 
+    /// Every id that takes the four-byte write, on one wire.
+    #[test]
+    fn every_id_under_two_to_the_21_frames_as_prosts_bytes() {
+        frames_as_prost_does(tokenspeed_proto::GenerateRequest {
+            request_id: "r".to_string(),
+            tokenized: Some(tokenspeed_proto::TokenizedInput {
+                input_ids: (0..1 << 21).rev().collect(),
+                original_text: "two words".to_string(),
+            }),
+            ..Default::default()
+        });
+    }
+
     /// The ids' varints across every byte width, and an empty id list, frame
     /// as prost's bytes on every wire that carries a prompt, behind a request
     /// id and a prompt text on each.
@@ -825,7 +1255,13 @@ mod tests {
             2_097_152,
             u32::MAX,
         ];
-        for ids in [widths, Vec::new()] {
+        // Without its two wide ids the list takes the four-byte writes.
+        let narrow = widths[..8].to_vec();
+        // The widest id that takes them, alone: its write ends on the
+        // scratch's spare byte. The next id up, alone, takes the walks.
+        let widest_narrow = vec![2_097_151];
+        let narrowest_wide = vec![2_097_152];
+        for ids in [widest_narrow, widths, narrow, narrowest_wide, Vec::new()] {
             frames_as_prost_does(tokenspeed_proto::GenerateRequest {
                 request_id: "r".to_string(),
                 tokenized: Some(tokenspeed_proto::TokenizedInput {
@@ -1087,8 +1523,8 @@ mod tests {
     /// A text-only prompt beyond the scratch cap frames as prost's bytes
     /// through the one-pass writer, and the thread does not keep it: the
     /// outsized ids are released after the write, and the next request, a few
-    /// ids behind a text beyond the cap, leaves the scratch at the size of its
-    /// ids, because the text never enters it.
+    /// ids behind a text beyond the cap, leaves the scratch at the room of its
+    /// ids (three bytes an id and one), because the text never enters it.
     #[test]
     fn a_prompt_beyond_the_scratch_cap_frames_as_prosts_bytes_and_is_not_kept() {
         std::thread::spawn(|| {
@@ -1111,8 +1547,8 @@ mod tests {
             });
             let ids = scratch_capacity();
             assert!(
-                (1..4096).contains(&ids),
-                "the text never enters the scratch, which holds the ids alone: {ids}"
+                (1..=3 * 77 + 1).contains(&ids),
+                "the text never enters the scratch, which holds the ids' room alone: {ids}"
             );
         })
         .join()
