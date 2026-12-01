@@ -313,15 +313,31 @@ impl SseUsageTracker {
 
     /// Feed a body chunk. Lines end at CR, LF, or CRLF; a CRLF split across
     /// chunks is one line end.
+    ///
+    /// A line that lies whole in the chunk is read where it lies, and so is
+    /// an event of one `data:` line that ends in the same chunk: only a line
+    /// or an event that a chunk end cuts is copied into a buffer.
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         let mut rest = chunk;
         if self.after_cr && !rest.is_empty() {
             self.after_cr = false;
             rest = rest.strip_prefix(b"\n").unwrap_or(rest);
         }
+        // The open event's only `data:` payload so far, lent by `chunk`.
+        let mut pending: Option<&[u8]> = None;
         while let Some(end) = memchr::memchr2(b'\n', b'\r', rest) {
-            self.push_line_bytes(&rest[..end]);
-            self.finish_line();
+            let line = &rest[..end];
+            if self.skip_line || !self.line_buf.is_empty() {
+                // The line began in an earlier chunk.
+                self.push_line_bytes(line);
+                self.finish_line();
+            } else if line.len() > MAX_SSE_USAGE_EVENT_BYTES {
+                pending = None;
+                self.skip_event = true;
+                self.event_data.clear();
+            } else {
+                self.finish_whole_line(line, &mut pending);
+            }
             let is_cr = rest[end] == b'\r';
             rest = &rest[end + 1..];
             if is_cr {
@@ -331,6 +347,9 @@ impl SseUsageTracker {
                     rest = rest.strip_prefix(b"\n").unwrap_or(rest);
                 }
             }
+        }
+        if let Some(payload) = pending {
+            self.event_data.extend_from_slice(payload);
         }
         self.push_line_bytes(rest);
     }
@@ -361,6 +380,7 @@ impl SseUsageTracker {
         self.line_buf.extend_from_slice(bytes);
     }
 
+    /// The end of a line that began in an earlier chunk.
     fn finish_line(&mut self) {
         if self.skip_line {
             self.skip_line = false;
@@ -370,45 +390,81 @@ impl SseUsageTracker {
         }
         let line = self.line_buf.as_slice();
         if line.is_empty() {
-            self.flush_event();
+            self.flush_event(None);
         } else if !self.skip_event {
             if let Some(after_colon) = line.strip_prefix(b"data:") {
                 let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
-                let extra = usize::from(!self.event_data.is_empty()) + payload.len();
-                if self.event_data.len().saturating_add(extra) > MAX_SSE_USAGE_EVENT_BYTES {
-                    self.event_data.clear();
-                    self.skip_event = true;
-                } else {
-                    if !self.event_data.is_empty() {
-                        self.event_data.push(b'\n');
-                    }
-                    self.event_data.extend_from_slice(payload);
-                }
+                Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
             }
         }
         self.line_buf.clear();
     }
 
-    fn flush_event(&mut self) {
+    /// The end of a line that lies whole in the chunk. `pending` is the
+    /// payload of the open event's only `data:` line while the chunk still
+    /// lends it: an event that ends there is read in place.
+    fn finish_whole_line<'a>(&mut self, line: &'a [u8], pending: &mut Option<&'a [u8]>) {
+        if line.is_empty() {
+            self.flush_event(pending.take());
+        } else if !self.skip_event {
+            if let Some(after_colon) = line.strip_prefix(b"data:") {
+                let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
+                if pending.is_none() && self.event_data.is_empty() {
+                    if !payload.is_empty() {
+                        *pending = Some(payload);
+                    }
+                    return;
+                }
+                if let Some(first) = pending.take() {
+                    self.event_data.extend_from_slice(first);
+                }
+                Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
+            }
+        }
+    }
+
+    /// Append one `data:` payload to the open event, its lines joined by LF.
+    fn join_data(event_data: &mut Vec<u8>, skip_event: &mut bool, payload: &[u8]) {
+        let extra = usize::from(!event_data.is_empty()) + payload.len();
+        if event_data.len().saturating_add(extra) > MAX_SSE_USAGE_EVENT_BYTES {
+            event_data.clear();
+            *skip_event = true;
+        } else {
+            if !event_data.is_empty() {
+                event_data.push(b'\n');
+            }
+            event_data.extend_from_slice(payload);
+        }
+    }
+
+    /// The blank line that ends an event. Its data is `lent` where the
+    /// event was one `data:` line its chunk still lends, else the buffer.
+    fn flush_event(&mut self, lent: Option<&[u8]>) {
         if self.skip_event {
             self.skip_event = false;
             self.event_data.clear();
             return;
         }
-        if self.event_data.is_empty() {
+        let data = lent.unwrap_or(&self.event_data);
+        if data.is_empty() {
             return;
         }
-        self.process_event();
+        Self::process_event(self.route, &mut self.latest, &mut self.messages, data);
         self.event_data.clear();
     }
 
-    fn process_event(&mut self) {
-        let data = self.event_data.as_slice();
+    /// Read one event's data, wherever it lies, into the fields it reports to.
+    fn process_event(
+        route: &'static str,
+        latest: &mut Option<ReportedUsage>,
+        messages: &mut MessagesStreamState,
+        data: &[u8],
+    ) {
         if data == b"[DONE]" {
             return;
         }
         let has_usage = memchr::memmem::find(data, b"usage").is_some();
-        match self.route {
+        match route {
             CHAT_COMPLETIONS_ROUTE => {
                 if !has_usage {
                     return;
@@ -421,7 +477,7 @@ impl SseUsageTracker {
                 };
                 if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
                     if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
-                        self.latest = Some(parsed);
+                        *latest = Some(parsed);
                     }
                 }
             }
@@ -456,7 +512,7 @@ impl SseUsageTracker {
                 };
                 if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
                     if let Some(parsed) = parse_route_usage(RESPONSES_ROUTE, &usage) {
-                        self.latest = Some(parsed);
+                        *latest = Some(parsed);
                     }
                 }
             }
@@ -489,8 +545,8 @@ impl SseUsageTracker {
                             return;
                         };
                         if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
-                            self.messages.saw_start = true;
-                            self.messages.apply_usage(&usage, true);
+                            messages.saw_start = true;
+                            messages.apply_usage(&usage, true);
                         }
                     }
                     Some("message_delta") => {
@@ -498,12 +554,12 @@ impl SseUsageTracker {
                             return;
                         };
                         if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
-                            self.messages.saw_delta = true;
-                            self.messages.apply_usage(&usage, false);
+                            messages.saw_delta = true;
+                            messages.apply_usage(&usage, false);
                         }
                     }
                     Some("message_stop") => {
-                        self.messages.saw_stop = true;
+                        messages.saw_stop = true;
                     }
                     _ => {}
                 }
