@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use smg_worker::identity::basic::{Worker, WorkerType};
 use symphony::{
     grammar::{GrammarStart, Options},
-    Format, Grammar, GrammarBackend, OutputAnswer, OutputChoice, OutputPosition, Spelling, Turn, Unspelled,
-    Whitespace,
+    Format, Grammar, GrammarBackend, OutputAnswer, OutputChoice, OutputPosition, Spelling, Turn,
+    Unspelled, Whitespace,
 };
 
 #[cfg(test)]

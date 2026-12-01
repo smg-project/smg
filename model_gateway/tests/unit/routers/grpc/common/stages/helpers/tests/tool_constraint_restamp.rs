@@ -414,6 +414,7 @@ fn retry_keeps_the_prefilled_answer_from_production_preparation() {
         &ctx,
         Asks::Chat(&request),
         &[],
+        None,
         PROMPT,
         false,
         &tokenizer,
