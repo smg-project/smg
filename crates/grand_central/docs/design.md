@@ -4127,8 +4127,8 @@ rule 6. The last two stand only behind a frame that states its later decode. The
 call states it (section 11), for a pair that names its worker too, so the fourth stands for such a
 request. A handle its host asks by itself states its request's own word the same way
 (`DecisionGuard::asked`), over a session of protocol 2 or later. The fifth stands with the decode
-call, which the crate's placing call makes over a link (section 11): such a handle asks no decode
-again.
+call. The crate's placing call makes it over a link (section 11), and such a handle makes it by
+its own call (`DecisionGuard::asked_decode`).
 
 - **The route's rule is not asked.** It is the gateway's own code and no frame states it yet, so
   the number counts a worker that rule refuses. It ends when the rule crosses as section 11 plans

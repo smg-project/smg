@@ -511,7 +511,9 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - Over a session of protocol 1 the frame states none, and a controller that predates the word reads none. Either issues both sides. `decode_chosen` answers `false` for both, and the handle does not tell them apart.
 - The word is the host's own to state. A single request that states it is held as a single.
 - An encode request that states it is declined under `decode-later` where its decode is held to images, or where a part of its demand is left to its encoders. Ask such a request again with no word.
-- A handle asks no decode again over its link. `decide_decode` is the engine's own call, and refuses a linked handle as not chosen. The placing call asks one again: [Asking a pair's decode again under a controller](#asking-a-pairs-decode-again-under-a-controller).
+- A handle asks its decode again over its link with `asked_decode`, once its prefill is sent. The frame names the handle's lease (`DecideRequest.decode_of`), and a pick moves the handle to the first of its targets that names the held prefill.
+- With no pick the first answer's decode is sent. `decode_chosen` answers `true` where no issue stands: the host may ask again. It answers `false` where the side was given up: a lost answer, a late pick, or a pick none of whose targets names the held prefill.
+- `decide_decode` is the engine's own call, and refuses a linked handle as not chosen. The placing call asks a decode again in two halves: [Asking a pair's decode again under a controller](#asking-a-pairs-decode-again-under-a-controller).
 
 **Reports.**
 
