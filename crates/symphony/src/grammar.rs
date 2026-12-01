@@ -552,12 +552,13 @@ impl WayIn<'_> {
 }
 
 /// A block of calls as the engine takes it: one tag per way in, each `content` between the way's
-/// text and the block's close, triggered by each way's first text, the same trigger once.
+/// text and the block's close, triggered by each way's first text, the same trigger once. Where
+/// the tag is blocks back to back (several calls the request owes, in a table whose layout says
+/// the text between two calls), a close opens the first block alone: the close of a block leaves
+/// the model in no thought or answer, so a close written behind it closes nothing and is read
+/// as text beside the calls.
 fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'_>) -> Grammar {
-    let tags = ways_in
-        .iter()
-        .map(|way| Tag::new(way.begin(), content.clone(), close))
-        .collect();
+    let tag = |way: &WayIn<'_>| Tag::new(way.begin(), content.clone(), close);
     let mut triggers: Vec<String> = Vec::new();
     for trigger in ways_in.iter().map(WayIn::trigger) {
         if !triggers.iter().any(|known| known == trigger) {
@@ -569,7 +570,31 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
         between: count.between.map(|_| ""),
         ..count
     };
-    count.triggered(triggers, tags)
+    let back_to_back = count.at_least_one && !count.one && count.between.is_some();
+    // The ways in are parted for blocks back to back alone: every other tag takes them as they
+    // stand.
+    let (closing, plain): (Vec<&WayIn<'_>>, Vec<&WayIn<'_>>) = if back_to_back {
+        ways_in.iter().partition(|way| way.close.is_some())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    match plain.as_slice() {
+        // Every way in with a close is that close and then the one way in with none: the close
+        // may stand once, before the first block.
+        [way] if !closing.is_empty() && closing.iter().all(|closed| closed.rows == way.rows) => {
+            let closes: Vec<&str> = closing.iter().filter_map(|closed| closed.close).collect();
+            // One close is the constant itself, as the lead writes its own.
+            let close = match closes.as_slice() {
+                [close] => Grammar::ConstString((*close).to_string()),
+                closes => words(closes),
+            };
+            Grammar::Sequence(vec![
+                Grammar::Optional(Box::new(close)),
+                count.triggered(triggers, vec![tag(way)]),
+            ])
+        }
+        _ => count.triggered(triggers, ways_in.iter().map(tag).collect()),
+    }
 }
 
 /// What a structural tag is asked for: how many calls the request lets the model make, and where
@@ -5758,5 +5783,78 @@ mod tests {
         let text = grammar.payload_text();
         assert_eq!(text, grammar.payload().to_string());
         assert_eq!(grammar.payload_len(), text.len());
+    }
+
+    /// Blocks back to back take the close once, before the first, only where every way in with a
+    /// close is that close and then the one way in with none: one close as the constant itself,
+    /// several as one of them. A close with rows of its own behind it, or a second way in with
+    /// no close, keeps one tag a way in.
+    #[test]
+    fn blocks_back_to_back_take_the_close_once_only_before_the_one_way_in_with_none() {
+        let call = Grammar::ConstString("call".to_string());
+        let way = |close, rows: &[&'static str]| WayIn {
+            close,
+            rows: rows.to_vec(),
+        };
+        let blocks = |begins: &[&str]| Grammar::TagsWithSeparator {
+            tags: begins
+                .iter()
+                .map(|begin| Tag::new(*begin, call.clone(), "<end>"))
+                .collect(),
+            separator: String::new(),
+            at_least_one: true,
+            stop_after_first: false,
+        };
+        let once = |close: Grammar| {
+            Grammar::Sequence(vec![
+                Grammar::Optional(Box::new(close)),
+                blocks(&["<open>"]),
+            ])
+        };
+        for (what, ways_in, expected) in [
+            (
+                "one close, then the one way in with none",
+                vec![way(None, &["<open>"]), way(Some("</think>"), &["<open>"])],
+                once(Grammar::ConstString("</think>".to_string())),
+            ),
+            (
+                "two closes, each then the one way in with none",
+                vec![
+                    way(None, &["<open>"]),
+                    way(Some("</think>"), &["<open>"]),
+                    way(Some("</answer>"), &["<open>"]),
+                ],
+                once(words(&["</think>", "</answer>"])),
+            ),
+            (
+                "a close with rows of its own behind it",
+                vec![
+                    way(None, &["<open>"]),
+                    way(Some("</think>"), &["\n", "<open>"]),
+                ],
+                blocks(&["<open>", "</think>\n<open>"]),
+            ),
+            (
+                "two ways in with no close",
+                vec![
+                    way(None, &["<open>"]),
+                    way(None, &["<again>"]),
+                    way(Some("</think>"), &["<open>"]),
+                ],
+                blocks(&["<open>", "<again>", "</think><open>"]),
+            ),
+        ] {
+            let count = Count {
+                at_least_one: true,
+                one: false,
+                between: Some("\n"),
+                last: "",
+            };
+            assert_eq!(
+                block_of(&ways_in, call.clone(), "<end>", count),
+                expected,
+                "{what}"
+            );
+        }
     }
 }

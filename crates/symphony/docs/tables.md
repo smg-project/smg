@@ -275,7 +275,8 @@ What the table says beyond the DSML ones:
 
 - **A forced call's tag is the block around the calls the table reads.** `Format::grammar` writes
   the block's ways in (`<｜tool▁calls▁begin｜>` from the turn's own state, or `</think>` first from
-  the thought; the first alone behind a lead that writes that close itself, `docs/grammar.md`)
+  the thought; the first alone behind a lead that writes that close itself; where blocks stand
+  back to back, that close once, before the first block alone; `docs/grammar.md`)
   around one or more calls, each `<｜tool▁call▁begin｜>`, the tool's name,
   `<｜tool▁sep｜>`, the arguments the tool's schema accepts and `<｜tool▁call▁end｜>`, with nothing
   between the calls, and the block's close: the same rows the table reads a call by, written from
@@ -333,7 +334,8 @@ is the terminal that leaves the call. Beyond that:
   the arguments the tool's schema accepts, then the fence's close with `<｜tool▁call▁end｜>` right
   after the object (the template puts a newline between them, which the table drops as wrapping
   either way), between the block's ways in and its close, with the template's newline before
-  every call after the first (`CallSyntax::NamedArguments::between_calls`). The fence is ordinary
+  every call after the first (`CallSyntax::NamedArguments::between_calls`). Where blocks stand
+  back to back, `</think>` stands once, before the first block alone. The fence is ordinary
   text, so the free text before the calls (a thought the prompt opened) may still hold a fenced
   draft of the arguments: only the table's terminals are kept out of it. Not yet read live on an
   engine.
@@ -1322,7 +1324,8 @@ wrapper state for the block, an arguments state per call):
   and nothing around it), `<|tool_call_end|>` as the call's close, nothing between two calls, and
   the thought closed by `</think>` with nothing after it. The calls sit in the table's block, so
   the tag is the block's ways in (from the turn's own state, or `</think>` first) around one or
-  more calls and the block's close, as the tagged syntaxes' tags are. On an engine whose grammar
+  more calls and the block's close, as the tagged syntaxes' tags are; where blocks stand back to
+  back, `</think>` stands once, before the first block alone. On an engine whose grammar
   starts after its reasoning parser has seen `</think>`, a K2 Thinking answer keeps its thought
   and the forced call follows it in the model's own syntax; a prompt that opens the thought (K2.5,
   K2.6, K2.7-Code) takes the thought closed first from an engine that starts at the first token.

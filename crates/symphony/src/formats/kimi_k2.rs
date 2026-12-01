@@ -845,13 +845,18 @@ mod tests {
             }})
         );
         // `required` with parallel calls allowed: one or more calls to any of the tools, the
-        // block closed after the last, and more may follow.
+        // block closed after the last, and more may follow; the thought's close may stand once,
+        // before the first block.
         let got = payload(
             &[forecast(), artworks()],
             forced(false, false, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
-        let format = &got["format"];
+        assert_eq!(
+            got["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        let format = &got["format"]["elements"][1];
         assert_eq!(format["at_least_one"], true);
         assert_eq!(format["stop_after_first"], Value::Null);
         assert_eq!(
@@ -876,7 +881,7 @@ mod tests {
                 forced(false, true, GrammarStart::AfterReasoning)
             )
         );
-        // No call owed (`auto`): the same tags, free text before them.
+        // No call owed (`auto`): one tag a way into the block, free text before them.
         let auto = payload(
             &[forecast()],
             Options {
@@ -889,13 +894,24 @@ mod tests {
         )
         .expect("a tag");
         assert_eq!(auto["format"]["at_least_one"], false);
-        assert_eq!(auto["format"]["tags"], got["format"]["tags"].as_array().map(|tags| {
-            tags.iter().map(|tag| {
-                let mut tag = tag.clone();
-                tag["content"] = value!({"type": "plus", "content": {"type": "or", "elements": [written_call(&forecast())]}});
-                tag
-            }).collect::<Value>()
-        }).expect("tags"));
+        let calls = value!({"type": "plus", "content": one_call});
+        assert_eq!(
+            auto["format"]["tags"],
+            value!([
+                {
+                    "type": "tag",
+                    "begin": "<|tool_calls_section_begin|>",
+                    "content": calls,
+                    "end": "<|tool_calls_section_end|>",
+                },
+                {
+                    "type": "tag",
+                    "begin": "</think><|tool_calls_section_begin|>",
+                    "content": calls,
+                    "end": "<|tool_calls_section_end|>",
+                },
+            ])
+        );
     }
 
     #[test]

@@ -46,7 +46,9 @@ owed a second time there, and the model would fill the gap with a fabricated obs
 Before a call the request owes (`tool_choice` `required`, a named function), the text cannot write
 the thought's close: the close follows the text, once or not at all, and the calls follow at once.
 Where the calls sit in a block with a way in that writes that close first, the way in gives it up
-there and the block opens from its opener alone, so the close stands once.
+there and the block opens from its opener alone, so the close stands once. Where no lead writes
+it and blocks stand back to back (several calls the request owes), the tag writes that close
+once, before the first block alone: behind a block it would close nothing.
 So no prose stands between a close the model writes and the call, and an engine that applies the
 grammar after the model's own close reads the text it read before. The Lark spelling keeps the
 close writable in the text, since its lexer ends a text at one following word.
