@@ -95,10 +95,11 @@ fn extract_media_parts<'a>(
 /// What a chat request states for sampling its video clips, the rate and then
 /// the count of frames: `fps` (frames per second) and `num_frames` of
 /// `media_io_kwargs.video`, an engine extension carried in the request's
-/// passthrough fields. A rate that is no number inside the range a part's own
-/// rate is held to is no rate, and a count that is no whole number from 1 to
-/// 65,535 is no count: the clips are sampled as if that word were absent, and
-/// the request is not refused for it.
+/// passthrough fields. A rate that is no finite number above zero is no rate
+/// (the plan says which placement reads one outside the range a part's own
+/// rate is held to), and a count that is no whole number from 1 to 65,535 is
+/// no count: the clips are sampled as if that word were absent, and the
+/// request is not refused for it.
 fn request_video_words(other: &Map<String, Value>) -> (Option<f64>, Option<NonZeroU16>) {
     let Some(video) = other
         .get("media_io_kwargs")
@@ -110,7 +111,7 @@ fn request_video_words(other: &Map<String, Value>) -> (Option<f64>, Option<NonZe
         video
             .get("fps")
             .and_then(Value::as_f64)
-            .filter(|fps| llm_multimodal::sample_fps_in_range(*fps)),
+            .filter(|fps| fps.is_finite() && *fps > 0.0),
         video
             .get("num_frames")
             .and_then(Value::as_u64)

@@ -409,6 +409,53 @@ fn video_sampling_reads_the_processors_config() {
     }
 }
 
+/// A rate the request states outside the range a part's own rate is held to
+/// is read by [`FrameSampling::UpTo`] alone, whose loader holds a rate to no
+/// range; under every other placement it is no rate, and the rate of the
+/// start or of the family stands, as for a request that states none.
+#[test]
+fn a_requests_rate_outside_a_parts_range_is_the_budget_loaders_alone() {
+    let registry = ModelRegistry::new();
+    let mut budgeted = 0;
+    for name in registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let read = |start, request| video_sampling(spec, &config, None, start, request, None);
+        let (unstated, placement) = read(None, None);
+        let budget_rule = matches!(placement, FrameSampling::UpTo { .. });
+        budgeted += usize::from(budget_rule);
+        for wide in [0.1, 0.19, 5.1, 10.0] {
+            for start in [None, Some(4.0)] {
+                let expected = if budget_rule {
+                    Some(wide)
+                } else {
+                    start.or(unstated)
+                };
+                assert_eq!(
+                    read(start, Some(wide)).0,
+                    expected,
+                    "{name}: {wide} {start:?}"
+                );
+            }
+        }
+        // Both ends of the range are a rate under every placement.
+        for edge in [0.2, 5.0] {
+            assert_eq!(read(Some(4.0), Some(edge)).0, Some(edge), "{name}: {edge}");
+        }
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
+}
+
 /// A count of frames the request states lowers the frame budget in force (the
 /// engine start's, else the family's own) for every family sampled as
 /// [`FrameSampling::UpTo`], never raises it, and moves no other placement.
@@ -1214,10 +1261,14 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
         // fetched): the clip is one second long, so a rate of 5 gives five of
         // its eight frames, as the engine's loader takes the smaller of its
         // count and `floor(duration x rate)`. A rate of 2 is the rate a clip
-        // is sampled at when none is stated.
+        // is sampled at when none is stated. The loader holds a rate to no
+        // range: 0.1 gives no whole frame, so the one frame at least, and 7.5
+        // gives seven, both outside the range a part's own rate is held to.
         let mut identities = HashMap::new();
         for (rate, count, frames) in [
             (None, None, 8),
+            (Some(0.1), None, 1),
+            (Some(7.5), None, 7),
             (None, NonZeroU16::new(2), 2),
             (Some(5.0), None, 5),
             (Some(5.0), NonZeroU16::new(2), 2),

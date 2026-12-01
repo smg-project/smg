@@ -321,7 +321,9 @@ impl AsyncMultiModalTracker {
     /// model's reference default) instead of the connector default. Under
     /// [`FrameSampling::UpTo`] it is also the rate stated for the engine's
     /// loader: a clip gives at most `floor(duration x rate)` frames, one at
-    /// least.
+    /// least. The loader holds its rate to no range: under that rule a finite
+    /// rate above zero outside the range of a part's `fps` is the loader's
+    /// alone, and the sampling rate stays the connector default.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
@@ -704,7 +706,10 @@ fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
 /// long-side cap when given and the model's frame placement. Under
 /// [`FrameSampling::UpTo`] the caller's default is also the rate stated for
 /// the engine's loader ([`VideoFetchConfig::loader_fps`]), which reads the
-/// rate of a request and never a part's own.
+/// rate of a request and never a part's own, and holds it to no range: a
+/// finite default above zero is the loader's whatever its size, and outside
+/// the range of a part's rate it is the loader's alone, no sampling rate and
+/// no refusal.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -715,17 +720,20 @@ fn video_fetch_config(
         sampling,
         ..VideoFetchConfig::default()
     };
-    match fps {
-        Some(fps) => cfg.sample_fps = validate_sample_fps(fps)?,
-        None => {
-            if let Some(default) = default_sample_fps {
-                cfg.sample_fps = validate_sample_fps(default)?;
-            }
+    let loader_fps = match sampling {
+        FrameSampling::UpTo { .. } => {
+            default_sample_fps.filter(|rate| rate.is_finite() && *rate > 0.0)
         }
+        _ => None,
+    };
+    match (fps, default_sample_fps) {
+        (Some(fps), _) => cfg.sample_fps = validate_sample_fps(fps)?,
+        (None, Some(default)) if loader_fps.is_none() || sample_fps_in_range(default) => {
+            cfg.sample_fps = validate_sample_fps(default)?;
+        }
+        (None, _) => {}
     }
-    if matches!(sampling, FrameSampling::UpTo { .. }) {
-        cfg.loader_fps = default_sample_fps.filter(|rate| sample_fps_in_range(*rate));
-    }
+    cfg.loader_fps = loader_fps;
     if let Some(cap) = max_long_side_pixel {
         validate_video_long_side_cap(cap)?;
         cfg.max_long_side_pixel = Some(cap);
@@ -830,10 +838,26 @@ mod video_param_tests {
         let part_rate_alone = video_fetch_config(Some(0.5), None, None, budget).unwrap();
         assert_eq!(part_rate_alone.loader_fps, None);
 
-        // A default out of range beside a part's rate is answered as before:
-        // it states no loader rate and refuses nothing.
-        let out_of_range = video_fetch_config(Some(0.5), None, Some(100.0), budget).unwrap();
-        assert_eq!(out_of_range.loader_fps, None);
+        // The loader holds a rate to no range: a default outside the range of
+        // a part's rate is the loader's all the same, beside a part's rate
+        // and without one, where it is no sampling rate and refuses nothing.
+        let connector_default = VideoFetchConfig::default().sample_fps;
+        for wide in [100.0, 5.1, 0.19] {
+            let beside = video_fetch_config(Some(0.5), None, Some(wide), budget).unwrap();
+            assert_eq!((beside.sample_fps, beside.loader_fps), (0.5, Some(wide)));
+            let alone = video_fetch_config(None, None, Some(wide), budget).unwrap();
+            assert_eq!(
+                (alone.sample_fps, alone.loader_fps),
+                (connector_default, Some(wide))
+            );
+        }
+        // What the loader reads as no rate is refused as a default, as before.
+        for no_rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                video_fetch_config(None, None, Some(no_rate), budget).is_err(),
+                "{no_rate}"
+            );
+        }
 
         let other_placement =
             video_fetch_config(None, None, Some(1.0), FrameSampling::Even).unwrap();
