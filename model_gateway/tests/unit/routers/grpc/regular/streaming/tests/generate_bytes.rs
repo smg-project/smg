@@ -214,3 +214,76 @@ async fn generate_events_write_text_that_needs_escaping_as_serde_does() {
         }
     }
 }
+
+/// A generate stream writes each logprob row to its JSON text once: the
+/// prompt's rows as the stream starts and a chunk's rows as the chunk arrives,
+/// while every event still carries the prompt's part and all output rows so
+/// far. Written from the rows at each event, a stream of `EVENTS` chunks
+/// wrote the prompt's rows once an event and the output rows a count that
+/// grows with the square of `EVENTS` (3,184 row writes here). The count is the
+/// test-only `LOGPROB_ROWS_WRITTEN` of the thread, which this test's runtime
+/// keeps the stream on.
+#[tokio::test]
+async fn a_generate_stream_writes_each_logprob_row_once() {
+    const PROMPT_ROWS: usize = 16;
+    const EVENTS: usize = 64;
+    const PROMPT_PART: &[u8] = b"\"input_token_logprobs\":[[";
+    let mut frames: Vec<proto::GenerateResponse> =
+        (0..EVENTS).map(|_| chunk_with_logprobs(0, "a")).collect();
+    frames.push(complete(0, "stop"));
+    let input: Vec<Vec<Option<f64>>> = (0..PROMPT_ROWS)
+        .map(|at| vec![Some(-0.25), Some(at as f64)])
+        .collect();
+    let (stream, server) = scripted_stream(frames, "0").await;
+    let ctx = GenerateStreamContext {
+        request_id: "gen-rows".to_string(),
+        weight_version: "v".to_string(),
+        return_logprob: true,
+        backend_type: "test",
+        model: "fixture-model".to_string(),
+        expected_choices: 1,
+        dispatch_wait: None,
+    };
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+    let (tx, mut rx) = sse_channel();
+    let written_before = LOGPROB_ROWS_WRITTEN.with(std::cell::Cell::get);
+    let run = async move {
+        let result = StreamingProcessor::process_generate_streaming_with_input_logprobs(
+            tokenizer,
+            stream,
+            ctx,
+            Some(input),
+            &tx,
+            None,
+            None,
+        )
+        .await;
+        drop(tx);
+        result
+    };
+    let drain = async {
+        let mut bytes = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            bytes.extend_from_slice(&frame.expect("successful SSE write"));
+        }
+        bytes
+    };
+    let (result, bytes) = tokio::join!(run, drain);
+    server.abort();
+    assert!(result.is_ok(), "{result:?}");
+    let written = LOGPROB_ROWS_WRITTEN.with(std::cell::Cell::get) - written_before;
+    let prompt_parts = bytes
+        .windows(PROMPT_PART.len())
+        .filter(|window| *window == PROMPT_PART)
+        .count();
+    assert_eq!(
+        prompt_parts,
+        EVENTS + 1,
+        "every chunk event and the finish event carry the prompt's rows"
+    );
+    assert_eq!(
+        written,
+        PROMPT_ROWS + EVENTS,
+        "each row of the prompt and of the output is written to its text once"
+    );
+}
