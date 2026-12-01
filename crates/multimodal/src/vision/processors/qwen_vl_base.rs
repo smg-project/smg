@@ -44,7 +44,7 @@ use crate::{
         transforms::{
             par_threads, pil_to_filter, resize, resize_bicubic_torch_aa,
             resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, round_half_to_even,
-            TransformError,
+            ClipBicubic, TransformError,
         },
     },
 };
@@ -140,6 +140,20 @@ struct QwenVideoPlan {
     norm: PixelNorm,
 }
 
+impl QwenVideoPlan {
+    /// The kernels the frames of a clip share: built once for `frames` frames
+    /// of `width` x `height`, the first frame's size, where the family's
+    /// BICUBIC resizes them. A clip of one frame shares none.
+    fn shared_resize(&self, frames: usize, width: u32, height: u32) -> Option<ClipBicubic> {
+        if self.do_resize && self.filter == FilterType::CatmullRom {
+            let target = (self.target_width, self.target_height);
+            ClipBicubic::torch_aa(frames, (width, height), target)
+        } else {
+            None
+        }
+    }
+}
+
 /// The per-channel normalization the patch bytes carry, in the reference
 /// processors' order and arithmetic: rescale (`x * rescale_factor`) then
 /// normalize (`(x - mean) / std`), each step only when its flag is on. With
@@ -231,7 +245,13 @@ fn resize_rgb_frame_to_raw(
     target_width: u32,
     target_height: u32,
     filter: FilterType,
+    shared: Option<&ClipBicubic>,
 ) -> Result<Vec<u8>, TransformError> {
+    // A frame of the size the clip's kernels were built for runs over them.
+    let (width, height) = (frame.width, frame.height);
+    if let Some(resized) = shared.and_then(|pair| pair.resize(width, height, frame.data)) {
+        return Ok(resized);
+    }
     // BICUBIC (Qwen default) uses the torchvision `uint8` kernel the family's
     // reference processors run, same as the image path; other filters keep
     // the SIMD resizer.
@@ -262,6 +282,7 @@ fn prepare_video_rgb_frame<'a>(
     target_height: u32,
     filter: FilterType,
     do_resize: bool,
+    shared: Option<&ClipBicubic>,
 ) -> Result<VideoFrameRgb<'a>, TransformError> {
     if do_resize && (frame.width != target_width || frame.height != target_height) {
         Ok(VideoFrameRgb {
@@ -272,6 +293,7 @@ fn prepare_video_rgb_frame<'a>(
                 target_width,
                 target_height,
                 filter,
+                shared,
             )?),
         })
     } else {
@@ -287,10 +309,8 @@ fn prepare_video_rgb_chunk<'a>(
     frames: &[RgbFrameRef<'a>],
     temporal_index: usize,
     temporal_patch_size: usize,
-    target_width: u32,
-    target_height: u32,
-    filter: FilterType,
-    do_resize: bool,
+    plan: &QwenVideoPlan,
+    shared: Option<&ClipBicubic>,
 ) -> Result<Vec<VideoFrameRgb<'a>>, TransformError> {
     let mut prepared = Vec::with_capacity(temporal_patch_size);
     prepare_video_frame_chunk(
@@ -301,10 +321,11 @@ fn prepare_video_rgb_chunk<'a>(
         |frame_index| {
             prepare_video_rgb_frame(
                 frames[frame_index],
-                target_width,
-                target_height,
-                filter,
-                do_resize,
+                plan.target_width,
+                plan.target_height,
+                plan.filter,
+                plan.do_resize,
+                shared,
             )
         },
     )?;
@@ -340,7 +361,16 @@ fn resize_dynamic_frame_to_raw(
     target_width: u32,
     target_height: u32,
     filter: FilterType,
+    shared: Option<&ClipBicubic>,
 ) -> (usize, usize, Vec<u8>) {
+    // A frame of the size the clip's kernels were built for runs over them.
+    let (width, height) = frame.dimensions();
+    let shared = shared
+        .filter(|pair| pair.takes(width, height))
+        .and_then(|pair| pair.resize(width, height, &rgb_bytes(frame).2));
+    if let Some(resized) = shared {
+        return (target_width as usize, target_height as usize, resized);
+    }
     let resized = if filter == FilterType::CatmullRom {
         resize_bicubic_torch_aa(frame, target_width, target_height)
     } else {
@@ -1876,6 +1906,7 @@ impl VisionPreProcessor for QwenVLProcessorBase {
 
         let (width, height) = frames[0].dimensions();
         let plan = self.plan_video(frames.len(), width, height, clip)?;
+        let shared = plan.shared_resize(frames.len(), width, height);
         let temporal_patch_size = self.config.temporal_patch_size;
         // A pooled buffer, written end to end by the chunks below.
         let mut all_patches =
@@ -1899,6 +1930,7 @@ impl VisionPreProcessor for QwenVLProcessorBase {
                             plan.target_width,
                             plan.target_height,
                             plan.filter,
+                            shared.as_ref(),
                         );
                         Ok(VideoFrameRgb {
                             width,
@@ -1961,6 +1993,7 @@ impl VisionPreProcessor for QwenVLProcessorBase {
             }
         }
 
+        let shared = plan.shared_resize(frames.len(), frames[0].width, frames[0].height);
         let values_per_group = plan.grid_h * plan.grid_w * plan.patch_features;
         // The temporal groups from `first_group` on, into `output_band`: the
         // work of one band, whether it runs here or on the pool.
@@ -1974,10 +2007,8 @@ impl VisionPreProcessor for QwenVLProcessorBase {
                     frames,
                     temporal_index,
                     temporal_patch_size,
-                    plan.target_width,
-                    plan.target_height,
-                    plan.filter,
-                    plan.do_resize,
+                    &plan,
+                    shared.as_ref(),
                 )?;
                 let mut output_index = 0;
                 self.patchify_video_rgb_chunk_into(

@@ -1950,7 +1950,12 @@ scorer and under another picker.
    Where the rule refuses no worker, the request takes the road a request with no rule takes,
    and the list's turn. The rule is asked of its pick all the same. Under a picker that keeps
    no order the rule is asked of the worker picked. Where it refuses that worker, the call
-   decides again among the workers the rule takes.
+   decides again among the workers the rule takes. Under the crate's own `passthrough`, which
+   picks in the list's order, the call decides no second time there: the rule is asked on of
+   the list in that order, from the worker behind the pick, and the first eligible worker it
+   takes is the request's place. A document that keeps a sample of its decisions or takes a
+   word on a lease, a host's own picker and a call that holds places already keep the second
+   decision.
 
    The picker's word is read by the request's model alone. A model whose first binding states
    a fact of the request (section 3.1) has no one profile, so the rule of its request is asked
@@ -2950,7 +2955,11 @@ Behind the first decision of a single request or of a pair none of whose targets
 or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later
 decisions are held to the workers it takes. A single request that was held ahead of its first
 decision (a picker that takes turns, section 5.6) keeps those workers, and its rule is not asked
-of the list a second time. A pair's rule is asked of each of its two lists, among
+of the list a second time. Under the crate's own `passthrough` a single request whose pick the
+rule refused takes no later decision where the rule takes an eligible worker behind the pick:
+the rule is asked on of the list in its order, and that worker is the request's place (section
+5.6). Where the rule takes none there, its answers are the hold, and the call decides again as
+above. A pair's rule is asked of each of its two lists, among
 the places its host states for that side, and its later decisions are held to the workers it takes
 on each.
 
@@ -3672,7 +3681,7 @@ Every classic route ends in one of four functions:
 
 | Function | Used by |
 |---|---|
-| `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route |
+| `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route; under an engine a realtime session's set-up, by the sibling that writes no row of the selection metric (`placement::OwnPlacer::select_single_uncounted`) |
 | `placement::select_single_of` | the gRPC regular stage; transcription, behind the same read of who decides it |
 | `placement::select_pair` | the HTTP and gRPC prefill-decode routes |
 | the encode stage's own selection | the gRPC encode-prefill-decode stage |
@@ -3681,9 +3690,18 @@ Three are in `model_gateway/src/routers/common/placement.rs`. They take what a c
 reads: the request's text or token ids, its headers, its request id, its cache partition, the
 route's own rule for a worker, and the workers already tried.
 
-Three places choose a worker with no policy at all (a proxied GET takes the first worker; a
-realtime session takes the least loaded; a third-party provider's router takes the first worker
-of its pool). They are not policy decisions and stay as they are.
+Two places choose a worker with no policy at all (a proxied GET takes the first worker; a
+third-party provider's router takes the first worker of its pool). They are not policy decisions
+and stay as they are.
+
+A realtime session's set-up was the third. With no engine it still takes the least loaded worker
+that advertises the `realtime` label. Under an engine it is a `single` request of its model, and
+no word of the document tells it apart. The engine places it over the regular HTTP pool, and the
+label is the route's own rule for a worker. A set-up placed nowhere is answered as a typed
+request is. The gateway's own engine decides it, under a controller too (section 11). It writes
+no row of the selection metric, as it wrote none before. A session keeps its placement to its
+end: its worker's handle holds the request's load guard. The engine hears the dispatch at the
+set-up and the end where the handle falls, with no outcome.
 
 ### 9.2 The change
 
@@ -4728,7 +4746,8 @@ stands, the request tells the controller its end as above, and no dispatch. With
 tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
 transcription's route reads that list itself, and judges its refusal from the same read. No
 other request is asked yet: a pair, an encode request, every request on the gRPC routes and the
-pair router's token count are decided by the gateway's own engine.
+pair router's token count are decided by the gateway's own engine. So is a realtime session's
+set-up: the controller is not asked, holds no lease of it and counts no send of it.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
@@ -4803,8 +4822,16 @@ sent it.
 
 Of the list itself two things are not built. The dial is plain. Under TLS the contract holds
 the name to the certificate's subject, and the change that brings TLS settles the name there.
-A followed worker is dialed with the worker crate's own client and breaker settings, not the
-gateway's.
+A followed worker's breaker runs on the worker crate's own settings, not the gateway's.
+
+A followed HTTP worker is dialed with a client of the gateway's settings, as a worker the gateway
+registers is: its request timeout, the idle timeout of a pooled connection and its private CAs.
+For its followed workers the gateway makes a second client cache, of those settings and with no
+client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`):
+each object that dials over HTTP takes its client there. Two things of that client are not
+built. The gateway presents no client certificate to a followed worker and gives it no key: it
+did not write the list. And a followed worker on a clear-text URL is dialed over HTTP/1.1, also
+under `--upstream-http2`: the list states no HTTP version, and the gateway probes none.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
@@ -5062,7 +5089,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no routing key or shadow, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; a sessions rule stands beside such a field over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`), where the key is read off the binding that takes the request; the gateway, which does not say the word yet, and the stock controller, which cannot say that a client read its frame's key off the request's own binding, refuse the rule by its path; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
+| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no routing key or shadow, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; a sessions rule stands beside such a field over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`), where the key is read off the binding that takes the request; the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller, which cannot say that a client read its frame's key off the request's own binding, refuses the rule by its path; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | built for a binding of the `single` plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it; the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`; refused under `pd-pair` and `epd`; an SMG gateway does not say the word yet and refuses the field as before, in a document its controller pushes too: a request it asks its controller for is held by the controller's decision, and one its own engine decides is placed under the document it kept; a request that names its worker by a number counts the workers the labels leave out |
 | A session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets it is refused as not in this build (`issue_session_id: false` sets none) |
 | `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a sessions rule keys there, or by the seed of a request that carries none; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, a pair's plan, and a canary profile that would be named affinity rows or a ring place of its own |
@@ -5083,11 +5110,11 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The lease and its events; the guard | **[built]** | |
 | The host contract of section 8.2 (`place`, `Placement`) | **[partly]** | `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes; an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images (section 8.2) |
 | The crate's bench of the kept engine | **[built]** | |
-| The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals); every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
+| The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals); every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router; a pair, an encode request and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router; a pair, an encode request, a realtime session's set-up and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the

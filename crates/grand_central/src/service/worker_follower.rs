@@ -22,9 +22,15 @@
 //! The watch and a decision travel apart. A decision the controller
 //! answers can name a row whose event the watch has not told yet. The
 //! owner passes that target over and asks again.
+//!
+//! The owner's requests ask the controller through the keeper's link and
+//! that holder. The keeper hands both in a cell ([`UnderControllerCell`])
+//! and empties the cell where it stops: a request behind the stop asks no
+//! controller, and one in flight keeps its own.
 
 use std::{future::Future, io, pin::pin, sync::Arc, time::Duration};
 
+use parking_lot::RwLock;
 use smg_worker::registry::Generation;
 use tokio::{
     sync::{oneshot, watch},
@@ -253,11 +259,68 @@ fn spawned(
     (task, stop)
 }
 
+/// What a host under a controller asks it through: the host's one
+/// [`Link`], which a request's ask and its reports ride, and the holder of
+/// the followed worker objects, which names each followed worker's record.
+/// An asked placement takes both ([`InProcess::place_asked`]).
+///
+/// The record gains fields: code outside this crate takes one from a
+/// keeper's cell ([`LinkKeeper::under_controller`]), and a pattern of it
+/// ends with `..`.
+#[non_exhaustive]
+pub struct UnderController<G> {
+    /// The host's one link.
+    pub link: Link,
+    /// The holder of the followed worker objects.
+    pub objects: Arc<Objects<G>>,
+}
+
+/// Where a host's requests find what they ask their controller through
+/// ([`UnderController`]), until the keeper that handed the cell out stops
+/// or is dropped. A clone reads the same cell.
+pub struct UnderControllerCell<G>(Arc<RwLock<Option<Arc<UnderController<G>>>>>);
+
+impl<G> Clone for UnderControllerCell<G> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<G> UnderControllerCell<G> {
+    /// What a request asks through, or `None` once the cell's keeper has
+    /// stopped or is gone: a request then asks no controller, and its
+    /// host decides it. The caller keeps the answer for as long as it
+    /// asks and reports through it. The cell lets go of its own with its
+    /// keeper, and the session ends with the last request's.
+    #[inline]
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<UnderController<G>>> {
+        self.0.read().clone()
+    }
+}
+
+/// What empties each cell a keeper handed out
+/// ([`LinkKeeper::under_controller`]). Dropped, it empties them all: at
+/// the keeper's stop, ahead of all else, and where a keeper is dropped
+/// unstopped.
+#[derive(Default)]
+struct Cells(Vec<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Drop for Cells {
+    fn drop(&mut self) {
+        for empty in self.0.drain(..) {
+            empty();
+        }
+    }
+}
+
 /// A host's side of its controller, whole: one task that keeps the host's
 /// one [`Link`] dialed and, on that link's channel, a store as the
 /// controller's watch tells it. Where its host starts one, the keeper
 /// keeps the reader of the documents the controller pushes over that link
-/// too ([`Self::read_pushes`]).
+/// too ([`Self::read_pushes`]). It hands its host the cell the host's
+/// requests ask the controller through, and empties it where it stops
+/// ([`Self::under_controller`]).
 ///
 /// The controller holds one session under a gateway's name, and the
 /// keeper's link says the host's only hello.
@@ -270,6 +333,8 @@ pub struct LinkKeeper {
     /// The reader of the link's pushes, where its host started one
     /// ([`Self::read_pushes`]).
     reader: Option<PushReader>,
+    /// The cells the keeper handed out ([`Self::under_controller`]).
+    cells: Cells,
 }
 
 impl LinkKeeper {
@@ -306,6 +371,7 @@ impl LinkKeeper {
             stop,
             first_snapshot,
             reader: None,
+            cells: Cells::default(),
         }
     }
 
@@ -355,9 +421,42 @@ impl LinkKeeper {
     /// [`DecisionUnavailable::Unsent`](crate::service::client::DecisionUnavailable::Unsent)
     /// in its place: no welcome has chosen a protocol that states one.
     /// Either answer leaves the request to its host.
+    ///
+    /// A clone its host keeps for long holds the session up past the
+    /// keeper's stop. The keeper's cell is the clone that goes at that
+    /// stop ([`Self::under_controller`]).
     #[must_use]
     pub fn link(&self) -> &Link {
         &self.link
+    }
+
+    /// What the host's requests ask this keeper's controller through, in a
+    /// cell ([`UnderControllerCell`]): the keeper's link and `objects`, the
+    /// holder the keeper's watch writes through. The host keeps the cell
+    /// where its requests read it, and each request takes its own from it
+    /// ([`UnderControllerCell::get`]).
+    ///
+    /// The keeper empties the cell where it stops, ahead of the reader and
+    /// the task ([`Self::stop`]), and where it is dropped unstopped. A
+    /// request behind that finds nothing and asks no controller. One that
+    /// took its own ahead of it still says its end over its clone of the
+    /// link, and the session ends with the last such request.
+    ///
+    /// Each call hands a cell of its own over the same link: a second call
+    /// is a second cell, and the keeper empties both.
+    pub fn under_controller<G: Generation>(
+        &mut self,
+        objects: Arc<Objects<G>>,
+    ) -> UnderControllerCell<G> {
+        let link = self.link.clone();
+        let under = Arc::new(UnderController { link, objects });
+        let cell = UnderControllerCell(Arc::new(RwLock::new(Some(under))));
+        let held = cell.clone();
+        self.cells.0.push(Box::new(move || {
+            // What the cell held is dropped outside the cell's lock.
+            let _held = held.0.write().take();
+        }));
+        cell
     }
 
     /// Whether a first snapshot was taken: the store holds the workers as of
@@ -367,12 +466,16 @@ impl LinkKeeper {
         *self.first_snapshot.borrow()
     }
 
-    /// Ends the reader of the pushes first, where its host started one,
-    /// and waits for it ([`Self::read_pushes`]): the answer to a push it
-    /// holds rides a session the task still keeps. Then ends the task and
-    /// waits for it. A session that stands is dialed no more, and ends
-    /// with the link's last clone: a request in flight still says its end.
+    /// Empties each cell the keeper handed out first
+    /// ([`Self::under_controller`]): a request behind this call asks no
+    /// controller. Then ends the reader of the pushes, where its host
+    /// started one, and waits for it ([`Self::read_pushes`]): the answer
+    /// to a push it holds rides a session the task still keeps. Then ends
+    /// the task and waits for it. A session that stands is dialed no more,
+    /// and ends with the link's last clone: a request in flight still says
+    /// its end.
     pub async fn stop(self) {
+        drop(self.cells);
         if let Some(reader) = self.reader {
             reader.stop().await;
         }

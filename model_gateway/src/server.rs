@@ -3163,13 +3163,13 @@ impl ShutdownBudget {
 }
 
 /// Leaving the controller: a gateway under one ends its side of it and
-/// waits for that. The policy registry lets go of the clone of the link
-/// its requests ask through
-/// ([`PolicyRegistry::leave_controller`](crate::policies::PolicyRegistry::leave_controller)),
+/// waits for that ([`crate::app_context::ListFollower::stop`]). The
+/// keeper of the link empties the cell the gateway's requests ask through
+/// first ([`PolicyRegistry::controller`](crate::policies::PolicyRegistry::controller)),
 /// so a request behind this step is decided by the gateway's own engine.
-/// Then the reader of the pushed specs ends, and the keeper of the link
-/// ([`crate::app_context::ListFollower::stop`]). The link's last clone
-/// goes with them, or with the last request that still reports over it.
+/// Then the reader of the pushed specs ends, and the keeper's task. The
+/// link's last clone goes with them, or with the last request that still
+/// reports over it.
 /// The controller then reads the session's end at the shutdown, not at a
 /// context's last drop some time behind the start's return. With no
 /// controller there is nothing to leave.
@@ -3180,7 +3180,6 @@ impl ShutdownBudget {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn leave_the_controller(app_context: &AppContext) {
     if let Some(follower) = &app_context.worker_follower {
-        app_context.policy_registry.leave_controller();
         follower.stop().await;
     }
 }

@@ -40,6 +40,7 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use reqwest::multipart::{Form, Part};
+use smg_external_router::worker::ExternalWorker;
 use smg_worker::{
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
@@ -411,16 +412,23 @@ impl Router {
         asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
     }
 
-    /// Select a local, realtime-capable worker for the given model.
+    /// Select a local, realtime-capable worker for the given model, as the
+    /// handle a realtime session keeps to its end.
     ///
-    /// Uses the shared [`WorkerSelector`] (least-loaded) filtered to regular
-    /// HTTP workers advertising the `realtime` label, so realtime traffic
-    /// never lands on a worker that can't serve it.
+    /// Where the gateway started Grand Central the engine places the
+    /// session's set-up ([`Self::place_realtime_session`]). With no engine
+    /// it uses the shared [`WorkerSelector`] (least-loaded) filtered to
+    /// regular HTTP workers advertising the `realtime` label, so realtime
+    /// traffic never lands on a worker that can't serve it. Such a set-up
+    /// reads the registry's engine once and nothing more of the engine's.
     async fn select_realtime_worker(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
-    ) -> Result<Arc<dyn Worker>, Response> {
+    ) -> Result<Arc<dyn ExternalWorker>, Response> {
+        if let Some(placed) = self.place_realtime_session(model_id, headers) {
+            return placed;
+        }
         WorkerSelector::new(&self.worker_registry)
             .select_worker(&SelectWorkerRequest {
                 model_id,
@@ -431,6 +439,54 @@ impl Router {
                 ..Default::default()
             })
             .await
+            .map(GatewayWorker::handle)
+    }
+
+    /// [`Self::select_realtime_worker`] where the gateway started Grand
+    /// Central, and nothing with no engine. A realtime session's set-up is
+    /// a single request of its model: the engine places it by the model's
+    /// single binding over the regular HTTP pool, among the workers
+    /// advertising the `realtime` label, which is the route's rule
+    /// ([`PlacementInputs::candidate_filter`]). It states its headers and
+    /// no text.
+    ///
+    /// The gateway's own placer decides it, under a controller too: the
+    /// controller is not asked, holds no lease of the set-up and counts no
+    /// send of it. The placement writes no row of the selection metric, as
+    /// the set-up writes none with no engine
+    /// ([`placement::OwnPlacer::select_single_uncounted`]).
+    ///
+    /// A set-up the engine places nowhere is answered as a typed request's
+    /// is ([`Self::selected_or_refusal`]). The handle of a placed one keeps
+    /// the session's load guard to the session's end
+    /// ([`GatewayWorker::placed`]).
+    ///
+    /// The set-up is placed under the model's own name, as a typed request
+    /// is. A REST route resolved an alias already. A WebSocket upgrade and
+    /// a WebRTC call name the model as the client wrote it, and with no
+    /// engine a worker's card takes such a name.
+    fn place_realtime_session(
+        &self,
+        model_id: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        // With no engine nothing more is read.
+        own.0?;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let canonical = workers.resolve_model_alias(model_id);
+        let model_id = canonical.as_deref().unwrap_or(model_id);
+        let realtime = |worker: &dyn Worker| worker.is_realtime_capable();
+        let inputs = PlacementInputs {
+            headers,
+            candidate_filter: Some(&realtime),
+            ..PlacementInputs::default()
+        };
+        let pool = RoutingPool::HttpRegular;
+        let selected = own.select_single_uncounted(workers, policies, model_id, pool, inputs)?;
+        let site = "Router::select_realtime_worker";
+        let placed = self.selected_or_refusal(site, model_id, selected);
+        Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
     }
 
     async fn route_realtime_rest<T: RealtimeRestRequest + Sync>(
@@ -450,7 +506,7 @@ impl Router {
             body.set_model(canonical_model.to_string());
             forward_realtime_rest(
                 RealtimeLabels::HTTP,
-                worker.map(GatewayWorker::handle),
+                worker,
                 headers,
                 &body,
                 model,
@@ -461,7 +517,7 @@ impl Router {
         } else {
             forward_realtime_rest(
                 RealtimeLabels::HTTP,
-                worker.map(GatewayWorker::handle),
+                worker,
                 headers,
                 body,
                 model,
@@ -803,7 +859,8 @@ impl Router {
                 }
             }
         };
-        let placed = match self.selected_or_refusal(attempt.model_id, selected) {
+        let site = "Router::route_typed_request";
+        let placed = match self.selected_or_refusal(site, attempt.model_id, selected) {
             Ok(placed) => placed,
             Err(refusal) => return refusal,
         };
@@ -893,9 +950,11 @@ impl Router {
     }
 
     /// The worker a typed request's placement answered, or the refusal this
-    /// router answers when the pool has none to give.
+    /// router answers when the pool has none to give. `function` names the
+    /// route in the refusal's line.
     fn selected_or_refusal(
         &self,
+        function: &'static str,
         model_id: &str,
         selected: Result<placement::Placed, placement::SingleMiss>,
     ) -> Result<placement::Placed, Response> {
@@ -933,7 +992,7 @@ impl Router {
                         placement::no_available_workers(UNAVAILABLE)
                     }
                 };
-                Err(self.report_refusal("Router::route_typed_request", model_id, refusal))
+                Err(self.report_refusal(function, model_id, refusal))
             }
         }
     }
@@ -3572,7 +3631,7 @@ impl RouterTrait for Router {
             RealtimeLabels::HTTP,
             parts,
             model.to_owned(),
-            worker.map(GatewayWorker::handle),
+            worker,
             auth_header,
             Arc::clone(&self.realtime_registry),
         )
@@ -3621,7 +3680,7 @@ impl RouterTrait for Router {
             RealtimeLabels::HTTP,
             parts.headers,
             parsed,
-            worker.map(GatewayWorker::handle),
+            worker,
             auth_header,
             bind_addr,
             self.webrtc_stun_server.clone(),
@@ -3634,6 +3693,10 @@ impl RouterTrait for Router {
         "regular"
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
+mod realtime_sessions;
 
 #[cfg(test)]
 mod tests {
@@ -4919,7 +4982,7 @@ mod tests {
         let select = || {
             let selected = router.select_worker_for_attempt(&attempt, own_placer(&router));
             let worker = router
-                .selected_or_refusal(UNKNOWN_MODEL_ID, selected)
+                .selected_or_refusal("Router::route_typed_request", UNKNOWN_MODEL_ID, selected)
                 .expect("the pool has a worker to give");
             worker.url().to_string()
         };
@@ -5537,7 +5600,7 @@ mod tests {
         PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
     }
 
-    fn streaming_router(
+    pub(super) fn streaming_router(
         policy: PolicyConfig,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
@@ -9073,10 +9136,10 @@ mod tests {
     /// made: the engine hears a failed connection, not the server's error.
     #[tokio::test]
     async fn the_engine_hears_a_failed_connection_as_the_routers_status() {
-        // A port nobody listens on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // A port nobody listens on, held refused for the whole case: a port
+        // bound and let go is drawn by a neighbouring case's listener.
+        let refused = RefusedAddress::reserve();
+        let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -9326,10 +9389,10 @@ mod tests {
     /// made: the engine hears a failed connection, not the server's error.
     #[tokio::test]
     async fn the_engine_hears_a_transcriptions_failed_send_as_the_routers_status() {
-        // A port nobody listens on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // A port nobody listens on, held refused for the whole case: a port
+        // bound and let go is drawn by a neighbouring case's listener.
+        let refused = RefusedAddress::reserve();
+        let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 

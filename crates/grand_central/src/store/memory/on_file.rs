@@ -21,10 +21,16 @@
 //! another stopped. That order is no order of age, and it moves as leases
 //! are filed and leave. The rest of the file is not seen, and the read
 //! says so: the longest on file are then those of the part read.
+//!
+//! A snapshot reads one thing more here, and by no pass: each gateway's
+//! leases in flight, which every file keeps as its leases are filed and
+//! end ([`MemoryStore::in_flight_by_gateway`]). Under a file's turn that
+//! read looks the gateways it is asked up, one at a time, as far as
+//! [`GATEWAYS_A_TURN`] of them a hold.
 
 use std::{cmp::Ordering, collections::BinaryHeap, time::Instant};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Leases, MemoryStore};
 use crate::{
@@ -39,6 +45,11 @@ use crate::{
 /// and the read says a side was left out. The bound is set by the hold of
 /// a turn: a pass that far was measured under a millisecond.
 pub(crate) const SIDES_A_TURN: usize = 4_096;
+
+/// How many gateways one hold of a file's turn looks up in the file's
+/// count of leases in flight. It is as many as a pass reads sides, so no
+/// hold of a turn grows with a fleet.
+pub(crate) const GATEWAYS_A_TURN: usize = SIDES_A_TURN;
 
 /// One side in flight of a lease on file: issued or dispatched.
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +228,31 @@ impl MemoryStore {
             kept.pass(&file.take(), SIDES_A_TURN);
         }
         (kept.sides.into_sorted_vec(), kept.left_out)
+    }
+
+    /// Each named gateway's leases with a side in flight, over every file:
+    /// `counts` names the gateways, and each gains what a file keeps of it
+    /// ([`Leases::flown`]). A lease counts once: a pair with either side in
+    /// flight is one. A gateway `counts` does not name is not read.
+    ///
+    /// One caller: an operator's snapshot that asks the gateways slice. No
+    /// lease is read. Under a file's turn the read looks the named
+    /// gateways up in the file's own count, [`GATEWAYS_A_TURN`] of them a
+    /// hold, and lets the turn go before the next run. A file's number is
+    /// exact at its own turn, and two files are read at two instants.
+    /// Where no gateway is named, no turn is taken.
+    pub(crate) fn in_flight_by_gateway(&self, counts: &mut FxHashMap<GatewayId, u32>) {
+        for file in self.files.iter() {
+            let mut named = counts.iter_mut();
+            while named.len() > 0 {
+                let leases = file.take();
+                for (gateway, total) in named.by_ref().take(GATEWAYS_A_TURN) {
+                    if let Some(flying) = leases.in_flight.get(gateway) {
+                        *total = total.saturating_add(*flying);
+                    }
+                }
+            }
+        }
     }
 }
 

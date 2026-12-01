@@ -124,6 +124,8 @@ A host built with `worker-host` can keep a worker object for each membership row
 
 - Make the holder with `Objects::new(registry)`.
 - A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
+- A host that dials workers hands the holder its own HTTP clients with `Objects::with_http_clients`. Each object that dials over HTTP then takes its client from them: the host's request timeout, its idle timeout and its TLS settings. A client certificate in them is presented to every such worker.
+- A gRPC worker's object and one of the host-local wire take no client from them. The stock controller hands none: its discovery's workers take its found clients, and a worker a `RegisterWorker` call registered keeps the worker crate's own.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
 - A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
 - A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
@@ -416,7 +418,8 @@ These calls belong to a host's own code, not to a spec.
 - The header fields say what the host reads. Sending the header in a `DecideRequest` alone creates no key.
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
 - Under a spec that matches on a fact of the request, the host asks `AppliedSpec::key_sources_of` with the request's facts. `key_sources_for` answers none there for a model whose first binding states such a fact.
-- A host that keys so says it where it validates a spec: its catalog says `StageRegistry::keying_by_binding`. Over any other catalog the validator refuses a sessions rule beside such a match. `InProcess::place` and `InProcess::place_overriding` keep the word by themselves.
+- A host that keys so says it where it validates a spec: its catalog says `StageRegistry::keying_by_binding`. Over any other catalog the validator refuses a sessions rule beside such a match.
+- The placing calls keep that word by themselves. A host that asks the engine by them alone says `StageRegistry::asking_by_placing_calls`, the sum of such words, and no single one. [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the sum's rule.
 - A host in process does both inside `InProcess`: through `InProcess::place`, or with its own `engine::RequestMaker` through `InProcess::decide_under` or `DecisionGuard::decide_under`. That maker lends the host's lists by `engine::LendsLists`.
 - `InProcess` hands `RequestMaker::make` the applied spec of the world the decision is made under. So the key's sources and the rule that pins the key are of one generation, whatever is applied meanwhile.
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.

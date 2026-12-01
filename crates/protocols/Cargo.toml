@@ -15,7 +15,7 @@ categories = ["api-bindings", "data-structures"]
 
 [features]
 default = []
-axum = ["dep:axum", "dep:flate2", "dep:http-body", "axum/multipart", "smg-worker/axum"]
+axum = ["dep:axum", "dep:flate2", "dep:http-body", "axum/multipart", "smg-worker/axum", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 axum = { workspace = true, optional = true }

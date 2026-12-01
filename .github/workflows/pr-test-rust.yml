@@ -2308,8 +2308,10 @@ jobs:
             repository="${pinned%@*}"
             revision="${pinned##*@}"
             echo "$repository at $revision"
+            # A checkpoint can keep its chat template in a file of its own
+            # (`chat_template.jinja`) that none of its JSON files repeats.
             bash scripts/ci_retry.sh 3 30 hf download "$repository" --revision "$revision" \
-              --include '*.json' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
+              --include '*.json' --include '*.jinja' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
           done
 
       # Right after the fetch and before the tests, so a run on main that the

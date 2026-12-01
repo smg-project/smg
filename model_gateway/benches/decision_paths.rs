@@ -992,6 +992,10 @@ fn under_controller(cell: &Cell) -> Built {
     }
     let handle = runtime.handle().clone();
     let routing: Routing = Box::new(move |tokens, turn| {
+        // The whole context is this call's, not two fields of it: the
+        // link's keeper lives in the context, and a keeper that is dropped
+        // empties the cell a request asks its controller through.
+        let app = &app;
         let model = &models[(turn % models.len() as u64) as usize];
         let (registry, policies) = (&app.worker_registry, &app.policy_registry);
         handle.block_on(route_asked(registry, policies, model, Some(tokens), None))

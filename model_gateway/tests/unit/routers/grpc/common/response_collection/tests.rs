@@ -5,7 +5,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
-use smg_grpc_client::{sglang_proto as sglang, RequestDeadline};
+use smg_grpc_client::{sglang_proto as sglang, tokenspeed_proto as tokenspeed, RequestDeadline};
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
     identity::basic::{ConnectionMode, RuntimeType, WorkerLoadGuard, WorkerType},
@@ -772,7 +772,7 @@ fn prefill_prompt_logprobs_land_on_every_decode_answer() {
         .map(|_| ProtoGenerateComplete::Sglang(sglang::GenerateComplete::default()))
         .collect();
 
-    merge_prefill_logprobs(&prefill, &mut decodes);
+    merge_prefill_logprobs(Vec::from(prefill), &mut decodes);
 
     for (position, decode) in decodes.iter().enumerate() {
         assert_eq!(
@@ -798,7 +798,7 @@ fn prefill_prompt_logprobs_land_on_every_decode_answer() {
         })
         .collect();
 
-    merge_prefill_logprobs(&unscored, &mut untouched);
+    merge_prefill_logprobs(Vec::from(unscored), &mut untouched);
 
     for (position, decode) in untouched.iter().enumerate() {
         assert_eq!(
@@ -807,4 +807,139 @@ fn prefill_prompt_logprobs_land_on_every_decode_answer() {
             "untouched decode answer {position}"
         );
     }
+}
+
+/// The last decode answer takes the prefill answer's prompt logprobs as
+/// they are: its list keeps the heap address the prefill answer's had,
+/// which a copy made while the original lives cannot. So the only answer
+/// of a request costs no copy, and of several each other one takes a copy.
+#[test]
+fn the_last_decode_answer_takes_the_prefill_prompt_logprobs_without_a_copy() {
+    let scored = |tokens: u32| {
+        ProtoGenerateComplete::Sglang(sglang::GenerateComplete {
+            input_logprobs: Some(sglang::InputLogProbs {
+                token_ids: (0..tokens).collect(),
+                token_logprobs: (0..tokens)
+                    .map(|_| sglang::InputTokenLogProb { value: Some(-0.25) })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let ids_address = |answer: &ProtoGenerateComplete| {
+        answer
+            .as_sglang()
+            .input_logprobs
+            .as_ref()
+            .map(|logprobs| logprobs.token_ids.as_ptr())
+    };
+    for answers in [1_usize, 3] {
+        let prefill = vec![scored(64)];
+        let prompt_logprobs = prefill
+            .first()
+            .and_then(|answer| answer.as_sglang().input_logprobs.clone());
+        let address = prefill.first().and_then(ids_address);
+        assert!(address.is_some(), "the prefill answer holds its list");
+        let mut decodes: Vec<ProtoGenerateComplete> = (0..answers)
+            .map(|_| ProtoGenerateComplete::Sglang(sglang::GenerateComplete::default()))
+            .collect();
+
+        merge_prefill_logprobs(prefill, &mut decodes);
+
+        let moved: Vec<bool> = decodes
+            .iter()
+            .map(|decode| ids_address(decode) == address)
+            .collect();
+        let expected: Vec<bool> = (0..answers).map(|at| at + 1 == answers).collect();
+        assert_eq!(
+            moved, expected,
+            "which of {answers} decode answers hold the prefill answer's list"
+        );
+        for decode in &decodes {
+            assert_eq!(decode.as_sglang().input_logprobs, prompt_logprobs);
+        }
+    }
+}
+
+/// Whatever the two sides hold, the merge leaves the decode answers the
+/// copying merge left: the first prefill answer alone gives, an answer of
+/// another engine's variant neither gives nor takes, and a prefill that
+/// scored nothing leaves what the engine sent.
+#[test]
+fn the_merge_reads_every_shape_as_the_copying_merge() {
+    fn copying_merge(prefill: &[ProtoGenerateComplete], decodes: &mut [ProtoGenerateComplete]) {
+        if let Some(ProtoGenerateComplete::Sglang(first)) = prefill.first() {
+            if let Some(prompt_logprobs) = &first.input_logprobs {
+                for decode in decodes.iter_mut() {
+                    if let ProtoGenerateComplete::Sglang(answer) = decode {
+                        answer.input_logprobs = Some(prompt_logprobs.clone());
+                    }
+                }
+            }
+        }
+    }
+    fn same(ours: &ProtoGenerateComplete, theirs: &ProtoGenerateComplete) -> bool {
+        match (ours, theirs) {
+            (ProtoGenerateComplete::Sglang(a), ProtoGenerateComplete::Sglang(b)) => a == b,
+            (ProtoGenerateComplete::TokenSpeed(a), ProtoGenerateComplete::TokenSpeed(b)) => a == b,
+            _ => false,
+        }
+    }
+    fn all_same(ours: &[ProtoGenerateComplete], theirs: &[ProtoGenerateComplete]) -> bool {
+        ours.len() == theirs.len() && ours.iter().zip(theirs).all(|(a, b)| same(a, b))
+    }
+    let scored = |first_id: u32| {
+        ProtoGenerateComplete::Sglang(sglang::GenerateComplete {
+            input_logprobs: Some(sglang::InputLogProbs {
+                token_ids: vec![first_id, 12],
+                token_logprobs: vec![
+                    sglang::InputTokenLogProb { value: None },
+                    sglang::InputTokenLogProb { value: Some(-0.25) },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let unscored = || ProtoGenerateComplete::Sglang(sglang::GenerateComplete::default());
+    let other = || ProtoGenerateComplete::TokenSpeed(tokenspeed::GenerateComplete::default());
+    let prefills = [
+        vec![],
+        vec![scored(11)],
+        vec![unscored()],
+        vec![other()],
+        vec![unscored(), scored(11)],
+        vec![scored(11), scored(21)],
+        vec![other(), scored(11)],
+    ];
+    let decodes = [
+        vec![],
+        vec![unscored()],
+        vec![scored(31)],
+        vec![other()],
+        vec![unscored(), other()],
+        vec![other(), scored(31), unscored()],
+        vec![unscored(), scored(31), other(), other()],
+    ];
+    let mut given = 0;
+    for (prefill_shape, prefill) in prefills.iter().enumerate() {
+        for (decode_shape, sent) in decodes.iter().enumerate() {
+            let mut expected = sent.clone();
+            copying_merge(prefill, &mut expected);
+            let mut merged = sent.clone();
+
+            merge_prefill_logprobs(prefill.clone(), &mut merged);
+
+            assert!(
+                all_same(&merged, &expected),
+                "prefill shape {prefill_shape}, decode shape {decode_shape}"
+            );
+            given += usize::from(!all_same(&merged, sent));
+        }
+    }
+    assert_eq!(
+        given, 10,
+        "two prefill shapes give, each to the five decode shapes that take"
+    );
 }

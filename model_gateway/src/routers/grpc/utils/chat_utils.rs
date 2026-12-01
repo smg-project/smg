@@ -1761,6 +1761,184 @@ fn with_empty_descriptions(tools: &[Tool]) -> Vec<Tool> {
         .collect()
 }
 
+/// The least text in a request's messages, in bytes, whose render takes the
+/// blocking pool.
+///
+/// A render copies the messages' text into the prompt and holds the thread it
+/// runs on for that long: 0.12 ms at 1 MiB and 10.6 ms at 16 MiB of one
+/// message (a short template, release build, measured 2026-12-01). The pool's
+/// round trip costs the render 16 us at 16 KiB (five times the render), 53 us
+/// at 1 MiB (44 percent) and 1.07 ms at 16 MiB (10 percent): under this bound
+/// a render holds its thread for about 10 ms at most and stays in place.
+const RENDER_OFFLOAD_MIN_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of text a render copies from the messages, summed without
+/// rendering: every text of a message a client fills. That is the content,
+/// the name and the id a tool result answers, and of an assistant turn its
+/// refusal, its reasoning, its tool calls and its deprecated function call
+/// (each call's id, name and arguments). The render copies each of them as it
+/// serializes the message, also the refusal and the function call it then
+/// leaves out of the prompt. The audio reference, a provider's extension
+/// fields and the date and the location of a root message are not read.
+fn message_text_bytes(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::System { content, name, .. }
+            | ChatMessage::User { content, name, .. }
+            | ChatMessage::Developer { content, name, .. }
+            | ChatMessage::Root { content, name, .. } => {
+                content_text_bytes(content) + name.as_ref().map_or(0, String::len)
+            }
+            ChatMessage::Tool {
+                content,
+                tool_call_id,
+            } => content_text_bytes(content) + tool_call_id.len(),
+            ChatMessage::Assistant {
+                content,
+                refusal,
+                name,
+                tool_calls,
+                function_call,
+                reasoning,
+                ..
+            } => {
+                content.as_ref().map_or(0, content_text_bytes)
+                    + refusal.as_ref().map_or(0, String::len)
+                    + name.as_ref().map_or(0, String::len)
+                    + reasoning.text.as_ref().map_or(0, String::len)
+                    + tool_calls.as_deref().map_or(0, |calls| {
+                        calls
+                            .iter()
+                            .map(|call| call.id.len() + call_text_bytes(&call.function))
+                            .sum::<usize>()
+                    })
+                    + function_call.as_deref().map_or(0, call_text_bytes)
+            }
+            ChatMessage::Function { content, name } => {
+                content.as_ref().map_or(0, String::len) + name.len()
+            }
+        })
+        .sum()
+}
+
+/// The bytes of text in one message's content.
+fn content_text_bytes(content: &MessageContent) -> usize {
+    match content {
+        MessageContent::Text(text) => text.len(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| part.text().map_or(0, str::len))
+            .sum(),
+    }
+}
+
+/// The bytes of a call's name and arguments.
+fn call_text_bytes(call: &FunctionCallResponse) -> usize {
+    call.name.len() + call.arguments.as_ref().map_or(0, String::len)
+}
+
+/// [`process_chat_messages_with_kept_calls`] for the chat preparation: in
+/// place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text; from there on as
+/// one job on the blocking pool behind the [`encode_permits`], so a long
+/// render holds no runtime thread. `rendered` is [`request_as_rendered`] of
+/// `request`: the request itself is shared with the job, a narrowed copy is
+/// lent to it and handed back with the render, and neither is copied. The
+/// job runs inside the span the request's task is in, so a line the render
+/// logs names its request as a render in place does. A render that panics
+/// goes on unwinding in the request's task, where a render
+/// in place would have raised it; a job the pool ends before it ran (a
+/// runtime that shuts down) took the lent copy with it: the request is
+/// narrowed again and rendered in place.
+///
+/// `call_turns` and `needs_tool_descriptions` are the two askers of the
+/// render, borrowed from the request's task: a render in place is handed
+/// them as they are. A job on the pool borrows nothing of that task, so
+/// `owned_askers` makes the same two over handles of their own; it is called
+/// from the bound on alone, and the job asks what it made where a render in
+/// place asks the borrowed two: each once at most.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of the render it wraps, and its two askers once more for the pool"
+)]
+pub(crate) async fn render_chat_blocking<'a, T, D>(
+    request: &'a Arc<ChatCompletionRequest>,
+    rendered: &mut std::borrow::Cow<'a, ChatCompletionRequest>,
+    tokenizer: &Arc<dyn Tokenizer>,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+    call_turns: &(dyn Fn() -> CallTurns + Sync),
+    needs_tool_descriptions: &(dyn Fn() -> bool + Sync),
+    owned_askers: impl FnOnce() -> (T, D),
+) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError>
+where
+    T: Fn() -> CallTurns + Send + 'static,
+    D: Fn() -> bool + Send + 'static,
+{
+    if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
+        return process_chat_messages_with_kept_calls(
+            rendered,
+            &**tokenizer,
+            placeholder_tokens,
+            media_order,
+            provider,
+            call_turns,
+            needs_tool_descriptions,
+        );
+    }
+    let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
+        std::borrow::Cow::Owned(narrowed) => Some(narrowed),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let (shared, on_pool, placeholders) = (
+        Arc::clone(request),
+        Arc::clone(tokenizer),
+        placeholder_tokens.cloned(),
+    );
+    let (turns_on_pool, descriptions_on_pool) = owned_askers();
+    // The semaphore is never closed, so a permit is always handed.
+    let permit = encode_permits().acquire().await.ok();
+    let span = tracing::Span::current();
+    let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+        let render = process_chat_messages_with_kept_calls(
+            narrowed.as_ref().unwrap_or(&*shared),
+            &*on_pool,
+            placeholders.as_ref(),
+            media_order,
+            provider,
+            &turns_on_pool,
+            &descriptions_on_pool,
+        );
+        (render, narrowed)
+    });
+    match job.await {
+        Ok((render, narrowed)) => {
+            if let Some(narrowed) = narrowed {
+                *rendered = std::borrow::Cow::Owned(narrowed);
+            }
+            render
+        }
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => {
+                *rendered = request_as_rendered(request);
+                process_chat_messages_with_kept_calls(
+                    rendered,
+                    &**tokenizer,
+                    placeholder_tokens,
+                    media_order,
+                    provider,
+                    call_turns,
+                    needs_tool_descriptions,
+                )
+            }
+        },
+    }
+}
+
 /// [`process_chat_messages_with_placeholders`] with what the prepared set of
 /// the request's tools keeps for its forced calls (`prepared_tools`), where
 /// the table keeps the set: the chat preparation hands it to the constraint

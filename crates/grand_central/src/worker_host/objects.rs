@@ -49,7 +49,9 @@ use super::{
     found::{as_built, engine_of},
     kv_tables::KvTables,
     membership_writer::RowRevision,
-    object::{builder, dial_address, external, status, takes_default, thresholds, unchecked},
+    object::{
+        builder, dial_address, dials_http, external, status, takes_default, thresholds, unchecked,
+    },
     remainder::RowRemainder,
     steps::DISCOVERY,
 };
@@ -82,6 +84,21 @@ use self::since::Since;
 /// How a status write dates a row's word: [`Since::follow`] behind a write
 /// of one status, [`Since::anew`] behind a cut laid whole.
 type Dating = fn(&Since, ObjectStatus, Instant);
+
+/// Says once a process that the host's own client cache built no client,
+/// with the cause the cache returns. Every row asks that cache for the
+/// same client, so a fleet of them is one fact. Each object that dials
+/// over HTTP then keeps the worker crate's own client.
+fn say_no_host_client(cause: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        warn!(
+            cause,
+            "the host's HTTP client for its workers was not built: each object that dials over \
+             HTTP keeps the worker crate's own"
+        );
+    }
+}
 
 /// A row and the object that stands for it: four pointers. A copy names
 /// the same remainder, the same object, the same count and the same word
@@ -360,6 +377,10 @@ pub struct Objects<G> {
     /// found dials with, where the host handed them
     /// ([`Self::with_found_http_clients`]).
     found_clients: Option<Arc<WorkerHttpClientCache>>,
+    /// The host's own HTTP clients, which the object of every row that
+    /// dials over HTTP takes its client from, where the host handed them
+    /// ([`Self::with_http_clients`]).
+    http_clients: Option<Arc<WorkerHttpClientCache>>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
     /// The host's own names for models, an alias to its model, where the
@@ -486,6 +507,7 @@ impl<G: Generation> Objects<G> {
             connector: None,
             found: None,
             found_clients: None,
+            http_clients: None,
             host_local_unchecked: false,
             model_aliases: HashMap::new(),
             overload_defaults: None,
@@ -570,6 +592,30 @@ impl<G: Generation> Objects<G> {
     #[must_use]
     pub(crate) fn with_found_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.found_clients = Some(clients);
+        self
+    }
+
+    /// Hand the object of each row that dials over HTTP its client from
+    /// `clients`, the host's own cache, when it is built: so a worker of
+    /// another's list is dialed with the host's request timeout, its pooled
+    /// connection's idle timeout and its private CAs, as a worker the host
+    /// registers is. A row states no pool and no HTTP version of its own:
+    /// its client is the cache's for the default pool, over HTTP/1.1 on a
+    /// clear-text URL.
+    ///
+    /// The cache carries what the host built it with. Where that holds a
+    /// client certificate, every such worker is presented it: a host that
+    /// follows a list it did not write builds this cache with none.
+    ///
+    /// A gRPC row and a row of the host-local wire keep the worker crate's
+    /// own client, unbuilt. Under the stock controller, a row its own
+    /// discovery made keeps the client that controller builds for such
+    /// rows. An object takes its client at its build: one that stands
+    /// keeps it. Where the cache builds no client, one warning a process
+    /// says so, and each object keeps the worker crate's own.
+    #[must_use]
+    pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.http_clients = Some(clients);
         self
     }
 
@@ -1140,23 +1186,27 @@ impl<G: Generation> Objects<G> {
             worker = worker.engine_connector(Arc::clone(connector));
         }
         // What the host handed the holder for the rows its own discovery
-        // made: its found credential, and the clients such a worker is
-        // dialed with. A row of any other maker takes neither. A row
-        // states no pool and no HTTP version of its own.
-        if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY) {
-            if let Some(credential) = &self.found {
-                worker = worker.api_key(credential.clone());
-            }
-            if let Some(clients) = &self.found_clients {
-                match clients.get(&HttpPoolConfig::default(), false) {
-                    Ok(client) => worker = worker.http_client(client),
-                    Err(reason) => warn!(
-                        worker = ?row.id,
-                        reason,
-                        "the HTTP client of a found worker was not built: its object dials with \
-                         the worker crate's own"
-                    ),
-                }
+        // made: its found credential. A row of any other maker takes none.
+        let found = matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY);
+        if let Some(credential) = self.found.as_ref().filter(|_| found) {
+            worker = worker.api_key(credential.clone());
+        }
+        // The one cache the object's HTTP client comes from: the found
+        // clients for a row the host's own discovery made, where the host
+        // handed them, else the host's own where the row dials over HTTP. A
+        // row states no pool and no HTTP version of its own.
+        let found_clients = self.found_clients.as_ref().filter(|_| found);
+        let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
+        if let Some(clients) = found_clients.or_else(host_clients) {
+            match clients.get(&HttpPoolConfig::default(), false) {
+                Ok(client) => worker = worker.http_client(client),
+                Err(reason) if found_clients.is_some() => warn!(
+                    worker = ?row.id,
+                    reason,
+                    "the HTTP client of a found worker was not built: its object dials with \
+                     the worker crate's own"
+                ),
+                Err(reason) => say_no_host_client(&reason),
             }
         }
         worker.build()

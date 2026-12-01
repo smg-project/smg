@@ -207,8 +207,15 @@ impl WordArena {
     // ---- hash arrays: [used | capacity << 32][refs][hash; capacity], data = start + 2 ----
 
     /// A hash array holding `contents` with room for at least `capacity`; returns the data start.
-    pub(super) fn alloc_array(&self, contents: &[u64], capacity: usize) -> u32 {
-        let wanted = array_class(capacity.max(contents.len()).max(8));
+    /// The words come off an iterator of known length, so a caller hands them where they lie
+    /// and builds no list of its own.
+    pub(super) fn alloc_array(
+        &self,
+        contents: impl ExactSizeIterator<Item = u64>,
+        capacity: usize,
+    ) -> u32 {
+        let len = contents.len();
+        let wanted = array_class(capacity.max(len).max(8));
         // A freed array of the wanted class, else of one up to an octave larger: fresh words
         // are bumped only when nothing in that range is free, so the free lists of neighbouring
         // classes do not fill while others bump (churn moves arrays between classes as runs
@@ -223,14 +230,12 @@ impl WordArena {
             recycled
         };
         let data = start + 2;
-        for (slot, &hash) in self.words(data, contents.len()).iter().zip(contents) {
+        for (slot, hash) in self.words(data, len).iter().zip(contents) {
             slot.store(hash, Ordering::Relaxed);
         }
         self.word(start + 1).store(1, Ordering::Relaxed);
-        self.word(start).store(
-            pack(contents.len() as u32, capacity as u32),
-            Ordering::Release,
-        );
+        self.word(start)
+            .store(pack(len as u32, capacity as u32), Ordering::Release);
         data
     }
 

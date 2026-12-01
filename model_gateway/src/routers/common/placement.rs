@@ -766,11 +766,14 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// put in force, and every request for a model no worker serves would walk
 /// them. The engine decides and refuses over such a list as over any, and
 /// the value it makes falls with the call.
+///
+/// `COUNTED` says whether the placement writes its row of the selection
+/// metric ([`placed_of`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn placed_by_engine(
+fn placed_by_engine<const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -782,7 +785,7 @@ fn placed_by_engine(
 ) -> Result<Placed, SingleMiss> {
     with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
         let seen = cache_trace::observe(lent.workers);
-        placed_of(policies, model_id, seen, engine.place(request))
+        placed_of::<COUNTED>(policies, model_id, seen, engine.place(request))
     })
 }
 
@@ -832,8 +835,14 @@ fn with_single_request<R>(
 /// or a controller's as placed here: the selection metric, the match ratio
 /// and the traced row of [`placed_by_engine`], over `seen`, the list as it
 /// stood ahead of the call that answered.
+///
+/// `COUNTED` says whether the answer writes its row of the selection
+/// metric. One road writes none: a realtime session's set-up, which counts
+/// no selection with no engine either
+/// ([`OwnPlacer::select_single_uncounted`]). Everything else of an answer is
+/// kept for both.
 #[inline(always)]
-fn placed_of(
+fn placed_of<const COUNTED: bool>(
     policies: &PolicyRegistry,
     model_id: &str,
     seen: Option<cache_trace::Observed>,
@@ -847,17 +856,19 @@ fn placed_of(
             return Err(SingleMiss::of(unplaced));
         }
     };
-    let counted_under = if placement.profile.is_empty() {
-        policies.policy_name()
-    } else {
-        placement.profile
-    };
-    Metrics::record_worker_selection(
-        metrics_labels::WORKER_REGULAR,
-        placement.worker.connection_mode().as_metric_label(),
-        model_id,
-        counted_under,
-    );
+    if COUNTED {
+        let counted_under = if placement.profile.is_empty() {
+            policies.policy_name()
+        } else {
+            placement.profile
+        };
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            placement.worker.connection_mode().as_metric_label(),
+            model_id,
+            counted_under,
+        );
+    }
     observe_match_ratio(placement.overlap.blocks, placement.overlap.of);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
@@ -883,13 +894,13 @@ fn placed_of(
 /// [`select_single`] where the gateway started Grand Central, out of
 /// line: the engine places the request over the pool's list of the model's
 /// snapshot as it stands now. `stated` is the route's call, handed on
-/// unmade.
+/// unmade. `COUNTED` is the answer's ([`placed_of`]).
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn single_by_engine(
+fn single_by_engine<const COUNTED: bool>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -900,7 +911,7 @@ fn single_by_engine(
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    single_of_by_engine(
+    single_of_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated,
     )
 }
@@ -914,13 +925,13 @@ fn single_by_engine(
 /// wire, and the engine decides among the workers on the request's. The
 /// engine keeps a list's turn and its records with the list, so they are
 /// the pool's. The route's call that states the request ([`Stated`]) is
-/// made here.
+/// made here. `COUNTED` is the answer's ([`placed_of`]).
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn single_of_by_engine(
+fn single_of_by_engine<const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -934,7 +945,7 @@ fn single_of_by_engine(
     let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
     let ring = ring.lent();
     let lent = snapshot.lent(pool);
-    placed_by_engine(engine, policies, model_id, lent, ring, wire, inputs, stated)
+    placed_by_engine::<COUNTED>(engine, policies, model_id, lent, ring, wire, inputs, stated)
 }
 
 /// Pick one worker for `model_id` from `pool`, or say what the placement
@@ -1020,13 +1031,43 @@ impl OwnPlacer {
         stated: impl FnOnce() -> Stated,
     ) -> Result<Placed, SingleMiss> {
         if let Some(engine) = self.0 {
-            return single_by_engine(
+            return single_by_engine::<true>(
                 engine, registry, policies, model_id, pool, wire, inputs, stated,
             );
         }
         classic_single(registry, policies, model_id, pool, wire, inputs)
             .map(Placed::from)
             .ok_or(SingleMiss::UNSAID)
+    }
+
+    /// [`Self::select_single`] for a realtime session's set-up, under an
+    /// engine alone: the engine places it as any single request of the
+    /// model, and the answer writes no row of the selection metric
+    /// ([`placed_of`]). It runs the engine's arm of that front, the same
+    /// function under the other word of its count, and states nothing more
+    /// of the request. With no engine it answers nothing: the route then
+    /// runs the selection it ran before the engine, which is not a placement
+    /// of this file.
+    #[inline(always)]
+    pub(crate) fn select_single_uncounted(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: PlacementInputs<'_>,
+    ) -> Option<Result<Placed, SingleMiss>> {
+        let engine = self.0?;
+        Some(single_by_engine::<false>(
+            engine,
+            registry,
+            policies,
+            model_id,
+            pool,
+            None,
+            inputs,
+            Stated::nothing,
+        ))
     }
 
     /// [`select_single_of`], by the engine this placer holds.
@@ -1047,7 +1088,7 @@ impl OwnPlacer {
         stated: impl FnOnce() -> Stated,
     ) -> Result<Placed, SingleMiss> {
         if let Some(engine) = self.0 {
-            return single_of_by_engine(
+            return single_of_by_engine::<true>(
                 engine, policies, model_id, snapshot, pool, wire, inputs, stated,
             );
         }
@@ -1129,9 +1170,9 @@ pub(crate) enum Decider {
 /// A single placement that is asked of this gateway's controller. It holds
 /// the gateway's own engine, which makes the request and decides it where
 /// no answer comes, and the gateway's side of the controller. The route
-/// keeps it until the answer is placed: the ask borrows it. The registry
-/// lets go of its own at the gateway's leave
-/// ([`PolicyRegistry::leave_controller`]), and a request that asks then
+/// keeps it until the answer is placed: the ask borrows it. The registry's
+/// cell is emptied at the gateway's leave
+/// ([`PolicyRegistry::controller`]), and a request that asks then
 /// still asks and reports over the link it holds here.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct Asking {
@@ -1309,7 +1350,7 @@ impl AskedSingle<'_> {
         let ring = ring.lent();
         with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
             let seen = cache_trace::observe(lent.workers);
-            placed_of(policies, model_id, seen, asked.place(request))
+            placed_of::<true>(policies, model_id, seen, asked.place(request))
         })
     }
 }
@@ -10903,6 +10944,97 @@ pub(crate) mod tests {
         let policies = PolicyRegistry::of_config(&config);
         assert!(policies.runs_supplied_document());
         policies
+    }
+
+    /// A gateway takes a spec that states a sessions rule beside a match on
+    /// a fact of the request: its table of stages says the word of the
+    /// placing calls, whose sum opens the rule (`RouterConfig::hosted_stages`).
+    /// The spec goes the start's own way: the builder reads the file, the
+    /// document in force is the supplied one, and the gateway's check takes
+    /// it over its stock table. The placement then pins a keyed request
+    /// under the binding that takes it. A session's long prompts go under
+    /// the first binding and its short ones under the second, to one
+    /// worker: the bindings of a model share a key's pin. A request that
+    /// carries no key takes the list's turns under either binding, and the
+    /// session's pin stands behind them.
+    #[test]
+    fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
+        use crate::config::RouterConfig;
+
+        fn sent(
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            tokens: &[u32],
+            headers: &HeaderMap,
+        ) -> String {
+            let inputs = PlacementInputs {
+                tokens: Some(tokens),
+                headers: Some(headers),
+                ..Default::default()
+            };
+            let placed = answered(registry, policies, inputs);
+            let url = placed.worker().url().to_owned();
+            // Sent and ended, as a route does: the guard is the send, and
+            // its drop the end.
+            drop(placed.into_guard(None));
+            url
+        }
+
+        let text = "apiVersion: smg.policy/v1\n\
+                    view:\n  headers: [x-talk]\n\
+                    profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
+                    bindings:\n\
+                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n\
+                    - match: {model: \"*\"}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n";
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("routing.yaml");
+        let path = path.to_str().expect("a UTF-8 path");
+        std::fs::write(path, text).expect("the document is written");
+        let config = RouterConfig::builder()
+            .regular_mode(vec!["http://h:1".to_string()])
+            .grand_central(true)
+            .maybe_policy_spec_path(Some(path))
+            .build()
+            .expect("the builder takes the supplied spec");
+        let in_force = config
+            .policy_document_in_force()
+            .expect("a document in force");
+        assert_eq!(in_force.bindings.len(), 2, "the supplied document");
+        assert!(in_force
+            .bindings
+            .iter()
+            .all(|binding| binding.sessions.is_some()));
+        let spec = config
+            .hosted_policy(&in_force, RouterConfig::stock_stages())
+            .expect("the gateway's check takes a rule beside a match");
+        let policies = PolicyRegistry::of_config(&config);
+        assert!(policies.runs_supplied_document());
+        engine_on(&policies, spec);
+
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3", "http://h:4"]);
+        let mut session = HeaderMap::new();
+        session.insert("x-talk", "s-1".parse().expect("a header value"));
+        let plain = HeaderMap::new();
+        let (long, short): (Vec<u32>, Vec<u32>) = ((0..300).collect(), (0..4).collect());
+
+        let owner = sent(&registry, &policies, &long, &session);
+        for turn in 0..8 {
+            let again = sent(&registry, &policies, &long, &session);
+            assert_eq!(again, owner, "turn {turn} of the session's long prompts");
+        }
+        for turn in 0..4 {
+            let again = sent(&registry, &policies, &short, &session);
+            assert_eq!(again, owner, "turn {turn} of the session's short prompts");
+        }
+        let turns = |tokens: &[u32]| -> std::collections::BTreeSet<String> {
+            (0..8)
+                .map(|_| sent(&registry, &policies, tokens, &plain))
+                .collect()
+        };
+        let (of_long, of_short) = (turns(&long), turns(&short));
+        assert!(of_long.len() > 1, "{of_long:?}");
+        assert!(of_short.len() > 1, "{of_short:?}");
+        assert_eq!(sent(&registry, &policies, &long, &session), owner);
     }
 
     /// A traced single request Grand Central placed records one row, as

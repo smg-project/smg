@@ -1746,6 +1746,160 @@ async fn an_eviction_reads_the_list_of_an_identifier_a_fixed_number_of_times_ove
     }
 }
 
+/// A store of a response under a new id reads no listed id, whatever the
+/// count of the responses its safety identifier lists, and each is listed
+/// once.
+#[tokio::test]
+async fn a_store_under_a_new_id_reads_no_listed_id() {
+    let store = MemoryResponseStorage::new();
+    let before = listed_ids_read();
+    for _ in 0..200 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("one".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 200 stores under one identifier"
+    );
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 200);
+}
+
+/// A record stored again under its id with another safety identifier leaves
+/// its id in the list of the old one, also when the record is deleted. A new
+/// record under that id with the old identifier is then listed once, and a
+/// record stored again with its own identifier stays listed once.
+#[tokio::test]
+async fn an_id_left_in_the_list_of_an_old_identifier_is_listed_once_when_it_returns() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("old".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    for identifier in ["old", "new"] {
+        let mut again = StoredResponse::new(None);
+        again.id = id.clone();
+        again.safety_identifier = Some(identifier.to_string());
+        store.store_response(again).await.unwrap();
+    }
+    store.delete_response(&id).await.unwrap();
+    let mut back = StoredResponse::new(None);
+    back.id = id.clone();
+    back.safety_identifier = Some("old".to_string());
+    store.store_response(back).await.unwrap();
+    let listed = store
+        .list_identifier_responses("old", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.iter().filter(|response| response.id == id).count(),
+        1,
+        "the returned id in the list of its old identifier"
+    );
+}
+
+/// A record stored first with no safety identifier and again under its id
+/// with one leaves no id in another list: the stores behind it read no listed
+/// id, and the record is listed once.
+#[tokio::test]
+async fn a_first_identifier_of_a_record_leaves_the_later_stores_without_a_walk() {
+    let store = MemoryResponseStorage::new();
+    let bare = StoredResponse::new(None);
+    let id = bare.id.clone();
+    store.store_response(bare).await.unwrap();
+    let mut named = StoredResponse::new(None);
+    named.id = id.clone();
+    named.safety_identifier = Some("one".to_string());
+    store.store_response(named).await.unwrap();
+    let before = listed_ids_read();
+    for _ in 0..50 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("one".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 50 stores behind a first identifier"
+    );
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 51);
+    assert_eq!(
+        listed.iter().filter(|response| response.id == id).count(),
+        1,
+        "the record that took its first identifier in the list"
+    );
+}
+
+/// A record stored again under its id with no safety identifier leaves its
+/// id in the list of the one it had: stored once more with that identifier,
+/// it is listed once.
+#[tokio::test]
+async fn an_id_left_by_a_record_stored_again_with_no_identifier_is_listed_once_when_it_returns() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("one".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    let mut bare = StoredResponse::new(None);
+    bare.id = id.clone();
+    store.store_response(bare).await.unwrap();
+    let mut back = StoredResponse::new(None);
+    back.id = id.clone();
+    back.safety_identifier = Some("one".to_string());
+    store.store_response(back).await.unwrap();
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.iter().filter(|response| response.id == id).count(),
+        1,
+        "the returned id in the list of the identifier it had"
+    );
+}
+
+/// A clear takes every list with it, so the stores behind it read no listed
+/// id, also where a record was stored again with another safety identifier
+/// before the clear.
+#[tokio::test]
+async fn a_clear_behind_a_moved_record_leaves_the_later_stores_without_a_walk() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("old".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    let mut again = StoredResponse::new(None);
+    again.id = id;
+    again.safety_identifier = Some("new".to_string());
+    store.store_response(again).await.unwrap();
+    store.clear();
+    let before = listed_ids_read();
+    for _ in 0..50 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("one".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 50 stores behind a clear"
+    );
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 50);
+}
+
 /// The sweep of unstored responses drops many of one safety identifier in a
 /// pass that reads the list of that identifier once.
 #[tokio::test]
