@@ -769,6 +769,19 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 ///
 /// `COUNTED` says whether the placement writes its row of the selection
 /// metric ([`placed_of`]).
+///
+/// `answer` is what the gateway's controller answered for the request,
+/// where the route asked it ([`Asking::ask`]) and holds the answer. The
+/// request is then placed by that answer, over the request as it is stated
+/// here ([`AskedSingle::placed`]). A route that holds none hands none, and
+/// the engine places the request. No other place knows who answers. The
+/// answer is one pointer wide ([`AskedSingle`]): a selection is handed one
+/// word, and a request that holds none pays one test of it.
+///
+/// Laid by force into the engine's arm over a snapshot, its one caller
+/// ([`single_of_by_engine`]): the arm is one function, with no call
+/// between the route's statement and the engine.
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
@@ -782,10 +795,15 @@ fn placed_by_engine<const COUNTED: bool>(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: Stated,
+    answer: Option<AskedSingle<'_>>,
 ) -> Result<Placed, SingleMiss> {
     with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
         let seen = cache_trace::observe(lent.workers);
-        placed_of::<COUNTED>(policies, model_id, seen, engine.place(request))
+        let answer = match answer {
+            Some(asked) => asked.placed(request),
+            None => engine.place(request),
+        };
+        placed_of::<COUNTED>(policies, model_id, seen, answer)
     })
 }
 
@@ -912,12 +930,13 @@ fn single_by_engine<const COUNTED: bool>(
 ) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
     single_of_by_engine::<COUNTED>(
-        engine, policies, model_id, &snapshot, pool, wire, inputs, stated,
+        engine, policies, model_id, &snapshot, pool, wire, inputs, stated, None,
     )
 }
 
-/// [`select_single_of`] where the gateway started Grand Central, out of
-/// line: the engine places the request over the pool's list as the snapshot
+/// The placer's selection over a snapshot where the gateway started Grand
+/// Central ([`OwnPlacer::select_single_of`]), out of line: the engine
+/// places the request over the pool's list as the snapshot
 /// lends it ([`ModelWorkerSnapshot::lent`]), on the hash ring of that
 /// snapshot ([`ModelRing::of`]). A request pinned to a wire, as a retry is
 /// to its retained plan's, is placed over the same list and stays on the
@@ -925,7 +944,9 @@ fn single_by_engine<const COUNTED: bool>(
 /// wire, and the engine decides among the workers on the request's. The
 /// engine keeps a list's turn and its records with the list, so they are
 /// the pool's. The route's call that states the request ([`Stated`]) is
-/// made here. `COUNTED` is the answer's ([`placed_of`]).
+/// made here. `COUNTED` is the answer's ([`placed_of`]). `answer` is the
+/// controller's answer the route holds for the request, or none
+/// ([`placed_by_engine`]).
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -940,12 +961,15 @@ fn single_of_by_engine<const COUNTED: bool>(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
+    answer: Option<AskedSingle<'_>>,
 ) -> Result<Placed, SingleMiss> {
     let stated = stated();
     let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
     let ring = ring.lent();
     let lent = snapshot.lent(pool);
-    placed_by_engine::<COUNTED>(engine, policies, model_id, lent, ring, wire, inputs, stated)
+    placed_by_engine::<COUNTED>(
+        engine, policies, model_id, lent, ring, wire, inputs, stated, answer,
+    )
 }
 
 /// Pick one worker for `model_id` from `pool`, or say what the placement
@@ -953,9 +977,10 @@ fn single_of_by_engine<const COUNTED: bool>(
 /// the engine says what a route answers by ([`miss_failure`]). Records the
 /// selection metric under the chosen worker's own transport label.
 ///
-/// This function and its sibling ([`select_single_of`]) are thin fronts,
-/// always inlined where a route calls them. Each reads the registry's
-/// engine once. Where the gateway started none it calls the classic
+/// This function and the placer's selection over a snapshot
+/// ([`OwnPlacer::select_single_of`]) are thin fronts, always inlined where
+/// a route calls them. The registry's engine is read once a request.
+/// Where the gateway started none each calls the classic
 /// selection, which stands as its own function as it did before the engine
 /// and answers the worker's handle alone. Where it started one the engine
 /// places the request, out of line.
@@ -1070,7 +1095,17 @@ impl OwnPlacer {
         ))
     }
 
-    /// [`select_single_of`], by the engine this placer holds.
+    /// [`Self::select_single`] over `pool` of a snapshot the caller read
+    /// something else from too, so that both come from one membership
+    /// generation: the pool's window floor, or the list a route judges its
+    /// own refusals from, as the multipart transcription does. The pool is
+    /// borrowed from the snapshot: the selection takes no count of the
+    /// list. It keeps its name on the way to the policy.
+    ///
+    /// `answer` is the controller's answer the route holds for the request,
+    /// where it asked ([`Asking::ask`]): the request is placed by it over
+    /// the same list, under the same inputs ([`placed_by_engine`]). A route
+    /// that holds none hands a literal none.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -1086,12 +1121,15 @@ impl OwnPlacer {
         wire: Option<WireConstraint>,
         inputs: PlacementInputs<'_>,
         stated: impl FnOnce() -> Stated,
+        answer: Option<AskedSingle<'_>>,
     ) -> Result<Placed, SingleMiss> {
         if let Some(engine) = self.0 {
             return single_of_by_engine::<true>(
-                engine, policies, model_id, snapshot, pool, wire, inputs, stated,
+                engine, policies, model_id, snapshot, pool, wire, inputs, stated, answer,
             );
         }
+        // No answer stands under no engine but by a fault: only a gateway
+        // that runs an engine asks. Its drop here gives the lease up.
         classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
             .map(Placed::from)
             .ok_or(SingleMiss::UNSAID)
@@ -1111,34 +1149,7 @@ fn classic_single(
     inputs: PlacementInputs<'_>,
 ) -> Option<Arc<dyn Worker>> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    classic_single_of(registry, policies, model_id, &snapshot, pool, wire, inputs)
-}
-
-/// [`select_single`] over `pool` of a snapshot the caller read something
-/// else from too, so that both come from one membership generation: the
-/// pool's window floor, or the list a route judges its own refusals from,
-/// as the multipart transcription does. The pool is borrowed from the
-/// snapshot: the selection takes no count of the list. It keeps its name
-/// on the way to the policy.
-#[inline(always)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the placement's own arguments, and what the request states for the engine"
-)]
-pub(crate) fn select_single_of(
-    registry: &WorkerRegistry,
-    policies: &PolicyRegistry,
-    model_id: &str,
-    snapshot: &ModelWorkerSnapshot,
-    pool: RoutingPool,
-    wire: Option<WireConstraint>,
-    inputs: PlacementInputs<'_>,
-    stated: impl FnOnce() -> Stated,
-) -> Result<Placed, SingleMiss> {
-    let own = OwnPlacer(policies.engine());
-    own.select_single_of(
-        registry, policies, model_id, snapshot, pool, wire, inputs, stated,
-    )
+    classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
 
 /// How long a single request waits for its controller's decision before the
@@ -1206,7 +1217,7 @@ impl Asking {
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
-    /// else from too ([`select_single_of`]). The route places the answer
+    /// else from too ([`OwnPlacer::select_single_of`]). The route places the answer
     /// over the snapshot it reads behind the wait
     /// ([`AskedSingle::place_of`]).
     pub(crate) fn ask_of(
@@ -1263,8 +1274,18 @@ pub(crate) type Ask<'k> = Pin<Box<dyn Future<Output = AskedSingle<'k>> + Send + 
 /// A controller's answer for one single request, waited for and not placed
 /// yet, with what the first half stated of the request beside its inputs:
 /// the pool, the wire and the route's own statement.
+///
+/// The value is one pointer wide: the ask makes one box where it ends. An
+/// answer goes on by value down a route's selection, and most requests
+/// hold none: an option of it is one word, and a request that holds none
+/// pays one test of it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct AskedSingle<'k> {
+pub(crate) struct AskedSingle<'k>(Box<Answered<'k>>);
+
+/// What an answer's carrier keeps behind its one pointer
+/// ([`AskedSingle`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Answered<'k> {
     asked: Asked<'k, ModelWorkerSnapshot>,
     engine: &'static InProcess,
     pool: RoutingPool,
@@ -1300,10 +1321,25 @@ impl AskedSingle<'_> {
     ) -> Result<Placed, SingleMiss> {
         match self.0 {}
     }
+
+    /// Never called: there is no answer to place.
+    fn placed<'a>(self, _: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        match self.0 {}
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl AskedSingle<'_> {
+    /// The request placed by the controller's answer, over `request`: the
+    /// request as the route's own selection states it behind the wait. It
+    /// is the crate's second half on the answer this carries
+    /// ([`smg_grand_central::engine::Asked::place`]), for the one body of a
+    /// single placement ([`placed_by_engine`]). What the first half stated
+    /// beside its inputs is not read here: the selection states it again.
+    fn placed<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        self.0.asked.place(request)
+    }
+
     /// Places the request the controller was asked about, over the pool's
     /// list of the model's snapshot as it stands now: the second half of
     /// the asked placement ([`Asking::ask`]). `inputs` state the request
@@ -1338,13 +1374,13 @@ impl AskedSingle<'_> {
         snapshot: &ModelWorkerSnapshot,
         inputs: PlacementInputs<'_>,
     ) -> Result<Placed, SingleMiss> {
-        let Self {
+        let Answered {
             asked,
             engine,
             pool,
             wire,
             stated,
-        } = self;
+        } = *self.0;
         let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
         let lent = snapshot.lent(pool);
         let ring = ring.lent();
@@ -1380,18 +1416,39 @@ fn single_ask<'k>(
         engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT)
     });
     Box::pin(async move {
-        AskedSingle {
+        AskedSingle(Box::new(Answered {
             asked: ask.await,
             engine,
             pool,
             wire,
             stated,
-        }
+        }))
     })
 }
 
-/// [`select_single_of`] by the classic policies.
+/// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
+/// route that read a snapshot of its own calls it, and the call stays small
+/// where the route's own code is built around it.
+#[inline(never)]
 fn classic_single_of(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: PlacementInputs<'_>,
+) -> Option<Arc<dyn Worker>> {
+    classic_over(registry, policies, model_id, snapshot, pool, wire, inputs)
+}
+
+/// The classic selection over `pool` of a snapshot: one source body, laid
+/// into its two callers by force. Left to the compiler it stood inside
+/// [`classic_single`] in one build and out of line in the next, 21
+/// instructions a request apart. So each caller is one function in every
+/// build, as [`classic_single`] was before.
+#[inline(always)]
+fn classic_over(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -8245,17 +8302,19 @@ pub(crate) mod tests {
         let snapshot = registry.get_routing_snapshot(MODEL);
         drop(select_single(&registry, &policies, MODEL, pool, None, inputs, limit(64)).unwrap());
         drop(
-            select_single_of(
-                &registry,
-                &policies,
-                MODEL,
-                &snapshot,
-                pool,
-                None,
-                inputs,
-                limit(65),
-            )
-            .unwrap(),
+            OwnPlacer(policies.engine())
+                .select_single_of(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    &snapshot,
+                    pool,
+                    None,
+                    inputs,
+                    limit(65),
+                    None,
+                )
+                .unwrap(),
         );
         // A request that states none adds no word.
         drop(
@@ -8280,10 +8339,11 @@ pub(crate) mod tests {
         let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let unread = || -> Stated { panic!("a classic placement is handed nothing of it") };
         assert!(select_single(&registry, &classic, MODEL, pool, None, inputs, unread).is_ok());
-        assert!(select_single_of(
-            &registry, &classic, MODEL, &snapshot, pool, None, inputs, unread
-        )
-        .is_ok());
+        assert!(OwnPlacer(classic.engine())
+            .select_single_of(
+                &registry, &classic, MODEL, &snapshot, pool, None, inputs, unread, None,
+            )
+            .is_ok());
         let pairs = one_pair();
         let index = pairs_of(&pairs, &classic);
         let unread = || -> Stated { panic!("a classic pair is handed nothing of it") };
@@ -8785,7 +8845,7 @@ pub(crate) mod tests {
         let snapshot = registry.get_routing_snapshot(MODEL);
         let mut turns = BTreeMap::new();
         for _ in 0..9 {
-            let placed = select_single_of(
+            let placed = OwnPlacer(policies.engine()).select_single_of(
                 &registry,
                 &policies,
                 MODEL,
@@ -8794,6 +8854,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let placed = placed.expect("a ready candidate");
             *turns.entry(placed.url().to_owned()).or_insert(0) += 1;
