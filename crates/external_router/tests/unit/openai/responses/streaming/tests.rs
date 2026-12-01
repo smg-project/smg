@@ -978,6 +978,35 @@ const COMPLETED_WITH_ITS_ITEMS: &str = "event: response.completed\ndata: {\"type
                                         \"fc_2\",\"call_id\":\"call_2\",\"name\":\"lookup\",\
                                         \"arguments\":\"{}\",\"status\":\"completed\"}]}}";
 
+/// [`FIRST_MESSAGE_ADDED`] for a message that carries no `id`.
+const IDLESS_MESSAGE_ADDED: &str = "event: response.output_item.added\ndata: {\"type\":\
+                                    \"response.output_item.added\",\"sequence_number\":1,\
+                                    \"output_index\":0,\"item\":{\"type\":\"message\",\
+                                    \"status\":\"in_progress\",\"role\":\"assistant\",\
+                                    \"content\":[]}}";
+const IDLESS_MESSAGE_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\
+                                    \"response.output_text.delta\",\"sequence_number\":2,\
+                                    \"output_index\":0,\"content_index\":0,\"delta\":\"first\"}";
+const IDLESS_MESSAGE_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"type\":\
+                                        \"response.output_item.done\",\"sequence_number\":3,\
+                                        \"output_index\":0,\"item\":{\"type\":\"message\",\
+                                        \"status\":\"completed\",\"role\":\"assistant\",\
+                                        \"content\":[{\"type\":\"output_text\",\"text\":\
+                                        \"first\",\"annotations\":[]}]}}";
+/// [`COMPLETED_WITH_ITS_ITEMS`] for the message of
+/// [`IDLESS_MESSAGE_ADDED`]: the list holds it with no `id`.
+const COMPLETED_WITH_ITS_IDLESS_MESSAGE: &str = "event: response.completed\ndata: {\"type\":\
+    \"response.completed\",\"sequence_number\":7,\"response\":{\"id\":\"resp_1\",\"object\":\
+    \"response\",\"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\
+    \"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\
+    \"output_text\",\"text\":\"first\",\"annotations\":[]}]},{\"type\":\"function_call\",\"id\":\
+    \"fc_2\",\"call_id\":\"call_2\",\"name\":\"lookup\",\"arguments\":\"{}\",\"status\":\
+    \"completed\"}]}}";
+/// [`EMPTY_CALL_DONE`] for the call of [`SECOND_CALL_ADDED`].
+const WAITING_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
+                                 \"response.function_call_arguments.done\",\"sequence_number\":5,\
+                                 \"item_id\":\"fc_2\",\"output_index\":1}";
+
 /// A call for `app_fn`, a function the request of [`Cut::ClientCall`]
 /// declares itself, streamed whole at the output index behind the first
 /// call.
@@ -1093,6 +1122,15 @@ enum Cut {
     /// one call is streamed whole behind it and the turn ends with this
     /// terminal event.
     MessageAheadOfItsCall(&'static str),
+    /// No first call: the turn opens with a message, streamed whole, that
+    /// carries an `id` or none; an empty `function_call_arguments.done`
+    /// event leaves its one call waiting for its closing item and the turn
+    /// ends with this terminal event: the call is handed over at the end
+    /// of the stream, behind that event.
+    MessageAheadOfItsWaitingCall {
+        has_id: bool,
+        terminal: &'static str,
+    },
     /// No first call: the turn opens with a message, streamed whole; a
     /// call for `app_fn`, which the request declares itself, and a later
     /// call of the session are streamed whole behind it and the turn ends
@@ -1267,6 +1305,31 @@ async fn a_limited_turn_stored_in(
             SECOND_CALL_ITEM_DONE,
             terminal,
         ],
+        Cut::MessageAheadOfItsWaitingCall { has_id, terminal } => {
+            let [added, delta, done] = if has_id {
+                [
+                    FIRST_MESSAGE_ADDED,
+                    FIRST_MESSAGE_DELTA,
+                    FIRST_MESSAGE_ITEM_DONE,
+                ]
+            } else {
+                [
+                    IDLESS_MESSAGE_ADDED,
+                    IDLESS_MESSAGE_DELTA,
+                    IDLESS_MESSAGE_ITEM_DONE,
+                ]
+            };
+            vec![
+                CREATED,
+                IN_PROGRESS,
+                added,
+                delta,
+                done,
+                SECOND_CALL_ADDED,
+                WAITING_CALL_DONE,
+                terminal,
+            ]
+        }
         Cut::MessageAheadOfAClientCall => vec![
             CREATED,
             IN_PROGRESS,
@@ -1335,6 +1398,7 @@ async fn a_limited_turn_stored_in(
                     | Cut::ClientCallThenTerminal(_)
                     | Cut::WaitingCallThenTerminal(_)
                     | Cut::MessageAheadOfItsCall(_)
+                    | Cut::MessageAheadOfItsWaitingCall { .. }
                     | Cut::MessageAheadOfAClientCall => head.boxed(),
                 }
             };
@@ -1824,6 +1888,49 @@ fn an_item_nobody_took_stays_in_the_upstreams_own_list() {
     );
 }
 
+/// An item that carries neither an `id` nor a `call_id` is told in the
+/// upstream's own list by its type and its place: the one a caller took
+/// leaves the list; an item of its type at another place stays, and so
+/// does an item of another type, or one that carries an `id`, at its
+/// place.
+#[test]
+fn a_taken_item_with_no_id_leaves_the_upstreams_own_list_by_its_place() {
+    use crate::openai::responses::accumulator::StreamingResponseAccumulator;
+
+    let first = r#"{"type":"message","content":[{"type":"output_text","text":"first"}]}"#;
+    let second = r#"{"type":"message","content":[{"type":"output_text","text":"second"}]}"#;
+    let thought = r#"{"type":"reasoning","summary":[]}"#;
+    let named = r#"{"type":"message","id":"msg_9","content":[]}"#;
+    for (listed, kept) in [
+        ([first, second], vec![second]),
+        ([thought, first], vec![thought, first]),
+        ([named, second], vec![named, second]),
+    ] {
+        let mut accumulator = StreamingResponseAccumulator::new();
+        accumulator.ingest_event(
+            Some("response.output_item.done"),
+            &format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{first}}}"#),
+        );
+        accumulator.ingest_event(
+            Some("response.completed"),
+            &format!(
+                r#"{{"type":"response.completed","response":{{"id":"resp_1","output":[{}]}}}}"#,
+                listed.join(",")
+            ),
+        );
+        assert!(accumulator.take_output_item(0).is_some());
+
+        let response = accumulator
+            .into_final_response()
+            .expect("the upstream's payload");
+        let expected: Vec<Value> = kept
+            .iter()
+            .map(|item| serde_json::from_str(item).expect("an item"))
+            .collect();
+        assert_eq!(response["output"], Value::Array(expected), "of {listed:?}");
+    }
+}
+
 /// A turn the upstream itself ends unfinished behind a closed call of the
 /// client ends the loop there as well, and the final response keeps what
 /// the upstream said of the turn, as the non-streamed loop keeps it.
@@ -2034,6 +2141,84 @@ async fn a_message_completed_ahead_of_a_call_stays_in_the_final_response() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A message the upstream closes ahead of a call it leaves waiting for its
+/// closing item, which the loop hands over at the end of the stream, behind
+/// the terminal event, stays first in the final response and in the stored
+/// record, listed once: with an `id` or with none, whether or not that
+/// event lists the turn's items, where the call runs and where it is
+/// stopped at the tool-call limit. At that limit the final response is
+/// built from the event's own list: a message with no `id` is told there
+/// by its type and its place.
+#[tokio::test]
+async fn a_message_ahead_of_a_waiting_call_is_listed_once_in_the_final_response() {
+    use smg_data_connector::{MemoryResponseStorage, ResponseId};
+
+    use crate::test_support::http_client;
+
+    let listing = |output: &Value| -> Vec<String> {
+        output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                let text = item["content"][0]["text"].as_str().unwrap_or("-");
+                format!("{}/{text}", item["type"].as_str().unwrap_or("?"))
+            })
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (has_id, lists_its_items, max_tool_calls) in [
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some(0)),
+        (true, true, Some(0)),
+        (false, false, None),
+        (false, true, None),
+        (false, false, Some(0)),
+        (false, true, Some(0)),
+    ] {
+        let terminal = match (lists_its_items, has_id) {
+            (false, _) => COMPLETED,
+            (true, true) => COMPLETED_WITH_ITS_ITEMS,
+            (true, false) => COMPLETED_WITH_ITS_IDLESS_MESSAGE,
+        };
+        let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+        let (requests, text) = a_limited_turn_stored_in(
+            Arc::clone(&responses),
+            Cut::MessageAheadOfItsWaitingCall { has_id, terminal },
+            max_tool_calls,
+            http_client(),
+        )
+        .await;
+        assert_eq!(
+            requests.len(),
+            if max_tool_calls.is_some() { 1 } else { 2 },
+            "the turn and, where its call ran, one request with the call's output: {text}"
+        );
+        let on_the_wire: Value = text
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("event: response.completed\ndata: "))
+            .find_map(|data| serde_json::from_str(data).ok())
+            .unwrap_or_else(|| panic!("the terminal event: {text}"));
+        let listed = listing(&on_the_wire["response"]["output"]);
+        let stored = responses
+            .get_response(&ResponseId::from("resp_1"))
+            .await
+            .expect("the storage answers")
+            .expect("the record");
+        let stored = listing(&stored.raw_response["output"]);
+        let once = ["message/first", "mcp_call/-"];
+        if listed != once || stored != once {
+            wrong.push(format!(
+                "the message carries an id: {has_id}, the turn's terminal event lists its \
+                 items: {lists_its_items}, max_tool_calls {max_tool_calls:?}: in the final \
+                 response {listed:?}, in the stored record {stored:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A message the upstream closes ahead of the first call its turn hands
