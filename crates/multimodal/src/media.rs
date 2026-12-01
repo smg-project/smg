@@ -4398,9 +4398,13 @@ impl FrameSelection {
     /// own length where the container runs longer, and, for the generic
     /// loader, the first frame alone when the container claims none; `None`
     /// as well when the rate walk picks nothing, which its decode refuses
-    /// beforehand ([`refused_by_the_familys_rule`]).
+    /// beforehand ([`refused_by_the_familys_rule`]). The generic loader's
+    /// budget rule ([`FrameSampling::UpTo`]) needs no rate either: it reads a
+    /// clip that states none as that loader does, zero seconds long
+    /// ([`rate_bounded_budget`]).
     fn from_metadata(metadata: VideoMetadata, cfg: VideoFetchConfig) -> Option<Self> {
-        let source_fps = metadata.source_fps?;
+        let unknown_rate = matches!(cfg.sampling, FrameSampling::UpTo { .. }).then_some(0.0);
+        let source_fps = metadata.source_fps.or(unknown_rate)?;
         let claimed = metadata.container_frames.unwrap_or(0);
         let (total_frames, frame_indices) = if cfg.sampling.follows_the_loader() {
             let visible = metadata.total_frames.unwrap_or(claimed);
