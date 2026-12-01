@@ -168,9 +168,9 @@ pub(in crate::engine) struct InForce {
     /// `explain.sample` is not zero
     /// ([`Engine::explain_sample`](crate::engine::Engine::explain_sample)).
     /// Read once, here. A whole decision tests it once
-    /// ([`super::sample::whole`]), and a single request's kept behind a
-    /// placement once more, for the best rows of its trace
-    /// ([`super::single::decide`]).
+    /// ([`super::sample::whole`]), and a decision kept behind a placement
+    /// once more, for the best rows of its trace
+    /// ([`Self::reads_best_rows`]).
     pub(super) samples: bool,
     /// The decisions kept under the document, newest last
     /// ([`super::sample`]): one ring of them behind one lock. A kept
@@ -396,6 +396,18 @@ impl InForce {
     #[inline]
     pub(super) fn takes(&self, kind: EventKind) -> bool {
         self.hears.contains(kind)
+    }
+
+    /// Whether somebody reads the best rows of the trace of a decision kept
+    /// behind a placement, which hands out no trace: a kept sample
+    /// ([`Self::samples`]) and a stage that takes the issue are its two
+    /// readers. Under a document with neither, such a decision names no
+    /// best row and no pass over its scores runs for them: a single
+    /// request's ([`super::single::decide`]) and a pair's
+    /// ([`super::pair::decided`]).
+    #[inline]
+    pub(super) fn reads_best_rows(&self) -> bool {
+        self.samples || self.takes(EventKind::Issued)
     }
 
     /// Whether a stage of the document, a count of sends or its session

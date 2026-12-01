@@ -1726,6 +1726,11 @@ impl Loaded<'_, '_> {
                 let counted = || maker.session_counted_under();
                 let spec = &self.document.spec;
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
+                // The engine's own call made the request (`late`): its
+                // decision is kept behind a placement, so the best rows of
+                // its trace are read under a document that keeps a sample
+                // or takes the issue, and under no other.
+                let unread = late.is_some() && !self.document.reads_best_rows();
                 let decided = pair::decided(
                     self,
                     &lists,
@@ -1738,6 +1743,7 @@ impl Loaded<'_, '_> {
                     sends_to,
                     counted,
                     &lends,
+                    unread,
                 );
                 *whole = Some((decided, later));
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
@@ -1846,6 +1852,8 @@ impl InProcess {
                         sends_to,
                         counted,
                         &lends,
+                        // Its trace is its guard's, which may hand it out.
+                        false,
                     )
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),

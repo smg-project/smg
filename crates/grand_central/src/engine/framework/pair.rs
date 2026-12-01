@@ -34,9 +34,9 @@ use std::cell::OnceCell;
 
 use super::{
     carries_a_column, classed, counts_no_place, filter, held_to, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_profile, run_side, run_side_lent,
-    shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count, Engine, Filter, Half,
-    PairPools, Scratch, Set, ShedOver,
+    number_not_counted, places, reason_of, rows_not_written, run_profile, run_profile_joined,
+    run_side, run_side_lent, shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count,
+    Engine, Filter, Half, PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -770,9 +770,11 @@ impl Engine {
                     )
                 } else {
                     // The partners carry the decode profile's fold, as
-                    // the prefill side carries its own.
+                    // the prefill side carries its own. The side's pick
+                    // stands under the prefill's trace below, so it names
+                    // no best row of its own.
                     let fold = self.row_tests[usize::from(decode_index)];
-                    run_profile(
+                    run_profile_joined(
                         decode_profile,
                         decode_index,
                         &decode_facts,
@@ -1798,7 +1800,7 @@ impl Engine {
             // a pair's first decision does: the run asks it ahead of the
             // stages where the fold is asked about a side.
             let fold = self.row_tests[usize::from(index)];
-            run_side(
+            run_side::<true>(
                 profile,
                 index,
                 &decode_facts,

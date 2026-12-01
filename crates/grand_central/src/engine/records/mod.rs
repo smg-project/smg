@@ -372,9 +372,11 @@ impl<'a> Live<'a> {
     /// `unread`: one kept behind a placement, which hands out no trace,
     /// under a document none of whose stages takes its issue and that
     /// keeps no sample. The front that runs the decision states the word
-    /// to the engine's scratch ([`Scratch::unread`]), which the borrow of
-    /// the thread's buffers hands it cleared, and no pass over the
-    /// decision's scores runs for the best rows of its trace.
+    /// to the engine's scratch ([`Scratch::unread`]), and no pass over the
+    /// decision's scores runs for the best rows of its trace. A single
+    /// request's borrow of the thread's buffers hands the scratch out with
+    /// the word cleared. A pair's buffers keep the word of their last
+    /// decision, so a pair's front states it at every decision.
     #[must_use]
     pub(crate) fn unread(self, unread: bool) -> Self {
         Self { unread, ..self }
