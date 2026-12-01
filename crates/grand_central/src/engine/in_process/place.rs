@@ -26,6 +26,12 @@
 //! the request's bare facts ([`Made::bare`]), under a seed drawn as a
 //! making draws it.
 //!
+//! What a binding's match reads of a request is stated in one more place,
+//! with no request made ([`Made::matched`]). A request that names its
+//! profile, under a document where no one binding answers for its model,
+//! has its binding found by those facts ahead of its decision
+//! ([`InProcess::place_overriding`]).
+//!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
 //! ([`Prompt::entry`]), by its own rule for a cache partition, and a
@@ -1046,6 +1052,43 @@ impl<'r, 'a> Made<'r, 'a> {
             .whole
             .get_or_init(|| made.whole(spec, prompt.tokens, prompt.text, prompt.seeds));
         whole.as_ref()
+    }
+
+    /// What a binding's match reads of the request, in facts that hold
+    /// nothing else: its model, its phase, its tenant, its priority band,
+    /// the headers the view shows and the prompt's size. Each is stated as
+    /// the request's making states it ([`RequestMaker::make`]): the
+    /// headers are the list that making takes, and the size is the count
+    /// of the prompt's token ids, else its text's length in bytes. No
+    /// block is hashed and no character of a text is counted: no match
+    /// reads either. So the binding these facts find is the one the
+    /// request's decision finds by the facts made, with no request made
+    /// for the lookup.
+    fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+        let request = self.request;
+        let prompt = request.prompt;
+        RequestFacts {
+            model: request.model,
+            phase: request.phase(),
+            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            priority: request.priority,
+            headers: self.shown_unkeyed(spec),
+            prompt_tokens: prompt_tokens_of(prompt.tokens),
+            prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
+            ..RequestFacts::default()
+        }
+    }
+
+    /// The headers of `spec`'s view that the request carries, each read
+    /// off the request: the list a making takes where it holds no key's
+    /// text to state a header by ([`shown`]). Made once, and none for a
+    /// view that lists no header.
+    fn shown_unkeyed(&self, spec: &AppliedSpec) -> &[Header<'a>] {
+        if spec.view_headers().next().is_none() {
+            return &[];
+        }
+        let read = self.request.headers;
+        self.headers.get_or_init(|| shown(spec, read, |_| None))
     }
 
     /// The request's routing value and its client's value, by the sources
