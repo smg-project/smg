@@ -1565,8 +1565,8 @@ fn the_model_index_keeps_a_fixed_shard_count() {
     );
 }
 
-/// The per-model retry overrides are scanned on a request path, as the model
-/// index is listed on one, so their map keeps the same fixed shard count.
+/// The per-model retry overrides hold one entry a model, as the model index
+/// does, so their map keeps the same fixed shard count.
 #[test]
 fn the_retry_override_map_keeps_a_fixed_shard_count() {
     use dashmap::Map as _;
@@ -4119,9 +4119,107 @@ fn a_hosts_own_retry_config_stands_until_an_override_enters() {
     );
 }
 
+/// The answer whether any retry override still allows a retry is read from a
+/// count the writes of the overrides keep. Behind every kind of write (a
+/// host's own on an empty and on a held entry, the last worker of a model
+/// that leaves, a settled override that enters, is replaced and leaves) the
+/// count is the number of entries a walk of the map finds that allow one,
+/// and the answer follows it on both sides.
+#[test]
+fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
+    use std::sync::atomic::Ordering;
+
+    let registry = WorkerRegistry::new();
+    let answers = |step: &str, expected: bool| {
+        let walked = registry
+            .model_retry_configs
+            .iter()
+            .filter(|entry| entry.value().config.max_retries > 1)
+            .count();
+        assert_eq!(
+            registry.retry_overrides_allowing.load(Ordering::Relaxed),
+            walked,
+            "the count against the walk, {step}"
+        );
+        assert_eq!(walked > 0, expected, "the walk of the map, {step}");
+        assert_eq!(
+            registry.any_model_retry_override_enables_retries(),
+            expected,
+            "the answer, {step}"
+        );
+    };
+    let host_write = |max_retries: u32, enabled: bool| {
+        registry.set_model_retry_config(
+            "held",
+            RetryConfig {
+                max_retries,
+                ..RetryConfig::default()
+            },
+            enabled,
+        );
+    };
+    answers("no override stored", false);
+
+    // A host's own write: on an empty entry, then over the entry it holds.
+    host_write(3, true);
+    answers("a host's write that allows retries", true);
+    host_write(3, false);
+    answers("a host's write that turns them off", false);
+    host_write(4, true);
+    answers("a host's write that allows them again", true);
+
+    // The write goes with the last worker of its model.
+    let last = registry
+        .register(worker_without_override("http://a:8080", "held"))
+        .unwrap();
+    answers("a worker without an override under the host's write", true);
+    assert!(registry.remove(&last).is_some());
+    answers("the last worker of the model left", false);
+
+    // A settled override: it enters, a newer one that turns retries off
+    // replaces it, and it stands again when the newer worker leaves.
+    let overriding = registry
+        .register(worker_overriding_retries("http://b:8080", "settled", 8))
+        .unwrap();
+    answers("a worker with an override enters", true);
+    let newer = registry
+        .register(worker_overriding(
+            "http://c:8080",
+            "settled",
+            crate::worker::ResilienceUpdate {
+                disable_retry: Some(true),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    answers("a newer override turns retries off", false);
+    assert!(registry.remove(&newer).is_some());
+    answers("the older override stands again", true);
+
+    // It leaves with its worker while the model keeps a worker without one.
+    registry
+        .register(worker_without_override("http://d:8080", "settled"))
+        .unwrap();
+    assert!(registry.remove(&overriding).is_some());
+    answers("the override left, its model stays", false);
+
+    // Two models allow retries: the answer holds until the second is gone.
+    host_write(3, true);
+    let second = registry
+        .register(worker_overriding_retries("http://e:8080", "settled", 8))
+        .unwrap();
+    answers("two models allow retries", true);
+    assert!(registry.remove(&second).is_some());
+    answers("one of two models still allows retries", true);
+    host_write(3, false);
+    answers("no model allows retries", false);
+}
+
 /// Registrations, replacements and removals of one model's workers from
 /// several threads, beside a worker that keeps entering and leaving, end on
 /// the override of the newest worker that stands, however they interleave.
+/// The count of overrides that allow a retry ends on that one entry, and at
+/// zero once those workers left.
 #[test]
 fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4177,6 +4275,17 @@ fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
         .find_map(|member| member.metadata().spec.resilience.max_retries);
     assert!(newest.is_some());
     assert_eq!(retries_of(&registry, "model"), newest);
+
+    // The count followed every one of those writes: the one model holds the
+    // one override that allows a retry, and none is left behind its workers.
+    assert_eq!(registry.retry_overrides_allowing.load(Ordering::Relaxed), 1);
+    assert!(registry.any_model_retry_override_enables_retries());
+    for (id, _) in registry.get_all_with_ids() {
+        assert!(registry.remove(&id).is_some());
+    }
+    assert!(registry.model_retry_configs.is_empty());
+    assert_eq!(registry.retry_overrides_allowing.load(Ordering::Relaxed), 0);
+    assert!(!registry.any_model_retry_override_enables_retries());
 }
 
 /// The state a peer publishes for its worker of `model` at `url` whose spec

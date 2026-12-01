@@ -151,13 +151,12 @@ struct GlobalRoutingSnapshot<G> {
 /// and node maps the same way.
 type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
 
-/// Shards of the maps that hold one entry a model and are iterated on
-/// request paths, on any host: the model index
-/// ([`WorkerRegistry::get_models`]) and the per-model retry overrides
-/// ([`WorkerRegistry::any_model_retry_override_enables_retries`]). Iterating
-/// a map costs one lock and one allocation a shard, whether the shard holds
-/// an entry or not: the count must not follow the CPUs the process sees, as
-/// the library's default does (four shards a CPU).
+/// Shards of the maps that hold one entry a model: the model index, which
+/// [`WorkerRegistry::get_models`] iterates on request paths, on any host,
+/// and the per-model retry overrides. Iterating a map costs one lock and one
+/// allocation a shard, whether the shard holds an entry or not: the count
+/// must not follow the CPUs the process sees, as the library's default does
+/// (four shards a CPU).
 const MODEL_MAP_SHARDS: usize = 16;
 
 /// Model alias to canonical model ID.
@@ -297,6 +296,13 @@ pub struct WorkerRegistry<G> {
     /// When retries are disabled, max_retries is set to 1.
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
+    /// The entries of `model_retry_configs` that still allow a retry
+    /// ([`Self::any_model_retry_override_enables_retries`]). Every write of
+    /// the map moves it inside the guard of the entry it writes
+    /// ([`Self::count_retry_allowance`]), so the count never differs from
+    /// the entries a reader of the map can see.
+    retry_overrides_allowing: AtomicUsize,
+
     /// Per model, the members that entered as imports from a peer.
     /// Written with the members themselves, inside the guard of the model's
     /// index entry, so it names exactly the imports the entry holds. An
@@ -392,6 +398,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
             )),
+            retry_overrides_allowing: AtomicUsize::new(0),
             worker_origins: Arc::new(DashMap::new()),
             import_records: Arc::new(DashMap::new()),
             // Sized for fleet-scale bursts (startup registration, probe
@@ -1196,11 +1203,30 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// True when any per-model retry override still allows retries; the
     /// content-blind streamed path cannot know the model, so it must assume
-    /// the strictest override.
+    /// the strictest override. Reads the count the writes of the overrides
+    /// keep: no walk of the map, no lock, no allocation.
     pub fn any_model_retry_override_enables_retries(&self) -> bool {
-        self.model_retry_configs
-            .iter()
-            .any(|entry| entry.value().config.max_retries > 1)
+        self.retry_overrides_allowing.load(Ordering::Relaxed) > 0
+    }
+
+    /// Keep the count of overrides that allow a retry in step with one write
+    /// of `model_retry_configs`: `before` is the entry the write replaces or
+    /// removes, `after` the entry it stores. Called inside the guard of that
+    /// entry, so no other write of it falls between the map and the count.
+    fn count_retry_allowance(&self, before: Option<&ModelRetry>, after: Option<&ModelRetry>) {
+        let allows =
+            |entry: Option<&ModelRetry>| entry.is_some_and(|stored| stored.config.max_retries > 1);
+        match (allows(before), allows(after)) {
+            (false, true) => {
+                self.retry_overrides_allowing
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.retry_overrides_allowing
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+            (false, false) | (true, true) => {}
+        }
     }
 
     // ───────────────────────────────────────────────────────────────────
@@ -1916,13 +1942,20 @@ impl<G: Generation> WorkerRegistry<G> {
         if !enabled {
             config.max_retries = 1;
         }
-        self.model_retry_configs.insert(
-            model_id.to_string(),
-            ModelRetry {
-                config,
-                derived: false,
-            },
-        );
+        let written = ModelRetry {
+            config,
+            derived: false,
+        };
+        match self.model_retry_configs.entry(model_id.to_string()) {
+            Entry::Occupied(mut stored) => {
+                self.count_retry_allowance(Some(stored.get()), Some(&written));
+                stored.insert(written);
+            }
+            Entry::Vacant(vacant) => {
+                self.count_retry_allowance(None, Some(&written));
+                vacant.insert(written);
+            }
+        }
     }
 
     /// Settle a model group's retry settings on `members`, the workers a
@@ -1958,7 +1991,10 @@ impl<G: Generation> WorkerRegistry<G> {
     ) {
         let imports = self.settle_model_imports(model_id, members, entered);
         if members.is_empty() {
-            self.model_retry_configs.remove(model_id);
+            self.model_retry_configs.remove_if(model_id, |_, stored| {
+                self.count_retry_allowance(Some(stored), None);
+                true
+            });
             return;
         }
         let newest = members.iter().rev().find(|member| {
@@ -1966,8 +2002,12 @@ impl<G: Generation> WorkerRegistry<G> {
                 && !imports.iter().any(|import| Arc::ptr_eq(import, member))
         });
         let Some(newest) = newest else {
-            self.model_retry_configs
-                .remove_if(model_id, |_, stored| stored.derived);
+            self.model_retry_configs.remove_if(model_id, |_, stored| {
+                if stored.derived {
+                    self.count_retry_allowance(Some(stored), None);
+                }
+                stored.derived
+            });
             return;
         };
         let resolved = newest.resilience();
@@ -1985,10 +2025,12 @@ impl<G: Generation> WorkerRegistry<G> {
                     origin != WorkerOrigin::Mesh && Self::carries_retry_override(worker.as_ref())
                 });
                 if stored.get().derived || entered_gives {
+                    self.count_retry_allowance(Some(stored.get()), Some(&settled));
                     stored.insert(settled);
                 }
             }
             Entry::Vacant(vacant) => {
+                self.count_retry_allowance(None, Some(&settled));
                 vacant.insert(settled);
             }
         }
