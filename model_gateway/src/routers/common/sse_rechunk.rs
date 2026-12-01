@@ -136,10 +136,16 @@ pub struct SseRechunker<O = NoopObserver> {
 }
 
 /// Text waiting to be emitted, with its length in characters kept current
-/// so every event does not rescan the buffer.
+/// so every event does not rescan the buffer. A slice leaves by moving
+/// `start` past it, so cutting one delta into many slices moves none of the
+/// text behind them; the emitted front is dropped when more text arrives.
 #[derive(Default)]
 struct Pending {
+    /// The buffer; the text still waiting starts at `start`.
     text: String,
+    /// Bytes at the front of `text` that were already emitted.
+    start: usize,
+    /// Characters still waiting.
     chars: usize,
 }
 
@@ -656,8 +662,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
             Slot::Field(field) => &mut self.fields[field],
             Slot::ToolArgs(index) => self.tool_args.entry(index).or_default(),
         };
-        pending.text.push_str(text);
-        pending.chars += text.chars().count();
+        pending.push(text);
     }
 
     /// Emits slices while enough text is buffered.
@@ -1062,13 +1067,14 @@ fn emit_text<O: DeltaObserver>(
     out: &mut Vec<u8>,
 ) -> Result<(), StreamStop> {
     let (bytes, chars) = pending.next_slice(policy, 0);
-    observe(observer, DeltaField::Text(field), &pending.text[..bytes])?;
+    let slice = &pending.rest()[..bytes];
+    observe(observer, DeltaField::Text(field), slice)?;
     out.extend_from_slice(b"data: ");
     out.extend_from_slice(&envelope.head);
     out.extend_from_slice(b"\"choices\":[{\"index\":0,\"delta\":{");
     write_json(out, field);
     out.push(b':');
-    write_json(out, &pending.text[..bytes]);
+    write_json(out, slice);
     out.extend_from_slice(b"},\"finish_reason\":null}]");
     envelope.write_end(out);
     pending.cut(bytes, chars);
@@ -1088,11 +1094,8 @@ fn emit_arguments<O: DeltaObserver>(
     out: &mut Vec<u8>,
 ) -> Result<(), StreamStop> {
     let (bytes, chars) = pending.next_slice(policy, keep);
-    observe(
-        observer,
-        DeltaField::ToolArguments(index),
-        &pending.text[..bytes],
-    )?;
+    let slice = &pending.rest()[..bytes];
+    observe(observer, DeltaField::ToolArguments(index), slice)?;
     out.extend_from_slice(b"data: ");
     out.extend_from_slice(&envelope.head);
     out.extend_from_slice(b"\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{");
@@ -1102,7 +1105,7 @@ fn emit_arguments<O: DeltaObserver>(
         out.push(b',');
     }
     out.extend_from_slice(b"\"function\":{\"arguments\":");
-    write_json(out, &pending.text[..bytes]);
+    write_json(out, slice);
     out.extend_from_slice(b"}}]},\"finish_reason\":null}]");
     envelope.write_end(out);
     pending.cut(bytes, chars);
@@ -1151,8 +1154,27 @@ fn write_error_event(stop: &StreamStop, out: &mut Vec<u8>) {
 }
 
 impl Pending {
+    /// The text still waiting.
+    fn rest(&self) -> &str {
+        &self.text[self.start..]
+    }
+
+    /// Appends `text` behind what waits. The emitted front leaves the buffer
+    /// here, once for a delta however many slices were cut from it, so the
+    /// buffer of a long stream holds no more than the waiting text and the
+    /// new delta.
+    fn push(&mut self, text: &str) {
+        if self.start > 0 {
+            self.text.drain(..self.start);
+            self.start = 0;
+        }
+        self.text.push_str(text);
+        self.chars += text.chars().count();
+    }
+
     fn clear(&mut self) {
         self.text.clear();
+        self.start = 0;
         self.chars = 0;
     }
 
@@ -1168,16 +1190,19 @@ impl Pending {
         } else {
             policy.slice_chars
         };
-        let bytes = self
-            .text
+        let rest = self.rest();
+        let bytes = rest
             .char_indices()
             .nth(chars)
-            .map_or(self.text.len(), |(byte, _)| byte);
+            .map_or(rest.len(), |(byte, _)| byte);
         (bytes, chars)
     }
 
+    /// Takes the slice `next_slice` measured off the front. Nothing moves:
+    /// a drain here would move the whole tail once per slice, which is
+    /// quadratic in the size of one large delta.
     fn cut(&mut self, bytes: usize, chars: usize) {
-        self.text.drain(..bytes);
+        self.start += bytes;
         self.chars -= chars;
     }
 }
