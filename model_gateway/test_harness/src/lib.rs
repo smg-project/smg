@@ -475,6 +475,7 @@ tokio::task_local! {
 /// The table is lent to the task that awaits this call: a context built on a
 /// task the test spawned does not see it.
 pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Output = T>) -> T {
+    let stages = RouterConfig::hosted_stages(Some(stages));
     POLICY_STAGES.scope(stages, test).await
 }
 

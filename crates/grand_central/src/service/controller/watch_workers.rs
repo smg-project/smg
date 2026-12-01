@@ -22,12 +22,24 @@
 //! the leader's events as the standby's applier lands them, each at the
 //! leader's place and term. A standby that is restored from a snapshot
 //! tells such a stream to start again: its log dropped the stream's
-//! place. The stream stands while its standby falls behind, and through a
-//! change of leader. A watcher that resumes from a place its standby has
-//! not applied yet is held until the applier lands that place
-//! ([`Log::behind`]), and is told to start again where the log cannot
-//! come to it. From the step that finds its own replica leading, it
-//! stands under that term and ends as a watch opened there does.
+//! place.
+//!
+//! A watcher that resumes from a place its standby has not applied yet is
+//! held until the applier lands it ([`Log::behind`]). It is told to start
+//! again where the log cannot come to that place.
+//!
+//! Such a stream stands while its standby is synced. Each step asks what
+//! the open asked ([`Follows::at`]), behind the role's word and the fence.
+//! Where the standby is not synced the stream ends as a refused open is
+//! answered: `UNAVAILABLE`, by the leader that replica knows. So a change
+//! of leader ends it, at the step that reads no frame of the new leader.
+//! A parked stream is woken for that step by the role's word, which the
+//! serve tells at the sync's lapse and at each turn of the lag.
+//!
+//! A step that finds its own replica's fence leading stands under that
+//! term from there, and ends as a watch opened there does. A step between
+//! that replica's take and the opening of its fence ends the watch: the
+//! standby's loop forgets its frame once the replica holds the lease.
 //!
 //! No write wakes a watcher either. A stream the log holds nothing for
 //! parks its waker with the feed. A watched write wakes one task of the
@@ -76,7 +88,7 @@ use tokio::{
 use tonic::{codegen::tokio_stream::Stream, Status};
 use tracing::{info, warn};
 
-use super::{principal::Principal, worker_wire};
+use super::{principal::Principal, service::Follows, worker_wire};
 pub(super) use crate::document::operator::snapshot::PAGE_BYTES;
 use crate::{
     document::operator::{
@@ -342,20 +354,23 @@ pub(crate) struct Source {
     /// replica that led, or the first its stream found this replica to
     /// lead. `None` for a watch a standby admitted, until then.
     pub(crate) term: Option<u64>,
+    /// Whether this replica follows its leader in sync: what a watch under
+    /// no term asks at each step, as its open asked it ([`Follows::at`]).
+    pub(crate) follows: Arc<Follows>,
 }
 
 impl Source {
-    /// Whether the watch stands at this instant: the fence alone. Under a
-    /// term it stands while this replica leads that term. The open was
+    /// Whether the watch stands at this instant, by the fence alone. Under
+    /// a term it stands while this replica leads that term. The open was
     /// admitted where the store's log led that term. The log itself would
-    /// follow a later term's event or a snapshot's place; while the fence
+    /// follow a later term's event or a snapshot's place. While the fence
     /// holds the term no other replica leads a later one, so there is no
     /// leader to send either.
     ///
-    /// Under no term the watch is a standby's, and stands. It takes the
-    /// term this read finds its replica leading: the log it reads goes on
-    /// under that term, and from here the watch ends as one opened under
-    /// it does.
+    /// Under no term the watch is a standby's, and no fence ends it: its
+    /// sync does ([`Self::unsynced`]). It takes the term this read finds
+    /// its replica leading: the log it reads goes on under that term. From
+    /// here the watch ends as one opened under it does.
     fn stands(&mut self) -> bool {
         let led = self.fence.leader_term(Instant::now());
         match self.term {
@@ -364,6 +379,17 @@ impl Source {
                 self.term = led;
                 true
             }
+        }
+    }
+
+    /// The refusal that ends a watch still under no term at this instant:
+    /// none while its replica follows its leader in sync. It is the open's
+    /// own test and the open's own refusal ([`Follows::at`]), asked behind
+    /// the fence ([`Self::stands`]). A watch under a term reads no lag.
+    fn unsynced(&self) -> Option<Status> {
+        match self.term {
+            Some(_) => None,
+            None => self.follows.at(Instant::now()).err(),
         }
     }
 
@@ -483,7 +509,8 @@ impl Watching {
     /// last poll, that this replica does not lead; or nobody is left to
     /// tell it. The word ends the stream whatever the word before it was.
     /// A watch that stands under no term is a standby's: the word tells
-    /// it nothing new, and it ends where nobody is left to tell it.
+    /// it nothing new, and it ends where nobody is left to tell it. The
+    /// word wakes it all the same, and the step it wakes reads the sync.
     fn left(&mut self) -> bool {
         match self.source.role.has_changed() {
             Ok(false) => false,
@@ -795,11 +822,12 @@ pub(super) fn fill_within<'a>(
 }
 
 impl Watching {
-    /// Steps at `now` until the stream has something for its watcher: each
+    /// Steps at `now` until the stream has something for its watcher. Each
     /// step reads the watcher's bound, the role's word and the fence, then
-    /// the stream's place. `Pending` where the log holds nothing for the
-    /// stream, and where a standby's log has not come to the place its
-    /// watcher resumes from: no waker is parked here ([`Watching::park`]).
+    /// a standby's sync, then the stream's place. `Pending` where the log
+    /// holds nothing for the stream, and where a standby's log has not
+    /// come to the place its watcher resumes from: no waker is parked here
+    /// ([`Watching::park`]).
     fn step(&mut self, now: time::Instant) -> Poll<Option<Told>> {
         loop {
             if matches!(self.at, At::Ended) {
@@ -828,6 +856,14 @@ impl Watching {
                     None => "this replica is stopping",
                 };
                 return self.last(Err(Status::aborted(why)));
+            }
+            // A watch still under no term stands while its replica follows
+            // its leader in sync. The sync is read behind the fence, and as
+            // the fence is: before the cut is taken and before each page
+            // and each entry is handed over. Where it is gone the stream
+            // ends as a refused open is answered.
+            if let Some(refused) = self.source.unsynced() {
+                return self.last(Err(refused));
             }
             match &mut self.at {
                 At::Ended => return Poll::Ready(None),

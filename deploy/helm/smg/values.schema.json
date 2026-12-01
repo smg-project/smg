@@ -32,6 +32,10 @@
             "bucket"
           ]
         },
+        "grandCentralAddress": {
+          "type": ["string", "null"],
+          "description": "The address of a Grand Central controller's gateway listener, as host:port (--grand-central-address, passed with --grand-central on). Empty leaves the router on its own. The gateway refuses it beside worker URLs, a discovery provider or the mesh."
+        },
         "parser": { "type": "string", "enum": ["", "legacy", "symphony"] },
         "mmTurbojpeg": {
           "type": "string",

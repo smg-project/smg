@@ -31,8 +31,11 @@
 //!
 //! `--entry place` asks the one call a host makes for a request instead
 //! ([`InProcess::place`]): the model, the two lists and a prompt of the
-//! plain request's size, with both dispatches and each side's end said of
-//! the placement. Such a request states no later decode, and its run
+//! plain request's size with its entry in a token tree, with both
+//! dispatches and each side's end said of the placement. Under a host
+//! that lends a tree a side each side walks its tree by that entry, and
+//! the call hashes no block of the prompt. Such a request states no later
+//! decode, and its run
 //! takes every `--refused`. Under `limit` each request is answered the
 //! wait for a prefill's room, and a turn counts that wait: where the run
 //! states a rule, the rule is asked of both lists before the call waits,
@@ -71,6 +74,8 @@
 //! other place stays open, and each pair goes to a decode that has one.
 //! `--live-gates 1` gives the cell a host that reads each place's worker at
 //! every answer of its gate ([`Gates`]), with `--no-room N` or without it.
+//! `--classes 2` pairs each prefill with the decodes of its own parity:
+//! two partner classes a side, where every other run holds one.
 //! The result's `conversions=` counts the two lists together.
 
 use std::{
@@ -183,12 +188,19 @@ pub(super) fn call_claims() -> String {
     format!(" call_claims={}", CALL_CLAIMS.load(Ordering::Relaxed))
 }
 
-/// The round-robin pair document under the stock sessions rule, a new
-/// session placed by each side's own stages. The rule's sweep waits as
-/// long as its idle time, so no key leaves the table within a run.
+/// The round-robin pair document under the stock sessions rule
+/// ([`sessions_over`]).
 pub(super) fn sessions() -> PolicySpec {
+    sessions_over("round_robin")
+}
+
+/// The pair document of the preset `name` on both sides under the stock
+/// sessions rule, a new session placed by each side's own stages. The
+/// rule's sweep waits as long as its idle time, so no key leaves the
+/// table within a run.
+fn sessions_over(name: &str) -> PolicySpec {
     let stock = preset("manual");
-    let mut document = of("round_robin");
+    let mut document = of(name);
     let rule = stock.bindings.into_iter().next();
     let rule = rule.and_then(|binding| binding.sessions);
     let mut rule = rule.expect("the stock rule");
@@ -211,7 +223,13 @@ pub(super) fn session_later(seed: u64) -> Request<'static> {
 /// sticky override's rule: a pair the rule places is kept from the profiles
 /// of its two sides.
 pub(super) fn kept() -> PolicySpec {
-    let mut document = sessions();
+    kept_over("round_robin")
+}
+
+/// [`kept`]'s rule over the pair document of the preset `name` on both
+/// sides.
+pub(super) fn kept_over(name: &str) -> PolicySpec {
+    let mut document = sessions_over(name);
     let rule = document.bindings[0].sessions.as_mut();
     rule.expect("the rule").rule_placed = RulePlaced::Untold;
     document
@@ -471,6 +489,7 @@ impl Decodes {
     fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
+        request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
         request.demands = self.demands;
         if named {
@@ -753,6 +772,7 @@ pub(super) fn runs(run: &Run) -> bool {
         document,
         name,
         request,
+        validated,
         ..
     } = run.cell;
     if !name.starts_with("pair_") {
@@ -811,12 +831,22 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
-    // Every prefill pairs with every decode.
-    let partners: Vec<u32> = (0..decodes.len() as u32).collect();
-    let every = (0..prefills.len()).map(|_| partners.as_slice());
+    // Every prefill pairs with every decode: one partner class a side.
+    // Under `--classes 2` a prefill pairs with the decodes of its own
+    // parity, and each side holds two.
+    assert!(
+        (1..=2).contains(&run.classes),
+        "a side holds one class or two"
+    );
+    let partners: [Vec<u32>; 2] = [0, 1].map(|parity| {
+        (0..decodes.len() as u32)
+            .filter(|decode| run.classes == 1 || decode % 2 == parity)
+            .collect()
+    });
+    let every = (0..prefills.len()).map(|prefill| partners[prefill % 2].as_slice());
     // The sessions rule of the pair's binding, where its document states one.
     let rule = document.bindings.first();
     let rule = rule.and_then(|binding| binding.sessions.as_ref());

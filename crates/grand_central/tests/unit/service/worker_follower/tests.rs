@@ -43,6 +43,8 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(5);
 
+mod reads_pushes;
+
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
     WorkerFollowerSettings {
         address: address.to_string(),
@@ -168,10 +170,20 @@ struct Serving {
 
 impl Serving {
     async fn start() -> Self {
+        Self::running(None).await
+    }
+
+    /// [`Self::start`], with the controller running the policy document of
+    /// the file at `spec`, where one is named: it pushes that document to
+    /// each session.
+    async fn running(spec: Option<&std::path::Path>) -> Self {
         time::timeout(WAIT, async {
             let mut controller = Controller::bind(valid()).await.unwrap();
             controller.identity_as_told("gateway").unwrap();
             controller.identity_as_told("control").unwrap();
+            if let Some(file) = spec {
+                controller.spec_file(file).await.unwrap();
+            }
             let address = controller.addresses().of(Scope::Gateway).unwrap();
             let control = controller.addresses().of(Scope::Control).unwrap();
             let store = controller.store();
@@ -822,7 +834,10 @@ impl Leading {
         served.spawn(
             Server::builder()
                 .add_routes(Routes::from(routes))
-                .serve_with_incoming(TcpIncoming::from(socket)),
+                // No delay, as a server that binds its own socket sets it:
+                // a small frame the test sends is not held until the one
+                // before is acknowledged.
+                .serve_with_incoming(TcpIncoming::from(socket).with_nodelay(Some(true))),
         );
         Self {
             address,

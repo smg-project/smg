@@ -237,7 +237,8 @@ pub mod bench_support {
         attempt_ledger::AttemptLedger,
         overload,
         placement::{
-            select_pair, select_single, Placed, PlacedPair, PlacementInputs, RequestEnd, Stated,
+            select_pair, select_single, Decider, OwnPlacer, Placed, PlacedPair, PlacementInputs,
+            RequestEnd, Stated,
         },
         prefill_admission::hold_unbounded,
         sse::sse_channel,
@@ -274,6 +275,42 @@ pub mod bench_support {
                 Self::Http => RoutingPool::HttpRegular,
                 Self::Grpc => RoutingPool::GrpcPipelineRegular,
             }
+        }
+
+        /// A single placement as the route's router makes it. The gRPC
+        /// stage calls the plain front. The regular HTTP router first
+        /// reads who decides the request ([`OwnPlacer::decider`]), and
+        /// places it by the gateway's own placer where no controller does:
+        /// a bench's registry is under none.
+        ///
+        /// Both routes read the engine once, and under no engine neither
+        /// reads more. So the bench tells its two routes apart under an
+        /// engine alone: a classic cell counts no test of the bench's own,
+        /// and a cell under the engine counts that one test.
+        #[inline(always)]
+        fn single(
+            self,
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            model: &str,
+            inputs: PlacementInputs<'_>,
+        ) -> Option<Placed> {
+            let (pool, stated) = (self.pool(), Stated::nothing);
+            let own = OwnPlacer(policies.engine());
+            if own.0.is_none() {
+                return own
+                    .select_single(registry, policies, model, pool, None, inputs, stated)
+                    .ok();
+            }
+            let own = match self {
+                Self::Http => match own.decider(policies) {
+                    Decider::Here(own) => own,
+                    Decider::Controller(_) => return None,
+                },
+                Self::Grpc => own,
+            };
+            own.select_single(registry, policies, model, pool, None, inputs, stated)
+                .ok()
         }
     }
 
@@ -437,10 +474,41 @@ pub mod bench_support {
         tokens: Option<&[u32]>,
         headers: Option<&HeaderMap>,
     ) -> Option<usize> {
-        let pool = route.pool();
         let inputs = PlacementInputs {
             tokens,
             headers,
+            ..Default::default()
+        };
+        let worker = route.single(registry, policies, model, inputs)?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
+    /// [`route_classic`] for a request whose route states a rule of its own
+    /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's
+    /// first worker and takes every other. A function of its own, so that
+    /// a request with no rule runs the code it ran before this one.
+    pub fn route_ruled(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+    ) -> Option<usize> {
+        let pool = route.pool();
+        let but_first = |worker: &dyn Worker| !worker.url().ends_with("-0000:9000");
+        let inputs = PlacementInputs {
+            tokens,
+            headers,
+            candidate_filter: Some(&but_first),
             ..Default::default()
         };
         let worker = select_single(
@@ -476,22 +544,12 @@ pub mod bench_support {
         text: &str,
         headers: Option<&HeaderMap>,
     ) -> Option<usize> {
-        let pool = route.pool();
         let inputs = PlacementInputs {
             text: Some(text),
             headers,
             ..Default::default()
         };
-        let worker = select_single(
-            registry,
-            policies,
-            model,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
-        )
-        .ok()?;
+        let worker = route.single(registry, policies, model, inputs)?;
         let shed =
             overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
         if shed.is_some() {
@@ -565,22 +623,12 @@ pub mod bench_support {
         headers: Option<&HeaderMap>,
         end: Ended,
     ) -> Option<usize> {
-        let pool = route.pool();
         let inputs = PlacementInputs {
             tokens,
             headers,
             ..Default::default()
         };
-        let worker = select_single(
-            registry,
-            policies,
-            model,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
-        )
-        .ok()?;
+        let worker = route.single(registry, policies, model, inputs)?;
         let shed =
             overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
         if shed.is_some() {

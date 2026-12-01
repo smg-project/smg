@@ -3463,8 +3463,10 @@ fn structured_outputs_support_follows_the_launcher_args() {
             Pinned(StructuredOutputBackend::Outlines),
             ConstraintKinds {
                 json_schema: true,
+                json_object: false,
                 regex: true,
                 ebnf: false,
+                choice: false,
                 structural_tag: false,
             },
         )

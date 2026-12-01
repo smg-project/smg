@@ -61,7 +61,7 @@
 use std::{sync::Arc, time::Instant};
 
 use tonic::Status;
-use tracing::error;
+use tracing::{debug, error};
 
 use super::lease_words;
 use crate::{
@@ -252,6 +252,15 @@ fn ended_own(objects: &Objects<Members>, outcome: &Outcome) {
     let served = objects.object_of(outcome.served);
     if let Some(worker) = served.filter(|worker| Role::from(*worker.worker_type()) == role) {
         worker.record_outcome(status);
+    } else {
+        // A row that left, or a worker of another role than the side. A
+        // host that tells in another id space than this holder's rows
+        // lands here every time, and nothing refuses its frame.
+        debug!(
+            worker = outcome.served.0,
+            side = ?outcome.side,
+            "an end under a gateway's own id names no worker of its side's role: not recorded"
+        );
     }
 }
 

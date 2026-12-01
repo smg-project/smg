@@ -478,12 +478,13 @@ impl RedisConversationItemStorage {
     }
 }
 
-/// How many ids a read of a conversation's index asks: the caller's count, and behind a
-/// cursor 32 more, for the cursor itself and the links that share its score. A sum past
-/// the largest signed value is asked as that value, which no index holds; added and cast
+/// How many ids a read of a conversation's index asks: from the head the caller's count
+/// and one more, which tells whether a link stands behind the count; behind a cursor 32
+/// more, for the cursor itself and the links that share its score. A sum past the
+/// largest signed value is asked as that value, which no index holds; added and cast
 /// unchecked it overflows or wraps.
 fn index_count(limit: usize, behind_cursor: bool) -> isize {
-    let slack = if behind_cursor { 32 } else { 0 };
+    let slack = if behind_cursor { 32 } else { 1 };
     isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
 }
 
@@ -501,18 +502,24 @@ struct Links {
     full: bool,
 }
 
-/// The two reads of the store behind a list read, so that a test drives [`list_walk`]
+/// The reads of the store behind a list read, so that a test drives [`list_walk`]
 /// against a scripted index.
 trait LinkReads {
     /// Whether the read runs newest first.
     fn newest_first(&self) -> bool;
 
-    /// One read of the index for `count` links behind `after`: [`index_count`] ids.
+    /// One read of the index for `count` links behind `after`: [`index_count`] ids. A
+    /// read behind a cursor the index holds leaves out the first `skip` of them.
     fn links(
         &mut self,
         after: Option<&str>,
         count: usize,
+        skip: usize,
     ) -> impl Future<Output = ConversationItemResult<Links>> + Send;
+
+    /// How many links of the index share the score of `after`, itself among them: none
+    /// where the index does not hold it.
+    fn tied(&mut self, after: &str) -> impl Future<Output = ConversationItemResult<usize>> + Send;
 
     /// Appends the rows of `ids` that are still there, none past `limit` rows in `items`,
     /// and answers how many were there.
@@ -545,6 +552,56 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
     (ids.into_iter().skip(behind).take(count).collect(), more)
 }
 
+/// Whether a read behind `cursor` answered every id asked for and holds no link behind
+/// the cursor: the cursor is its last link, or stands later among the links that share
+/// its score than the read reached. [`cut`] keeps nothing of such a read.
+fn holds_none_behind(links: &Links, cursor: &str) -> bool {
+    links.behind_cursor
+        && links.full
+        && links
+            .ids
+            .iter()
+            .position(|id| id == cursor)
+            .is_none_or(|at| at + 1 == links.ids.len())
+}
+
+/// A read behind a cursor, read on where it holds no link behind the cursor. Such a
+/// read starts at the first link that shares the cursor's score, so with `count + 31`
+/// such links or more before the cursor a full read ends at the cursor or before it,
+/// and the list read would keep none of it over live rows. Each further read of the
+/// same range starts at the last link read, so a cursor that ended one read stands
+/// first in the next, and none starts past the links that share the cursor's score:
+/// the index counts them once, so a link that leaves it meanwhile cannot send the read
+/// through the whole index. With `T` such links before the cursor that is one count and
+/// `T / (count + 31)` further reads, rounded down; a read that holds a link behind its
+/// cursor, or that the index did not fill, asks nothing more.
+///
+/// A further read is the answer only where it holds the cursor. One that does not (a
+/// link before the cursor left the index meanwhile, or the cursor itself did) tells
+/// nothing of what stands behind the cursor, so the first read stays the answer:
+/// [`cut`] keeps none of it and more may follow, as without the further reads.
+async fn read_on_to_cursor<R: LinkReads + Send>(
+    reads: &mut R,
+    links: Links,
+    cursor: &str,
+    count: usize,
+) -> ConversationItemResult<Links> {
+    if !holds_none_behind(&links, cursor) {
+        return Ok(links);
+    }
+    let tied = reads.tied(cursor).await?;
+    let mut skip = links.ids.len().saturating_sub(1);
+    while skip < tied {
+        let on = reads.links(Some(cursor), count, skip).await?;
+        if !holds_none_behind(&on, cursor) {
+            let holds_cursor = on.ids.iter().any(|id| id == cursor);
+            return Ok(if holds_cursor { on } else { links });
+        }
+        skip += on.ids.len().saturating_sub(1).max(1);
+    }
+    Ok(links)
+}
+
 /// A list read over `reads`: `limit` rows behind `after`. The first batch is the whole
 /// read unless it held a row that expired: such a row leaves its link in the index, so
 /// a batch can come back short while live rows follow it. The read then goes on behind
@@ -561,12 +618,15 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
 /// Newest first, a batch that held a live row and ends in an expired one ends the read
 /// too: retention takes rows in link order, so nothing older is live.
 ///
+/// A cursor late among links that share its score, the caller's or the read's own: a
+/// read of the index that holds no link behind it is read on to the cursor
+/// ([`read_on_to_cursor`]), so the page lists the rows behind the cursor.
+///
 /// The read also answers whether the list ended behind the rows it lists: `true` only
 /// where the index holds no link behind the last link the read read and that link is
 /// the last row listed; with no link read, where the index holds none behind the
 /// cursor. A link behind the last row leaves it `false`, also one whose row expired or
-/// lies past the count, and so does a read from the head that the index answered in
-/// full (it asks no id beyond its count) and one that ends on its own cursor.
+/// lies past the count, and so does a read that ends on its own cursor.
 async fn list_walk<R: LinkReads + Send>(
     reads: &mut R,
     mut after: Option<String>,
@@ -577,7 +637,10 @@ async fn list_walk<R: LinkReads + Send>(
     let mut first = true;
     let mut ended = false;
     loop {
-        let links = reads.links(after.as_deref(), count).await?;
+        let mut links = reads.links(after.as_deref(), count, 0).await?;
+        if let Some(cursor) = after.as_deref() {
+            links = read_on_to_cursor(reads, links, cursor, count).await?;
+        }
         // A caller's cursor the index does not hold reads from the start; the read's
         // own, a link that left the index meanwhile, ends the read.
         if !first && !links.behind_cursor {
@@ -642,7 +705,12 @@ impl LinkReads for IndexReads<'_> {
         self.order == SortOrder::Desc
     }
 
-    async fn links(&mut self, after: Option<&str>, count: usize) -> ConversationItemResult<Links> {
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
         let mut min = "-inf".to_string();
         let mut max = "+inf".to_string();
         let mut behind_cursor = false;
@@ -663,16 +731,22 @@ impl LinkReads for IndexReads<'_> {
         }
 
         let fetch_limit = index_count(count, behind_cursor);
+        // Only a read behind a cursor the index holds starts at the links of one score.
+        let offset = if behind_cursor {
+            isize::try_from(skip).unwrap_or(isize::MAX)
+        } else {
+            0
+        };
 
         let ids: Vec<String> = match self.order {
             SortOrder::Asc => self
                 .conn
-                .zrangebyscore_limit(&self.key, min, max, 0, fetch_limit)
+                .zrangebyscore_limit(&self.key, min, max, offset, fetch_limit)
                 .await
                 .map_err(ConversationItemStorageError::from_redis)?,
             SortOrder::Desc => self
                 .conn
-                .zrevrangebyscore_limit(&self.key, max, min, 0, fetch_limit)
+                .zrevrangebyscore_limit(&self.key, max, min, offset, fetch_limit)
                 .await
                 .map_err(ConversationItemStorageError::from_redis)?,
         };
@@ -683,6 +757,21 @@ impl LinkReads for IndexReads<'_> {
             behind_cursor,
             full,
         })
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<usize> {
+        let score: Option<f64> = self
+            .conn
+            .zscore(&self.key, after)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)?;
+        let Some(score) = score.map(|s| s.to_string()) else {
+            return Ok(0);
+        };
+        self.conn
+            .zcount(&self.key, &score, &score)
+            .await
+            .map_err(ConversationItemStorageError::from_redis)
     }
 
     async fn rows(
@@ -1353,6 +1442,53 @@ impl RedisResponseStorage {
         }
         Ok((out, gone))
     }
+
+    /// Takes `ids` out of the identifier index under `index`, each only while
+    /// its record is gone ([`TAKE_OUT_GONE_SCRIPT`]). The caller read or
+    /// deleted the records by an earlier command: a response stored again
+    /// under one of the ids since then keeps its place in the index.
+    ///
+    /// A server that answers the script with an error ([`server_answered`])
+    /// gets the plain `ZREM` behind it, which takes the ids out whatever
+    /// stands under their records: there alone a response stored again since
+    /// the earlier command still loses its place. A failure without an
+    /// answer is returned as it is.
+    async fn take_out_gone<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        self.take_out_gone_by(conn, TAKE_OUT_GONE_SCRIPT, index, ids)
+            .await
+    }
+
+    /// [`Self::take_out_gone`] with the script given by its text.
+    async fn take_out_gone_by<I: AsRef<str> + Sync>(
+        &self,
+        conn: &mut Connection,
+        script: &str,
+        index: &str,
+        ids: &[I],
+    ) -> ResponseResult<()> {
+        let script = redis::Script::new(script);
+        let mut invocation = script.key(index);
+        for id in ids {
+            invocation
+                .key(self.response_key(id.as_ref()))
+                .arg(id.as_ref());
+        }
+        let outcome: redis::RedisResult<()> = invocation.invoke_async(conn).await;
+        match outcome {
+            Err(answer) if server_answered(&answer) => {
+                let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+                conn.zrem::<_, _, ()>(index, ids)
+                    .await
+                    .map_err(ResponseStorageError::from_redis)
+            }
+            outcome => outcome.map_err(ResponseStorageError::from_redis),
+        }
+    }
 }
 
 #[async_trait]
@@ -1556,10 +1692,12 @@ impl ResponseStorage for RedisResponseStorage {
                 .await
                 .map_err(ResponseStorageError::from_redis)?;
 
+            // The id leaves its identifier's index only while the record is
+            // still gone: a response stored again under it meanwhile keeps
+            // its place.
             if let Some(s) = safety {
-                conn.zrem::<_, _, ()>(self.safety_key(&s), id)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
+                self.take_out_gone(&mut conn, &self.safety_key(&s), &[id])
+                    .await?;
             }
         }
 
@@ -1623,11 +1761,10 @@ impl ResponseStorage for RedisResponseStorage {
         let (mut out, gone) = self
             .visible_responses(&mut conn, &response_ids, tenant)
             .await?;
-        // The ids whose hash the retention took leave the index here.
+        // The ids whose hash the retention took leave the index here, each
+        // only while its record is still gone.
         if !gone.is_empty() {
-            conn.zrem::<_, _, ()>(&key, &gone)
-                .await
-                .map_err(ResponseStorageError::from_redis)?;
+            self.take_out_gone(&mut conn, &key, &gone).await?;
         }
         if let Some(limit) = limit {
             out.truncate(limit);
@@ -1657,18 +1794,17 @@ impl ResponseStorage for RedisResponseStorage {
         }
 
         // Only the records the caller may see go; the others keep their
-        // place in the index; the ids whose hash is already gone leave it too.
+        // place in the index; the ids whose hash is already gone leave it too,
+        // each only while its record is still gone.
         let (visible, gone) = self
             .visible_responses(&mut conn, &response_ids, tenant)
             .await?;
+        if !gone.is_empty() {
+            self.take_out_gone(&mut conn, &key, &gone).await?;
+        }
         let visible_ids: Vec<String> = visible.into_iter().map(|response| response.id.0).collect();
         let count = visible_ids.len();
         if count == 0 {
-            if !gone.is_empty() {
-                conn.zrem::<_, _, ()>(&key, &gone)
-                    .await
-                    .map_err(ResponseStorageError::from_redis)?;
-            }
             return Ok(0);
         }
 
@@ -1686,9 +1822,7 @@ impl ResponseStorage for RedisResponseStorage {
             pipe.del(item_key);
         }
         // An index left empty goes with its last member.
-        let mut leaving = visible_ids;
-        leaving.extend(gone);
-        pipe.zrem(&key, &leaving);
+        pipe.zrem(&key, &visible_ids);
 
         pipe.query_async::<()>(&mut conn)
             .await
@@ -1696,6 +1830,24 @@ impl ResponseStorage for RedisResponseStorage {
 
         Ok(count)
     }
+}
+
+/// The take-out of ids from an identifier's index, one run on the server:
+/// `KEYS[1]` the index, `KEYS[2..]` the record keys of the ids `ARGV[1..]`, in
+/// the same order. An id leaves the index only while no key stands under its
+/// record: the caller found the record gone by an earlier command, and a
+/// response stored again under the id since then keeps its place in the index.
+const TAKE_OUT_GONE_SCRIPT: &str = "
+for i = 1, #ARGV do if redis.call('EXISTS', KEYS[i + 1]) == 0 then redis.call('ZREM', KEYS[1], ARGV[i]) end end
+";
+
+/// Whether `error` is an error the server answered, of any code: one the
+/// client knows by kind or one it does not ([`redis::ErrorKind::Extension`]).
+/// A failure without an answer (a lost connection, a timeout, an error of the
+/// client itself) is none.
+fn server_answered(error: &redis::RedisError) -> bool {
+    use redis::ErrorKind;
+    matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
 
 /// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is

@@ -519,6 +519,37 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
     assert_eq!(keeps(&hosted, &table), none);
 }
 
+/// A host's judge takes no number ([`StageRegistry::judged_by`]): it
+/// builds no stage. A table of the stock stages that holds a judge keeps
+/// as the stock table does, behind itself and behind the stock table.
+/// One table of a host's own keeps behind itself with a judge handed
+/// between its two validations.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_judge_leaves_a_table_under_the_number_it_had() {
+    let over = |stages: &StageRegistry| {
+        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
+        spec.expect("a valid document")
+    };
+    let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
+        let mut next = over(stages);
+        next.keep_from(standing);
+        kept(&next, standing)
+    };
+    let all = ([true; 3], true);
+    let judged = StageRegistry::builtin().judged_by(|_| Ok(()));
+    let standing = over(&judged);
+    assert_eq!(keeps(&standing, &judged), all);
+    assert_eq!(keeps(&standing, &StageRegistry::builtin()), all);
+
+    let mut own = StageRegistry::builtin();
+    let added = own.filter("guest", || Box::new(ReadsHashes("guest")));
+    added.expect("a free name");
+    let hosted = over(&own);
+    let own = own.judged_by(|_| Ok(()));
+    assert_eq!(keeps(&hosted, &own), all);
+}
+
 /// Each of a table's six adders puts the table under a number of its
 /// own. So a table that took a stage by any of them keeps nothing
 /// behind the stock table, behind another table under the same names,
@@ -857,6 +888,86 @@ fn a_profile_whose_picker_says_another_word_of_its_turns_is_built_new() {
     let mut next = validated();
     next.keep_from(&standing);
     assert!(!same(&next, &standing), "another word of its turns: anew");
+    let mut third = validated();
+    third.keep_from(&next);
+    assert!(same(&third, &next), "the same word again: kept");
+}
+
+/// A profile is built new where a stage of it says another word of what
+/// it reads of a request than the standing one said
+/// ([`Scorer::reads_request`]). The engine answers a place from the word
+/// its build read of the stages, so a stage kept from the engine before
+/// is one that said the same: the table says the stage in force. The
+/// same word again is kept.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_scorer_says_another_word_of_what_it_reads_is_built_new() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use crate::engine::framework::AloneAsks;
+
+    /// A scorer that says of what it reads of a request what its factory
+    /// read at its build, and scores row by row under a picker that draws.
+    #[derive(Debug)]
+    struct Reads(bool);
+    impl Lifecycle for Reads {}
+    impl Scorer for Reads {
+        fn name(&self) -> &'static str {
+            "reads"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn reads_request(&self) -> bool {
+            self.0
+        }
+    }
+
+    let says = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&says);
+    let mut own = StageRegistry::builtin();
+    let added = own.scorer("reads", move || Box::new(Reads(read.load(Relaxed))));
+    added.expect("a free name");
+    // The stock two draws over the guest's scores, bound to every model.
+    let mut document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+    let profile = document.profiles.get_mut("power_of_two");
+    profile.expect("the preset's profile").score = vec!["reads".into()];
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]).expect("a valid document");
+    let same = |next: &AppliedSpec, standing: &AppliedSpec| {
+        let (new, old) = (next.engine(), standing.engine());
+        Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
+    };
+    // What the short path is answered of the place: the table's word.
+    let word = |spec: &AppliedSpec| {
+        let place = spec.engine().alone_for("m", Phase::Single);
+        place.map(|(_, asks)| asks)
+    };
+    let standing = validated();
+    assert_eq!(word(&standing), Some(AloneAsks::Bare), "no stage reads");
+    let mut again = validated();
+    again.keep_from(&standing);
+    assert!(same(&again, &standing), "the same word: kept");
+    says.store(true, Relaxed);
+    let mut next = validated();
+    next.keep_from(&standing);
+    assert!(
+        !same(&next, &standing),
+        "another word of what it reads: anew"
+    );
+    assert_eq!(word(&next), None, "the table says the stage in force");
     let mut third = validated();
     third.keep_from(&next);
     assert!(same(&third, &next), "the same word again: kept");

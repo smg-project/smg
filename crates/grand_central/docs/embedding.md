@@ -11,6 +11,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 **The engine alone.**
 
 - Validate a `PolicySpec` to get an `Engine`.
+- A host with a check of its own hands it to its stage catalog (`StageRegistry::judged_by`). The validator asks it first, at every door that validates over the catalog. [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 - Call `Engine::decide` with request facts, pool facts, rows, constraints and a reusable `Scratch`.
 
 **With booking.**
@@ -67,6 +68,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Past the profile's sample the holders named are a draw.
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
+- `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
@@ -87,6 +89,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 - A profile is built anew too where one of its stages, built again, describes itself otherwise than the standing one. A host's own factory may build such a stage. A stage built again under another name is refused at validation.
 - A host with a stage table of its own validates both specs over the one table. A table built anew for each spec keeps no stage.
+- A judge of the host's own on that table builds no stage: the table keeps what it kept.
 - [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules, a tally of sends among them.
 
 **What starts anew.**
@@ -420,5 +423,6 @@ These calls belong to a host's own code, not to a spec.
 - A host says that it hands names where it validates a spec: its catalog is `StageRegistry::builtin().naming_profiles()`. Over any other catalog the validator refuses `override: allowed`.
 - The host hands the name to `InProcess::place_overriding`, beside the request. It reads the name where its client states it. The engine reads no header for it.
 - Under a binding that says `override: allowed`, the named profile decides the request. Under any other binding the call places the request as `InProcess::place` does.
+- Over a pair's two lists, or an encode request's three, the one name decides the prefill side and the decode side. The placement keeps it: `Placement::decode_again` goes by the same profile, and the host hands the name once.
 - For such a binding `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs. A host that feeds what they say feeds a named request too.
 - A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.

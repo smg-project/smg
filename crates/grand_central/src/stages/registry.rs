@@ -42,7 +42,7 @@ use serde_json::{Map, Value};
 #[cfg(any(feature = "wasm", feature = "controller"))]
 use crate::plugins::shared::{BuildHold, Loaded};
 use crate::{
-    document::spec::{Needs, PluginFailure, SpecError, SCORERS},
+    document::spec::{Needs, PluginFailure, PolicySpec, SpecError, SCORERS},
     engine::{
         decision::KEPT,
         framework::{Filter, Picker, Scorer},
@@ -416,6 +416,10 @@ pub enum StageRegistryError {
 /// table, or over one table of the host's own as it stood at both
 /// validations. A host that builds its table anew for each document keeps
 /// nothing.
+///
+/// A host can hand the catalog a judge of its own ([`Self::judged_by`]):
+/// the validator asks it of every document, ahead of its own checks. A
+/// judge builds no stage and moves nothing of the keep.
 pub struct StageRegistry {
     filters: Vec<(&'static str, FilterBuild)>,
     scorers: Vec<(&'static str, ScorerBuild)>,
@@ -429,6 +433,9 @@ pub struct StageRegistry {
     /// Whether the host states each request's priority band
     /// ([`Self::stating_priorities`]).
     states_priorities: bool,
+    /// Whether the host lends its hash ring to every request a ring
+    /// places ([`Self::lending_rings`]).
+    lends_rings: bool,
     /// Whether the host makes the lifecycle's calls by the decision in its
     /// own hand. The standalone controller does not: it tells a lease's
     /// words off a file of leases, at its gateways' word. Such a file
@@ -439,6 +446,9 @@ pub struct StageRegistry {
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// The host's own judge of a document, where it handed one
+    /// ([`Self::judged_by`]).
+    judge: Option<Judge>,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -446,6 +456,9 @@ pub struct StageRegistry {
     /// ([`Engine::keep_from`](crate::engine::Engine::keep_from)).
     pub(crate) own: u64,
 }
+
+/// A host's own judge of a document ([`StageRegistry::judged_by`]).
+type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 
 /// The number the next table that takes a stage of a host's own goes under.
 static OWN_TABLES: AtomicU64 = AtomicU64::new(1);
@@ -488,8 +501,10 @@ impl StageRegistry {
             plugins: Vec::new(),
             states_tenants: false,
             states_priorities: false,
+            lends_rings: false,
             lifecycle: true,
             names_profiles: false,
+            judge: None,
             own: 0,
         }
     }
@@ -504,6 +519,10 @@ impl StageRegistry {
     /// catalog, and a binding's canary by `tenants`. Over any other it
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the tenant its
+    /// client's frame states, and a frame that states none is of no tenant.
     ///
     /// [`RequestFacts::tenant`]: crate::engine::RequestFacts::tenant
     #[must_use]
@@ -528,6 +547,10 @@ impl StageRegistry {
     /// build: under a host that states no band every request is in band
     /// zero.
     ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the band its
+    /// client's frame states, and a frame that states none is in band zero.
+    ///
     /// [`RequestFacts::priority`]: crate::engine::RequestFacts::priority
     #[must_use]
     pub fn stating_priorities(mut self) -> Self {
@@ -538,6 +561,91 @@ impl StageRegistry {
     /// Whether the host states each request's priority band.
     pub(crate) fn states_priorities(&self) -> bool {
         self.states_priorities
+    }
+
+    /// The catalog of a host that lends its hash ring to every request a
+    /// ring places. The host owes one thing for the word: a request whose
+    /// profile places by a ring carries the host's ring and its place on
+    /// it (`PlaceRequest::ring`, or [`RequestFacts::ring`] with its places
+    /// where the host makes the facts itself). The prefix form of the ring
+    /// then keys a prompt by its heads, cut in tokens, and reads no block.
+    ///
+    /// Over this catalog the validator holds no prefix depth to the view's
+    /// blocks in a profile the lent ring places: each scorer of the
+    /// profile that reads a ring is of the prefix form at one depth, and
+    /// no binding names the profile as a shadow. There it takes a depth
+    /// or a boundary that holds no whole block of the view's size, and one
+    /// past the blocks a request carries. Any other profile keys by its
+    /// own blocks: one whose rings are cut at two depths is stated no
+    /// place, and a shadow is lent none beside a live profile of another
+    /// depth. The validator holds such a profile's depths to the blocks,
+    /// as it holds every profile's over any other catalog: a ring that
+    /// counts in blocks has no key at such a depth. It holds a shadow by
+    /// its name alone and compares no two profiles: a shadow at its live
+    /// profile's own depth is held too, though the engine would lend it
+    /// the ring. The routing settings read the same word
+    /// ([`RoutingSettings::policy_document_in`]): under it a prefix ring
+    /// stands beside any block size another policy names.
+    ///
+    /// The price of a word not kept: a request that comes with no ring is
+    /// placed on the stage's own, which counts in blocks. Under a depth
+    /// that holds no whole block it has no key, and the profile's next
+    /// stage places it. A controller keeps its own ring, and its catalog
+    /// does not say the word.
+    ///
+    /// [`RequestFacts::ring`]: crate::engine::RequestFacts::ring
+    /// [`RoutingSettings::policy_document_in`]: crate::document::RoutingSettings::policy_document_in
+    #[must_use]
+    pub fn lending_rings(mut self) -> Self {
+        self.lends_rings = true;
+        self
+    }
+
+    /// Whether the host lends its hash ring to every request a ring
+    /// places.
+    pub(crate) fn lends_rings(&self) -> bool {
+        self.lends_rings
+    }
+
+    /// The catalog of a host that judges a document itself, ahead of the
+    /// validator's own checks. `judge` refuses a document for a reason of
+    /// the host's own: a field no request of that host can hold, or one
+    /// its settings leave out. A later call replaces the judge.
+    ///
+    /// The validator asks the judge first, at every door that validates
+    /// over this catalog, and answers a refusal as it answers its own. The
+    /// doors are a start and a relabel ([`PolicySpec::validate_in`]), the
+    /// operator door's apply, enforce, dry run and roll back, a record's
+    /// entry, the dry run of a host with no store, and a document a
+    /// controller pushes. At each one the refusal is in the judge's words
+    /// and the document in force stays.
+    ///
+    /// What a judge may assume: the document is as it was read, and nothing
+    /// of it is checked yet. The judge is asked on any thread and more than
+    /// once a document: of the standing document again, of a record and of
+    /// a rollback too. It reads the document against its host's settings.
+    /// It waits for nothing and takes no lock a request holds. A judge that
+    /// panics is held where a door holds a document's fault, as a stage's
+    /// check that panics is.
+    ///
+    /// A judge builds no stage, so the table keeps its number: an engine
+    /// keeps a profile's stages from one document to the next over a
+    /// judged table as over that table with no judge. No request reads the
+    /// catalog, and a table with no judge pays one test a validation.
+    #[must_use]
+    pub fn judged_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        self.judge = Some(Box::new(judge));
+        self
+    }
+
+    /// The host's own word on `document`, where the catalog holds a judge:
+    /// the validator's first question. A table that was handed no judge
+    /// takes every document here.
+    pub(crate) fn judged(&self, document: &PolicySpec) -> Result<(), SpecError> {
+        self.judge.as_ref().map_or(Ok(()), |judge| judge(document))
     }
 
     /// The table with one more stage of a host's own: under a number of
@@ -875,9 +983,9 @@ fn find<'a, T: ?Sized, B, F>(
 
 /// The names by kind, the plugins' names, what the host says of itself, and
 /// the table's number. The host says whether it states a request's tenant
-/// and its priority band, whether it makes the lifecycle's calls and
-/// whether it hands the engine a profile's name. A factory has nothing to
-/// print.
+/// and its priority band, whether it lends its ring, whether it makes the
+/// lifecycle's calls and whether it hands the engine a profile's name. A
+/// factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -887,8 +995,10 @@ impl fmt::Debug for StageRegistry {
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
+            .field("lends_rings", &self.lends_rings)
             .field("lifecycle", &self.lifecycle)
             .field("names_profiles", &self.names_profiles)
+            .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()
     }

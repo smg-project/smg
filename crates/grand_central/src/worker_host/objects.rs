@@ -92,7 +92,7 @@ struct Laid {
     count: Arc<dyn HostCount>,
 }
 
-/// What stands, both ways.
+/// What stands, by each of its keys.
 #[derive(Default)]
 struct Held {
     /// A row's object, by the row's id: the object's id in the registry,
@@ -107,6 +107,13 @@ struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     /// An object's row, by the object's id in the registry.
     rows: HashMap<ObjectId, Laid>,
+    /// A standing object's row, by the object itself: its place in memory
+    /// ([`place_of`]). An entry stands exactly while the row's own entry
+    /// holds that object, so no other object lives at that place meanwhile
+    /// and the place names this very object. A reader that holds an object
+    /// finds its row by one lookup of a word ([`Objects::row_standing`]):
+    /// an object another was laid in the place of finds none.
+    by_object: FxHashMap<usize, WorkerId>,
     /// The rows of each engine's ranks, by the address they dial: what
     /// routes a rank's batch on the engine's one events stream.
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
@@ -171,20 +178,37 @@ impl Held {
         }
     }
 
-    /// Replace what stands for `row`, both ways: `laid` under its object's
-    /// id, or nothing where the row leaves. The one writer of the two
+    /// Replace what stands for `row`, every way: `laid` under its object's
+    /// id, or nothing where the row leaves. The one writer of the three
     /// maps. The row's own entry takes the two pointers its object's
     /// entry holds. So a read by the row's id and a read by the object's
     /// id find one remainder and one object. Answers the entry the write
     /// took out.
+    ///
+    /// The object's own entry ([`Self::by_object`]) follows the row's: the
+    /// entry of the object that stood for the row leaves ahead of the one
+    /// that comes. A lay in a standing object's place writes the object
+    /// that comes twice, and its entry stands behind both writes.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let Some((id, laid)) = laid else {
-            let (id, _) = self.objects.remove(&row)?;
+            let (id, stood) = self.objects.remove(&row)?;
+            self.by_object.remove(&place_of(&stood.object));
             return self.rows.remove(&id);
         };
-        self.objects.insert(row, (id.clone(), laid.clone()));
+        let stood = self.objects.insert(row, (id.clone(), laid.clone()));
+        if let Some((_, stood)) = &stood {
+            self.by_object.remove(&place_of(&stood.object));
+        }
+        let other = self.by_object.insert(place_of(&laid.object), row);
+        debug_assert!(other.is_none(), "one object stands for one row");
         self.rows.insert(id, laid)
     }
+}
+
+/// An object's place in memory, as a word: what names this very object
+/// among the objects that live ([`Held::by_object`]).
+fn place_of(object: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(object).cast::<()>().addr()
 }
 
 /// A replica's worker objects: for every row of the membership store that
@@ -705,6 +729,26 @@ impl<G: Generation> Objects<G> {
             .get(id)
             .filter(|laid| Arc::ptr_eq(&laid.object, object))
             .map(|laid| laid.remainder.standing)
+    }
+
+    /// The row the holder holds this very `object` for, found by the
+    /// object itself: one read of the entry under its read lock, one lookup
+    /// of a word. `None` for an object the holder laid no entry for, and
+    /// for one another object was laid in the place of: a key's next life
+    /// stands under the same URL with a row of its own, and an object of
+    /// the old life finds none here. What a host that placed a request on
+    /// the object reads its controller's row of the worker by.
+    ///
+    /// The answer is the holder's alone, where [`Self::standing_of`] is
+    /// asked behind a read of the registry. Inside the two steps of a
+    /// write the two differ: an object the registry has let go answers its
+    /// row here until the holder's own entry leaves.
+    #[cfg_attr(
+        not(any(test, feature = "client")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {
+        self.held.read().by_object.get(&place_of(object)).copied()
     }
 
     /// The registry's id of the object that stands for `row`.

@@ -1117,6 +1117,74 @@ def test_a_turbojpeg_policy_outside_the_two_names_is_refused_by_the_schema():
     )
 
 
+# The address a router under this release's own controller is given: the
+# controller's Service, on the port of its gateways' listener.
+CONTROLLER_ADDRESS = "smg-grand-central:30100"
+
+
+@needs_helm
+def test_a_controllers_address_puts_the_router_under_it():
+    """``router.grandCentralAddress`` is passed as the launcher's
+    ``--grand-central-address``, with ``--grand-central on``: the gateway
+    refuses the address without the switch, and the chart has no other value
+    for it. The launcher reads both as given."""
+    _, documents = render(f"router.grandCentralAddress={CONTROLLER_ADDRESS}")
+    args = router_container(documents)["args"]
+    at = args.index("--grand-central")
+    assert args[at : at + 4] == [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        CONTROLLER_ADDRESS,
+    ]
+    parsed = launcher_args(args)
+    assert (parsed.grand_central, parsed.grand_central_address) == ("on", CONTROLLER_ADDRESS)
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    "settings", [(), ("router.grandCentralAddress=",), ("router.grandCentralAddress=null",)]
+)
+def test_without_a_controllers_address_the_router_is_passed_neither_flag(settings):
+    """No address, an empty one and a null each leave the router on its own:
+    neither flag is rendered, and the launcher keeps its own defaults."""
+    _, documents = render(*settings)
+    args = router_container(documents)["args"]
+    assert not {"--grand-central", "--grand-central-address"} & set(args)
+    parsed = launcher_args(args)
+    assert (parsed.grand_central, parsed.grand_central_address) == ("off", None)
+
+
+@needs_helm
+@pytest.mark.parametrize("word", ["on", "off"])
+def test_a_switch_in_the_extra_arguments_beats_the_charts_own(word):
+    """``router.extraArgs`` stand behind the chart's own arguments, and the
+    launcher takes a flag's last value: the switch passed there beside the
+    address is rendered twice, and the launcher reads the extra one."""
+    _, documents = render(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        f"router.extraArgs={{--grand-central,{word}}}",
+    )
+    args = router_container(documents)["args"]
+    assert args.count("--grand-central") == 2
+    parsed = launcher_args(args)
+    assert (parsed.grand_central, parsed.grand_central_address) == (word, CONTROLLER_ADDRESS)
+
+
+@needs_helm
+def test_the_address_names_the_service_the_chart_renders_for_the_controller():
+    """The address the chart's pages give for the release's own controller is
+    the controller's Service and the port of its gateways' listener."""
+    _, documents = render(*CONTROLLER_ON)
+    (service,) = [
+        document
+        for document in documents
+        if document["kind"] == "Service" and document["metadata"]["name"] == "smg-grand-central"
+    ]
+    (port,) = [port["port"] for port in service["spec"]["ports"] if port["name"] == "grpc"]
+    assert f"{service['metadata']['name']}:{port}" == CONTROLLER_ADDRESS
+
+
 @needs_helm
 @pytest.mark.parametrize("settle", [None, 0, 5, 30])
 def test_shutdown_settle_window(settle):

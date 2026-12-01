@@ -516,11 +516,12 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it: a
-/// plan of several sides, a routing key, a sessions rule, a shadow and a
-/// canary, and a profile that reads a hash ring. Each of the four request
-/// fields is such a match, a tenant and a band under a host that states
-/// them. A document that states no request field takes each of them as
-/// before.
+/// plan of several sides, a routing key, a sessions rule and a shadow,
+/// and a profile that reads a hash ring. Each of the four request fields
+/// is such a match, a tenant and a band under a host that states them. A
+/// document that states no request field takes each of them as before. A
+/// canary is taken beside such a match, and one under a pair's plan is
+/// still refused by the canary's own word.
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -545,14 +546,31 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "bindings[1].shadow",
             "a shadow in a document that matches by a fact of the request",
         ),
-        (
-            r#"{"profile":"second","canary":{"profile":"third","percent":5}}"#,
-            "bindings[1].canary",
-            "a canary in a document that matches by a fact of the request",
-        ),
     ] {
         assert_eq!(beside(binding), (path.to_owned(), what), "{binding}");
         assert!(document(binding).validate().is_ok(), "{binding}");
+    }
+    // A canary is taken beside a request match, on a binding that asks
+    // nothing and on the one that asks: the engine asks it of a request
+    // where the decision finds the request's binding.
+    let taken = |bindings: &str| document(bindings).validate().map(|_| ());
+    let canary = r#"{"profile":"second","canary":{"profile":"third","percent":5}}"#;
+    assert_eq!(taken(&format!("{sized},{canary}")), Ok(()));
+    let asking = concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
+        r#""canary":{"profile":"third","percent":5}},{"profile":"second"}"#
+    );
+    assert_eq!(taken(asking), Ok(()));
+    // A list keeps the second word of such a model, on whichever of its
+    // bindings the canary stands: each request of it asks the canary of
+    // its own binding.
+    #[cfg(feature = "in-process")]
+    for bindings in [format!("{sized},{canary}"), asking.to_owned()] {
+        let engine = document(&bindings).validate();
+        let engine = engine.expect("the document validates");
+        let at = engine.binding_position("m", Phase::Single);
+        let word = engine.list_word_at(at, "m", Phase::Single);
+        assert_eq!(word, Some(Engine::SECOND_BY_REQUEST), "{bindings}");
     }
     // A canary under a pair's plan beside the size is refused by the
     // canary's own word, the first one noted of its binding.
@@ -654,6 +672,17 @@ fn a_document_that_matches_by_a_request_holds_one_profile_that_reads_the_holders
     }
     let plain = r#"{"match":{"model":"m"},"profile":"first"}"#;
     assert_eq!(with(plain, &["held", "zz-held"]), Ok(()));
+    // A canary's profile is one of the document's: a second that reads the
+    // holders is refused where a canary names it too.
+    let canary = concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"held","#,
+        r#""canary":{"profile":"zz-held","percent":5}}"#
+    );
+    let refused = SpecError::NotInBuild {
+        path: "profiles.zz-held".to_owned(),
+        what: SECOND,
+    };
+    assert_eq!(with(canary, &["held", "zz-held"]), Err(refused));
 }
 
 /// The holders' questions a host asks of a model alone answer by the one

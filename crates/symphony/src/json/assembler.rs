@@ -26,6 +26,10 @@ use crate::{
     },
 };
 
+/// A delta of at most this many bytes goes to an object whole; a longer one goes in pieces, each
+/// at most as long as the larger of this and what the object then holds ([`Assembler::feed`]).
+const FIRST_PIECE: usize = 1024;
+
 /// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
 pub struct Assembler {
@@ -141,8 +145,23 @@ impl Assembler {
             return 0;
         }
         let before = self.text.len();
-        self.text.push_str(bytes);
-        self.scanner.advance(&self.text);
+        if bytes.len() <= FIRST_PIECE {
+            self.text.push_str(bytes);
+            self.scanner.advance(&self.text);
+        } else {
+            // A long delta goes in a piece at a time, each at most as long as the larger of
+            // `FIRST_PIECE` and what the object holds, until the object closes: what stands
+            // behind the close is the caller's, and the copy runs past the close by less than
+            // one such piece. Appending the whole delta copied the rest of it once for every
+            // object of a run.
+            let mut fed = 0;
+            while fed < bytes.len() && self.scanner.found().close.is_none() {
+                let end = bytes.floor_char_boundary(fed + self.text.len().max(FIRST_PIECE));
+                self.text.push_str(&bytes[fed..end]);
+                self.scanner.advance(&self.text);
+                fed = end;
+            }
+        }
         let taken = match self.scanner.found().close {
             Some(close) => {
                 // The scanner stopped at the brace; what follows it is not the object's.

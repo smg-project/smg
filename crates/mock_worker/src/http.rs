@@ -754,6 +754,9 @@ async fn handle_messages(state: Arc<AppState>, body: Bytes) -> Response {
         Ok(Some(answers)) => {
             if let Some(answer) = answers.into_iter().next() {
                 let answer = answer.cut_to(extract_max_tokens(&parsed));
+                if !answer.stall.is_zero() {
+                    tokio::time::sleep(answer.stall).await;
+                }
                 let answer = MessageAnswer::scripted(&answer, prompt_ids.len());
                 return answer.response(&model, stream_requested, in_flight).await;
             }
@@ -1301,6 +1304,12 @@ async fn scripted_response(
     stream: bool,
     in_flight: InFlight,
 ) -> Response {
+    // The answers' stall, ahead of the response: its head waits with its
+    // first frame or its body.
+    let stall = Answer::stall_of(&answers);
+    if !stall.is_zero() {
+        tokio::time::sleep(stall).await;
+    }
     let want_logprobs = wants_logprobs(endpoint, request);
     let top = if want_logprobs {
         wants_top(endpoint, request)

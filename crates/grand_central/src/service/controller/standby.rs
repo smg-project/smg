@@ -907,6 +907,11 @@ impl Standby {
     /// frame of the stream landed: the loop reads it where it leaves the
     /// stream itself. A leader that opens no stream, or sends no frame,
     /// within the quiet bound is left and asked again.
+    ///
+    /// A leader that left for a named successor says the name where it
+    /// ends a stream that stood. The election is told whether the name is
+    /// this replica's ([`Shared::stream_ended`]): its next step then comes
+    /// at once, or one renew period later.
     async fn stream(&self, leader: &Leader, applied: &AtomicBool) -> Ended {
         let asks = self.asks.load(Ordering::Relaxed);
         if asks {
@@ -962,7 +967,12 @@ impl Standby {
                 Ok(Ok(None)) => {
                     return Ended::waits(landed, "the leader ended the stream".to_owned())
                 }
-                Ok(Err(status)) => return Ended::refused(&status, landed),
+                Ok(Err(status)) => {
+                    // A leader that left for a named successor says the
+                    // name here, and nowhere else.
+                    self.shared.stream_ended(&status);
+                    return Ended::refused(&status, landed);
+                }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
             let now = Instant::now();

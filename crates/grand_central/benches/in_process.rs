@@ -37,7 +37,9 @@
 //! then shed with no endpoint. `--no-room N` leaves the last `N` decodes of
 //! a pair's cell with no room at their host's gate: each pair then goes to
 //! a decode that has one. `--live-gates 1` has a pair's host read each
-//! place's worker at every answer of its gate. `--shadow twin` names a
+//! place's worker at every answer of its gate. `--classes 2` pairs each
+//! prefill of a pair's cell with the decodes of its own parity: two
+//! partner classes a side. `--shadow twin` names a
 //! copy of the cell's profile as its binding's shadow, so each decision is
 //! followed by its shadow profile's. `--shadow other` names that shadow at
 //! a binding of another model: the cell's decisions then have no shadow,
@@ -78,6 +80,12 @@
 //! `--callers` threads each
 //! make `--decisions` timed decisions behind untimed first ones. The result
 //! is one line.
+//!
+//! The cells named `host_...` and `pair_host_...` decide under a preset
+//! with one stage a host registers itself, validated over that host's
+//! catalog: what such a stage costs beside the preset's own cell, with the
+//! word that spares its profile a pass over every worker and without it
+//! (the bench's `host` file).
 //!
 //! A time needs a quiet machine. A count of instructions does not: run a
 //! cell twice under callgrind with one caller and two values of
@@ -121,6 +129,8 @@ mod counting_alloc;
 mod encode;
 #[path = "in_process/handed.rs"]
 mod handed;
+#[path = "in_process/host.rs"]
+mod host;
 #[path = "in_process/indexed.rs"]
 mod indexed;
 #[path = "in_process/pair.rs"]
@@ -237,6 +247,8 @@ struct Cell {
     /// What the cell stores behind its engine for a run's callers, ahead of
     /// the list's first request.
     stores: fn(&Run, &InProcess),
+    /// The cell's document validated, over the catalog of the cell's host.
+    validated: fn(&PolicySpec) -> AppliedSpec,
     /// The words the cell adds at the end of its result line.
     words: fn() -> String,
 }
@@ -244,8 +256,9 @@ struct Cell {
 impl Cell {
     /// A cell of plain requests that makes nothing behind its engine, whose
     /// callers ask the run's `decide`, which takes every run, which writes
-    /// nothing into its reports, which stores nothing for a run's callers
-    /// and whose line gains no word. An entry names itself and its document.
+    /// nothing into its reports, which stores nothing for a run's callers,
+    /// whose host adds no stage to the stock catalog and whose line gains
+    /// no word. An entry names itself and its document.
     const PLAIN: Self = Self {
         behind: |_| (),
         caller: None,
@@ -255,6 +268,7 @@ impl Cell {
         reports: |_| (),
         request: plain,
         stores: |_, _| (),
+        validated: |document| AppliedSpec::validate(document).expect("a valid document"),
         words: String::new,
     };
 
@@ -475,6 +489,66 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // A preset with one stage of its host's own (the bench's `host` file):
+    // a filter beside the hash ring's stages, a picker in the place of
+    // theirs, a scorer beside a pick of two, beside the hash ring's scorer
+    // and beside a profile that reads every row. A cell named `..._hinted`
+    // holds the stage as the extending page writes it, and its twin the
+    // stage with no word of its own. The `..._keyed` and `..._whole` cells
+    // hold the stage as the page writes it.
+    Cell {
+        name: "host_filter",
+        document: || host::filter(preset("consistent_hashing"), host::SILENT_FILTER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_filter_hinted",
+        document: || host::filter(preset("consistent_hashing"), host::FILTER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_picker",
+        document: || host::picker(preset("consistent_hashing"), host::SILENT_PICKER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_picker_hinted",
+        document: || host::picker(preset("consistent_hashing"), host::PICKER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer",
+        document: || host::scorer(preset("power_of_two"), host::SILENT_SCORER),
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer_hinted",
+        document: || host::scorer(preset("power_of_two"), host::SCORER),
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer_keyed",
+        document: || host::scorer(preset("consistent_hashing"), host::SCORER),
+        request: keyed,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "host_scorer_whole",
+        document: || host::scorer(preset("least_load"), host::SCORER),
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "least_load",
         document: || preset("least_load"),
@@ -552,6 +626,8 @@ const CELLS: &[Cell] = &[
     },
     // The request of `pair_cache_aware` under that host: its maker names
     // no entry, so its decision asks for the sides' trees and walks none.
+    // Asked by the one call (`--entry place`) the request states its
+    // entry: each side walks its tree, and the call hashes no block.
     Cell {
         name: "pair_cache_aware_unnamed_lent",
         document: || pair::of("cache_aware"),
@@ -577,6 +653,20 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "pair_host_scorer",
+        document: || host::scorer(pair::of("power_of_two"), host::SILENT_SCORER),
+        request: pair::request,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_host_scorer_hinted",
+        document: || host::scorer(pair::of("power_of_two"), host::SCORER),
+        request: pair::request,
+        validated: host::validated,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "pair_least_load",
         document: || pair::of("least_load"),
         request: pair::request,
@@ -592,6 +682,38 @@ const CELLS: &[Cell] = &[
         name: "pair_power_of_two_requests",
         document: pair_two_by_requests,
         request: pair::request,
+        ..Cell::PLAIN
+    },
+    // A pick of two's pair under the rule a gateway's routing settings
+    // write for the sticky override, with a session that comes back: a
+    // request with a session key is its rule's, and no draw is asked of
+    // it. What such a request pays for the draw's question is this cell's
+    // count on a change less its count on main.
+    Cell {
+        name: "pair_power_of_two_sessions",
+        document: || pair::kept_over("power_of_two"),
+        request: pair::returning,
+        ..Cell::PLAIN
+    },
+    // A pair whose two sides draw under `random`. Each side's draw is its
+    // pass's, so a request that states nothing beside its two lists is
+    // decided by its draws where its records rest. With `--no-room 1`, a
+    // place its host's gate refuses, or `--classes 2`, two partner classes
+    // a side, no draw decides the pair: what such a pair pays for the
+    // draw's question is its count on a change less its count on main.
+    Cell {
+        name: "pair_random",
+        document: || pair::of("random"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    // The same pair under the sticky override's rule, with a session that
+    // comes back (`pair_power_of_two_sessions`): no draw is asked of a
+    // request with a session key.
+    Cell {
+        name: "pair_random_sessions",
+        document: || pair::kept_over("random"),
+        request: pair::returning,
         ..Cell::PLAIN
     },
     Cell {
@@ -657,6 +779,15 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two",
         document: || preset("power_of_two"),
+        ..Cell::PLAIN
+    },
+    // The `power_of_two` cell behind a binding that asks a prompt's size
+    // and takes every turn: each turn's binding is found by its request.
+    // Under `--canary` that binding names the canary, which is asked of a
+    // request where the decision finds the request's binding.
+    Cell {
+        name: "power_of_two_by_size",
+        document: drawn_by_size,
         ..Cell::PLAIN
     },
     Cell {
@@ -751,6 +882,19 @@ fn by_size() -> PolicySpec {
     long.profile = Some("plain".to_owned());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
+    document
+}
+
+/// The `power_of_two_by_size` cell's document: the `power_of_two` preset
+/// whose binding takes the model's prompts under a million tokens, ahead
+/// of a copy of it that asks nothing. Every turn of the cell is shorter:
+/// the binding that asks takes each.
+fn drawn_by_size() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let rest = document.bindings[0].clone();
+    let sized = &mut document.bindings[0];
+    sized.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
+    document.bindings.push(rest);
     document
 }
 
@@ -1023,6 +1167,10 @@ struct Run {
     /// profile decides, as its binding's canary; `0` names none.
     canary: u64,
     cell: Cell,
+    /// How many partner classes a side of a pair's cell holds: one, every
+    /// prefill beside every decode, or two, each prefill beside the
+    /// decodes of its own parity. The bench's `pair` file reads it.
+    classes: usize,
     /// The KiB a caller walks before each timed decision; `0` walks none.
     cold_kb: usize,
     decisions: u64,
@@ -1064,6 +1212,7 @@ fn run() -> Run {
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
+        classes: 1,
         cold_kb: 0,
         decisions: 1_000_000,
         engines: 1,
@@ -1091,6 +1240,7 @@ fn run() -> Run {
             "--callers" => run.callers = number() as usize,
             "--canary" => run.canary = number(),
             "--cell" => run.cell = Cell::named(&value),
+            "--classes" => run.classes = number() as usize,
             "--cold-kb" => {
                 // Here, where the size is read: the bytes of a greater one
                 // can wrap, down to a run that walks nothing.
@@ -1337,15 +1487,15 @@ fn warm_stack() {
 fn main() {
     let run = run();
     // A pair's cell hands two lists and an encode request's three: such a
-    // run is its file's. A pair's cell alone runs refused or short of a
-    // room.
+    // run is its file's. A pair's cell alone runs refused, short of a
+    // room or in two partner classes.
     if pair::runs(&run) {
         return;
     }
     let open = run.refused == pair::Refused::No && run.no_room == 0 && !run.live_gates;
     assert!(
-        open,
-        "a pair's cell alone runs refused, short of a room or with live gates"
+        open && run.classes == 1,
+        "a pair's cell alone runs refused, short of a room, with live gates or in two classes"
     );
     if encode::runs(&run) {
         return;
@@ -1356,6 +1506,7 @@ fn main() {
         fits,
         request,
         stores,
+        validated,
         ..
     } = run.cell;
     fits(&run);
@@ -1424,7 +1575,7 @@ fn main() {
         let others: Vec<_> = others.collect();
         document.bindings.splice(0..0, others);
     }
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     stores(&run, engine);
@@ -1436,7 +1587,7 @@ fn main() {
         "--engines 2 on a cell whose callers make turns of their own"
     );
     let beside = (run.engines == 2).then(|| -> &'static InProcess {
-        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        let spec = validated(&document);
         Box::leak(Box::new(InProcess::new(spec)))
     });
     let mut receiver = None;

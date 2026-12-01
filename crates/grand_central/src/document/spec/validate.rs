@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use self::profile::check_profile;
+use self::profile::{check_own_rings, check_profile};
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
     IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
@@ -695,10 +695,6 @@ const SESSIONS_BESIDE_A_REQUEST_MATCH: &str =
     "a sessions rule in a document that matches by a fact of the request";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
-const OVERRIDE_BESIDE_A_REQUEST_MATCH: &str =
-    "a profile a request names in a document that matches by a fact of the request";
-const CANARY_BESIDE_A_REQUEST_MATCH: &str =
-    "a canary in a document that matches by a fact of the request";
 const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
@@ -709,9 +705,13 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
 /// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin, a shadow's word, the binding a named profile stands in and
-/// a canary. So each of the six is refused there, by its own path, on
-/// every binding of the document.
+/// rule's pin and a shadow's word. So each of the four is refused there, by
+/// its own path, on every binding of the document. A canary is taken: the
+/// engine asks it of a request where the decision finds the request's
+/// binding. The binding a named profile stands in is found by the request
+/// too, where the call that takes a name places it
+/// (`InProcess::place_overriding`), so a binding may let a request name
+/// its profile beside a match.
 fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
     let beside = [
         (
@@ -730,12 +730,6 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
-        (
-            "override",
-            b.profile_override == Override::Allowed,
-            OVERRIDE_BESIDE_A_REQUEST_MATCH,
-        ),
-        ("canary", b.canary.is_some(), CANARY_BESIDE_A_REQUEST_MATCH),
     ];
     for (field, stated, what) in beside {
         if stated {
@@ -1133,10 +1127,13 @@ fn check_binding_rules(
             deferred.note(path, what);
         }
     }
-    if b.profile_override == Override::Allowed {
-        if let Some(lacks) = override_lacks(b.plan.unwrap_or_default(), cx.names_profiles) {
-            deferred.note(at.field("override"), lacks);
-        }
+    // The name reaches the engine through the call of a host that decides
+    // in its own process (`InProcess::place_overriding`), and such a host
+    // says on its catalog that it hands names. One that hands none refuses
+    // the word under every plan: it would take a word that does nothing
+    // there. One name speaks for both sides of a pair.
+    if b.profile_override == Override::Allowed && !cx.names_profiles {
+        deferred.note(at.field("override"), "the profile override header");
     }
     if b.admission.as_ref().is_some_and(|a| a.enabled) {
         return Err(SpecError::Reserved {
@@ -1145,27 +1142,6 @@ fn check_binding_rules(
         });
     }
     Ok(shadow)
-}
-
-/// What this build lacks for a binding that says `override: allowed`, as
-/// the refusal prints it ahead of "is not in this build". `None` where the
-/// build runs the word.
-///
-/// The name reaches the engine through the call of a host that decides in
-/// its own process (`InProcess::place_overriding`). A host says on its
-/// catalog that it hands names (`names`). One that hands none refuses the
-/// word under every plan, in the words it always did: it would take a
-/// word that does nothing there.
-///
-/// A request names one profile, so the word is the `single` plan's: a
-/// pair's binding holds a profile a side, and one name says neither.
-fn override_lacks(plan: PlanName, names: bool) -> Option<&'static str> {
-    match plan {
-        _ if !names => Some("the profile override header"),
-        PlanName::Single => None,
-        PlanName::PdPair => Some("a request that names its profile under the pd-pair plan"),
-        PlanName::Epd => Some("a request that names its profile under the epd plan"),
-    }
 }
 
 /// The binding's plan and sides, resolved to profile positions.
@@ -1444,6 +1420,10 @@ impl PolicySpec {
     /// ([`crate::stages::Lifecycle::needs_lifecycle`]) is in every host's
     /// build: that word's note names the ones the standalone controller
     /// makes.
+    ///
+    /// A catalog whose host handed it a judge ([`StageRegistry::judged_by`])
+    /// asks the judge first: its refusal is answered here, ahead of every
+    /// check of the document's content.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,
@@ -1461,6 +1441,8 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
+        // The host's own judge, ahead of every check of the content.
+        catalog.judged(self)?;
         if let Some(kind) = &self.kind {
             return Err(SpecError::Kind(kind.clone()));
         }
@@ -1649,6 +1631,17 @@ impl PolicySpec {
         }
         needs.headers |= !self.view.headers.is_empty();
         let mut engine = Engine::built(build, bindings, self.generation, needs);
+        // Under a host that lends its ring `check_profile` held no prefix
+        // depth to the view's blocks. The lent ring reads no block, and the
+        // engine says which profiles it places. Every other profile keys by
+        // its own blocks, and its depths are held to them here.
+        if catalog.lends_rings() {
+            for (at, (name, profile)) in self.profiles.iter().enumerate() {
+                if !engine.placed_by_a_lent_ring(at) {
+                    check_own_rings(name, profile, &self.view)?;
+                }
+            }
+        }
         engine.set_explain_sample(self.explain.sample);
         for at in sheds {
             engine.shed_when_all_vetoed(at);

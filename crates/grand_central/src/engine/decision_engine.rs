@@ -123,7 +123,11 @@ pub trait RequestMaker {
     /// A request held to places of its list
     /// ([`Constraints::places`](super::view::Constraints::places)) is not
     /// plain: that pick reads no constraint. A maker that states places
-    /// answers `None` here.
+    /// answers `None` here. A retry is not plain either, by its number
+    /// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)) or
+    /// by a worker it names as tried: a pick that takes turns takes the
+    /// list's turn there, and a retry takes none. A maker answers `None`
+    /// for one.
     fn plain(&self) -> Option<Plain> {
         None
     }
@@ -378,7 +382,11 @@ impl RequestMaker for Request<'_> {
 
     fn plain(&self) -> Option<Plain> {
         let (facts, cx) = (&self.facts, &self.constraints);
-        let plain = facts.tried.is_empty()
+        // A first attempt by each of a retry's two signs: its number, and
+        // the workers it names as tried. A retry whose tried worker left
+        // its list names none and states its number alone.
+        let plain = facts.attempt == 0
+            && facts.tried.is_empty()
             && cx.excluded.is_empty()
             && cx.subset_hint.is_none()
             && cx.demands.is_none()
@@ -420,9 +428,13 @@ impl RequestMaker for Request<'_> {
 /// which reads no fact of a request still needs of it.
 ///
 /// A request is plain where it is a first attempt that asks nothing beyond
-/// a worker of its list: it names no worker tried or just missed, states no
-/// subset hint, no hard demand, no later decode and no places of its list,
-/// lifts no veto, and no standing veto of its host masks a row.
+/// a worker of its list: it states no attempt past its first
+/// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)), names
+/// no worker tried or just missed, states no subset hint, no hard demand,
+/// no later decode and no places of its list, lifts no veto, and no
+/// standing veto of its host masks a row. A retry is not plain by either
+/// of its signs, its number or a worker it names as tried: a pick that
+/// takes turns gives a retry no turn of its list.
 ///
 /// A lease issued for a plain request that was never made states no
 /// session: a place one pick decides has no sessions rule, or its request
@@ -931,7 +943,9 @@ pub enum DecisionRefused {
 pub enum DecodeRefused {
     /// No lease of the gateway under that id.
     NoLease,
-    /// The lease was filed without a chosen decode side.
+    /// The lease was filed without a chosen decode side. The engine's own
+    /// call on a handle held over a link is refused by this name too, past
+    /// the names a file of leases would refuse it by.
     NotChosen,
     /// The prefill side is waiting for dispatch or has ended.
     PrefillNotHeld,

@@ -16,6 +16,7 @@ use crate::{
 mod given_document;
 mod labels;
 mod left_out;
+mod lent_rings;
 mod many_routers;
 mod overload;
 mod pair_mode;
@@ -29,6 +30,10 @@ mod short_rings;
 fn defaults() -> RoutingSettings {
     RoutingSettings::default()
 }
+
+/// The stock catalog's word, as a case hands it to the settings' writer:
+/// a host that lends no ring.
+const LENDS_NO_RING: bool = false;
 
 /// The cache-aware policy with these five settings, and every other at
 /// the value a gateway's configuration file gets where it leaves the
@@ -1169,19 +1174,19 @@ fn before_three_sides(settings: &RoutingSettings) -> Result<PolicySpec, RoutingS
         let (mode, main) = (&settings.mode, &settings.policy);
         let overridden = settings.routing_key_override.enabled;
         let checked = encode_mode || override_lands(mode, main, overridden, settings.enable_igw);
-        match written(settings, both) {
+        match written(settings, both, LENDS_NO_RING) {
             Err(RoutingSettingsError::UnsupportedSetting { .. }) => {}
             Ok(both) if checked && both.validate().is_err() => {}
             said => return said,
         }
     }
-    written(settings, presets(settings)?)
+    written(settings, presets(settings)?, LENDS_NO_RING)
 }
 
 /// The pair's own document alone, as `presets` plans it: what a pair
 /// mode says where its main policy's single binding has no document.
 fn pair_alone(config: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsError> {
-    presets(config).and_then(|planned| written(config, planned))
+    presets(config).and_then(|planned| written(config, planned, LENDS_NO_RING))
 }
 
 /// A document of two families: `pairs`, a pair's own document, bound over
@@ -1300,7 +1305,11 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
     let three = |settings: &RoutingSettings| {
         let plan = three_sided(&settings.mode, &settings.policy, settings.enable_igw);
         let plan = plan.expect("the plan's presets");
-        written(settings, plan.expect("a plan of three sides"))
+        written(
+            settings,
+            plan.expect("a plan of three sides"),
+            LENDS_NO_RING,
+        )
     };
     for settings in [&unchecked, &manual_side] {
         let checked = three(settings).expect("a written document");
@@ -1534,7 +1543,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
             Err(RoutingSettingsError::UnsupportedSetting {
                 setting: "routing_key_override.enabled",
                 value: "true".to_string(),
-                reason: "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                reason: "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule: run the manual policy on both sides, run consistent_hashing in its place, or switch the override off",
             }),
             "{:?}",
             settings.mode
@@ -1839,7 +1848,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                         ..config(at_flag_defaults(main))
                     });
                     swept.routing_key_override.enabled = sticky;
-                    let alone = presets(&swept).and_then(|planned| written(&swept, planned));
+                    let alone =
+                        presets(&swept).and_then(|planned| written(&swept, planned, LENDS_NO_RING));
                     let said = swept.policy_document();
                     let (Ok(one), Ok(both)) = (&alone, &said) else {
                         assert_eq!(said, alone, "{named}");

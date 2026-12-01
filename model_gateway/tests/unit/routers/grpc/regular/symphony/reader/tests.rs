@@ -3610,3 +3610,112 @@ fn a_forced_call_reads_as_before_the_name_being_the_requests() {
     .expect("the outputs counter");
     assert!(outputs.ends_with(" 1"), "{outputs}");
 }
+
+/// A whole output read a chunk of tokens at a time ([`Reader::read_whole`]) reads as the same
+/// output read in one piece ([`Reader::read`]): the same delta (its text, spans and tokens),
+/// the same events and the same stop, for outputs from no token to more than two chunks and
+/// for a stop string of two tokens at every place of a long one, so across every chunk
+/// boundary. On the test's one thread another task has its turns while a long output is read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
+    use symphony::formats::minimax_m3;
+    let assignment = Assignment {
+        format: Arc::new(minimax_m3()),
+        prompt: "]~b]ai\n".to_string(),
+        forbids_calls: Forbids::Nothing,
+        past_the_end: false,
+        forcing: None,
+        opener: None,
+        forced_ids: None,
+        json_answer: false,
+        span: Span::none(),
+        marked: Arc::default(),
+    };
+    let decoder = |stop: Option<&str>| {
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig {
+                stop_sequences: stop.map(str::to_string).into_iter().collect(),
+                ..Default::default()
+            },
+            false,
+        )
+    };
+    let in_one_piece = |ids: &[u32], stop: Option<&str>| {
+        let mut decoder = decoder(stop);
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
+        let mut delta = Delta::default();
+        let mut read = Events::new();
+        let stopped = reader
+            .read(&mut decoder, ids, &mut delta, &mut read)
+            .expect("read");
+        let events = format!("{:?}", read.into_owned().drain());
+        (stopped, events, format!("{delta:?}"))
+    };
+    // A thought, its end and an answer, a character a token: 601 tokens.
+    let output = format!(
+        "{}</mm:think>{}",
+        "a thought ".repeat(20),
+        "an answer ".repeat(39)
+    );
+    let ids = |text: &str| -> Vec<u32> { text.chars().map(u32::from).collect() };
+    let cases = [0, 1, 2, 255, 256, 257, 511, 512, 513, output.len()]
+        .into_iter()
+        .map(|len| (ids(&output[..len]), None))
+        .chain((0..=output.len()).map(|at| {
+            let stopped = format!("{}#!{}", &output[..at], &output[at..]);
+            (ids(&stopped), Some("#!"))
+        }));
+    let mut stops = 0;
+    for (ids, stop) in cases {
+        let expected = in_one_piece(&ids, stop);
+        let mut decoder = decoder(stop);
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
+        let mut delta = Delta::default();
+        let mut read = Events::new();
+        let stopped = reader
+            .read_whole(&mut decoder, &ids, &mut delta, &mut read)
+            .await
+            .expect("read");
+        stops += usize::from(stopped);
+        let events = format!("{:?}", read.into_owned().drain());
+        assert_eq!(
+            (stopped, events, format!("{delta:?}")),
+            expected,
+            "{} tokens, the stop {stop:?}",
+            ids.len()
+        );
+    }
+    assert_eq!(stops, output.len() + 1, "every swept stop fired");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&turns);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            counted.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    let ids = ids(&output);
+    let mut decoder = decoder(None);
+    let mut events = Events::new();
+    let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
+    let mut delta = Delta::default();
+    let mut read = Events::new();
+    reader
+        .read_whole(&mut decoder, &ids, &mut delta, &mut read)
+        .await
+        .expect("read");
+    other.abort();
+    assert!(
+        turns.load(Ordering::Relaxed) > 0,
+        "the read of a long output held the thread to its end"
+    );
+}

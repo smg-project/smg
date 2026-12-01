@@ -38,7 +38,8 @@ use crate::{
     },
 };
 
-/// About six seconds at ten thousand reports a second.
+/// About six seconds at ten thousand reports a second, and about three
+/// where tells hold the half of the queue they may take ([`Link::tell`]).
 const FRAME_QUEUE: usize = 65_536;
 
 /// The reports that wait for a session at most: half of what a session's
@@ -204,6 +205,23 @@ impl Link {
     /// every field reads zero, its protocol among them.
     pub fn welcome(&self) -> Arc<Welcome> {
         Arc::clone(&self.shared.state.lock().welcome)
+    }
+
+    /// Whether a frame asked over this link states the later decode its
+    /// request states (`DecideRequest.decode_later`); `later` is the
+    /// request's own word. The two words of a later decode are older than
+    /// protocol 2, and a controller of protocol 1 may predate them. So the
+    /// frame states the word over a session whose welcome chose protocol 2
+    /// or a later version the hello offered. The request's word is read
+    /// first: a request that states no later decode takes no lock of the
+    /// link here.
+    ///
+    /// The session can change between this read and the send, and the link
+    /// tests no word of a later decode under the lock its frame is queued
+    /// under. It need not. A controller that predates the word issues both
+    /// sides, and the answer is read for either shape.
+    pub(crate) fn states_later(&self, later: bool) -> bool {
+        later && reads_demands(self.shared.state.lock().welcome.protocol)
     }
 
     /// Whether a session and its decide stream stand.
@@ -415,6 +433,20 @@ impl Link {
     /// it.
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
         self.shared.report(frame);
+    }
+
+    /// Tells the controller the end of a request its host placed itself:
+    /// a completion under the host's own id, of no lease the controller
+    /// holds. A tell is best effort and no report: it gives way to the
+    /// leases' reports in everything. It is handed to the session that
+    /// stands, and only where that session's queue holds less than half
+    /// its bound. Else it is dropped: with no session, with a queue at half
+    /// or more, and with a queue whose stream is gone. A tell never waits
+    /// in the line, never ends a session and never pushes a report out: the
+    /// reports keep the other half of the queue. A dropped tell is counted
+    /// nowhere.
+    pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
+        self.shared.tell(frame);
     }
 
     /// Says the host's veto of `kind` on `worker` for `standing` from this
@@ -1030,6 +1062,20 @@ impl Shared {
             // The session's stream is gone, and its reader has yet to say
             // so.
             Err(mpsc::error::TrySendError::Closed(frame)) => state.wait(frame),
+        }
+    }
+
+    /// [`Link::tell`], under the one lock every report is queued under.
+    fn tell(&self, frame: gateway_frame::Frame) {
+        let state = self.state.lock();
+        let Some(open) = state.open.as_ref() else {
+            return;
+        };
+        // The reports keep half of the queue: a tell takes none of it.
+        let queue = &open.reports;
+        if queue.capacity() > queue.max_capacity() / 2 {
+            // A queue whose stream is gone takes nothing.
+            let _ = queue.try_send(frame);
         }
     }
 

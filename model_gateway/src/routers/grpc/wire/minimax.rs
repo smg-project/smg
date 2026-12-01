@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use crate::routers::common::sse_rechunk::RechunkPolicy;
+use crate::routers::common::sse_rechunk::{FlushTiming, RechunkPolicy};
 
 /// The contract's numbers: slices of at most 160 characters, cut once 80
 /// are buffered, never leaving a tail under 5, and buffered text flushed
@@ -17,5 +17,5 @@ pub(super) const RECHUNK: RechunkPolicy = RechunkPolicy {
     slice_chars: 160,
     emit_threshold: 80,
     min_tail_chars: 5,
-    idle_flush: Duration::from_millis(250),
+    flush: FlushTiming::Idle(Duration::from_millis(250)),
 };

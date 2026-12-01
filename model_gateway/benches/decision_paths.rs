@@ -86,6 +86,21 @@
 //! reads. It keeps `--prompts` at 1 and `--overloaded` at false: encoders
 //! all over their thresholds take no item.
 //!
+//! `--doubted true` puts an encode cell's pair under a liveness doubt: every
+//! prefill worker and every decode worker stands doubted, and the fleet
+//! gains one idle decode worker of another runtime, which no encoder
+//! serves. The classic lines leave that decode out and place the pair
+//! across the doubt. The engine's first ask judges that decode beside the
+//! rest and places nobody. Behind it the classic lines name no gap, and the
+//! engine's second ask, under their own filter, places the pair. The cell
+//! counts that request on both paths. Only an encode cell takes it.
+//!
+//! `--ruled true` gives every request a rule of its route's own: one that
+//! refuses the fleet's first worker and takes every other. The classic
+//! path narrows its list by the rule, and the engine is handed it as the
+//! request's rule. Only a single request's cell on the gRPC route takes
+//! it, with token ids and no `--end`.
+//!
 //! `--keys N` gives each request one of `N` routing keys in turn, in the
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
 //! `0`, the default, sends no key.
@@ -216,7 +231,7 @@ use smg::{
         common::{
             bench_support::{
                 attach_loads, route_classic, route_classic_ended, route_pair, route_pair_ended,
-                set_pair_sides, thread_allocated_bytes, Ended, Route,
+                route_ruled, set_pair_sides, thread_allocated_bytes, Ended, Route,
             },
             snapshot::WorkerRegistry,
         },
@@ -226,6 +241,7 @@ use smg::{
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     load::state::{one_rank_load, TestFeed},
+    runtime::StallReason,
 };
 
 // The gateway's binary runs on its stock allocator under its own run-time
@@ -277,6 +293,12 @@ struct Cell {
     encode: bool,
     /// The encode side's policy; `None` for the side's own default.
     encode_policy: Option<String>,
+    /// An encode cell's pair stands under a liveness doubt, beside one idle
+    /// decode worker of another runtime that no encoder serves.
+    doubted: bool,
+    /// Every request states a rule of its route that refuses the fleet's
+    /// first worker and takes every other.
+    ruled: bool,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
     /// The prompts the requests carry in turn.
@@ -316,6 +338,8 @@ fn cell() -> Cell {
         encode_side: false,
         encode: false,
         encode_policy: None,
+        doubted: false,
+        ruled: false,
         keys: 0,
         prompts: 1,
         text: false,
@@ -356,6 +380,8 @@ fn cell() -> Cell {
             "--encode-side" => cell.encode_side = value.parse().unwrap(),
             "--encode" => cell.encode = value.parse().unwrap(),
             "--encode-policy" => cell.encode_policy = Some(value),
+            "--doubted" => cell.doubted = value.parse().unwrap(),
+            "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
@@ -389,6 +415,20 @@ fn cell() -> Cell {
     assert!(
         !cell.encode || (cell.prompts == 1 && !cell.overloaded),
         "an encode cell keeps --prompts at 1 and --overloaded at false"
+    );
+    assert!(
+        !cell.doubted || cell.encode,
+        "a doubted pair is an encode cell's"
+    );
+    // A ruled cell's rule names the gRPC fleet's first worker, and the route
+    // that states it takes token ids and tells no end.
+    assert!(
+        !cell.ruled || (cell.route == Route::Grpc && !cell.pair && !cell.encode),
+        "a ruled cell is a single request's on the gRPC route"
+    );
+    assert!(
+        !cell.ruled || (!cell.text && cell.end.is_none()),
+        "a ruled cell sends token ids and takes no --end"
     );
     cell
 }
@@ -513,6 +553,26 @@ fn encode_role(model: &str, role: WorkerType, count: usize) -> Vec<Arc<dyn Worke
             ) as Arc<dyn Worker>
         })
         .collect()
+}
+
+/// One idle decode worker of `model` of another runtime than an encode
+/// fleet's, on the gRPC wire, with no health checker behind it. No encoder
+/// of that fleet is of its runtime, and its encode handoff is no prepared
+/// input: the route's rules take it, and the classic lines' filter of a
+/// pair leaves it out.
+fn other_runtime_decode(model: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://{model}-decode-other:9000"))
+            .model(ModelCard::new(model))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    )
 }
 
 /// The images of an encode cell's requests in turn, four a request: each
@@ -852,7 +912,7 @@ fn build(cell: &Cell) -> Built {
     let models = model_ids(cell.models);
     let mut every = Vec::with_capacity(models.len() * cell.workers);
     for model in &models {
-        let fleets = if cell.encode {
+        let mut fleets = if cell.encode {
             vec![
                 encode_role(model, WorkerType::Encode, (cell.workers / 8).max(1)),
                 encode_role(model, WorkerType::Prefill, cell.workers),
@@ -866,6 +926,14 @@ fn build(cell: &Cell) -> Built {
         } else {
             vec![fleet(cell.route, model, cell.workers)]
         };
+        if cell.doubted {
+            // The pair's two sides stand doubted and the encoders do not.
+            // One decode of another runtime stands idle beside them.
+            for worker in fleets[1].iter().chain(&fleets[2]) {
+                worker.set_stall(Some(StallReason::Wedged));
+            }
+            fleets.push(vec![other_runtime_decode(model)]);
+        }
         for fleet in fleets {
             for worker in &fleet {
                 registry.register(Arc::clone(worker)).unwrap();
@@ -992,6 +1060,16 @@ fn build(cell: &Cell) -> Built {
         let keys = keyed_headers(cell.keys);
         return Built {
             routing: text_routing(registry, policies, models, keys, route),
+            feed,
+            runtime,
+        };
+    }
+    if cell.ruled {
+        return Built {
+            routing: Box::new(move |tokens, turn| {
+                let model = &models[(turn % models.len() as u64) as usize];
+                route_ruled(&registry, &policies, model, route, Some(tokens), None)
+            }),
             feed,
             runtime,
         };
@@ -1181,6 +1259,14 @@ fn main() {
         // The encode side's policy where the cell names one, on a line of
         // its own too: two encode cells' lines differ by nothing else.
         println!("encode_policy={policy}");
+    }
+    if cell.doubted {
+        // The doubted fleet on a line of its own, as the two above.
+        println!("fleet=doubted");
+    }
+    if cell.ruled {
+        // The route's rule on a line of its own too.
+        println!("rule=first-refused");
     }
     println!(
         "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",

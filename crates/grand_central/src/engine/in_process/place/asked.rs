@@ -40,7 +40,10 @@
 //! encode request stated again beside a table of another length than its
 //! list, which the host's own engine declines. A host reads the cause of
 //! a missing answer ahead of the second half ([`Asked::unavailable`]), and
-//! a refusal ahead of a wait of its own ([`Asked::refused`]).
+//! a refusal ahead of a wait of its own ([`Asked::refused`]). The
+//! placement its own engine makes tells the controller each side's end,
+//! best effort: a completion under an id of the host's own, with no
+//! dispatch ahead of it.
 
 use std::{
     fmt,
@@ -108,6 +111,9 @@ pub struct Asked<'k, G> {
     engine: &'static InProcess,
     /// The holder of the host's worker objects, by their records' ids.
     objects: &'k Objects<G>,
+    /// The host's link: a request the host's engine decides tells its
+    /// end over it ([`decided_itself`]).
+    link: &'k Link,
     /// The controller's answer, held ([`Held`]). Else why there is none,
     /// where the controller was asked or was to be
     /// ([`Self::unavailable`]), and no cause for a request the call asks
@@ -243,10 +249,68 @@ impl InProcess {
             Asked {
                 engine: self,
                 objects,
+                link,
                 answer,
             }
         }
     }
+
+    /// An id of the engine's own for a word under no lease it issued: one
+    /// step of its count, as a pair's lease takes its id. It carries the
+    /// bit of a gateway's own ids ([`LeaseId::OWN`]), is never 0, and names
+    /// no lease a controller holds.
+    pub(crate) fn own_id(&self) -> LeaseId {
+        LeaseId(self.leases.0.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// What the host's own engine answers a request its controller was to
+/// place: the asked call's falls to that engine ([`Asked::place`]). The
+/// placement tells the controller each side's end over `link`, as a
+/// completion that names the controller's row of the worker that served
+/// ([`Placement::tells`]): a controller places no such request and holds no
+/// lease of it, and a worker's health is read of every request it serves.
+/// The tell is best effort. A request placed while no session stands tells
+/// nothing, whatever stands at its end. One whose ask found no session is
+/// not handed here ([`Asked::place`]): a host whose controller is away
+/// reads its link once a request, at the ask, as it did. A request the
+/// call asks of no controller by its own rule is handed here whatever its
+/// link, which is read here: a second time for an encode request with
+/// items that names its worker, whose frame's making read it first. A
+/// placement neither of whose workers stands for a row pays the rows'
+/// read: no id is drawn for it and nothing is made. The engine's answer
+/// is made where it is returned: a placement is moved nowhere for its
+/// tell. It stands out of line: an answered request and one with no
+/// session hold none of it.
+#[inline(never)]
+fn decided_itself<'a, G: Generation>(
+    engine: &'static InProcess,
+    link: &Link,
+    objects: &Objects<G>,
+    request: &PlaceRequest<'a>,
+) -> Result<Placement<'a>, Unplaced> {
+    let mut answer = engine.place(request);
+    let Ok(placement) = &mut answer else {
+        return answer;
+    };
+    if link.stands() {
+        // The row this very object stands for, by one read of the holder:
+        // none where the holder keeps no row for it, or has laid another
+        // object in its place. An end is told of the object that served. A
+        // key's next life stands under the same address with a row of its
+        // own, and a list lent before it may still hold the old life's
+        // object: an end told under the address's row would count on a
+        // worker that never served the request.
+        let row = |worker: &Arc<dyn Worker>| objects.row_standing(worker);
+        let rows = [
+            row(&placement.worker),
+            placement.decode.as_ref().and_then(row),
+        ];
+        if rows != [None, None] {
+            placement.tells(link, engine, rows);
+        }
+    }
+    answer
 }
 
 /// The frame `request` is asked by over `link`, with the block hashes left
@@ -358,15 +422,9 @@ fn frame<G: Generation>(
     match decode_of {
         // A decode call names its lease, and states no later decode.
         Some(lease) => asked.decode_of = Some(lease.0),
-        // The two words of a later decode are older than protocol 2, and a
-        // controller of protocol 1 may predate them: a pair asks its decode
-        // later where a demand is stated, over protocol 2 or a later one.
-        // The welcome is read behind the request's own word: a frame that
-        // states no later decode takes no lock of the link for it.
-        None => {
-            asked.decode_later =
-                stated.constraints.decode_later && reads_demands(link.welcome().protocol);
-        }
+        // A pair asks its decode later where the link's frames state the
+        // word: the rule is the link's, and a handle's own ask goes by it.
+        None => asked.decode_later = link.states_later(stated.constraints.decode_later),
     }
     Ok((asked, left_out))
 }
@@ -706,12 +764,11 @@ impl<G: Generation> Asked<'_, G> {
     /// holds. In the second and the third the answer's lease is given up
     /// first: as abandoned where its deadline passed, which is the
     /// controller's own word for a lease whose dispatch nobody named in
-    /// time, and as a commit that failed where no target holds. A
-    /// placement the engine made so says nothing to the controller. No
-    /// target holds for an encode request stated again with items beside
-    /// facts or classes of another length than their list, whatever the
-    /// answer says: a shed and a queue are given up for it too, and the
-    /// engine declines it.
+    /// time, and as a commit that failed where no target holds. No target
+    /// holds for an encode request stated again with items beside facts or
+    /// classes of another length than their list, whatever the answer
+    /// says: a shed and a queue are given up for it too, and the engine
+    /// declines it.
     ///
     /// The deadline is the one the client keeps
     /// ([`Leased::due`](crate::engine::Leased::due)): the span the answer
@@ -720,6 +777,31 @@ impl<G: Generation> Asked<'_, G> {
     /// is given up as abandoned, whatever the request stated again holds.
     /// A host that waits between the two halves reads [`Self::refused`]
     /// first: a controller's refusal is the request's answer at any age.
+    ///
+    /// A placement the engine made so holds no lease of the controller's
+    /// and says it no dispatch. It tells the controller each side's end,
+    /// as a completion that names the worker that served, under an id of
+    /// the host's own. The tell is best effort: it goes to a session that
+    /// stands and has room, and is dropped otherwise, counted nowhere. A
+    /// request tells nothing where the link said no session stood for its
+    /// ask ([`DecisionUnavailable::Ended`]), whatever stands since: the
+    /// engine places it and the link is not read again. Nor does one
+    /// placed while no session stands, an encode side, or a side that ends
+    /// with no outcome. Nor does a worker the holder keeps no row for, or
+    /// one whose object it has laid another in the place of: the row under
+    /// that address is another worker's. A request the call does not ask
+    /// by its own rule keeps no word of its link ([`Self::unavailable`]):
+    /// the link is read at this call for it, and it tells where a session
+    /// stands then. Until its ends are told the placement owes them
+    /// ([`Placement::owes_events`]), so a host that keeps the sides of a
+    /// placement that owes keeps this one's ([`Placement::sides`]).
+    /// A decode the engine takes again behind the prefill's answer is told
+    /// under its own row where the decode call's second half took it
+    /// ([`Placement::decode_placed`]), which reads that row. Nothing is
+    /// told of one the placement's own call took
+    /// ([`Placement::decode_again`]): the tell read the first decode's
+    /// row, and that call reads no other. A controller records a tell on
+    /// the circuit breaker of the worker it names.
     ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
@@ -733,10 +815,15 @@ impl<G: Generation> Asked<'_, G> {
         let Self {
             engine,
             objects,
+            link,
             answer,
         } = self;
-        let Ok((mut held, beside)) = answer else {
-            return engine.place(request);
+        let (mut held, beside) = match answer {
+            Ok(answered) => answered,
+            // The link said no session stood for the ask: nothing is told
+            // of the request, and its link is read no second time.
+            Err(Some(DecisionUnavailable::Ended)) => return engine.place(request),
+            Err(_) => return decided_itself(engine, link, objects, request),
         };
         // An answer held past its lease's dispatch deadline is not placed:
         // its controller ends such a lease, and a dispatch said from here
@@ -745,7 +832,7 @@ impl<G: Generation> Asked<'_, G> {
         let read = held.lease().map(|leased| (leased.due, Instant::now()));
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
-            return engine.place(request);
+            return decided_itself(engine, link, objects, request);
         }
         let no_item = |taken| (taken, Encoders::default());
         let taken = match (picked(held.decision()), &request.lists) {
@@ -771,11 +858,11 @@ impl<G: Generation> Asked<'_, G> {
                 let now = read.map_or_else(Instant::now, |(_, now)| now);
                 held.released(ReleaseReason::CommitFailed, now);
             }
-            return engine.place(request);
+            return decided_itself(engine, link, objects, request);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
-            return engine.place(request);
+            return decided_itself(engine, link, objects, request);
         };
         placement.encoders = encoders;
         let document = engine.in_force();
@@ -928,7 +1015,15 @@ impl<G: Generation> DecodeAsked<'_, G> {
         let Some(answer) = self.answer.take() else {
             return match self.refused {
                 Some(out_of_turn) => Err(refused(out_of_turn)),
-                None => placement.decode_taken(request).map(Arc::clone),
+                None => {
+                    // The host's own engine takes the decode. A placement
+                    // that tells its controller each side's end tells this
+                    // decode's under the row of the very object taken: the
+                    // row is read for such a placement and for no other.
+                    let decode = Arc::clone(placement.decode_taken(request)?);
+                    placement.tells_decode(|| self.objects.row_standing(&decode));
+                    Ok(decode)
+                }
             };
         };
         let objects = self.objects;

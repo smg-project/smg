@@ -390,9 +390,10 @@ fn a_place_that_scores_by_load_reads_the_reports_its_host_hands() {
 /// A request stated ahead is plain where it is a first attempt that
 /// asks nothing beyond a worker of its list, and says what a pick with
 /// no request made needs: its phase, its wires and its size. Each thing
-/// it states beyond that makes it a request the whole pass reads. Its
-/// text's two lengths are asked apart, where such a pick's lease is
-/// issued.
+/// it states beyond that makes it a request the whole pass reads. A
+/// retry is such a request by either of its signs: a worker it names as
+/// tried, or its number alone. Its text's two lengths are asked apart,
+/// where such a pick's lease is issued.
 #[test]
 fn a_request_stated_ahead_says_whether_it_is_plain() {
     let mut stated = request();
@@ -413,6 +414,9 @@ fn a_request_stated_ahead_says_whether_it_is_plain() {
     let rows = [0_u32];
     let mut retried = request();
     retried.facts.tried = &tried;
+    // A retry by its number alone: the worker it tried left its list.
+    let mut numbered = request();
+    numbered.facts.attempt = 1;
     let mut missed = request();
     missed.constraints.excluded = &tried;
     let mut hinted = request();
@@ -425,7 +429,9 @@ fn a_request_stated_ahead_says_whether_it_is_plain() {
     masked.constraints.stalled = &rows;
     let mut held = request();
     held.constraints.places = Some(&rows);
-    for request in [retried, missed, hinted, lifted, later, masked, held] {
+    for request in [
+        retried, numbered, missed, hinted, lifted, later, masked, held,
+    ] {
         assert_eq!(request.plain(), None);
     }
 }

@@ -172,9 +172,7 @@ fn first_header(value: &str) -> Vec<proto::Header> {
 
 /// So is a decision under a spec that matches by a header: the answer
 /// names the binding each frame's headers resolved to, and the last
-/// binding for a frame that carries none. The stock controller takes no
-/// spec that matches by a tenant or by a priority band: its catalog does
-/// not say that its callers state either one.
+/// binding for a frame that carries none.
 #[tokio::test]
 async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
     let (_elector, _standing, control) = electing(true);
@@ -218,23 +216,103 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
         assert_eq!((record.generation, record.binding), (1, binding), "{id}");
         assert_eq!(record.profile_name, profile, "{id}");
     }
+}
 
-    // A spec that matches by a tenant, or by a band, is refused at the
-    // field's own path, in the words of a build that lacks the matcher.
-    for (matcher, said) in [
+/// So is a decision under a spec that matches by a tenant or by a priority
+/// band, over the catalog a controller validates a document over: the
+/// answer names the binding each frame's tenant and band resolved to, the
+/// first in the document's order that takes the frame. A tenant is found by
+/// its plain key and by its fingerprint. A frame that states no tenant, a
+/// fingerprint of zero or an empty name is of no tenant, and a frame that
+/// states no band is in band zero: each passes to the next binding that
+/// takes it. Over the stock table alone, which says neither word, the
+/// same document is refused at the first such field. A canary by tenants
+/// is refused over both, at its tenants there and at the canary here.
+#[tokio::test]
+async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_band() {
+    use proto::identity::Form;
+
+    let document = "apiVersion: smg.policy/v1\nprofiles:\n  \
+                    named: {filter: [healthy], score: [least-load], pick: best}\n  \
+                    raised: {filter: [healthy], pick: round-robin}\n  \
+                    shared: {filter: [healthy], pick: random}\nbindings:\n  \
+                    - match: {tenant: acme}\n    profile: named\n  \
+                    - match: {priority: {min: 100}}\n    profile: raised\n  \
+                    - profile: shared\nexplain: {sample: 1}";
+
+    let (_elector, _standing, stock) = electing(true);
+    let refused = stock
+        .shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect_err("the stock table says neither word");
+    assert_eq!(
+        refused.to_string(),
+        "bindings[0].match.tenant: the tenant matcher is not in this build"
+    );
+
+    let catalog = controller::Controller::served_catalog(StageRegistry::builtin());
+    let (_elector, _standing, control) = electing_in(true, catalog);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    control
+        .shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("a controller takes a document that matches by a tenant and by a band");
+
+    let stated = |form: Form| Some(proto::Identity { form: Some(form) });
+    let acme = crate::engine::fingerprint(b"acme");
+    for (id, tenant, band, binding, profile) in [
+        (1, stated(Form::Plain("acme".to_owned())), 0, 0, "named"),
+        (2, stated(Form::Hash(acme)), 0, 0, "named"),
+        // The first binding that takes a frame decides it.
+        (3, stated(Form::Plain("acme".to_owned())), 200, 0, "named"),
+        (4, stated(Form::Plain("other".to_owned())), 0, 2, "shared"),
+        (5, stated(Form::Plain("other".to_owned())), 100, 1, "raised"),
+        // A frame of no tenant: none stated, a fingerprint of zero, an
+        // empty name.
+        (6, None, 0, 2, "shared"),
+        (7, stated(Form::Hash(0)), 0, 2, "shared"),
+        (8, stated(Form::Plain(String::new())), 0, 2, "shared"),
+        (9, None, 200, 1, "raised"),
+        (10, None, -100, 2, "shared"),
+    ] {
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.tenant = tenant;
+        facts.priority = band;
+        let decided = decide_for_explain(&control, frame).await;
+        assert!(!decided.leases.is_empty(), "{id}");
+        let record = control
+            .explain(explain_request(id))
+            .await
+            .expect("a hit")
+            .into_inner();
+        assert_eq!((record.generation, record.binding), (1, binding), "{id}");
+        assert_eq!(record.profile_name, profile, "{id}");
+    }
+
+    // A canary by tenants finds the tenant's word said there too: it is
+    // refused as every canary through a served controller is, at the
+    // canary's own path, and no longer at its tenants.
+    let canary = "apiVersion: smg.policy/v1\nprofiles:\n  named: {pick: random}\n  \
+                  next: {pick: random}\nbindings:\n  - profile: named\n    \
+                  canary: {profile: next, tenants: [acme]}";
+    for (service, said) in [
         (
-            "{tenant: acme}",
-            "bindings[0].match.tenant: the tenant matcher is not in this build",
+            &stock,
+            "bindings[0].canary.tenants: a canary by tenants is not in this build",
         ),
         (
-            "{priority: {min: 10}}",
-            "bindings[0].match.priority: the priority matcher is not in this build",
+            &control,
+            "bindings[0].canary: a canary through a served controller is not in this build",
         ),
     ] {
-        let first = format!("  - match: {matcher}\n    profile: reserved");
-        let refused = generations
-            .apply(document(&[&first, "  - profile: shared"]), Format::Yaml)
-            .expect_err("a field its host does not state");
+        let refused = service
+            .shared
+            .generations
+            .apply(canary.as_bytes().to_vec(), Format::Yaml)
+            .expect_err("no canary is taken through a controller's door");
         assert_eq!(refused.to_string(), said);
     }
 }

@@ -83,6 +83,49 @@ fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
     }
 }
 
+/// A retry that states its number alone takes no turn of the list either:
+/// the worker it tried has left its list, so it names none. A request
+/// stated ahead says of itself that it is not plain
+/// ([`RequestMaker::plain`]), so the entry makes it and decides it whole,
+/// and the draw leaves a retry. The first attempts between such retries
+/// take the list's workers one after the other, and the retries go round
+/// every worker of the list, at every size. The call that places a request
+/// answers such a retry the same
+/// (`a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it`, among
+/// the placing call's cases).
+#[test]
+fn a_retry_stated_by_its_number_alone_takes_no_turn_of_the_list() {
+    for workers in [4, DRAW_FROM, 64] {
+        let engine = preset("round_robin");
+        let list = pool(workers);
+        let members = PublishedList::new(Arc::clone(&list));
+        let mut retry = request();
+        retry.facts.attempt = 1;
+        let (first, retry) = (
+            Asks::of(request(), Some(&members)),
+            Asks::of(retry, Some(&members)),
+        );
+        // As many first attempts as turn the list once for each worker but
+        // one, and a retry behind each: the retries go a whole number of
+        // times round the list.
+        let requests = workers * (workers - 1);
+        let (mut firsts, mut retries) = (Vec::new(), vec![0_usize; workers]);
+        for _ in 0..requests {
+            firsts.push(placed(&engine, &first).place as usize);
+            // No place is answered a retry: it is decided whole.
+            let decided = decided(&engine, &retry);
+            let pick = decided.decision.pick().expect("a pick");
+            retries[pick.targets.first().expect("the target").position as usize] += 1;
+        }
+        let in_turn: Vec<usize> = (0..requests)
+            .map(|turn| (firsts[0] + turn) % workers)
+            .collect();
+        assert_eq!(firsts, in_turn, "{workers} workers: the first attempts");
+        let shares = vec![workers - 1; workers];
+        assert_eq!(retries, shares, "{workers} workers: the retries");
+    }
+}
+
 /// A retry leaves every rank of the engine it tried while its list
 /// holds another worker: no target it is answered, first or
 /// alternate, is a rank of that engine, under each built-in policy,

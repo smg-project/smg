@@ -32,14 +32,16 @@ pub(crate) struct RenderedPrompt {
 }
 
 /// Tokenize the rendered `text` as `prompt_encoding` says and process the
-/// request's `media`, when it carries any. `wire_pools` are the pools the
+/// request's `media`, when it carries any. The text is lent to the encode
+/// (`utils::encode_blocking`) and is the caller's again once this returns,
+/// unless the encode's pool failed. `wire_pools` are the pools the
 /// pipeline's mode selects from, for the multimodal wire dtype; `stage`
 /// names the caller in the log lines. A plan a worker processes itself pins
 /// `ctx.state.media_refs_pipeline` and comes back as the references.
 pub(crate) async fn prepare_rendered_prompt(
     ctx: &mut RequestContext,
     tokenizer: &Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     prompt_encoding: PromptEncoding,
     media: Option<MediaContext>,
     wire_pools: &'static [RoutingPool],
