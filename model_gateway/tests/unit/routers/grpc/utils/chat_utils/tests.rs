@@ -3708,23 +3708,34 @@ fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
     }
 }
 
-/// A tokenizer with a chat template that records the thread of every render.
+/// A tokenizer with a chat template that records the thread of every render
+/// and the span it ran in.
 struct RecordsRenders {
     inner: llm_tokenizer::MockTokenizer,
     seen: parking_lot::Mutex<Vec<std::thread::ThreadId>>,
+    /// The name of the span each render ran in.
+    spans: parking_lot::Mutex<Vec<Option<&'static str>>>,
+    /// The [`encode_permits`] free during each render.
+    free: parking_lot::Mutex<Vec<usize>>,
     /// Whether a render panics once its thread is recorded.
     panics: bool,
 }
 
 impl RecordsRenders {
     fn new() -> Self {
+        Self::with_template(
+            "{% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
+        )
+    }
+
+    fn with_template(template: &str) -> Self {
         Self {
             inner: llm_tokenizer::MockTokenizer::new()
-                .with_chat_template(
-                    "{% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
-                )
+                .with_chat_template(template)
                 .unwrap(),
             seen: parking_lot::Mutex::new(Vec::new()),
+            spans: parking_lot::Mutex::new(Vec::new()),
+            free: parking_lot::Mutex::new(Vec::new()),
             panics: false,
         }
     }
@@ -3784,6 +3795,12 @@ impl Tokenizer for RecordsRenders {
         params: ChatTemplateParams<'_>,
     ) -> anyhow::Result<String> {
         self.seen.lock().push(std::thread::current().id());
+        self.free.lock().push(encode_permits().available_permits());
+        self.spans.lock().push(
+            tracing::Span::current()
+                .metadata()
+                .map(tracing::Metadata::name),
+        );
         assert!(!self.panics, "the render panics");
         self.inner.apply_chat_template(messages, params)
     }
@@ -3857,10 +3874,14 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
 
 /// A request whose tool choice narrows its tools is rendered from a copy:
 /// the pool renders that copy and hands it back, so the stage reads the
-/// narrowed tools after the render as before it.
+/// narrowed tools after the render as before it. The template prints every
+/// tool it is handed, so the prompt tells which of the two the pool rendered.
 #[test]
 fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
-    let recorder = Arc::new(RecordsRenders::new());
+    let recorder = Arc::new(RecordsRenders::with_template(
+        "{% for tool in tools %}[{{ tool.function.name }}]{% endfor %}\
+         {% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
+    ));
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let request = chat_of_text(
         "a".repeat(RENDER_OFFLOAD_MIN_BYTES),
@@ -3896,9 +3917,25 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
         function_names(request.tools.as_deref().unwrap_or_default()).count(),
         2
     );
-    assert_eq!(
-        through.text.len(),
-        RENDER_OFFLOAD_MIN_BYTES + "<user>".len()
+    let in_place = |request: &ChatCompletionRequest| {
+        process_chat_messages_with_kept_calls(
+            request,
+            &*tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+        )
+        .unwrap()
+        .0
+        .text
+    };
+    assert!(
+        through.text == in_place(&rendered),
+        "the pool renders the narrowed copy"
+    );
+    assert!(
+        through.text != in_place(&request),
+        "the prompt of the narrowed copy differs from the prompt of the request"
     );
 }
 
@@ -3995,4 +4032,324 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
         through.text.len(),
         RENDER_OFFLOAD_MIN_BYTES + "<user>".len()
     );
+}
+
+/// The text that sizes a render is every text of the messages a render
+/// copies: a conversation whose bytes stand in the arguments of one tool call
+/// is rendered on the blocking pool from [`RENDER_OFFLOAD_MIN_BYTES`] on, as
+/// one whose bytes stand in a content.
+#[test]
+fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_on() {
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    // Every text of the three messages but the pad of the arguments: the id
+    // of the call stands on the call and on the tool result that answers it.
+    let rest = "hi".len()
+        + "call_1".len()
+        + "get_time".len()
+        + r#"{"q":""}"#.len()
+        + "call_1".len()
+        + "ok".len();
+    for (bytes, pooled) in [
+        (RENDER_OFFLOAD_MIN_BYTES - 1, false),
+        (RENDER_OFFLOAD_MIN_BYTES, true),
+    ] {
+        let arguments = format!(r#"{{"q":"{}"}}"#, "a".repeat(bytes - rest));
+        let request: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "get_time", "arguments": arguments}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(message_text_bytes(&request.messages), bytes);
+        let mut rendered = request_as_rendered(&request);
+        let (through, _, _) = runtime
+            .block_on(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+            ))
+            .unwrap();
+        let (in_place, _, _) = process_chat_messages_with_kept_calls(
+            &request,
+            &*tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+        )
+        .unwrap();
+        assert!(
+            through.text == in_place.text,
+            "the prompt of {bytes} bytes of text differs from the render in place"
+        );
+        let seen = std::mem::take(&mut *recorder.seen.lock());
+        assert_eq!(seen.len(), 2, "{bytes} bytes of text");
+        assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
+        assert_eq!(seen[1], here);
+    }
+}
+
+/// [`message_text_bytes`] reads, in every kind of message, each text it names:
+/// the content as one text or as parts (a part that is no text adds nothing),
+/// the name, the id a tool result answers, and of an assistant turn the
+/// refusal, the reasoning, every tool call and the deprecated function call.
+#[test]
+fn the_text_of_a_conversation_is_summed_over_every_kind_of_message() {
+    let cases = [
+        (json!({"role": "system", "content": "12345"}), 5),
+        (
+            json!({"role": "system", "name": "nm", "content": "12345"}),
+            7,
+        ),
+        (
+            json!({"role": "developer", "name": "n", "content": "1234"}),
+            5,
+        ),
+        (json!({"role": "root", "name": "nm", "content": "123"}), 5),
+        (
+            json!({"role": "user", "name": "n", "content": [
+                {"type": "text", "text": "123"}, {"type": "text", "text": "45678"}
+            ]}),
+            9,
+        ),
+        (
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "12"},
+                {"type": "image_url", "image_url": {"url": "http://media.invalid/a.png"}}
+            ]}),
+            2,
+        ),
+        (
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "1234567"}),
+            "call_1".len() + 7,
+        ),
+        (
+            json!({"role": "function", "name": "f", "content": "123456"}),
+            7,
+        ),
+        (
+            json!({"role": "function", "name": "fn", "content": null}),
+            2,
+        ),
+        (json!({"role": "assistant", "content": "12"}), 2),
+        (
+            json!({"role": "assistant", "content": [{"type": "text", "text": "123"}]}),
+            3,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "reasoning_content": "1234"}),
+            4,
+        ),
+        (
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ab", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {
+                    "name": "abc", "arguments": r#"{"q":1}"#
+                }}
+            ]}),
+            "c1".len() + "ab".len() + "{}".len() + "c2".len() + "abc".len() + r#"{"q":1}"#.len(),
+        ),
+        (
+            json!({"role": "assistant", "function_call": {"name": "abcd", "arguments": "{}"}}),
+            "abcd".len() + "{}".len(),
+        ),
+        (
+            json!({"role": "assistant", "name": "nm", "content": "1"}),
+            3,
+        ),
+        (
+            json!({"role": "assistant", "refusal": "no!", "content": "1"}),
+            4,
+        ),
+    ];
+    let mut conversation = Vec::new();
+    let mut whole = 0;
+    for (message, bytes) in cases {
+        let one: ChatMessage = serde_json::from_value(message.clone()).unwrap();
+        assert_eq!(
+            message_text_bytes(std::slice::from_ref(&one)),
+            bytes,
+            "{message}"
+        );
+        conversation.push(one);
+        whole += bytes;
+    }
+    assert_eq!(message_text_bytes(&conversation), whole);
+}
+
+/// A runtime of one thread whose blocking pool has the subscriber of
+/// `dispatch`, as the thread of the case has it: a span of that subscriber
+/// entered on the pool is the current span there.
+fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
+    let on_pool = dispatch.clone();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // Kept for the life of the thread: the pool ends with the runtime.
+            std::mem::forget(tracing::dispatcher::set_default(&on_pool));
+        })
+        .build()
+        .unwrap()
+}
+
+/// The blocking pool renders inside the span the request's task is in, as a
+/// render in place does: a line the render logs names its request on both
+/// sides of [`RENDER_OFFLOAD_MIN_BYTES`].
+#[test]
+fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&dispatch);
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    tracing::dispatcher::with_default(&dispatch, || {
+        let span = tracing::info_span!("long_request");
+        let _entered = span.enter();
+        for bytes in [RENDER_OFFLOAD_MIN_BYTES - 1, RENDER_OFFLOAD_MIN_BYTES] {
+            let request = chat_of_text("a".repeat(bytes), None);
+            let mut rendered = request_as_rendered(&request);
+            runtime
+                .block_on(render_chat_blocking(
+                    &request,
+                    &mut rendered,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                ))
+                .unwrap();
+        }
+    });
+    let seen = recorder.seen.lock();
+    assert_eq!(
+        (seen.len(), seen[0] == here, seen[1] == here),
+        (2, true, false)
+    );
+    assert_eq!(
+        recorder.spans.lock().as_slice(),
+        [Some("long_request"), Some("long_request")]
+    );
+}
+
+/// A body type that records the thread its normalize ran on and the span it
+/// ran in.
+#[derive(serde::Deserialize)]
+struct NormalizedIn {
+    #[serde(skip)]
+    thread: Option<std::thread::ThreadId>,
+    #[serde(skip)]
+    span: Option<String>,
+    pad: String,
+}
+
+impl validator::Validate for NormalizedIn {
+    fn validate(&self) -> Result<(), validator::ValidationErrors> {
+        Ok(())
+    }
+}
+
+impl openai_protocol::validated::Normalizable for NormalizedIn {
+    fn normalize(&mut self) {
+        self.thread = Some(std::thread::current().id());
+        self.span = tracing::Span::current()
+            .metadata()
+            .map(|metadata| metadata.name().to_owned());
+    }
+}
+
+/// The extractor reads a long body on the blocking pool inside the span the
+/// request's task is in, as it reads a short one in place: a line the
+/// normalize logs names its request either way.
+#[test]
+fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request() {
+    use axum::extract::FromRequest as _;
+    use openai_protocol::validated::ValidatedJson;
+
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&dispatch);
+    let here = std::thread::current().id();
+    // The extractor reads a body on the pool from 8 MiB on.
+    let (short, long) = (1024, 9 * 1024 * 1024);
+    let read = tracing::dispatcher::with_default(&dispatch, || {
+        let span = tracing::info_span!("long_request");
+        let _entered = span.enter();
+        [short, long].map(|pad| {
+            let mut request = http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(
+                    r#"{{"pad":"{}"}}"#,
+                    "a".repeat(pad)
+                )))
+                .unwrap();
+            axum::extract::DefaultBodyLimit::max(2 * long).apply(&mut request);
+            let ValidatedJson(read) = runtime
+                .block_on(ValidatedJson::<NormalizedIn>::from_request(request, &()))
+                .unwrap();
+            assert_eq!(read.pad.len(), pad);
+            (read.thread.is_some_and(|thread| thread != here), read.span)
+        })
+    });
+    assert_eq!(
+        read,
+        [
+            (false, Some("long_request".to_owned())),
+            (true, Some("long_request".to_owned()))
+        ]
+    );
+}
+
+/// A render on the blocking pool holds one of the [`encode_permits`] for as
+/// long as it runs: with all but one of them taken, the render reads none
+/// free from the pool.
+#[test]
+fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    let here = std::thread::current().id();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let _others = encode_permits()
+                .acquire_many(u32::try_from(all - 1).unwrap())
+                .await
+                .unwrap();
+            render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+            )
+            .await
+            .unwrap();
+        });
+    assert_ne!(recorder.seen.lock().as_slice(), [here]);
+    assert_eq!(recorder.free.lock().as_slice(), [0]);
 }

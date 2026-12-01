@@ -1582,35 +1582,70 @@ pub(crate) fn process_chat_messages_with_placeholders(
 /// a render holds its thread for about 10 ms at most and stays in place.
 const RENDER_OFFLOAD_MIN_BYTES: usize = 16 * 1024 * 1024;
 
-/// The bytes of text in the messages' content: what a render copies into the
-/// prompt, summed without rendering.
+/// The bytes of text a render copies from the messages, summed without
+/// rendering: every text of a message a client fills. That is the content,
+/// the name and the id a tool result answers, and of an assistant turn its
+/// refusal, its reasoning, its tool calls and its deprecated function call
+/// (each call's id, name and arguments). The render copies each of them as it
+/// serializes the message, also the refusal and the function call it then
+/// leaves out of the prompt. The audio reference, a provider's extension
+/// fields and the date and the location of a root message are not read.
 fn message_text_bytes(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .map(|message| {
-            let content = match message {
-                ChatMessage::System { content, .. }
-                | ChatMessage::User { content, .. }
-                | ChatMessage::Tool { content, .. }
-                | ChatMessage::Developer { content, .. }
-                | ChatMessage::Root { content, .. } => content,
-                ChatMessage::Assistant { content, .. } => match content {
-                    Some(content) => content,
-                    None => return 0,
-                },
-                ChatMessage::Function { content, .. } => {
-                    return content.as_ref().map_or(0, String::len);
-                }
-            };
-            match content {
-                MessageContent::Text(text) => text.len(),
-                MessageContent::Parts(parts) => parts
-                    .iter()
-                    .map(|part| part.text().map_or(0, str::len))
-                    .sum(),
+        .map(|message| match message {
+            ChatMessage::System { content, name, .. }
+            | ChatMessage::User { content, name, .. }
+            | ChatMessage::Developer { content, name, .. }
+            | ChatMessage::Root { content, name, .. } => {
+                content_text_bytes(content) + name.as_ref().map_or(0, String::len)
+            }
+            ChatMessage::Tool {
+                content,
+                tool_call_id,
+            } => content_text_bytes(content) + tool_call_id.len(),
+            ChatMessage::Assistant {
+                content,
+                refusal,
+                name,
+                tool_calls,
+                function_call,
+                reasoning,
+                ..
+            } => {
+                content.as_ref().map_or(0, content_text_bytes)
+                    + refusal.as_ref().map_or(0, String::len)
+                    + name.as_ref().map_or(0, String::len)
+                    + reasoning.text.as_ref().map_or(0, String::len)
+                    + tool_calls.as_deref().map_or(0, |calls| {
+                        calls
+                            .iter()
+                            .map(|call| call.id.len() + call_text_bytes(&call.function))
+                            .sum::<usize>()
+                    })
+                    + function_call.as_deref().map_or(0, call_text_bytes)
+            }
+            ChatMessage::Function { content, name } => {
+                content.as_ref().map_or(0, String::len) + name.len()
             }
         })
         .sum()
+}
+
+/// The bytes of text in one message's content.
+fn content_text_bytes(content: &MessageContent) -> usize {
+    match content {
+        MessageContent::Text(text) => text.len(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| part.text().map_or(0, str::len))
+            .sum(),
+    }
+}
+
+/// The bytes of a call's name and arguments.
+fn call_text_bytes(call: &FunctionCallResponse) -> usize {
+    call.name.len() + call.arguments.as_ref().map_or(0, String::len)
 }
 
 /// [`process_chat_messages_with_kept_calls`] for the chat preparation: in
@@ -1618,8 +1653,10 @@ fn message_text_bytes(messages: &[ChatMessage]) -> usize {
 /// one job on the blocking pool behind the [`encode_permits`], so a long
 /// render holds no runtime thread. `rendered` is [`request_as_rendered`] of
 /// `request`: the request itself is shared with the job, a narrowed copy is
-/// lent to it and handed back with the render, and neither is copied. A
-/// render that panics goes on unwinding in the request's task, where a render
+/// lent to it and handed back with the render, and neither is copied. The
+/// job runs inside the span the request's task is in, so a line the render
+/// logs names its request as a render in place does. A render that panics
+/// goes on unwinding in the request's task, where a render
 /// in place would have raised it; a job the pool ends before it ran (a
 /// runtime that shuts down) took the lent copy with it: the request is
 /// narrowed again and rendered in place.
@@ -1651,7 +1688,9 @@ pub(crate) async fn render_chat_blocking<'a>(
     );
     // The semaphore is never closed, so a permit is always handed.
     let permit = encode_permits().acquire().await.ok();
+    let span = tracing::Span::current();
     let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
         let _permit = permit;
         let render = process_chat_messages_with_kept_calls(
             narrowed.as_ref().unwrap_or(&*shared),

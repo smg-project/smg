@@ -1164,10 +1164,12 @@ fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, 
 /// the request's task waits for the job and the runtime thread serves other
 /// requests meanwhile. The job reads the body's own bytes, shared by count.
 /// The permit rides in the job, so a request dropped while it waits still
-/// counts its running parse against the bound. A parse that panics goes on
-/// unwinding in the request's task, where a parse in place would have raised
-/// it; a job the pool ends before it ran (a runtime that shuts down) is read
-/// in place.
+/// counts its running parse against the bound. The job runs inside the span
+/// the request's task is in, so a line the read logs (a normalize that
+/// warns) names its request as a read in place does. A parse that panics
+/// goes on unwinding in the request's task, where a parse in place would
+/// have raised it; a job the pool ends before it ran (a runtime that shuts
+/// down) is read in place.
 #[cfg(feature = "axum")]
 async fn read_on_pool<T>(bytes: Bytes) -> Result<ValidatedJson<T>, Response>
 where
@@ -1176,7 +1178,9 @@ where
     // The semaphore is never closed, so a permit is always handed.
     let permit = parse_permits().acquire().await.ok();
     let shared = bytes.clone();
+    let span = tracing::Span::current();
     let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
         let _permit = permit;
         typed::<T>(&shared).and_then(checked)
     });
@@ -3621,6 +3625,13 @@ mod pool_tests {
     }
 
     async fn read_on(body: String) -> Result<ReadOn, (StatusCode, Vec<u8>)> {
+        read_as(body).await
+    }
+
+    async fn read_as<T>(body: String) -> Result<T, (StatusCode, Vec<u8>)>
+    where
+        T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+    {
         let mut request = Request::builder()
             .method("POST")
             .uri("/")
@@ -3628,7 +3639,7 @@ mod pool_tests {
             .body(Body::from(body))
             .unwrap_or_default();
         axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
-        match ValidatedJson::<ReadOn>::from_request(request, &()).await {
+        match ValidatedJson::<T>::from_request(request, &()).await {
             Ok(ValidatedJson(read)) => Ok(read),
             Err(response) => {
                 let status = response.status();
@@ -3679,6 +3690,166 @@ mod pool_tests {
             assert_eq!(in_place.0, StatusCode::BAD_REQUEST, "{refused}");
             assert_eq!(in_place, pooled, "{refused}");
         }
+    }
+
+    /// A body type that reads, from inside its parse, how many of the
+    /// [`parse_permits`] are free.
+    #[derive(Debug, Deserialize, Validate)]
+    struct FreePermits {
+        #[serde(deserialize_with = "free_permits")]
+        free: usize,
+        pad: String,
+    }
+
+    fn free_permits<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(parse_permits().available_permits())
+    }
+
+    impl Normalizable for FreePermits {}
+
+    /// The cases that take permits of the one parse semaphore of the process
+    /// run one at a time: two that each took all permits but one would wait
+    /// for each other.
+    static PERMIT_CASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A read on the blocking pool holds one of the [`parse_permits`] for as
+    /// long as it runs: with all but one of them taken, the job reads none
+    /// free from inside its parse.
+    #[tokio::test]
+    async fn a_read_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let head = r#""free":7"#;
+        let Ok(read) = read_as::<FreePermits>(padded(head, PARSE_OFFLOAD_MIN_BYTES)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert_eq!(read.free, 0, "the job holds the one permit left");
+        assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+    }
+
+    /// A body at the bound waits for a permit: with every permit taken no
+    /// job reads it. The pool of the case has one thread, so its empty job
+    /// ends behind every job handed to the pool before it.
+    #[test]
+    fn a_body_at_the_bound_waits_while_every_permit_is_taken() {
+        let _alone = PERMIT_CASES.blocking_lock();
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+        else {
+            panic!("a runtime is built");
+        };
+        runtime.block_on(async {
+            let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+            let Ok(all) = u32::try_from(all) else {
+                panic!("the permits are counted in 32 bits");
+            };
+            let Ok(taken) = parse_permits().acquire_many(all).await else {
+                panic!("the permits are never closed");
+            };
+            let head = r#""free":7"#;
+            let mut read = std::pin::pin!(read_as::<FreePermits>(padded(
+                head,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            for _ in 0..2 {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "no job reads the body while every permit is taken");
+                assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+            }
+            drop(taken);
+            let Ok(read) = read.await else {
+                panic!("a body at the bound is read once a permit is free");
+            };
+            assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+        });
+    }
+
+    /// Set by the parse of [`Parked`] when it begins, and by the case when it
+    /// lets that parse go.
+    static PARKED_BEGAN: AtomicBool = AtomicBool::new(false);
+    static PARKED_GOES: AtomicBool = AtomicBool::new(false);
+
+    /// Parks the parse that reads it until the case lets it go, ten seconds
+    /// at most.
+    fn parked<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        PARKED_BEGAN.store(true, Ordering::SeqCst);
+        let waits = std::time::Instant::now();
+        while !PARKED_GOES.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(true)
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    #[expect(dead_code, reason = "the case drops the read before it answers")]
+    struct Parked {
+        #[serde(deserialize_with = "parked")]
+        parked: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Parked {}
+
+    /// The permit of a read rides in its job: a request dropped while the
+    /// pool parses its body counts that parse against the bound until the
+    /// parse ends. The bound is read behind the drop and judged once the
+    /// parse is let go, so a regression fails the case and parks no thread.
+    #[tokio::test]
+    async fn a_request_dropped_while_its_body_is_parsed_holds_its_permit_until_the_parse_ends() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let began = {
+            let mut read = std::pin::pin!(read_as::<Parked>(padded(
+                r#""parked":0"#,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            // The polls hand the body to the pool, where its parse parks at
+            // the first field.
+            let waits = std::time::Instant::now();
+            while !PARKED_BEGAN.load(Ordering::SeqCst)
+                && waits.elapsed() < std::time::Duration::from_secs(10)
+            {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "the read waits for its parked parse");
+                tokio::task::yield_now().await;
+            }
+            PARKED_BEGAN.load(Ordering::SeqCst)
+        };
+        // The request is gone while its parse still runs.
+        let free_behind_the_drop = parse_permits().available_permits();
+        PARKED_GOES.store(true, Ordering::SeqCst);
+        assert!(began, "the parse began");
+        assert_eq!(
+            free_behind_the_drop, 0,
+            "the permit came back before the parse ended"
+        );
     }
 
     /// Set by the probe of the stall case when the runtime thread runs it.
