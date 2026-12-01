@@ -1555,10 +1555,10 @@ pub(super) fn handle_streaming_with_tool_interception(
                         return;
                     }
                     // The final response of this stop is built from this
-                    // turn's handler: the items the upstream closed behind
-                    // a call of the turn leave it for their places among
-                    // the loop's items, by the output index the client
-                    // read, and are not listed behind the calls.
+                    // turn's handler: the items the upstream closed in the
+                    // turn, ahead of its first call too, leave it for their
+                    // places among the loop's items, by the output index
+                    // the client read, and are not listed behind the calls.
                     for (output_index, item) in handler.take_closed_items() {
                         state.retain_streamed_item(output_index, item);
                     }
@@ -1586,8 +1586,9 @@ pub(super) fn handle_streaming_with_tool_interception(
             }
 
             // The next turn's handler replaces this one: the items the
-            // upstream closed behind a call of this turn stay for the final
-            // response, each at the output index the client read for it.
+            // upstream closed in this turn, ahead of its first call too,
+            // stay for the final response, each at the output index the
+            // client read for it.
             for (output_index, item) in handler.take_closed_items() {
                 state.retain_streamed_item(output_index, item);
             }
