@@ -452,7 +452,8 @@ impl PoolMembers {
     /// of that pick ([`Engine::alone_for`]). The pick is every such
     /// request's under a binding that states no sessions rule and names no
     /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
-    /// sessions rule whose assignment makes that pick, and under a hash
+    /// sessions rule whose assignment makes that pick or that places no
+    /// request without a key, and under a hash
     /// ring keyed by a key's own text, which ranks no row for it. `None`
     /// where the place's decision asks more than one pick and reads a
     /// request made: at a place whose decision reads of a request its seed

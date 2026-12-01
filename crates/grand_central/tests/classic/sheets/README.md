@@ -34,7 +34,8 @@ after each thing its load monitor is handed about the worker.
 
 One sheet records one rule over the policies that read no routing key themselves: `sticky_override.json` holds
 where the gateway's routing-key override places a keyed request, and what it does with a key that has two
-requests in flight on its worker.
+requests in flight on its worker. It holds where a request with no key goes beside a pinned key too: the
+policy's own pick, as with the override off.
 
 One sheet records that override on the two sides of a pair: `pair_sticky.json` holds which pair the gateway places
 a keyed request on, request after request, each side under its own pin.
@@ -430,7 +431,7 @@ pool, which is the pool's order and no rule of the policy.
   for share and rotation for rotation: every set of a round's requests whose recorded workers go round one
   rotation goes round the same rotation in the replay, from whichever of its workers it starts at.
 
-The rows of `sticky_override.json` are sequence rows and four drawn rows in the manual sheet's shape, taken through
+The rows of `sticky_override.json` are sequence rows and five drawn rows in the manual sheet's shape, taken through
 the routing-key override: the policy registry's own selection with the override on. A row names the policy under
 the override (`policy`) and the sticky map's assignment mode (`assignment`). Each worker has the requests the router
 holds on it and the routing keys with a request in flight on it. A step is a pick (the request's routing key, if it
@@ -439,7 +440,9 @@ for every worker (`loads`), or the requests of one key in flight on every worker
 the override's cap reads. No row states the cap: it is the gateway's own, two requests of the key on its worker,
 and the rows at one request and at two hold it. No pick moves a count: the counts move by the row's steps alone.
 Under `delegate` a sequence row runs power of two over two workers with no load report, so the policy compares
-both by their requests in flight and draws nothing.
+both by their requests in flight and draws nothing. A round robin row holds requests alone, each run from a
+fresh registry, so its rotation starts at the list's first worker. A cache-aware row states no prompt: no worker
+holds a prefix of its request, and the policy places it by the requests in flight.
 
 ## The sheets
 
@@ -469,7 +472,7 @@ directory. The sha256 is of the file as committed.
 | `context_window.json` | the context window: the input and the completion budget each against the window, a scoring position, an unknown window, the widest window a refusal names | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `bf49bf479afab2621fa118ea07c35ff21cbbd0b06dcb499fa1d1318bd60e0f62` | `classic_hard_demand_rows.rs` |
 | `constraint_decider.json` | the constraint's decider on a retry: the workers that decide a constraint as the first attempt's worker did, and the pool's answer where none is left | `a4935a5acd15151641b1988e234016a95fd172da` | 5 demand rows | `5008922d28db1276f4a202de44b24935b8f10fe8d3581a0e9483d597358493c0` | `classic_hard_demand_rows.rs` |
 | `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes, a selection temperature over holders of one depth and of several, an overlap decay over holders with a backlog, an accounting time over a dispatch no worker reported yet | `57676485159d79c05524f5403bbb6b8551f5b2aa` | 53: 47 sequence, 6 drawn | `b358d77613314a417998347d85094389b366227f0be2ad16ea2b90308b6f3dfa` | `classic_cache_aware_rows.rs` |
-| `sticky_override.json` | the routing-key override over a policy that reads no key: a pin under the cap and under its model, a key seen first under the map's modes and under `delegate`, each pin order after a failover, and at the cap a pin that follows, a pick on the pinned worker again, a pick on a worker at the cap, every worker at the cap, no other worker routable | `26f90083091e4dd791420febd88beda3bef3faac` | 18: 14 sequence, 4 drawn | `d74b5e3c8a31b4f1c8cd55cef5629acad0659658c830d937f94b056e9580562b` | `classic_sticky_override_rows.rs` |
+| `sticky_override.json` | the routing-key override over a policy that reads no key: a pin under the cap and under its model, a key seen first under the map's modes and under `delegate`, each pin order after a failover, and at the cap a pin that follows, a pick on the pinned worker again, a pick on a worker at the cap, every worker at the cap, no other worker routable; a request with no key beside a pinned key under `delegate`, over round robin, random, power of two and cache-aware | `c75b44dee16c6b1d7c1f070be1494e96923ec12b` | 22: 17 sequence, 5 drawn | `033535cbd1d5e450d841c742178a9ebbf0db917b4cf768c38797f8cd74db6d54` | `classic_sticky_override_rows.rs` |
 | `ruled_turns.json` | round robin under a request's own rule: ruled requests in a row, a rule that refuses the first worker and one that refuses the last, plain requests beside a ruled one, a rule that takes every worker, two rules, a rule that takes one worker, a rule over five workers | `dff3ce8ab0dd005f17cba68aa4a6f5442395e775` | 8 turn rows | `065e14bee0a0d9ab163ab5fe5ca8dbff2b0861c4cff94250fbffed94095c55de` | `classic_ruled_turn_rows.rs` |
 
 ## Recording
@@ -639,7 +642,9 @@ fails once the reason no longer holds.
   (`a-ten-token-prompt-keeps-its-key-s-worker-over-the-fewest-requests`). The other 45 rows replay.
 - `bucket.json`: none. All 19 rows replay.
 - `cache_aware.json`: none. All 53 rows replay.
-- `sticky_override.json`: none. All 18 rows replay.
+- `sticky_override.json`: none. All 22 rows replay. The six rows with a request that carries no key replay a
+  second time through the one call of a host in process, over worker objects. The round robin row is held to
+  its recorded turns from the row's own first pick: a rotation starts where its policy first sights its list.
 - `minimum_tokens.json`: none through the load monitor's rank cache. All 18 rows replay there, rank for rank.
   A row records the rank the load monitor's rank cache gives a request
   on a worker that stands for several ranks: an answer of the host's own code, asked after the pick. The crate's
