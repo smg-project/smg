@@ -2144,6 +2144,86 @@ async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_header() {
     the_marked_table_reads_under(ParserChoice::Symphony, &legacy).await;
 }
 
+/// The marked table's two stop tokens as one token each of a tokenizer, under
+/// ids that are not the ones the table names for the format's own encoding.
+const MARKED_STOPS: [(&str, u32); 2] = [("<|call|>", 7_012), ("<|return|>", 7_002)];
+
+/// A chat of the marked model through the router in the
+/// encode/prefill/decode mode asks its prefill and its decode worker with
+/// the stop tokens the marked table names (`Format::engine_stops`): a text
+/// turn takes the pair by the stages every model takes, and the table's stops
+/// ride on the request both sides get. Each is sent as the id the model's
+/// tokenizer holds its text under; a tokenizer that holds the texts as no
+/// single token sends the ids the table names, those of the format's own
+/// encoding.
+#[tokio::test]
+async fn a_chat_of_the_marked_model_asks_its_pair_with_the_tables_stops_in_the_epd_mode() {
+    let mode = Mode::EncodePrefillDecode;
+    let no_stops: [(&str, u32); 0] = [];
+    for (held, sent) in [
+        (MARKED_STOPS.as_slice(), [7_012, 7_002]),
+        (no_stops.as_slice(), [200_012, 200_002]),
+    ] {
+        let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
+        let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+            llm_tokenizer::mock::MockTokenizer::new()
+                .with_chat_template(MARKED_CHAT_TEMPLATE)
+                .expect("chat template")
+                .with_deferred_chat_ids(vec![11, 12, 13])
+                .with_tokens(&[(MARKED_OUTPUT, MARKED_OUTPUT_ID)])
+                .with_tokens(held),
+        );
+        ctx.tokenizer_registry
+            .load(MARKED_MODEL, MARKED_MODEL, "mock", || async move {
+                Ok(tokenizer)
+            })
+            .await
+            .expect("register the tokenizer");
+        let mut asked = Vec::new();
+        for worker_type in roles(mode) {
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let engine = ScriptedEngine {
+                output_ids: vec![MARKED_OUTPUT_ID],
+                seen: Some(seen.clone()),
+                fail: None,
+            };
+            let service = Server::builder().add_service(TokenSpeedSchedulerServer::new(engine));
+            let port = serve_on_loopback(service).await.0.port();
+            register_worker(
+                &ctx,
+                &format!("grpc://127.0.0.1:{port}"),
+                *worker_type,
+                ModelCard::new(MARKED_MODEL),
+            );
+            asked.push((*worker_type, seen));
+        }
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let (status, parser, answer) = chat(&router, MARKED_MODEL, &HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{held:?}: {answer}");
+        assert_eq!(parser.as_deref(), Some("symphony"), "{held:?}: {answer}");
+        assert_eq!(
+            answer["choices"][0]["finish_reason"], "tool_calls",
+            "{held:?}: {answer}"
+        );
+        for (worker_type, seen) in asked {
+            if matches!(worker_type, WorkerType::Encode) {
+                continue;
+            }
+            let stops = seen
+                .lock()
+                .expect("the recorded request")
+                .take()
+                .and_then(|request| request.sampling_params)
+                .map(|params| params.stop_token_ids);
+            assert_eq!(
+                stops.as_deref(),
+                Some(sent.as_slice()),
+                "{worker_type:?} under {held:?}: {answer}"
+            );
+        }
+    }
+}
+
 /// A model no card marks keeps its legacy reading under the legacy choice,
 /// by the flag and by the header, in both modes: the legacy parsers read
 /// it, one the registry knows too.

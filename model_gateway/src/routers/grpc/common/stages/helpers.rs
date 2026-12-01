@@ -1061,13 +1061,31 @@ pub(crate) async fn assemble_prompt_media(
 }
 
 /// The ids of the stop tokens a table sends the engine (`Format::engine_stops`
-/// of the Symphony crate), resolved by the tokenizer the worker serves, for the
-/// built request to carry ahead of its finalize step. Empty for a table that
+/// of the Symphony crate), for the built request to carry ahead of its finalize
+/// step: for each, the id the tokenizer the worker serves holds its text under
+/// and, where that tokenizer holds the text as no single token, the id the
+/// table names, the one of the format's own encoding. Empty for a table that
 /// names none and under `ignore_eos`, which asks the engine to run past its end.
-pub(crate) fn table_stop_ids(ctx: &RequestContext, stops: &[String], ignore_eos: bool) -> Vec<u32> {
+pub(crate) fn table_stop_ids(
+    ctx: &RequestContext,
+    stops: &[(String, u32)],
+    ignore_eos: bool,
+) -> Vec<u32> {
     let mut ids = Vec::new();
-    if !ignore_eos && !stops.is_empty() {
-        encode_single_token_stops(stops, &mut ids, ctx.tokenizer_arc().as_ref());
+    if ignore_eos {
+        return ids;
+    }
+    for (text, own_id) in stops {
+        let mut held = Vec::new();
+        encode_single_token_stops(
+            std::slice::from_ref(text),
+            &mut held,
+            ctx.tokenizer_arc().as_ref(),
+        );
+        let id = held.first().copied().unwrap_or(*own_id);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
     ids
 }

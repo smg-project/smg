@@ -85,7 +85,7 @@ pub fn gpt_oss() -> Format {
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|return|>", "<|call|>"])
-        .stops_the_engine_at(["<|call|>", "<|return|>"])
+        .stops_the_engine_at([("<|call|>", 200_012), ("<|return|>", 200_002)])
         .with_layout(layout())
         .close_ends_every_message()
         .keeps_exits_out_of_json()

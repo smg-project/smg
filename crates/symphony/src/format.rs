@@ -420,8 +420,9 @@ pub struct Format {
     structural_tokens: Vec<String>,
     /// The texts of the tokens the engine stops on that are terminals.
     stop_tokens: Vec<String>,
-    /// The texts of the stop tokens a request under the table sends the engine.
-    engine_stops: Vec<String>,
+    /// The stop tokens a request under the table sends the engine: each text with the id the
+    /// format's own encoding holds it under.
+    engine_stops: Vec<(String, u32)>,
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
@@ -810,21 +811,27 @@ impl Format {
     }
 
     /// The stop tokens a request under the table sends the engine as stop token ids, in the
-    /// order given ([`Self::engine_stops`]): the engine ends a turn at them whatever end ids
-    /// the checkpoint's own files list.
+    /// order given ([`Self::engine_stops`]), each with the id the format's own encoding holds
+    /// it under: the engine ends a turn at them whatever end ids the checkpoint's own files
+    /// list.
     #[must_use]
     pub(crate) fn stops_the_engine_at<'t>(
         mut self,
-        stops: impl IntoIterator<Item = &'t str>,
+        stops: impl IntoIterator<Item = (&'t str, u32)>,
     ) -> Self {
-        self.engine_stops = stops.into_iter().map(str::to_string).collect();
+        self.engine_stops = stops
+            .into_iter()
+            .map(|(text, id)| (text.to_string(), id))
+            .collect();
         self
     }
 
-    /// The texts of the stop tokens a request under the table sends the engine as stop token
-    /// ids ([`Self::stops_the_engine_at`]), in the order given; empty where the table names
-    /// none. A caller resolves each by the tokenizer its worker serves.
-    pub fn engine_stops(&self) -> &[String] {
+    /// The stop tokens a request under the table sends the engine as stop token ids, in the
+    /// order the table gives them; empty where the table names none. Each is its text and the
+    /// id the format's own encoding holds it under: a caller sends the id the tokenizer its
+    /// worker serves holds the text under and, where that tokenizer holds the text as no
+    /// single token, the id given here.
+    pub fn engine_stops(&self) -> &[(String, u32)] {
         &self.engine_stops
     }
 
@@ -2991,7 +2998,13 @@ mod tests {
         // table; no other table of the registry names any, so no other model's request
         // gains a stop id.
         let own = crate::formats::gpt_oss();
-        assert_eq!(own.engine_stops(), ["<|call|>", "<|return|>"]);
+        assert_eq!(
+            own.engine_stops(),
+            [
+                ("<|call|>".to_string(), 200_012),
+                ("<|return|>".to_string(), 200_002)
+            ]
+        );
         assert_eq!(
             own.clone().without_calls().engine_stops(),
             own.engine_stops()
