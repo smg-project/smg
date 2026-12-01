@@ -443,7 +443,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A standby that reads the name waits none of that wait. The named one steps at once, and every other one steps one renew period later, as before. A candidate that reads no name waits it out from its first sight of the release.
 - The election still hands the lease to nobody: each standby takes by its own step. The name is the leader's own word that it leads no more, said on every stream behind its release.
 - A standby skips the wait only for the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
-- Where the named standby is gone, a standby that read its name takes one renew period later, as before. Where nobody reads a name, the take comes one look later, or two on a named `Lease` at a one-second period. `Leader` says who took.
+- Where the named standby is gone, a standby that read its name takes one renew period later, as before. `Leader` says who took.
+- Where no standby reads the name, the take comes one look later. On a named `Lease` at the default settings it comes two looks later: nobody leads for up to about 3 s, where it was up to about 1 s.
+- No standby reads the name only where the named one is gone behind the call's wait and no other standby's stream stood at the leave. The name rides a stream's end, whatever the lease's store.
 - A standby of an earlier build waits the stated wait whatever it reads: it takes one look later.
 - The leader's own id as the `successor` is `INVALID_ARGUMENT`. So is a name that no standby can state: one outside letters, digits, `.`, `_` and `-`, or over 253 bytes. The refusal does not say such a name back.
 - Under one term the first name stands: a later call that names a successor adds none. A call with no name can reach the election first. The leader then leaves with no name, and both calls are acknowledged.

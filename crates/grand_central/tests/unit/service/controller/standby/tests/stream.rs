@@ -1471,6 +1471,12 @@ fn nobody(term: u64) -> ElectionObservation {
 /// a term read under the highest. A frame of the leader lands behind the
 /// sight. The name of the successor it left for is read at the stream's
 /// end: a step of the election can read the release ahead of that end.
+///
+/// The election's own cases hold the other half: a real thread leaves
+/// that standing at each sight. They are
+/// `a_look_that_fails_names_nobody_until_one_lands`,
+/// `a_lease_whose_term_fell_names_nobody_under_the_highest_term_seen` and
+/// `a_record_lost_under_a_live_holder_is_taken_only_after_its_duration`.
 #[tokio::test]
 async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_its_leaders_end() {
     let mut bed = Bed::new().await;
