@@ -2778,7 +2778,7 @@ impl<G: Generation> WorkerRegistry<G> {
                             .spec
                             .dp_base_url
                             .as_deref()
-                            .unwrap_or(worker.url());
+                            .unwrap_or_else(|| worker.url());
                         Scheme::matching_worker_urls(base, address)
                     })
                 };
