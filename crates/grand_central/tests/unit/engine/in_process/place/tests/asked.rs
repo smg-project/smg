@@ -2824,7 +2824,8 @@ async fn an_encode_requests_decode_call_states_no_item() {
 /// again, and its send books it. Behind a frame that left with no answer
 /// read, and behind a pick none of whose decodes holds, the side is given
 /// up: what the pick issued is released by name, the send says nothing,
-/// and a second call is refused.
+/// and a second call is refused. The pick alone says a word beside the
+/// second half's answer: no target of it held.
 #[tokio::test(start_paused = true)]
 async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
     let shed = proto::Shed {
@@ -2875,11 +2876,9 @@ async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
         if picks {
             trip(pair.workers(1).1);
         }
-        assert_eq!(
-            placement.decode_placed(asked, &request),
-            Err(unplaced),
-            "{at}"
-        );
+        let word = picks.then_some(GivenUp::NoTargetHeld);
+        let said = placement.decode_placed_saying(asked, &request);
+        assert_eq!(said, (Err(unplaced), word), "{at}");
         if picks {
             let given_back = released_decode(Reason::CommitFailed);
             assert_eq!(report(&mut peer).await, given_back);
@@ -2912,6 +2911,8 @@ async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
 /// decodes holds reads abandoned too. It stands behind the turn's read: a
 /// late answer out of turn is given back as a failed commit and refused
 /// by name. A span of zero is past at once, so the case waits for nothing.
+/// The word beside the second half's answer is the deadline's for both
+/// picks in turn, and none for the one out of turn.
 #[tokio::test(start_paused = true)]
 async fn a_decode_calls_pick_held_past_its_deadline_is_given_up() {
     // Whether the pick's decode holds, and whether the first decision's
@@ -2934,14 +2935,15 @@ async fn a_decode_calls_pick_held_past_its_deadline_is_given_up() {
             placement.sent(Side::Decode);
             assert!(silent(&mut peer), "a send between the halves is silent");
         }
-        let (unplaced, reason) = if sent_between {
+        let (unplaced, reason, word) = if sent_between {
             let stands = out_of_turn(DecodeRefused::DecodeStands);
-            (stands, Reason::CommitFailed)
+            (stands, Reason::CommitFailed, None)
         } else {
-            (Unplaced::NoWorkers, Reason::Abandoned)
+            let late = Some(GivenUp::PastDeadline);
+            (Unplaced::NoWorkers, Reason::Abandoned, late)
         };
-        let placed = placement.decode_placed(asked, &request);
-        assert_eq!(placed, Err(unplaced), "{at}");
+        let said = placement.decode_placed_saying(asked, &request);
+        assert_eq!(said, (Err(unplaced), word), "{at}");
         assert_eq!(report(&mut peer).await, released_decode(reason), "{at}");
         assert!(!placement.decode_chosen(), "{at}");
         let kept = placement.decode.as_ref().expect("a pair's decode");
@@ -3124,7 +3126,8 @@ async fn a_decode_calls_answer_is_refused_by_another_placement() {
     let told = pairs_under(&picked, &[proto::Side::Decode]);
     let (_, asked) = host.answered(&mut peer, ask, told, None).await;
     let refused = out_of_turn(DecodeRefused::NoLease);
-    assert_eq!(other.decode_placed(asked, &request), Err(refused));
+    let said = other.decode_placed_saying(asked, &request);
+    assert_eq!(said, (Err(refused), None), "a refusal by name says no word");
     assert_eq!(report(&mut peer).await, released_decode(Reason::Abandoned));
     assert!(other.decode_chosen(), "it stands as it stood");
     assert!(!asking.decode_chosen(), "its own side is given up");
@@ -3197,7 +3200,9 @@ async fn a_decode_calls_answer_that_cannot_be_taken_is_given_back() {
 /// The call of a pair's decode side stands in the same two halves, and the
 /// order of that side's own call holds across them: a prefill's end that
 /// waits for the decode side's word is said behind the decode the call
-/// took. The prefill side has no decode call.
+/// took. The prefill side has no decode call. The side's second half says
+/// the word beside its answer as the placement's does: a pick none of
+/// whose decodes holds is given up through it.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_decode_side_asks_its_decode_in_two_halves() {
     fn crosses_threads<T: Send>(value: T) -> T {
@@ -3240,6 +3245,97 @@ async fn a_pairs_decode_side_asks_its_decode_in_two_halves() {
     };
     let side = i32::from(proto::Side::Decode);
     assert_eq!((sent.side, sent.target_index), (side, 0));
+
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let placement = chosen(&pair, &mut peer, &request).await;
+    let (_prefill, decode) = placement.kept().sides();
+    let mut decode = decode.expect("a pair's decode side");
+    let ask = decode.decode_asked(&host.objects, &request, WAIT);
+    let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    trip(pair.workers(1).1);
+    let (untaken, word) = decode.decode_placed_saying(asked, &request);
+    assert_eq!(untaken.err(), Some(Unplaced::NoWorkers));
+    assert_eq!(word, Some(GivenUp::NoTargetHeld), "through the side's form");
+    let given_back = released_decode(Reason::CommitFailed);
+    assert_eq!(report(&mut peer).await, given_back);
+}
+
+/// A decode call says a word beside its second half's answer of a pick it
+/// gave back in its turn, and of no other answer. A decode taken, a frame
+/// that did not leave, the controller's refusal, a decision that placed
+/// nobody, an answer that was lost and a placement the host's own engine
+/// made each say none. So does a call refused by name that held a pick:
+/// the decode's send between the halves put it out of turn, what the pick
+/// issued is given back, and the refusal names why.
+#[tokio::test(start_paused = true)]
+async fn every_other_answer_of_a_decode_call_says_no_word() {
+    let busy = || Answer::Busy(proto::Busy::default());
+    let queue = || {
+        Answer::Decision(proto::Decision {
+            outcome: Some(Told::Queue(proto::Queue::default())),
+            ..proto::Decision::default()
+        })
+    };
+    // Each road, and what its second half answers. A road that is told no
+    // answer waits its ask out.
+    let roads = [
+        ("a decode taken", Ok(())),
+        ("no frame left", Err(Unplaced::NoWorkers)),
+        ("the controller's refusal", Err(Unplaced::NoWorkers)),
+        ("a decision that placed nobody", Err(Unplaced::Queued)),
+        ("an answer lost", Err(Unplaced::NoWorkers)),
+        (
+            "out of turn with a pick",
+            Err(out_of_turn(DecodeRefused::DecodeStands)),
+        ),
+        ("the host's own engine", Ok(())),
+    ];
+    for (road, answer) in roads {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+        let (host, request) = (&pair.host, again(&pair));
+        let mut placement = if road == "the host's own engine" {
+            let (_, asked) = host.asked(&mut peer, &request, busy()).await;
+            let mut own = asked.place(&request).expect("the host's own placement");
+            own.sent(Side::Prefill);
+            own
+        } else {
+            chosen(&pair, &mut peer, &request).await
+        };
+        let wait = if road == "no frame left" {
+            Duration::ZERO
+        } else {
+            WAIT
+        };
+        let ask = placement.decode_asked(&host.objects, &request, wait);
+        let picked = [(pair.rows(0).0, pair.rows(1).1)];
+        let told = match road {
+            "a decode taken" | "out of turn with a pick" => {
+                Some(pairs_under(&picked, &[proto::Side::Decode]))
+            }
+            "the controller's refusal" => Some(busy()),
+            "a decision that placed nobody" => Some(queue()),
+            _ => None,
+        };
+        let asked = match told {
+            Some(told) => host.answered(&mut peer, ask, told, None).await.1,
+            None => timeout(PATIENCE, ask).await.expect("the ask ends"),
+        };
+        if road == "out of turn with a pick" {
+            placement.sent(Side::Decode);
+        }
+        let said = placement.decode_placed_saying(asked, &request);
+        assert_eq!(said, (answer, None), "{road}");
+        if road == "out of turn with a pick" {
+            let given_back = released_decode(Reason::CommitFailed);
+            assert_eq!(report(&mut peer).await, given_back, "{road}");
+        }
+    }
 }
 
 /// The sides of a pair placed behind a later decode keep the order of its

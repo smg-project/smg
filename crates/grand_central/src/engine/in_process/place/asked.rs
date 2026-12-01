@@ -1067,10 +1067,14 @@ fn decode_holds<G: Generation>(
 impl<G: Generation> DecodeAsked<'_, G> {
     /// The second half of a pair's decode call, on `placement`
     /// ([`Placement::decode_placed`]): the decode the request now goes to.
+    /// `gave_up` is handed on to the guard's read of the answer
+    /// ([`DecisionGuard::decode_answered`]), which writes why it gave a
+    /// pick back in the call's turn. Nothing is written to it here.
     pub(crate) fn placed(
         mut self,
         placement: &mut Placement<'_>,
         request: &PlaceRequest<'_>,
+        gave_up: &mut Option<GivenUp>,
     ) -> Result<Arc<dyn Worker>, Unplaced> {
         let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
         let Some(answer) = self.answer.take() else {
@@ -1109,7 +1113,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             _ => None,
         };
         let mut taken = None;
-        let placed = held.decode_answered(answer, Instant::now(), |target| {
+        let placed = held.decode_answered(answer, Instant::now(), gave_up, |target| {
             taken = lists.and_then(|lists| decode_holds(objects, request, lists, worker, target));
             taken.is_some()
         });

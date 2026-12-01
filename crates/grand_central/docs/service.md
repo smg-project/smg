@@ -641,10 +641,13 @@ placement.decode_placed(asked, &request)?;
 **With no decode taken.** The placement keeps the first decision's decode, and the host sends it.
 
 - The frame did not leave, the controller refused the call, or its decision placed nobody. The decode then stands chosen again, and its send books it.
+- A controller takes a call only once it has read the prefill's dispatch. The dispatch rides the session and the call the decide stream, so a call sent right behind the dispatch can come first. It is then refused, and the host may ask again.
 - The frame left and no answer was read, or none of the answer's decodes holds. The side is then given up: the send says nothing, and the controller counts no request on that worker.
 - The answer is past its dispatch deadline at the second half. The side is given up the same way, and its release says abandoned. The deadline counts the answer's span from the instant the call's frame was written.
 - A session that ends under the call gives the side up too. Its frame may not have left: the link cannot say which.
 - A `DecodeAsked` that is dropped unplaced gives the side up the same way. Another placement refuses it by name, and it is then dropped.
+- `decode_placed_saying` is `decode_placed` with a word beside its answer, on both holders, for a pick given up. `GivenUp::NoTargetHeld`: none of its decodes holds. `GivenUp::PastDeadline`: it is past its deadline. A host counts or logs by it.
+- Every other answer says `None`: a decode taken, a frame that did not leave, a refusal, a decision that placed nobody and a lost answer. A call refused by name says `None` too, though what its answer issued is given back.
 - The order is `decode_again`'s, for the two halves together. On a pair's sides, a prefill's end still waits for the decode side's send, for a side given up too. One that comes behind that send is said when it comes.
 
 ## Following a controller's workers

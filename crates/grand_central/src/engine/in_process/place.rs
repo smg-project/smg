@@ -2020,22 +2020,33 @@ impl Made<'_, '_> {
     }
 }
 
-/// Why a placing call gave a controller's answer up
-/// ([`InProcess::place_by`], and `Asked::place_saying` under the feature
-/// `follower`): the answer picked, and the host's own engine decided the
-/// request all the same. More words may be added.
+/// Why a call gave a controller's answer up: the answer picked, and the
+/// call did not take what it picked. More words may be added.
+///
+/// - A placing call says it ([`InProcess::place_by`], and
+///   `Asked::place_saying` under the feature `follower`): the host's own
+///   engine decided the request all the same.
+/// - A pair's decode call says it, under the feature `follower`
+///   (`Placement::decode_placed_saying`, and the same on a pair's decode
+///   side): what was given up is the side the call issued, and the first
+///   decision's decode is sent. A call refused by name says no word,
+///   though what its answer issued is given back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GivenUp {
     /// The answer was held past its lease's dispatch deadline at the
-    /// call. Its lease was given up as abandoned.
+    /// call. Its lease was given up as abandoned. For a decode call the
+    /// deadline is the one of the side the call issued, read at the
+    /// second half, and that side was given up as abandoned.
     PastDeadline,
     /// None of the answer's targets held at the call, by the rule
     /// `Asked::place` reads: for a pair, both its workers and what its
     /// host states beside the lists; for an encode request, its encoders
     /// too. None holds for an encode request whose tables turned across
     /// the wait. A lease the answer carried was given up as a commit that
-    /// failed.
+    /// failed. For a decode call, none of the answer's decodes held, by
+    /// the rule `Placement::decode_placed` reads, and the side the call
+    /// issued was given up as a commit that failed.
     NoTargetHeld,
 }
 

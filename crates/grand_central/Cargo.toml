@@ -593,6 +593,12 @@ path = "benches/service/asked_answered.rs"
 required-features = ["client"]
 
 [[bench]]
+name = "asked_decode"
+harness = false
+path = "benches/service/asked_decode.rs"
+required-features = ["client"]
+
+[[bench]]
 name = "encode_classes"
 harness = false
 path = "benches/placement/encode_classes.rs"
