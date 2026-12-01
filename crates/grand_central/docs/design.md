@@ -1532,8 +1532,11 @@ shadow each names, its rule's placing assignment, and the encode side's profile 
 request that side lays its pass for. Of the crate's own stages, the pickers `random`,
 `round-robin` and `passthrough` read none, and `manual` reads none under a rule that assigns at
 random. The hash ring with no load bound reads none on a pair's side under the `best` picker.
-The ring bounded by load reads one. So does a ring's profile on an encode side: the encode pass
-holds a key to the encoders of a prepared input under a load bound of its own. A scorer on a
+Neither does `bucket` there: it leads a prefill by its own book of the tokens it booked, and of
+a record it reads the worker's id and its place. The ring bounded by load reads one. So does a
+ring's profile on an encode side: the encode pass holds a key to the encoders of a prepared
+input under a load bound of its own. A `bucket` profile on an encode side is held to a read
+with it. A scorer on a
 side the decision does not run, or under another binding, costs it no read. A stage that reads
 a count of a session's requests holds every binding of its document. The first decision behind
 a change of any published state asks each worker of its lists once, and a host's admission

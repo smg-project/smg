@@ -821,14 +821,14 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// spells such a name there: a refusal reads a constant of the list or a
 /// stage's own name. A new word written at one of those places then enters
 /// by the list. No other file of the two folders declares a constant of
-/// one bare word but six, none a name of the engine's own: the names of
+/// one bare word but seven, none a name of the engine's own: the names of
 /// the stock filter `has-capacity`, of the stock pickers `round-robin`,
-/// `manual` and `best` and of the stock scorer `consistent-hash`, which
-/// the stock table holds, and a header's name.
+/// `manual` and `best` and of the stock scorers `consistent-hash` and
+/// `bucket`, which the stock table holds, and a header's name.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 6] = [
+    const OTHER_WORDS: [(&str, &str); 7] = [
         (
             "src/engine/framework.rs:",
             ": the constant TURNS_ITS_SET spells \"round-robin\"",
@@ -840,6 +840,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/engine/framework.rs:",
             ": the constant SCORES_BY_NO_COUNT spells \"consistent-hash\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant SCORES_BY_ITS_BOOK spells \"bucket\"",
         ),
         (
             "src/engine/framework.rs:",

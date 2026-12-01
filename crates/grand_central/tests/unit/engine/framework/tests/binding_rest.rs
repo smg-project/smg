@@ -93,6 +93,7 @@ fn a_document_stands_whole_exactly_where_each_of_its_bindings_does() {
         "passthrough",
         "consistent_hashing",
         "manual",
+        "bucket",
     ];
     assert_eq!(whole, rest);
 }
@@ -273,6 +274,63 @@ fn a_binding_under_the_ring_with_no_load_bound_rests() {
     assert_eq!(words, (false, [true, false]));
     assert!(three.rows_stand_under(MINE, || false), "the pair's lists");
     assert!(!three.rows_stand_under(MINE, || true), "its encoders too");
+}
+
+/// `bucket` reads no count that a worker object holds, under the picker
+/// of the best score: a pair binding under it answers yes for itself
+/// beside a binding that scores, and so does a pair of `bucket` and a
+/// side that reads no count. A second scorer beside it reads the count,
+/// and so does a picker that compares counts under it. On an encode side
+/// a `bucket` profile is held to a read, as the ring's is: under `bucket`
+/// on all three sides a pair rests and an encode request does not. Under
+/// an encode side that reads no count the encode request rests too.
+#[test]
+fn a_binding_under_bucket_rests() {
+    let (bucketed, words) = built(&beside("bucket", "least_load"));
+    assert_eq!(words, (false, [true; 2]));
+    assert!(bucketed.rows_stand_under(MINE, || false));
+    assert!(!bucketed.rows_stand_under(OTHER, || false));
+    for other in ["random", "round_robin", "passthrough", "consistent_hashing"] {
+        for (prefill, decode) in [("bucket", other), (other, "bucket")] {
+            let pair = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
+            let (mixed, _) = built(&joined(pair, "least_load"));
+            assert!(
+                mixed.rows_stand_under(MINE, || false),
+                "{prefill}, {decode}"
+            );
+        }
+    }
+    // Both sides of the pair restaged.
+    let restaged = |restage: &dyn Fn(&mut spec::ProfileSpec)| {
+        let mut document = beside("bucket", "round_robin");
+        for name in ["prefill", "decode"] {
+            restage(document.profiles.get_mut(name).expect("the side's profile"));
+        }
+        built(&document).0
+    };
+    let scored = restaged(&|profile| profile.score.push("least-requests".into()));
+    assert!(
+        !scored.rows_stand_under(MINE, || false),
+        "a second scorer reads the count"
+    );
+    assert!(scored.rows_stand_under(OTHER, || false));
+    let compared = restaged(&|profile| profile.pick = "count-first".into());
+    assert!(
+        !compared.rows_stand_under(MINE, || false),
+        "count-first: it reads the count"
+    );
+    assert!(compared.rows_stand_under(OTHER, || false));
+    let three = PolicySpec::epd_presets("bucket", "bucket", "bucket");
+    let (three, words) = built(&three.expect("the presets"));
+    assert_eq!(words, (false, [true, false]));
+    assert!(three.rows_stand_under(MINE, || false), "the pair's lists");
+    assert!(!three.rows_stand_under(MINE, || true), "its encoders too");
+    let drawn = PolicySpec::epd_presets("round_robin", "bucket", "bucket");
+    let (drawn, _) = built(&drawn.expect("the presets"));
+    assert!(
+        drawn.rows_stand_under(MINE, || true),
+        "an encode side that draws"
+    );
 }
 
 /// A picker of a host's own that leaves the placement to its binding's
