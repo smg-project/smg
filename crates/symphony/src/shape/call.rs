@@ -258,8 +258,8 @@ impl Assembler {
     }
 
     /// The header failed: start it again behind the first opener it read
-    /// ([`header_opener`](Self::header_opener)) after which it stood as the header of a new call
-    /// would, without reading again what follows that opener ([`Matcher::restart`]). Returns the
+    /// ([`header_opener`](Self::header_opener)) behind which it came to stand as a new call's
+    /// header does, without reading again what follows it ([`Matcher::restart`]). Returns the
     /// bytes before that place, the opener's included, which are given back; the assembler is
     /// then the one a call opened there has once its header has read every byte after it. `None`
     /// where the header read no such opener: nothing changes.
