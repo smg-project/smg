@@ -1948,29 +1948,65 @@ fn skipped_specials_leave_every_step_as_it_was() {
     };
     let (fused, fused_wrapped) = fused_words();
     let (pieces, pieces_wrapped) = word_pieces();
-    // A vocabulary's special tokens, then its other ids; the byte fallback
+    // The same decoders over ids with a gap; the `Fuse` one with an added
+    // token the model does not hold (`[NEW]`, 4): kept, it renders its text.
+    let (gapped, gapped_wrapped) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "[EOS]": 3, "far": 20}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    assert_eq!(gapped.token_to_id("[NEW]"), Some(4));
+    assert_eq!(tokenizers::Model::id_to_token(gapped.get_model(), 4), None);
+    let (gapped_pieces, gapped_pieces_wrapped) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "hello": 1, "##ing": 2, "[SEP]": 4, "far": 20}),
+        serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+        &[(4, "[SEP]")],
+    );
+    // A vocabulary's special tokens and ids it has no token for (a gap in
+    // its ids, an id beyond its last), then its other ids; the byte fallback
     // one: x, a space byte, the bytes of é and 日, a stray continuation, 0xFF.
     let vocabularies = [
         (
             "fuse",
             Some(fused),
             fused_wrapped,
-            vec![3, 5],
+            vec![3, 5, 9],
             vec![1, 2, 4],
+        ),
+        (
+            "fuse, a gap",
+            Some(gapped),
+            gapped_wrapped,
+            vec![3, 4, 12, 1_000],
+            vec![1, 20],
         ),
         (
             "wordpiece",
             Some(pieces),
             pieces_wrapped,
-            vec![4, 5],
+            vec![4, 5, 9],
             vec![1, 2, 3, 6, 7],
+        ),
+        (
+            "wordpiece, a gap",
+            Some(gapped_pieces),
+            gapped_pieces_wrapped,
+            vec![4, 12, 1_000],
+            vec![1, 2, 20],
         ),
         (
             "byte fallback",
             None,
             byte_fallback_full_tokenizer(vec![]),
-            vec![258],
+            vec![258, 100_000],
             vec![1, 34, 197, 171, 232, 153, 167, 130, 257],
+        ),
+        (
+            "byte fallback, a gap",
+            None,
+            byte_fallback_full_with(vec![], &[("far", 300)]),
+            vec![258, 280, 100_000],
+            vec![1, 34, 197, 171, 232, 153, 167, 130, 257, 300],
         ),
     ];
     let mut state = 0x2545_F491u32;
@@ -2076,9 +2112,11 @@ fn unknown_id_run_costs_each_token_no_render() {
         &[(4, "[SEP]")],
     );
     // Each vocabulary with its token of text (1), a gap in its ids and an
-    // id beyond its last.
+    // id beyond its last; the one with no gap (the model is not asked
+    // there) with two ids beyond its last.
     let vocabularies = [
         ("fuse", fuse.1, 12u32, 1_000u32),
+        ("fuse, no gap", fused_words().1, 6, 1_000),
         ("wordpiece", wordpiece.1, 12, 1_000),
         (
             "byte fallback",
@@ -2135,6 +2173,79 @@ fn unknown_id_run_costs_each_token_no_render() {
 }
 
 #[test]
+fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
+    // 256 ids the vocabulary has no token for between two tokens of text,
+    // special tokens skipped and kept. Where the ids have no gap the answer
+    // is a compare and the model is asked nothing: an added token the model
+    // does not hold counts toward the ids as the model's own do, and one it
+    // holds counts once. Where the ids have a gap the model answers for
+    // every such id. The stream's text is the decode's on each.
+    use crate::{
+        huggingface::model_lookups, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 256;
+    // `[EOS]` (3) and `[NEW]` (4) follow the model's three tokens.
+    let (outside_native, outside) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "y": 2}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    assert_eq!(outside_native.token_to_id("[NEW]"), Some(4));
+    assert_eq!(
+        tokenizers::Model::id_to_token(outside_native.get_model(), 3),
+        None
+    );
+    // The same two added tokens behind a model whose ids leave 2 out.
+    let (_, gapped) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "far": 20}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
+    // Each vocabulary with an id it has no token for (the first past its
+    // last where it has no gap, else a gap) and whether its ids have a gap.
+    let vocabularies = [
+        ("added tokens outside the model", outside, 5u32, false),
+        ("added tokens inside the model", fused_words().1, 6, false),
+        ("a gap", gapped, 2, true),
+    ];
+    for (name, tokenizer, absent, gap) in vocabularies {
+        for unknown in [absent, 1_000] {
+            for skip in [true, false] {
+                let mut ids = vec![unknown; RUN];
+                ids.insert(0, 1);
+                ids.push(1);
+                let mut decoder = StopSequenceDecoder::new(
+                    tokenizer.clone(),
+                    StopSequenceConfig::default(),
+                    skip,
+                );
+                let before = model_lookups();
+                let mut emitted = String::new();
+                for &id in &ids {
+                    if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        emitted.push_str(&delta);
+                    }
+                }
+                if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                    emitted.push_str(&delta);
+                }
+                let asked = model_lookups() - before;
+                let case = format!("{name} id={unknown} skip={skip}");
+                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
+                if gap {
+                    assert!(
+                        asked >= RUN as u64,
+                        "{case}: the model was asked {asked} times"
+                    );
+                } else {
+                    assert_eq!(asked, 0, "{case}: the model was asked");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn lost_run_is_told_through_an_id_without_a_token() {
     // A byte run that cannot become valid any more, with an id the vocabulary
     // has no token for among its pending bytes (a gap in the ids, an id
@@ -2148,9 +2259,34 @@ fn lost_run_is_told_through_an_id_without_a_token() {
         huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     const RUN: usize = 512;
-    let tokenizer = byte_fallback_full_with(vec![], &[("far", 300)]);
+    // The same vocabulary under a bare `ByteFallback` decoder: no table
+    // reads it, so the check asks the added vocabulary and the model.
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("[UNK]".into(), serde_json::json!(0));
+    vocab.insert("x".into(), serde_json::json!(1));
+    for byte in 0u32..=255 {
+        vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
+    }
+    vocab.insert("[EOS]".into(), serde_json::json!(258));
+    vocab.insert("far".into(), serde_json::json!(300));
+    let bare = special_run_vocabulary(
+        vocab.into(),
+        serde_json::json!({"type": "ByteFallback"}),
+        &[(258, "[EOS]")],
+    )
+    .1;
+    let fixtures = [
+        (
+            "piece table",
+            byte_fallback_full_with(vec![], &[("far", 300)]),
+        ),
+        ("no table", bare),
+    ];
     let (word, stray, start) = (1u32, 0x80 + 2, 0xE6 + 2);
-    for unknown in [280u32, 100_000] {
+    for (unknown, (name, tokenizer)) in [280u32, 100_000]
+        .into_iter()
+        .flat_map(|unknown| fixtures.iter().map(move |pair| (unknown, pair)))
+    {
         for skip in [true, false] {
             for tail in [vec![start, start], vec![word]] {
                 let mut ids = vec![word, stray, unknown];
@@ -2171,7 +2307,7 @@ fn lost_run_is_told_through_an_id_without_a_token() {
                     emitted.push_str(&delta);
                 }
                 let rendered = rendered_ids() - before;
-                let case = format!("id={unknown} skip={skip} tail={tail:?}");
+                let case = format!("{name} id={unknown} skip={skip} tail={tail:?}");
                 assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
                 assert!(
                     steps_with_text > RUN / 2,

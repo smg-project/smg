@@ -490,6 +490,9 @@ struct EncoderCore {
     /// [`Self::model_max_id`] where the load read it, else a walk of the
     /// whole vocabulary.
     max_token_id: OnceLock<Option<TokenIdType>>,
+    /// One past the largest id where the ids have no gap, read on first use
+    /// (see `dense_end`).
+    dense_end: OnceLock<Option<TokenIdType>>,
     /// The model's largest id as the load's one-pass read of the file saw
     /// it (`ReadBpe::max_id`); `None` for a tokenizer built elsewhere.
     model_max_id: Option<TokenIdType>,
@@ -534,6 +537,7 @@ impl EncoderCore {
             plain_after_control: OnceLock::new(),
             matches_after_normalization: OnceLock::new(),
             max_token_id: OnceLock::new(),
+            dense_end: OnceLock::new(),
             model_max_id,
             vocabulary,
             whole: OnceLock::new(),
@@ -1645,7 +1649,9 @@ impl HuggingFaceTokenizer {
     /// answers no: its streams do not step through a window.
     // Inlined by request: with its second caller (the lost-run check) the
     // compiler stopped inlining it into the window step, a call of 12
-    // instructions for every skipped special token of a run.
+    // instructions for every skipped special token of a run. The vocabulary
+    // no table reads answers out of line for the same reason: with that
+    // answer in this body the table arms lost their inline form again.
     #[inline]
     fn skipped_in_window(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         if let Some(table) = &self.pieces {
@@ -1654,8 +1660,23 @@ impl HuggingFaceTokenizer {
         if let Some(table) = self.token_texts() {
             return table.skips(id, skip_special_tokens);
         }
-        self.byte_level.is_none()
-            && ((skip_special_tokens && self.special_added_token(id)) || self.has_no_token(id))
+        self.skipped_without_table(id, skip_special_tokens)
+    }
+
+    /// [`Self::skipped_in_window`] of a vocabulary no table reads. One read
+    /// of the added vocabulary answers for an id it holds (skipped where it
+    /// is special and the stream skips special tokens); only an id it does
+    /// not hold asks whether the model has a token for it.
+    #[inline(never)]
+    fn skipped_without_table(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        if self.byte_level.is_some() {
+            return false;
+        }
+        let added = self.core.tokenizer.get_added_vocabulary();
+        match added.get_added_tokens_decoder().get(&id) {
+            Some(token) => skip_special_tokens && token.special,
+            None => self.model_has_no_token(id),
+        }
     }
 
     /// Whether a window's text ends in a replacement character whenever `id`
@@ -1777,15 +1798,44 @@ impl HuggingFaceTokenizer {
             .is_some_and(|token| token.special)
     }
 
-    /// Whether the vocabulary has no token for `id`, by the lookups of
-    /// [`Self::token_text`]: every decode drops such an id.
-    fn has_no_token(&self, id: TokenIdType) -> bool {
-        let added = self.core.tokenizer.get_added_vocabulary();
-        !added.get_added_tokens_decoder().contains_key(&id)
-            && match &self.core.vocabulary {
-                None => self.core.tokenizer.get_model().id_to_token(id).is_none(),
-                Some(vocabulary) => vocabulary.listing.get(id).is_none(),
+    /// Whether the model has no token for `id`, an id the added vocabulary
+    /// does not hold: every decode drops such an id. Asked where no table
+    /// reads the vocabulary, so the load built the model (a listing stands
+    /// in for one only beside a piece table). The model's lookup makes the
+    /// token's text, so it is asked only where the ids have a gap: elsewhere
+    /// every id under [`Self::dense_end`] has a token and none from it on.
+    fn model_has_no_token(&self, id: TokenIdType) -> bool {
+        debug_assert!(self.core.vocabulary.is_none(), "no table, yet no model");
+        match self.dense_end() {
+            Some(end) => id >= end,
+            None => {
+                #[cfg(test)]
+                count_model_lookup();
+                self.core.tokenizer.get_model().id_to_token(id).is_none()
             }
+        }
+    }
+
+    /// One past the largest id where every id up to the largest has a token,
+    /// `None` where the ids have a gap; read on first use. Counted, not
+    /// walked: the model's tokens and the added tokens it does not hold fill
+    /// the ids up to the largest exactly when no id is left out. Two texts
+    /// on one id can only hide a gap, and an id in a hidden gap answers as a
+    /// token: the step then takes it through the window, as every decode
+    /// allows.
+    fn dense_end(&self) -> Option<TokenIdType> {
+        *self.core.dense_end.get_or_init(|| {
+            let end = self.max_token_id()?.checked_add(1)?;
+            let tokenizer = &self.core.tokenizer;
+            let model = tokenizer.get_model();
+            let outside = tokenizer
+                .get_added_vocabulary()
+                .get_added_tokens_decoder()
+                .keys()
+                .filter(|&&id| model.id_to_token(id).is_none())
+                .count();
+            (usize::try_from(end).ok()? == model.get_vocab_size() + outside).then_some(end)
+        })
     }
 
     /// The text of `id` as the file spells it: an added token's content
@@ -2595,12 +2645,12 @@ impl HuggingFaceTokenizer {
     ) -> Result<DecodeStep> {
         if let [id] = *new_ids {
             if self.skipped_in_window(id, skip_special_tokens) && !step_renders_every_token() {
-                // A skipped special token renders nothing, so this step's
-                // decode is the last step's: held then, held now. With text
-                // emitted from the window the full step does nothing but
-                // take the id, which it takes here without the two renders:
-                // a run of such tokens costs each its push, not the window
-                // so far.
+                // A skipped special token and an id with no token render
+                // nothing, so this step's decode is the last step's: held
+                // then, held now. With text emitted from the window the full
+                // step does nothing but take the id, which it takes here
+                // without the two renders: a run of such ids costs each its
+                // push, not the window so far.
                 if !prefix.is_empty() {
                     ids.push(id);
                     return Ok(DecodeStep::default());
@@ -2671,6 +2721,10 @@ impl HuggingFaceTokenizer {
 
 #[cfg(test)]
 thread_local! {
+    /// The lookups of the model this thread's skip tests made (see
+    /// `model_has_no_token`): what a unit test counts to tell that ids with
+    /// no gap ask the model nothing.
+    static MODEL_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The ids the window renders of this thread read: the decode work a
     /// unit test counts, with the harness running each test on a thread of
     /// its own.
@@ -2689,6 +2743,18 @@ fn count_rendered(ids: usize) {
 #[cfg(test)]
 pub(crate) fn rendered_ids() -> u64 {
     RENDERED_IDS.with(std::cell::Cell::get)
+}
+
+/// Counts one lookup of the model by a skip test on this thread.
+#[cfg(test)]
+fn count_model_lookup() {
+    MODEL_LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+/// The lookups of the model this thread's skip tests made so far.
+#[cfg(test)]
+pub(crate) fn model_lookups() -> u64 {
+    MODEL_LOOKUPS.with(std::cell::Cell::get)
 }
 
 /// Makes the window step of this thread render for every token (`true`), the
@@ -2955,10 +3021,11 @@ impl HuggingFaceTokenizer {
             // stay as sent).
             let pending = ids.len() - *prefix_index;
             if pending >= LOST_RUN_BYTES && self.byte_fallback_value(token_id).is_some() {
-                // A special token the window skips renders nothing and does
-                // not split the run (the decode drops it first): the pending
-                // bytes are read without it, four of them make the run. A
-                // token that is no byte adds none, so only a byte asks.
+                // A special token the window skips and an id with no token
+                // render nothing and do not split the run (the decode drops
+                // them first): the pending bytes are read without them, and
+                // four bytes make the run. A token that is no byte adds
+                // none, so only a byte asks.
                 let bytes: Option<Vec<u8>> = ids[*prefix_index..]
                     .iter()
                     .filter(|&&id| !self.skipped_in_window(id, skip_special_tokens))
