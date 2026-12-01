@@ -94,8 +94,8 @@ pub use plain::plain;
 pub use qwen2_5::qwen2_5;
 pub use qwen3::qwen3;
 pub use registry::{
-    for_model, for_model_shared, groups, table_for, table_for_card, table_for_name_part, NamePart,
-    Table,
+    for_model, for_model_shared, groups, table_for, table_for_card, table_for_name_part,
+    thought_table_for_name_part, NamePart, Table,
 };
 pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;

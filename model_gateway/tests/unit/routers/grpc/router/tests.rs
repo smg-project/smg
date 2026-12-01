@@ -1976,6 +1976,89 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
     }
 }
 
+/// One gateway under `--parser symphony --tool-call-parser passthrough`, in
+/// both modes: the registry's table reads the thought of the model it knows
+/// and hands the call on as the model wrote it, and the answer names
+/// Symphony, not the legacy parsers.
+#[tokio::test]
+async fn a_passthrough_tool_call_name_is_answered_under_the_models_table() {
+    let (_, written) = TABLE_OUTPUT
+        .split_once("</think>")
+        .expect("a thought, then the content and the call");
+    for mode in [Mode::Regular, Mode::PrefillDecode] {
+        let ctx = grpc_ctx_with_parsers(
+            routing_mode(mode),
+            ParserChoice::Symphony,
+            Some("passthrough"),
+        )
+        .await;
+        register_tokenizer_for(
+            &ctx,
+            KNOWN_MODEL,
+            CHAT_TEMPLATE,
+            (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+        )
+        .await;
+        for worker_type in roles(mode) {
+            let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+            register_worker(
+                &ctx,
+                &format!("grpc://127.0.0.1:{port}"),
+                *worker_type,
+                ModelCard::new(KNOWN_MODEL),
+            );
+        }
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let (status, parser, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
+        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
+        let message = &answer["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
+        assert_eq!(message["content"], written, "{mode:?}: {answer}");
+        assert!(message["tool_calls"].is_null(), "{mode:?}: {answer}");
+        assert_eq!(
+            answer["choices"][0]["finish_reason"], "stop",
+            "{mode:?}: {answer}"
+        );
+    }
+}
+
+/// One gateway under `--parser symphony --tool-call-parser pythonic` whose
+/// worker's card names the reasoning parser `deepseek_r1`, in both modes: the
+/// tool-call name's table reads no thought of its own, so the thought of the
+/// card's name is laid on it: the thought is read apart and the answer names
+/// Symphony.
+#[tokio::test]
+async fn a_pythonic_tool_call_name_beside_a_reasoning_name_reads_the_thought_by_that_name() {
+    for mode in [Mode::Regular, Mode::PrefillDecode] {
+        let ctx =
+            grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, Some("pythonic"))
+                .await;
+        register_tokenizer_for(
+            &ctx,
+            KNOWN_MODEL,
+            CHAT_TEMPLATE,
+            (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+        )
+        .await;
+        for worker_type in roles(mode) {
+            let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+            register_worker(
+                &ctx,
+                &format!("grpc://127.0.0.1:{port}"),
+                *worker_type,
+                ModelCard::new(KNOWN_MODEL).with_reasoning_parser("deepseek_r1"),
+            );
+        }
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let (status, parser, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
+        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
+        let message = &answer["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
+    }
+}
+
 /// A worker's message above the client's receive bound ends the request as
 /// an upstream fault: the route answers `502`, not the `400` of a request
 /// the caller got wrong.
@@ -2008,13 +2091,12 @@ async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
 }
 
-/// One gateway under `--parser symphony` with no parser names: the model the registry does
-/// not know is read by the legacy parsers, its answer says so, and the request is counted
-/// once, under `no_table` and no table; a second request counts a second; the model the
-/// registry knows is read by its table and counts nothing. The count is the pipeline's one
-/// per request, where request building decides the reader.
+/// One gateway under `--parser symphony` with no parser names: the model no rule reads is
+/// read by the plain table, so its answer names Symphony and holds the written text whole,
+/// markers and all, and the fallback counter records nothing for it, as for the model the
+/// registry knows.
 #[tokio::test]
-async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_through_the_pipeline() {
+async fn a_model_no_rule_reads_is_answered_by_the_plain_table_and_counts_no_fallback() {
     let ctx =
         grpc_ctx_with_parsers(routing_mode(Mode::Regular), ParserChoice::Symphony, None).await;
     register_tokenizer_for(
@@ -2056,26 +2138,19 @@ async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_throug
             .map(str::to_string)
             .collect()
     };
-    for count in [" 1", " 2"] {
-        let (status, parser, answer) = chat(&router, UNKNOWN_MODEL, &HeaderMap::new()).await;
+    for model in [UNKNOWN_MODEL, UNKNOWN_MODEL, KNOWN_MODEL] {
+        let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(parser.as_deref(), Some("legacy"), "{answer}");
+        assert_eq!(parser.as_deref(), Some("symphony"), "{answer}");
+        if model == UNKNOWN_MODEL {
+            let message = &answer["choices"][0]["message"];
+            assert_eq!(message["content"], V13_OUTPUT, "{answer}");
+            assert!(message["reasoning_content"].is_null(), "{answer}");
+            assert!(message["tool_calls"].is_null(), "{answer}");
+        }
         let lines = fallback_lines(&handle.render());
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("reason=\"no_table\"")
-                && lines[0].contains("table=\"none\"")
-                && lines[0].ends_with(count),
-            "{}",
-            lines[0]
-        );
+        assert!(lines.is_empty(), "{lines:?}");
     }
-    let (status, parser, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
-    assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(parser.as_deref(), Some("symphony"), "{answer}");
-    let lines = fallback_lines(&handle.render());
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with(" 2"), "{}", lines[0]);
     drop(guard);
 }
 

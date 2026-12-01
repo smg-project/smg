@@ -79,12 +79,12 @@ pub const ALIASES: [(&str, Table); 23] = [
 /// for: a legacy name is here, or is one a table answers to, or is in `THOUGHT_ONLY`, one of
 /// the three and no more,
 /// which the gateway's test over its registries holds; so a new legacy name cannot go
-/// unmapped, and a table that takes a name here removes its row. Under Symphony a tool-call
-/// name here keeps the legacy parsers, and a reasoning name here alone selects nothing, so
-/// the next source decides: after a worker's labels the registry's table for a model it
-/// knows, else the gateway's flags, else the legacy parsers (`passthrough` excepted, which
-/// names no reader in either kind: the table that reads the model goes without that channel,
-/// but for a table the model's cards mark, which reads the model whole).
+/// unmapped, and a table that takes a name here removes its row. Under Symphony no name here
+/// keeps the legacy parsers. `sarashina` selects its own table for the calls, beside the
+/// thought the reasoning side names. `passthrough` names no reader in either kind: the table
+/// that reads the model goes without that channel, but for a table the model's cards mark,
+/// which reads the model whole; alone it selects nothing, so the next source decides, and a
+/// model nothing else reads is read by the plain table.
 /// A model whose cards mark a table is read by that table ahead of every name, the names here
 /// among them.
 pub const UNANSWERED: [(&str, &str); 2] = [
@@ -104,8 +104,8 @@ pub const UNANSWERED: [(&str, &str); 2] = [
 /// a model it knows or the table a part of the served name marks for the whole output. Where
 /// nothing else reads the model, the table here reads its thought and hands its calls on
 /// unread, in the content as written, in the place of the legacy reasoning parser of the name,
-/// which read no call either; a served name whose longest part marks no row keeps the legacy
-/// parsers, whose tool-call rule of that part reads calls no table reads. The table begins in
+/// which read no call either; over a served name whose longest part marks no row its thought
+/// is laid on the table that reads the calls of that part (`sarashina`'s). The table begins in
 /// the thought where the prompt ends on its opener; the legacy
 /// parsers of `deepseek_r1` and `qwen3_thinking` began there whatever the prompt held, so an
 /// answer with no closing marker, on a prompt that opens no thought, is content now.

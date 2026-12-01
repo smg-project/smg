@@ -886,9 +886,9 @@ fn a_request_without_tools_is_read_by_every_table_and_its_calls_are_content() {
 #[test]
 fn explicit_names_win_over_the_registry() {
     // A table named for a model the registry does not know reads it; a legacy name reads
-    // with its alias, or with no alias leaves a model the registry knows to the legacy
-    // parsers; a table named for a model the registry reads with another wins, and replays
-    // from its own opener.
+    // with its alias, or with no alias by a table of its own with the thought of the reasoning
+    // name laid on; a table named for a model the registry reads with another wins, and
+    // replays from its own opener.
     let unknown = request(json!({"model": "unknown"}));
     let ling = names(Some("ling"), Some("ling"));
     let assigned = assign(ParserChoice::Symphony, &ling, &unknown, None, PROMPT);
@@ -902,18 +902,17 @@ fn explicit_names_win_over_the_registry() {
         PROMPT,
     );
     assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
-    let legacy = names(Some("sarashina"), Some("deepseek_r1"));
-    assert!(assign(
+    let own_table = names(Some("sarashina"), Some("deepseek_r1"));
+    let assigned = assign(
         ParserChoice::Symphony,
-        &legacy,
+        &own_table,
         &request(json!({})),
         None,
-        PROMPT
-    )
-    .is_none());
+        PROMPT,
+    );
+    assert_eq!(assigned.expect("assigned").format.name(), "sarashina");
     // A reasoning name alone a table reads the thought for leaves the choice to the registry:
-    // a known model takes its table and the table's tag, and one whose served name holds a
-    // part that marks no row keeps the legacy parsers.
+    // a known model takes its table and the table's tag.
     let required = request(json!({"tool_choice": "required"}));
     let reasoning_only = names(None, Some("deepseek_r1"));
     assert!(constraint(
@@ -932,6 +931,8 @@ fn explicit_names_win_over_the_registry() {
         PROMPT,
     );
     assert_eq!(assigned.expect("assigned").format.name(), "qwen3");
+    // One whose served name holds a part that marks no row reads by the table of that part's
+    // calls, with the thought of the reasoning name laid on.
     let no_row = "acme/sarashina2-7b";
     let unknown_required = request(json!({"model": no_row, "tool_choice": "required"}));
     assert!(constraint(
@@ -941,15 +942,15 @@ fn explicit_names_win_over_the_registry() {
         &tools(),
         false
     )
-    .is_none());
-    assert!(assign(
+    .is_some());
+    let assigned = assign(
         ParserChoice::Symphony,
         &reasoning_only,
         &request(json!({"model": no_row})),
         None,
-        PROMPT
-    )
-    .is_none());
+        PROMPT,
+    );
+    assert_eq!(assigned.expect("assigned").format.name(), "sarashina");
     // One a table answers to reads a model the registry does not know with that table.
     let assigned = assign(
         ParserChoice::Symphony,
@@ -1303,15 +1304,16 @@ fn a_known_model_is_assigned_its_table_and_the_prompts_replay() {
 }
 
 #[test]
-fn an_unknown_model_is_not_assigned_and_a_json_schema_constraint_is() {
-    assert!(assign(
+fn an_unknown_model_is_assigned_the_plain_table_and_a_json_schema_constraint_is_read() {
+    let plain = assign(
         ParserChoice::Symphony,
         &ModelNames::default(),
         &request(json!({"model": "unknown"})),
         None,
-        PROMPT
+        PROMPT,
     )
-    .is_none());
+    .expect("the plain table reads a model no rule reads");
+    assert_eq!(plain.format.name(), "plain");
     // A schema with no call forced is an answer: the table reads it without its calls.
     let schema = ("json_schema".to_string(), "{}".to_string());
     let answer = assign(
@@ -3416,54 +3418,34 @@ fn a_reader_over_a_tables_variant_gives_the_calls_or_the_thought_as_content() {
     assert_eq!(*reasoning_tokens, 0);
 }
 
-/// A request Symphony was configured for that the legacy parsers read is counted once, under
-/// the reason the seam names and the table `none`; a table's assignment, under a structural
-/// tag or the older registry's JSON schema alike, and the gateway's own choice of the legacy
-/// parsers, count nothing.
+/// A request Symphony was configured for is assigned a table whatever its names, and the
+/// fallback counter records nothing for it: a model no rule reads, a reasoning name alone
+/// over a part that marks no row, a tool-call name with a table of its own beside a reasoning
+/// name, and `passthrough` over a model no rule reads; a table's assignment, under a
+/// structural tag or the older registry's JSON schema alike, and the gateway's own choice of
+/// the legacy parsers, count nothing.
 #[test]
-fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_by_reason() {
+fn a_request_symphony_was_configured_for_is_assigned_a_table_and_counts_no_fallback() {
     let unknown = request(json!({"model": "acme/ministral-3-14b-instruct-w4a16"}));
     let known = request(json!({}));
-    let counted = |names: &ModelNames<'_>,
-                   request: &ChatCompletionRequest,
-                   constraint: Option<&(String, String)>| {
+    let assigned = |names: &ModelNames<'_>, request: &ChatCompletionRequest, table: &str| {
         let scrape = rendered(|| {
-            assert!(assign(ParserChoice::Symphony, names, request, constraint, PROMPT).is_none());
+            let assigned = assign(ParserChoice::Symphony, names, request, None, PROMPT)
+                .expect("a table reads the request");
+            assert_eq!(assigned.format.name(), table);
         });
-        let lines: Vec<&str> = scrape
-            .lines()
-            .filter(|line| line.starts_with(telemetry::FALLBACK))
-            .collect();
-        assert_eq!(lines.len(), 1, "{scrape}");
-        assert!(lines[0].ends_with(" 1"), "{}", lines[0]);
-        lines[0].to_string()
+        assert!(!scrape.contains(telemetry::FALLBACK), "{scrape}");
     };
-    let labelled = |line: &str, reason: &str, table: &str| {
-        assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
-        assert!(line.contains(&format!("table=\"{table}\"")), "{line}");
-    };
-    labelled(
-        &counted(&ModelNames::default(), &unknown, None),
-        "no_table",
-        "none",
-    );
+    assigned(&ModelNames::default(), &unknown, "plain");
     let no_row = request(json!({"model": "acme/sarashina2-7b"}));
-    labelled(
-        &counted(&names(None, Some("deepseek_r1")), &no_row, None),
-        "reasoning_name_only",
-        "none",
+    assigned(&names(None, Some("deepseek_r1")), &no_row, "sarashina");
+    assigned(
+        &names(Some("sarashina"), Some("deepseek_r1")),
+        &known,
+        "sarashina",
     );
-    labelled(
-        &counted(&names(Some("sarashina"), Some("deepseek_r1")), &known, None),
-        "legacy_tool_name",
-        "none",
-    );
-    // `passthrough` names no reader: a model no table reads counts for want of a table.
-    labelled(
-        &counted(&names(None, Some("passthrough")), &unknown, None),
-        "no_table",
-        "none",
-    );
+    // `passthrough` names no reader: the plain table reads a model no rule reads.
+    assigned(&names(None, Some("passthrough")), &unknown, "plain");
 
     // The shape a table without a tag for a forced call hands over: the seam's constraint is
     // nothing, the older registry writes its JSON schema for the named tool, and request
@@ -4207,9 +4189,10 @@ fn a_part_of_the_third_kind_reads_as_its_legacy_parser_did_but_for_the_rows_name
 /// by what the tool declares (the legacy parser typed it by its look, so a declared string
 /// `02134` was the number 2134); and a name that holds `deepseek-` reads with the table of
 /// that line, where a Python list of calls is content (the legacy rule read it as a call).
-/// Beside the tool-call name `pythonic` the reasoning name is not asked, as beside every name
-/// a table answers to: the Llama 4 table reads no thought, where the legacy pair read it with
-/// the reasoning parser of `deepseek_r1`.
+/// Beside the tool-call name `pythonic` a reasoning name that names a reader lays that name's
+/// thought on the Llama 4 table, which reads no thought of its own: the thought reads as the
+/// reasoning parser of `deepseek_r1` read it. With no reader of the thought the table reads
+/// the name alone, and a thought is content under it.
 #[tokio::test]
 async fn a_part_of_a_legacy_call_rule_reads_as_its_parsers_whole_read_did_but_for_the_rows_named() {
     let declared: Vec<Tool> = serde_json::from_value(json!([{
@@ -4349,9 +4332,23 @@ async fn a_part_of_a_legacy_call_rule_reads_as_its_parsers_whole_read_did_but_fo
         (was.reasoning_text.as_str(), was.normal_text.as_str()),
         ("plan", "answer")
     );
-    let assignment = assign(
+    let paired = assign(
         ParserChoice::Symphony,
         &names(Some("pythonic"), Some("deepseek_r1")),
+        &request(json!({"model": "acme/served-name"})),
+        None,
+        "<|header_start|>assistant<|header_end|>\n\n",
+    )
+    .expect("the name's table reads with the thought of the reasoning name laid on");
+    assert_eq!(paired.format.name(), "llama4");
+    let mut out = Events::new();
+    let mut reader = Reader::new(&paired, declared.clone().into(), &mut out).expect("a reader");
+    let events = read_tail(&mut reader, output);
+    assert_eq!(thought_of(&events), was.reasoning_text);
+    assert_eq!(content_of(&events), was.normal_text);
+    let assignment = assign(
+        ParserChoice::Symphony,
+        &names(Some("pythonic"), None),
         &request(json!({"model": "acme/served-name"})),
         None,
         "<|header_start|>assistant<|header_end|>\n\n",
@@ -4363,4 +4360,90 @@ async fn a_part_of_a_legacy_call_rule_reads_as_its_parsers_whole_read_did_but_fo
     let events = read_tail(&mut reader, output);
     assert_eq!(thought_of(&events), "");
     assert_eq!(content_of(&events), output);
+}
+
+/// A text that closes a thought it never opened (`plan</think>answer`), as a served turn under
+/// the tool-call name `pythonic` beside the reasoning name `deepseek_r1`, whose legacy parser
+/// began inside its thought and read the thought and the answer. The pair begins by the prompt.
+/// Where the prompt ends on the opener of the thought, the turn reads as that parser read it.
+/// Where the prompt opens no thought, the closing tag closes nothing and the text is content
+/// whole: the one reading here that differs from the legacy parser's.
+#[test]
+fn a_text_that_closes_a_thought_it_never_opened_reads_by_what_the_prompt_opened() {
+    let output = "plan</think>answer";
+    let mut r1 = reasoning_parser::ParserFactory::new()
+        .registry()
+        .create_for_model("acme/deepseek-r1-distill")
+        .expect("a legacy reasoning parser");
+    let was = r1
+        .detect_and_parse_reasoning(output)
+        .expect("a legacy read");
+    assert_eq!(
+        (was.reasoning_text.as_str(), was.normal_text.as_str()),
+        ("plan", "answer")
+    );
+    let read = |prompt: &str| {
+        let paired = assign(
+            ParserChoice::Symphony,
+            &names(Some("pythonic"), Some("deepseek_r1")),
+            &request(json!({"model": "acme/served-name"})),
+            None,
+            prompt,
+        )
+        .expect("the name's table reads with the thought of the reasoning name laid on");
+        assert_eq!(paired.format.name(), "llama4");
+        let mut out = Events::new();
+        let mut reader = Reader::new(&paired, tools().into(), &mut out).expect("a reader");
+        let events = read_tail(&mut reader, output);
+        (thought_of(&events), content_of(&events))
+    };
+    let opened = read("<|header_start|>assistant<|header_end|>\n\n<think>\n");
+    assert_eq!(
+        opened,
+        (was.reasoning_text.clone(), was.normal_text.clone())
+    );
+    let unopened = read("<|header_start|>assistant<|header_end|>\n\n");
+    assert_eq!(unopened, (String::new(), output.to_string()));
+}
+
+/// A call the gateway's JSON schema forces under a pair of names (`pythonic` beside
+/// `deepseek_r1`): the reader makes the forced variant of the laid table, and the rows of the
+/// laid thought stay in it. A thought the prompt opened is reasoning and the call holds the
+/// JSON alone, for the function the request names and for a required call's list.
+#[test]
+fn a_forced_call_under_a_pair_of_names_keeps_the_laid_thought() {
+    let declared = serde_json::to_value(tools()).expect("tools");
+    let schema = ("json_schema".to_string(), "{}".to_string());
+    for (choice, forcing, _, output) in forced_under_the_schema() {
+        let forced = request(json!({
+            "model": "acme/served-name",
+            "tools": declared.clone(), "tool_choice": choice, "separate_reasoning": true,
+        }));
+        let paired = assign(
+            ParserChoice::Symphony,
+            &names(Some("pythonic"), Some("deepseek_r1")),
+            &forced,
+            Some(&schema),
+            "<|header_start|>assistant<|header_end|>\n\n<think>\n",
+        )
+        .expect("the pair reads the forced call");
+        assert_eq!(paired.format.name(), "llama4");
+        assert_eq!(paired.forcing.as_deref(), forcing);
+        let mut replayed = Events::new();
+        let mut reader = Reader::new(&paired, tools().into(), &mut replayed).expect("a reader");
+        let events = read_tail(&mut reader, output);
+        assert_eq!(thought_of(&events), "plan", "{events:?}");
+        assert_eq!(content_of(&events), "", "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Malformed { .. })),
+            "{events:?}"
+        );
+        assert_eq!(
+            calls_of(&events),
+            vec![("lookup".to_string(), json!({"q": 1}))],
+            "{events:?}"
+        );
+    }
 }

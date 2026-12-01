@@ -74,11 +74,12 @@
 //! And, before any output, what did not reach a table at all:
 //!
 //! - `fallback`: a request Symphony was configured for (the gateway's flag, or the request's
-//!   header) that the legacy parsers read instead of a table, by the reason the seam names
-//!   ([`Fallback`]): no table for the model, a reasoning name alone, or a legacy tool-call
-//!   name; counted once per request where the assignment is decided (`assign`),
-//!   under the table `none`. The response's `x-smg-parser` header says `legacy` for the same
-//!   request; the counter says how often, and why, across a deployment.
+//!   header) that the legacy parsers read instead of a table, by the reason: no table for the
+//!   model, a reasoning name alone, or a legacy tool-call name. A table reads every model now,
+//!   so no decision ends there, nothing counts here and the series stay at zero; they counted
+//!   once per request where the assignment is decided (`assign`),
+//!   under the table `none`. The response's `x-smg-parser` header said `legacy` for the same
+//!   request; the counter said how often, and why, across a deployment.
 //!
 //! And, after an output was read, what the response could not carry:
 //!
@@ -105,9 +106,9 @@
 //! access to it; the undeclared name on the `unknown_tool` line is the one exception, an
 //! identifier where a declared name was expected. Suppressed calls are counted and write no line,
 //! and so are the calls a request forbade (`tool_choice: none`), which the reader drops whole.
-//! A request the legacy parsers read under Symphony records one counter increment, through a key
-//! built once per reason and table, and nothing where a table reads. A refused message records
-//! one, through the table's key built once.
+//! No request is read by the legacy parsers under Symphony, so the fallback counter records
+//! nothing and its series stay at zero. A refused message records one counter increment,
+//! through the table's key built once.
 
 use std::{
     cell::RefCell,
@@ -124,8 +125,6 @@ use rustc_hash::FxHashMap;
 use smg_external_router::metrics::handles::keep_handles;
 use symphony::{formats::Table, DropReason, Event, FinishReason, MalformedReason};
 use tracing::{debug, warn, Span};
-
-use super::names::Fallback;
 
 /// Outputs read to their end, by `table` and `outcome` (`clean`, `malformed`, `failed`,
 /// `empty`, `unknown_tool`, `panicked`).
@@ -144,7 +143,8 @@ pub(crate) const CALLS_SUPPRESSED: &str = "smg_symphony_calls_suppressed_total";
 /// the request's own tools alone, so a server tool's call written on it counts here too.
 pub(crate) const CALLS_FORBIDDEN: &str = "smg_symphony_calls_forbidden_total";
 /// Requests Symphony was configured for that the legacy parsers read, by `reason`, under the
-/// table `none` ([`record_fallback`]).
+/// table `none`. No decision ends in the legacy parsers, so nothing increments it: its series
+/// stay published at zero ([`init_startup_series`]).
 pub(crate) const FALLBACK: &str = "smg_symphony_fallback_total";
 /// Whole Messages responses refused after the output was read (counted under its own outcome),
 /// by `table` and `reason` ([`record_refused`]): `tool_use_input`, a `tool_use` block that cannot
@@ -211,8 +211,8 @@ const OUTCOMES: [&str; 6] = [
     "unknown_tool",
     "panicked",
 ];
-/// The `reason` labels of [`FALLBACK`], in the order of [`fallback_index`]: the three decisions
-/// that leave a model to the legacy parsers.
+/// The `reason` labels of [`FALLBACK`]: the three decisions that left a model to the legacy
+/// parsers, kept so that their series stay published.
 const FALLBACK_REASONS: [&str; 3] = ["no_table", "reasoning_name_only", "legacy_tool_name"];
 /// The `reason` label of [`REFUSED`]: the one refusal the Messages fold names.
 const REFUSED_TOOL_USE_INPUT: &str = "tool_use_input";
@@ -307,15 +307,6 @@ fn finish_label(reason: &FinishReason) -> &'static str {
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Abort => "abort",
         FinishReason::Other(_) => "other",
-    }
-}
-
-/// The place of a fallback's `reason` label in [`FALLBACK_REASONS`].
-fn fallback_index(why: Fallback) -> usize {
-    match why {
-        Fallback::NoTable => 0,
-        Fallback::ReasoningNameOnly => 1,
-        Fallback::LegacyToolName => 2,
     }
 }
 
@@ -976,12 +967,6 @@ pub(crate) fn record_panicked(table: &'static str) {
     increment(&series(table).outputs[PANICKED], 1);
 }
 
-/// Records a request Symphony was configured for that the legacy parsers read, for `why`, under
-/// the table `none`: no table reads it. One increment through a key built once, no allocation.
-pub(crate) fn record_fallback(why: Fallback) {
-    increment(&series(NO_TABLE).fallback[fallback_index(why)], 1);
-}
-
 /// Publishes the series of the table labelled `table` at zero, so a dashboard or an alert finds
 /// `failed`, `malformed` and the rest before the first such output instead of no series at all:
 /// the outcomes, the malformed reasons, the suppressed calls, the forbidden calls, the refusal,
@@ -1006,8 +991,8 @@ pub(crate) fn init_table_series(table: &'static str) {
 }
 
 /// Publishes at zero the series of the requests no table reads ([`FALLBACK`] under `none`): the
-/// three decisions that leave a model to the legacy parsers are known before any worker registers.
-/// Called once the recorder is installed, under `--parser symphony`.
+/// three reasons a model was left to the legacy parsers for keep their series, though no
+/// decision ends there now. Called once the recorder is installed, under `--parser symphony`.
 pub(crate) fn init_startup_series() {
     for key in &series(NO_TABLE).fallback {
         publish(key);

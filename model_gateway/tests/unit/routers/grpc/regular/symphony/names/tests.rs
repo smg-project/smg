@@ -498,29 +498,47 @@ fn a_table_whose_marker_the_decoder_drops_keeps_the_special_tokens() {
         &table_with_markers("<unknown>", "</unknown>"),
         &tokenizer
     ));
-    // Through the names: Qwen3's table over this vocabulary needs nothing, and no table
-    // (the legacy parsers, or `--parser legacy`) answers nothing: the legacy parsers decide
-    // for themselves then.
+    // A pair, the thought of another table laid on a table: the laid markers are terminals of
+    // the pair, so one the decoder drops needs the special tokens kept where the receiver
+    // alone needs nothing, and laid markers the decoder keeps either way change nothing.
+    assert!(markers_hidden_by_the_decoder(
+        &table_with_markers("<think>", "</think>")
+            .with_thought_of(&table_with_markers("<bos>", "<eos>")),
+        &tokenizer
+    ));
+    assert!(!markers_hidden_by_the_decoder(
+        &table_with_markers("<unknown>", "</unknown>")
+            .with_thought_of(&table_with_markers("<think>", "</think>")),
+        &tokenizer
+    ));
+    // Through the names: Qwen3's table over this vocabulary needs nothing, whole or without
+    // the calls a `passthrough` tool-call name leaves unread, and neither does the pair a
+    // tool-call name with a table of its own (`sarashina`) makes with the thought of the
+    // served name's part; `--parser legacy` answers nothing: the legacy parsers decide for
+    // themselves then.
     let shared: Arc<dyn Tokenizer> = Arc::new(marker_tokenizer());
+    for tool in ["qwen3", "passthrough"] {
+        assert_eq!(
+            keeps_special_tokens(
+                ParserChoice::Symphony,
+                &names(Some(tool), None),
+                "Qwen/Qwen3-8B",
+                &templates(),
+                &shared,
+            ),
+            Some(false),
+            "{tool}"
+        );
+    }
     assert_eq!(
         keeps_special_tokens(
             ParserChoice::Symphony,
-            &names(Some("qwen3"), None),
+            &names(Some("sarashina"), None),
             "Qwen/Qwen3-8B",
             &templates(),
             &shared,
         ),
         Some(false)
-    );
-    assert_eq!(
-        keeps_special_tokens(
-            ParserChoice::Symphony,
-            &names(Some("passthrough"), None),
-            "Qwen/Qwen3-8B",
-            &templates(),
-            &shared,
-        ),
-        None
     );
     assert_eq!(
         keeps_special_tokens(
@@ -732,17 +750,17 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     }
 
     // The labels over the registry: a table they name reads a model the registry reads with
-    // another; a legacy tool-call name is their way back to the legacy parsers for the one
-    // model; `passthrough` alone selects nothing, so the flags' table reads, by its own name,
-    // without the thought; a reasoning name alone that a table answers to selects it over a
-    // tool-call name the flags set.
+    // another; a tool-call name with a table of its own (`sarashina`) reads the one model by
+    // that table, over the flags' name; `passthrough` alone selects nothing, so the flags'
+    // table reads, by its own name, without the thought; a reasoning name alone that a table
+    // answers to selects it over a tool-call name the flags set.
     assert_eq!(
         read(&labeled(v13.clone(), &no_flags), known),
         table("mistral_v13")
     );
     assert_eq!(
         read(&labeled(pair(Some("sarashina"), None), &v13), known),
-        Ok(None)
+        table("sarashina")
     );
     assert_eq!(
         read(&labeled(pair(None, Some("passthrough")), &v13), known),
@@ -754,8 +772,9 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     );
 
     // The flags over the registry, for a model it knows: a table they name reads it; `hf`
-    // asks its response template, refused when it has none; a legacy name keeps the legacy
-    // parsers; `passthrough` names no reader, so the registry's table reads, by its own name.
+    // asks its response template, refused when it has none; a tool-call name with a table of
+    // its own (`sarashina`) reads by that table; `passthrough` names no reader, so the
+    // registry's table reads, by its own name.
     assert_eq!(
         read(&ModelNames::flagged(&v13), known),
         table("mistral_v13")
@@ -767,7 +786,7 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     .is_err());
     assert_eq!(
         read(&ModelNames::flagged(&pair(Some("sarashina"), None)), known),
-        Ok(None)
+        table("sarashina")
     );
     for flags in [
         pair(Some("passthrough"), None),
@@ -786,8 +805,8 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
     assert_eq!(read(&ModelNames::flagged(&ling), unknown), table("ling"));
 
     // The flags for a model the registry does not know: a table's name reads it; `hf` asks
-    // its response template, refused when it has none; a legacy name keeps the legacy
-    // parsers; a reasoning name alone that a table answers to selects it.
+    // its response template, refused when it has none; a tool-call name with a table of its
+    // own reads by that table; a reasoning name alone that a table answers to selects it.
     assert_eq!(
         read(&ModelNames::flagged(&v13), unknown),
         table("mistral_v13")
@@ -802,7 +821,7 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
             &ModelNames::flagged(&pair(Some("sarashina"), None)),
             unknown
         ),
-        Ok(None)
+        table("sarashina")
     );
     assert_eq!(
         read(&ModelNames::flagged(&pair(None, Some("qwen3"))), unknown),
@@ -872,10 +891,10 @@ fn the_labels_read_over_the_flags_which_read_over_the_registry() {
         table("mistral_v13")
     );
 
-    // Nothing named: the registry's table for a model it knows, the legacy parsers for one
-    // it does not.
+    // Nothing named: the registry's table for a model it knows, the plain table for one it
+    // does not.
     assert_eq!(read(&ModelNames::default(), known), table("qwen3"));
-    assert_eq!(read(&ModelNames::default(), unknown), Ok(None));
+    assert_eq!(read(&ModelNames::default(), unknown), table("plain"));
 }
 
 /// A served name the registry does not know is read by the registry's table for a configured
@@ -922,16 +941,15 @@ fn an_alias_the_registry_knows_reads_a_served_name_it_does_not() {
 
     assert_eq!(read(&unnamed, served), table("llama4"));
     let label = table_label_read(&unnamed, "meta-llama/Llama-4-Scout-17B-16E-Instruct");
-    assert!(label.is_some());
     assert_eq!(table_label_read(&unnamed, served), label);
-    assert_eq!(read(&unnamed, "house-chat-02"), Ok(None));
+    assert_eq!(read(&unnamed, "house-chat-02"), table("plain"));
     assert_eq!(read(&unnamed, known), table("qwen3"));
     let v13 = pair(Some("mistral_v13"), None);
     assert_eq!(read(&labeled(v13.clone()), served), table("mistral_v13"));
     assert_eq!(read(&flagged(&v13), served), table("mistral_v13"));
     assert_eq!(
         read(&labeled(pair(Some("sarashina"), None)), served),
-        Ok(None)
+        table("sarashina")
     );
     // A reasoning name alone that a table answers to reads the served name with that table.
     let reasoning_alone = pair(None, Some("step3"));
@@ -1020,8 +1038,9 @@ fn a_served_name_the_legacy_parsers_detect_is_not_read_by_its_alias() {
 }
 
 /// The record of the aliases is its context's own: a served name one context reads by an
-/// alias is nothing to a context that configures no alias, and two contexts that name
-/// different tables for one served name read it each by its own, whichever was built last.
+/// alias is read by the plain table in a context that configures no alias, and two contexts
+/// that name different tables for one served name read it each by its own, whichever was
+/// built last.
 #[test]
 fn a_context_reads_by_its_own_aliases_and_by_no_other_contexts() {
     let served = "house-chat-11";
@@ -1041,7 +1060,7 @@ fn a_context_reads_by_its_own_aliases_and_by_no_other_contexts() {
     };
     assert_eq!(read(&one), (Ok(Some("llama4".to_string())), 1));
     assert_eq!(read(&other), (Ok(Some("qwen3".to_string())), 1));
-    assert_eq!(read(&none), (Ok(None), 0));
+    assert_eq!(read(&none), (Ok(Some("plain".to_string())), 0));
 }
 
 /// A reasoning name that gives way, alone in a source: the registry's table reads a model it
@@ -1100,20 +1119,26 @@ fn a_reasoning_name_that_gives_way_reads_where_no_other_table_does() {
     );
 }
 
-/// The legacy parsers read for a reason the decision names: one source's way back (a
-/// tool-call name no table answers to, the tool-call name deciding), or nothing anywhere for
-/// a model the registry does not know (a reasoning name alone that no table answers to, in
-/// either source, else no name that names a reader: `passthrough` names none, and is no way
-/// back). A table's reading names none, and the gateway's own choice of `legacy` is no
-/// fallback.
+/// A table reads where the legacy parsers read for a reason the decision named: one source's
+/// tool-call name no table of the registry answers to is read by that name's own table, the
+/// thought as the reasoning side names it; a model nothing reads (the registry does not know
+/// it, no name names a reader: `passthrough` names none) is read by the plain table; a
+/// reasoning name alone over a part that marks no row is laid on the table of that part's
+/// calls. The gateway's own choice of `legacy` stays the legacy parsers.
 #[test]
-fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
+fn a_table_reads_where_the_legacy_parsers_read_for_a_reason() {
     let known = "Qwen/Qwen3-8B";
     let unknown = "acme/ministral-3-14b-instruct-w4a16";
+    // Whether anything but a table reads: the decision names a table for every model.
     let why = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
-        Decision::Legacy(why) => Some(why),
-        _ => None,
+        Decision::Table(_) => None::<()>,
+        Decision::Template(_) => Some(()),
     };
+    let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
+        Decision::Table(format) => format,
+        Decision::Template(_) => panic!("a table reads {model}"),
+    };
+    let beside = |thought: Option<Table>| with_thought(Arc::clone(&SARASHINA_TABLE), thought);
     fn labeled<'a>(labels: Names, flags: &'a Names) -> ModelNames<'a> {
         ModelNames {
             labels,
@@ -1124,25 +1149,25 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
 
     // The labels' way back, for a model the registry knows as for one it does not.
     for model in [known, unknown] {
-        assert_eq!(
-            why(&names(Some("sarashina"), None), model),
-            Some(Fallback::LegacyToolName)
-        );
-        assert_eq!(
-            why(&names(Some("sarashina"), Some("passthrough")), model),
-            Some(Fallback::LegacyToolName)
-        );
+        assert!(Arc::ptr_eq(
+            &read(&names(Some("sarashina"), None), model),
+            &beside(thought_table_for_name_part(model))
+        ));
+        assert!(Arc::ptr_eq(
+            &read(&names(Some("sarashina"), Some("passthrough")), model),
+            &beside(None)
+        ));
         // `passthrough` beside a reasoning name a table answers to: that table reads.
         assert_eq!(why(&names(Some("passthrough"), Some("qwen3")), model), None);
     }
     // `passthrough` and no other name names no reader: the registry's table reads a model
-    // it knows, and one it does not know keeps the legacy parsers for want of a table.
+    // it knows, and the plain table one it does not know.
     for (tool, reasoning) in [(Some("passthrough"), None), (None, Some("passthrough"))] {
         assert_eq!(why(&names(tool, reasoning), known), None);
-        assert_eq!(
-            why(&names(tool, reasoning), unknown),
-            Some(Fallback::NoTable)
-        );
+        assert!(Arc::ptr_eq(
+            &read(&names(tool, reasoning), unknown),
+            &asked(Table::Plain.shared(), tool.is_some(), false)
+        ));
     }
 
     // The flags' way back, for every model, the registry's included. The tool-call name is
@@ -1150,18 +1175,18 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
     // table instead.
     let sarashina = pair(Some("sarashina"), None);
     let passthrough = pair(None, Some("passthrough"));
-    assert_eq!(
-        why(&ModelNames::flagged(&sarashina), unknown),
-        Some(Fallback::LegacyToolName)
-    );
-    assert_eq!(
-        why(&ModelNames::flagged(&passthrough), unknown),
-        Some(Fallback::NoTable)
-    );
-    assert_eq!(
-        why(&ModelNames::flagged(&sarashina), known),
-        Some(Fallback::LegacyToolName)
-    );
+    assert!(Arc::ptr_eq(
+        &read(&ModelNames::flagged(&sarashina), unknown),
+        &beside(thought_table_for_name_part(unknown))
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&ModelNames::flagged(&passthrough), unknown),
+        &Table::Plain.shared()
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&ModelNames::flagged(&sarashina), known),
+        &beside(thought_table_for_name_part(known))
+    ));
     assert_eq!(why(&ModelNames::flagged(&passthrough), known), None);
 
     // Nothing anywhere: no name at all, or a reasoning name a table reads the thought for,
@@ -1169,22 +1194,23 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
     // flags' legacy name decides after labels that select nothing.
     let r1 = pair(None, Some("deepseek_r1"));
     let no_row = "acme/sarashina2-7b";
-    assert_eq!(
-        why(&ModelNames::default(), unknown),
-        Some(Fallback::NoTable)
-    );
-    assert_eq!(
-        why(&ModelNames::flagged(&r1), no_row),
-        Some(Fallback::ReasoningNameOnly)
-    );
-    assert_eq!(
-        why(&names(None, Some("deepseek_r1")), no_row),
-        Some(Fallback::ReasoningNameOnly)
-    );
-    assert_eq!(
-        why(&labeled(r1, &sarashina), unknown),
-        Some(Fallback::LegacyToolName)
-    );
+    assert!(Arc::ptr_eq(
+        &read(&ModelNames::default(), unknown),
+        &Table::Plain.shared()
+    ));
+    let r1_beside = beside(thought_only("deepseek_r1"));
+    assert!(Arc::ptr_eq(
+        &read(&ModelNames::flagged(&r1), no_row),
+        &r1_beside
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&names(None, Some("deepseek_r1")), no_row),
+        &r1_beside
+    ));
+    assert!(Arc::ptr_eq(
+        &read(&labeled(r1, &sarashina), unknown),
+        &r1_beside
+    ));
     // A reasoning name alone that a table answers to names that table: the older `step3`
     // reasoning parser's name reads with the steptml table, in the flags as in the labels.
     let step3 = pair(None, Some("step3"));
@@ -1205,7 +1231,7 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
             unknown,
             &templates()
         ),
-        Ok(Reading::Fallback(Fallback::NoTable))
+        Ok(Reading::Table(format, false)) if Arc::ptr_eq(&format, &Table::Plain.shared())
     ));
     assert!(matches!(
         reading(
@@ -1223,7 +1249,7 @@ fn the_legacy_parsers_read_for_a_reason_the_decision_names() {
 /// the flags; under the reasoning name alone the table reads whole, the thought being left
 /// unread at the assignment; both names leave the whole output to the plain table, for a
 /// model the registry does not know too; a source that selects a reader decides alone. A
-/// model no table reads keeps the legacy parsers, for want of a table.
+/// model no table reads is read by the plain table without its calls.
 #[test]
 fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() {
     use crate::routers::grpc::regular::symphony::reader::asked;
@@ -1238,11 +1264,7 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
     }
     let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
         Decision::Table(format) => format,
-        _ => panic!("no table of the registry or of a name reads {model}"),
-    };
-    let why = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
-        Decision::Legacy(why) => Some(why),
-        _ => None,
+        Decision::Template(_) => panic!("no table of the registry or of a name reads {model}"),
     };
     let registry = || for_model_shared(known).expect("the registry's table");
     let named = |name: &str| answering_to(name).expect("a table").shared();
@@ -1252,15 +1274,21 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
     let both = pair(Some("passthrough"), Some("passthrough"));
 
     // One name, in the labels as in the flags: the registry's table for a model it knows,
-    // without its calls under the tool-call name and whole under the reasoning name; one it
-    // does not know keeps the legacy parsers for want of a table.
+    // without its calls under the tool-call name and whole under the reasoning name; the plain
+    // table reads one it does not know, without its calls under the tool-call name.
     for (name, calls) in [(&tool, true), (&reasoning, false)] {
         for names in [labeled(name.clone(), &no_flags), ModelNames::flagged(name)] {
             assert!(
                 Arc::ptr_eq(&read(&names, known), &asked(registry(), calls, false)),
                 "{name:?}"
             );
-            assert_eq!(why(&names, unknown), Some(Fallback::NoTable), "{name:?}");
+            assert!(
+                Arc::ptr_eq(
+                    &read(&names, unknown),
+                    &asked(Table::Plain.shared(), calls, false)
+                ),
+                "{name:?}"
+            );
         }
     }
     // Both names: the plain table, whatever the registry knows of the model.
@@ -1321,17 +1349,18 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
         &read(&labeled(tool.clone(), &reasoning), known),
         &Table::Plain.shared()
     ));
-    assert_eq!(
-        why(
+    assert!(Arc::ptr_eq(
+        &read(
             &labeled(reasoning.clone(), &pair(Some("sarashina"), None)),
             known
         ),
-        Some(Fallback::LegacyToolName)
-    );
+        &with_thought(Arc::clone(&SARASHINA_TABLE), None)
+    ));
 
     // The reasoning name in force is the labels' before the flags': a name of theirs that no
-    // table answers to keeps the thought read under the flags' `passthrough`, and the flags'
-    // tool-call name still leaves the calls unread.
+    // table answers to keeps the thought read under the flags' `passthrough`; under the flags'
+    // `passthrough` tool-call name that name's table reads the model without its calls: the
+    // calls are handed on as written and the thought is read by that name.
     let r1 = pair(None, Some("deepseek_r1"));
     assert!(Arc::ptr_eq(
         &read(&labeled(r1.clone(), &reasoning), known),
@@ -1339,7 +1368,13 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
     ));
     assert!(Arc::ptr_eq(
         &read(&labeled(r1.clone(), &both), known),
-        &asked(registry(), true, false)
+        &asked(
+            thought_only("deepseek_r1")
+                .expect("a table reads its thought")
+                .shared(),
+            true,
+            false
+        )
     ));
     // For a model nothing else reads, the table that reads the thought for that name reads,
     // without its calls.
@@ -1348,8 +1383,8 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
         &asked(Table::DeepSeekV3.shared(), true, false)
     ));
 
-    // What preparation keeps for the request: a table where one reads, the counted reason
-    // where none does.
+    // What preparation keeps for the request: a table in each case, the plain table without
+    // its calls for a model no table reads.
     assert!(matches!(
         reading(
             ParserChoice::Symphony,
@@ -1366,7 +1401,8 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
             unknown,
             &templates()
         ),
-        Ok(Reading::Fallback(Fallback::NoTable))
+        Ok(Reading::Table(format, false))
+            if Arc::ptr_eq(&format, &asked(Table::Plain.shared(), true, false))
     ));
 }
 
@@ -1428,7 +1464,7 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
     let registry = for_model_shared(step).expect("the registry knows Step 3.5 Flash");
     let decided = |flags: &Names, model: &str| match decision(&ModelNames::flagged(flags), model) {
         Decision::Table(format) => format,
-        _ => panic!("a table reads {model}"),
+        Decision::Template(_) => panic!("a table reads {model}"),
     };
 
     let by_flags = decided(&pair(Some("qwen_xml"), None), step);
@@ -1459,8 +1495,9 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
         &Table::Steptml.shared()
     ));
 
-    // A legacy tool-call name no table answers to keeps the legacy parsers for the model the
-    // registry knows, and the labels still decide over the flags.
+    // A legacy tool-call name no table answers to reads the model the registry knows by the
+    // table of that name's calls, with the thought the served name's part marks laid on it,
+    // and the labels still decide over the flags.
     let sarashina = pair(Some("sarashina"), None);
     assert!(matches!(
         reading(
@@ -1469,7 +1506,11 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
             step,
             &templates()
         ),
-        Ok(Reading::Fallback(Fallback::LegacyToolName))
+        Ok(Reading::Table(format, false))
+            if Arc::ptr_eq(
+                &format,
+                &with_thought(Arc::clone(&SARASHINA_TABLE), thought_table_for_name_part(step))
+            )
     ));
     let labeled = ModelNames {
         labels: pair(Some("qwen_xml"), None),
@@ -1479,7 +1520,7 @@ fn the_flags_read_a_model_the_registry_knows_with_its_own_turn_opener() {
     assert!(Arc::ptr_eq(
         &match decision(&labeled, step) {
             Decision::Table(format) => format,
-            _ => panic!("the labels' table reads"),
+            Decision::Template(_) => panic!("the labels' table reads"),
         },
         &registry
     ));
@@ -1528,21 +1569,21 @@ fn a_failure_of_the_seam_converts_to_its_text_and_says_its_class() {
 
 /// The label a model's outputs count under is known from its names at registration: the
 /// registry's table for a model it knows, the labels' table over it, the flags' table for a
-/// model the registry does not know, the template's name, and none for a model the legacy
-/// parsers read.
+/// model the registry does not know, the template's name, and the plain table's for a model
+/// no rule reads.
 #[test]
 fn the_table_label_a_model_counts_under_is_known_from_its_names() {
     let no_flags = Names::default();
     let flags = pair(Some("mistral_v13"), None);
     let read = |labels: Names, flags: &Names, model: &str| {
-        table_label_read(
+        Some(table_label_read(
             &ModelNames {
                 labels,
                 flags,
                 by_alias: &[],
             },
             model,
-        )
+        ))
     };
     assert_eq!(
         read(Names::default(), &no_flags, "Qwen/Qwen3-8B"),
@@ -1566,7 +1607,7 @@ fn the_table_label_a_model_counts_under_is_known_from_its_names() {
     );
     assert_eq!(
         read(Names::default(), &no_flags, "acme/unknown-model"),
-        None
+        Some("plain")
     );
     assert_eq!(
         read(pair(Some("passthrough"), None), &no_flags, "Qwen/Qwen3-8B"),
@@ -1595,7 +1636,7 @@ fn the_table_the_cards_mark_is_taken_as_a_names_table_is() {
         };
         match decision(&names, model) {
             Decision::Table(format) => format,
-            Decision::Template(_) | Decision::Legacy(_) => panic!("the mark reads {model}"),
+            Decision::Template(_) => panic!("the mark reads {model}"),
         }
     };
     assert!(Arc::ptr_eq(&read(step), &registry));
@@ -1924,11 +1965,10 @@ fn a_part_of_a_name_is_asked_behind_every_name_set_for_the_model() {
         };
         match decision(&names, model) {
             Decision::Table(format) => Ok(format),
-            Decision::Legacy(why) => Err(Some(why)),
-            Decision::Template(_) => Err(None),
+            Decision::Template(_) => Err(()),
         }
     };
-    let reads_with = |read: Result<Arc<Format>, Option<Fallback>>, table: Table| {
+    let reads_with = |read: Result<Arc<Format>, ()>, table: Table| {
         read.is_ok_and(|format| Arc::ptr_eq(&format, &table.shared()))
     };
     assert!(reads_with(
@@ -1944,31 +1984,38 @@ fn a_part_of_a_name_is_asked_behind_every_name_set_for_the_model() {
         read(Names::default(), &pair(Some("mistral"), None)),
         Table::Mistral
     ));
-    // A legacy tool-call name no table answers to keeps the legacy parsers.
+    // A legacy tool-call name no table answers to reads the calls by its own table, the
+    // thought as the part of the served name marks it.
     let sarashina = pair(Some("sarashina"), None);
-    assert_eq!(
-        read(sarashina.clone(), &no_flags).err(),
-        Some(Some(Fallback::LegacyToolName))
+    let beside = with_thought(
+        Arc::clone(&SARASHINA_TABLE),
+        thought_table_for_name_part(model),
     );
-    assert_eq!(
-        read(Names::default(), &sarashina).err(),
-        Some(Some(Fallback::LegacyToolName))
-    );
+    assert!(read(sarashina.clone(), &no_flags).is_ok_and(|format| Arc::ptr_eq(&format, &beside)));
+    assert!(read(Names::default(), &sarashina).is_ok_and(|format| Arc::ptr_eq(&format, &beside)));
     // A reasoning name alone that a table answers to reads the model with that table, not the
     // part's row: the older `step3` reasoning parser's name with the steptml table.
     let step3 = pair(None, Some("step3"));
     assert!(reads_with(read(step3.clone(), &no_flags), Table::Steptml));
     assert!(reads_with(read(Names::default(), &step3), Table::Steptml));
-    // A reasoning name a table reads the thought for, alone: the part is asked ahead of the
-    // name's own table, and its row reads the model whole, its calls and its thought.
+    // A reasoning name a table reads the thought for, alone: the part marks a table whole, and
+    // no part of the served name sets the operator's reasoning name aside, so the part's table
+    // reads the calls and the name's table is laid on it for the thought.
+    let Some(NamePart::Whole(part)) = table_for_name_part(model) else {
+        panic!("a part of {model} marks a table whole");
+    };
     for name in ["deepseek_r1", "qwen3_thinking", "base", "glm45", "nano_v3"] {
         let alone = pair(None, Some(name));
+        let beside = paired(
+            part.shared(),
+            thought_only(name).expect("a table reads its thought"),
+        );
         assert!(
-            reads_with(read(alone.clone(), &no_flags), Table::Qwen3Tagged),
+            read(alone.clone(), &no_flags).is_ok_and(|format| Arc::ptr_eq(&format, &beside)),
             "{name} in the labels"
         );
         assert!(
-            reads_with(read(Names::default(), &alone), Table::Qwen3Tagged),
+            read(Names::default(), &alone).is_ok_and(|format| Arc::ptr_eq(&format, &beside)),
             "{name} in the flags"
         );
     }
@@ -2003,7 +2050,7 @@ fn a_name_a_group_lists_is_read_by_its_group_whatever_part_it_holds() {
             let listed = for_model_shared(model).expect("a listed name");
             let read = match decision(&unnamed, model) {
                 Decision::Table(format) => Some(format),
-                Decision::Template(_) | Decision::Legacy(_) => None,
+                Decision::Template(_) => None,
             };
             assert!(
                 read.is_some_and(|format| Arc::ptr_eq(&format, &listed)),
@@ -2016,11 +2063,13 @@ fn a_name_a_group_lists_is_read_by_its_group_whatever_part_it_holds() {
 
 /// A reasoning name a table reads the thought for (`THOUGHT_ONLY`), alone, in the labels as in
 /// the flags: for a model nothing else reads, the name's table reads the thought and hands the
-/// calls on unread (the variant kept for the table without its calls), and the request is no
-/// fallback; the table a part of the served name marks reads the model whole ahead of it, and
-/// so does the registry's table for a model it knows. The name in force is the labels' before
-/// the flags', one of no list keeps the legacy parsers, and beside a tool-call name the
-/// reasoning name is not asked.
+/// calls on unread (the variant kept for the table without its calls); a served name with a
+/// part that marks a table whole, or whose longest part marks no row, is read by the table of
+/// the calls with the name's thought laid on it (`paired`), as that part's legacy rule read
+/// the calls beside the named reasoning parser, and the registry's table reads a model it
+/// knows ahead of the name. The name in force is the labels' before the flags', one a table
+/// answers to reads with that table, and beside a tool-call name the reasoning name is not
+/// asked.
 #[test]
 fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_reads() {
     use crate::routers::grpc::regular::symphony::reader::asked;
@@ -2037,7 +2086,7 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
     );
     let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
         Decision::Table(format) => format,
-        _ => panic!("a table reads {model}"),
+        Decision::Template(_) => panic!("a table reads {model}"),
     };
     let cut = |table: Table| asked(table.shared(), true, false);
     let registry = for_model_shared(known).expect("the registry's table");
@@ -2058,8 +2107,12 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
             ModelNames::flagged(&alone),
         ] {
             assert!(Arc::ptr_eq(&read(&names, unknown), &cut(table)), "{name}");
+            let calls = match table_for_name_part(marked) {
+                Some(NamePart::Whole(part)) => part.shared(),
+                _ => Arc::clone(&SARASHINA_TABLE),
+            };
             assert!(
-                Arc::ptr_eq(&read(&names, marked), &Table::Qwen3Tagged.shared()),
+                Arc::ptr_eq(&read(&names, marked), &paired(calls, table)),
                 "{name}"
             );
             assert!(Arc::ptr_eq(&read(&names, known), &registry), "{name}");
@@ -2086,8 +2139,7 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
         unknown,
     ) {
         Decision::Table(format) => Ok(format),
-        Decision::Legacy(why) => Err(Some(why)),
-        Decision::Template(_) => Err(None),
+        Decision::Template(_) => Err(()),
     };
     assert!(labeled(&r1, &glm).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::DeepSeekV3))));
     assert!(labeled(&glm, &r1).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::Glm4))));
@@ -2098,6 +2150,171 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
         &read(&names(Some("qwen"), Some("deepseek_r1")), unknown),
         &Table::Qwen3.shared()
     ));
+}
+
+/// One table reads a model whole, and the legacy parsers chose the tool-call side and the
+/// reasoning side apart. Where the table that reads the calls reads no thought and the thought
+/// has a reader of its own (the reasoning name in force, the labels' before the flags'; with
+/// none set, a name rule the served name holds), the table reads the calls and the thought side
+/// of the other is laid on it, so the row reads under the calls' table: under the tool-call
+/// name `pythonic` and under a part of the served name. `passthrough` beside a reasoning name a
+/// table reads the thought for reads with that name's table, without its calls. Each row has
+/// its other side: no reader of the thought, or a table main already read whole beside a
+/// reasoning name, reads with the table.
+#[test]
+fn a_table_that_reads_no_thought_reads_the_calls_where_the_thought_has_a_reader() {
+    let plain = "acme/served-name";
+    let ruled = "acme/deepseek-r1-distill";
+    let part = "acme/llama-3.1-tune";
+    let part_ruled = "acme/llama-3.1-nemotron-nano-tune";
+    let known = "Qwen/Qwen3-8B";
+    assert_eq!((table_for(plain), table_for_name_part(plain)), (None, None));
+    for name in [part, part_ruled] {
+        assert_eq!(
+            (table_for(name), table_for_name_part(name)),
+            (None, Some(NamePart::Whole(Table::Json))),
+            "{name}"
+        );
+    }
+    let none = Names::default;
+    let table = |table: Table| Some(table.name().to_owned());
+    let thought = |name: &str| table(thought_only(name).expect("a table reads its thought"));
+    // (the labels, the flags, the served name, what reads the model)
+    let rows = [
+        // `pythonic` beside a reasoning name that names a reader, in one source and across.
+        (
+            none(),
+            pair(Some("pythonic"), Some("deepseek_r1")),
+            plain,
+            table(Table::Llama4),
+        ),
+        (
+            pair(Some("pythonic"), Some("nano_v3")),
+            none(),
+            plain,
+            table(Table::Llama4),
+        ),
+        (
+            pair(None, Some("deepseek_r1")),
+            pair(Some("pythonic"), None),
+            plain,
+            table(Table::Llama4),
+        ),
+        (
+            pair(Some("pythonic"), None),
+            pair(None, Some("qwen3")),
+            plain,
+            table(Table::Llama4),
+        ),
+        // With no reasoning name, a name rule of the legacy reasoning parsers is the reader.
+        (
+            none(),
+            pair(Some("pythonic"), None),
+            ruled,
+            table(Table::Llama4),
+        ),
+        (
+            none(),
+            pair(Some("pythonic"), None),
+            known,
+            table(Table::Llama4),
+        ),
+        // The other side: no reader of the thought, so the table reads the model.
+        (
+            none(),
+            pair(Some("pythonic"), None),
+            plain,
+            table(Table::Llama4),
+        ),
+        (
+            none(),
+            pair(Some("pythonic"), Some("passthrough")),
+            ruled,
+            table(Table::Llama4),
+        ),
+        (
+            pair(None, Some("passthrough")),
+            pair(Some("pythonic"), None),
+            ruled,
+            table(Table::Llama4),
+        ),
+        // A name main read with its table whole beside a reasoning name stays so.
+        (
+            none(),
+            pair(Some("json"), Some("deepseek_r1")),
+            plain,
+            table(Table::Json),
+        ),
+        (
+            none(),
+            pair(Some("llama4_pythonic"), Some("deepseek_r1")),
+            plain,
+            table(Table::Llama4),
+        ),
+        // A part whose table reads no thought, in a name the legacy reasoning rules read.
+        (none(), none(), part_ruled, table(Table::Json)),
+        (
+            none(),
+            pair(Some("passthrough"), None),
+            part_ruled,
+            table(Table::Json),
+        ),
+        // The other side: no rule in the name, or `passthrough` as the reasoning name in force.
+        (none(), none(), part, table(Table::Json)),
+        (
+            none(),
+            pair(None, Some("passthrough")),
+            part_ruled,
+            table(Table::Json),
+        ),
+        // No part of the served name sets a reasoning name aside.
+        (
+            none(),
+            pair(None, Some("deepseek_r1")),
+            part,
+            table(Table::Json),
+        ),
+        (
+            pair(None, Some("nano_v3")),
+            none(),
+            part_ruled,
+            table(Table::Json),
+        ),
+        // `passthrough` beside a reasoning name a table reads the thought for, and across.
+        (
+            none(),
+            pair(Some("passthrough"), Some("deepseek_r1")),
+            known,
+            thought("deepseek_r1"),
+        ),
+        (
+            pair(Some("passthrough"), None),
+            pair(None, Some("glm45")),
+            plain,
+            thought("glm45"),
+        ),
+        // The other side: a reasoning name a table answers to reads under `passthrough`.
+        (
+            none(),
+            pair(Some("passthrough"), Some("qwen3")),
+            plain,
+            table(Table::Qwen3),
+        ),
+    ];
+    for (row, (labels, flags, model, reads)) in rows.into_iter().enumerate() {
+        let read = match decision(
+            &ModelNames {
+                labels,
+                flags: &flags,
+                by_alias: &[],
+            },
+            model,
+        ) {
+            Decision::Table(format) => Some(format.name().to_owned()),
+            Decision::Template(_) => None,
+        };
+        assert_eq!(read, reads, "row {row}, served as {model}");
+    }
 }
 
 /// `passthrough` leaves nothing unread of the table the cards mark: the mark reads the model
@@ -2113,7 +2330,7 @@ fn a_passthrough_name_leaves_nothing_unread_of_the_table_the_cards_mark() {
     };
     let read = |names: &ModelNames<'_>| match decision(names, model) {
         Decision::Table(format) => format,
-        _ => panic!("the mark reads {model}"),
+        Decision::Template(_) => panic!("the mark reads {model}"),
     };
     for (tool, reasoning) in [
         (Some("passthrough"), None),
@@ -2143,12 +2360,12 @@ fn a_passthrough_name_leaves_nothing_unread_of_the_table_the_cards_mark() {
 }
 
 /// A reasoning name a table reads the thought for, alone, over a served name whose longest
-/// part marks no row: no table reads the calls the legacy tool-call rule of that part reads,
-/// so the legacy parsers keep the model as before the name's table came, under the reason of
-/// a reasoning name alone, in the labels as in the flags, and the rule's parser reads the
-/// list of calls the name's table would hand on as content.
+/// part marks no row: the table of the calls the legacy tool-call rule of that part read
+/// reads the model with the name's thought laid on it (`paired`), in the labels as in the
+/// flags; a served name that holds no part is read by the name's table without its calls;
+/// the rule's parser reads the list of calls the name's table would hand on as content.
 #[tokio::test]
-async fn a_thought_name_over_a_part_that_marks_no_row_keeps_the_legacy_parsers() {
+async fn a_thought_name_over_a_part_that_marks_no_row_is_laid_on_the_table_of_its_calls() {
     let model = "acme/sarashina2-7b";
     assert_eq!(table_for(model), None);
     assert_eq!(table_for_name_part(model), Some(NamePart::NoRow));
@@ -2157,13 +2374,17 @@ async fn a_thought_name_over_a_part_that_marks_no_row_keeps_the_legacy_parsers()
         ModelNames::labeled(alone.clone()),
         ModelNames::flagged(&alone),
     ] {
+        let beside = paired(
+            Arc::clone(&SARASHINA_TABLE),
+            thought_only("deepseek_r1").expect("a table reads its thought"),
+        );
         assert!(matches!(
             decision(&names, model),
-            Decision::Legacy(Fallback::ReasoningNameOnly)
+            Decision::Table(format) if Arc::ptr_eq(&format, &beside)
         ));
         assert!(matches!(
             reading(ParserChoice::Symphony, &names, model, &templates()),
-            Ok(Reading::Fallback(Fallback::ReasoningNameOnly))
+            Ok(Reading::Table(format, false)) if Arc::ptr_eq(&format, &beside)
         ));
         // A served name that holds no part is read by the name's table without its calls.
         assert!(matches!(
@@ -2205,7 +2426,7 @@ fn a_part_of_the_third_kind_reads_the_thought_and_hands_the_calls_on_unread() {
     let cut = |table: Table| asked(table.shared(), true, false);
     let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
         Decision::Table(format) => format,
-        _ => panic!("a table reads {model}"),
+        Decision::Template(_) => panic!("a table reads {model}"),
     };
     let none = Names::default();
     let r1 = pair(None, Some("deepseek_r1"));
@@ -2243,7 +2464,7 @@ fn a_part_of_the_third_kind_reads_the_thought_and_hands_the_calls_on_unread() {
         );
         assert_eq!(
             table_label_read(&unnamed, model),
-            Some(telemetry::table_label(cut(table).name())),
+            telemetry::table_label(cut(table).name()),
             "{model}"
         );
         // The name in force reads the thought by its own table, not by the part's.
@@ -2264,4 +2485,554 @@ fn a_part_of_the_third_kind_reads_the_thought_and_hands_the_calls_on_unread() {
             assert!(Arc::ptr_eq(&left, &read(&names, model)), "{model}");
         }
     }
+}
+
+/// What the reader of each row of the matrix below gave for its four texts before the tables
+/// read the legacy names, one letter a row in the order the walk goes: `a` + 12 for a thought
+/// between the common tags told apart, + 6 for one the text begins in, + 2 for the rule's own
+/// markers left in the content or + 4 for them told apart, + 1 for the text the rule's own legacy
+/// parser reads as a thought. Taken by a run of the same walk on the release before this one.
+const MAIN_THOUGHT_COLUMN: &str = "\
+    annffttttttttffnnaaaaxxttaattaaffnnaattttttaaaaaaffffaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaa\
+    taaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttat\
+    tttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttt\
+    tuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuft\
+    ttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuufttttttt\
+    attttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttt\
+    tttttttaaaaaaccccaaaaaaataaataaatffffaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaa\
+    attttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttt\
+    tuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaacccca\
+    aaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaa\
+    taaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaata\
+    aatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatccc\
+    faaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuufttttt\
+    ttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaa\
+    accccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuut\
+    ttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaa\
+    aaaataaaaffffaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaata\
+    aaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuu\
+    ftttttttattttttttttttaannnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnna\
+    aaannntttttttttaannnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannn\
+    tttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttt\
+    tttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttt\
+    tttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaannnnfff\
+    fttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttaannnnffffttttn\
+    nntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannnttttttttttttuuttttttttuftttata\
+    uutttattttufttaattttttaaaaaaffffaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaa\
+    aaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttatt\
+    ttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttatttttttt\
+    ttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttatttttttttttttt\
+    ttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuu\
+    uuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaa\
+    aaataaataaatffffaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuutttttttttt\
+    ttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuutttttttttttttttt\
+    uuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaa\
+    aaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaa\
+    aaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaacc\
+    ccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaat\
+    aaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttatt\
+    ttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaa\
+    cccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftt\
+    tttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaaffffaaaaaaaa\
+    aaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataa\
+    aaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttatttttttttttt\
+    nnnnnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttnnnnnn\
+    ffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttttttttuuuutt\
+    ttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuutttttttt\
+    ttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuutttttttttttttt\
+    ttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttnnnnnnffffttttnnntnnntnnntffff\
+    nnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttnnnnnnffffttttnnntnnntnnntffffnnnnnn\
+    naaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttannffttttttttffnnaaaaxxttaattaaffnnaattttt\
+    taaaaaaffffaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttt\
+    tuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuut\
+    tttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttt\
+    tttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttt\
+    tttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuu\
+    ftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatffffaaaaa\
+    aaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttattt\
+    auuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuut\
+    ttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaa\
+    aaaataaaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaata\
+    aaacccfaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaaccc\
+    faaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaa\
+    aaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattt\
+    tttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaa\
+    aaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaa\
+    aaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaaffffaaaaaaaaaaataaaaaaaaaaaaaaccc\
+    caaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttt\
+    tttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaannnnffffttttnnntnnn\
+    tnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttaannnnffffttttnnntnnntnnntf\
+    fffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannntttttttttttttttuuuuttttttttttttttttuuufttt\
+    ttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttat\
+    ttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuu\
+    utttttttattttttttuuuftttttttattttttttttttaannnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnnta\
+    aaattttttttffffnnnnaaaannntttttttttaannnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattt\
+    tttttffffnnnnaaaannntttttttttnnnffttttttttffnnaaaaxxttaattaaffnnaattttttaaaaaaffffaaaaaaataa\
+    ataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuutttttttttttttttt\
+    uuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftt\
+    tttttatttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuufttttttta\
+    tttauuuutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauu\
+    uutttttttattttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttt\
+    tttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataaatffffaaaaaaaaaaaaccccaaataaaaaa\
+    ataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttatttttttt\
+    uuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftt\
+    tttttattttttttttttaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaa\
+    aaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataa\
+    aaaaaaaaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaa\
+    aaaaaaccccaaaaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaatttttt\
+    uuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaaccccaa\
+    aaaaataaataaatcccfaaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuutttttttt\
+    ttttttttuuuftttttttatttauuuutttttttattttttttuuuftttttttattttttttttttaaaaaaccccaaaaaaataaataa\
+    atcccfaaaaaaaaaaaaccccaaataaaaaaataaaaffffaaaaaaaaaaataaaaaaaaaaaaaaccccaaaaaaataaataaatcccf\
+    aaaaaaaaaaaaccccaaataaaaaaataaaacccfaaaaaaaaaaataaaaaaaattttttuuuuttttttttttttttttuuuftttttt\
+    tatttauuuutttttttattttttttuuuftttttttattttttttttttnnnnnnffffttttnnntnnntnnntffffnnnnnnnaaaaa\
+    ffffnnntaaaattttttttffffnnnnaaaannntttttttttnnnnnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnn\
+    ntaaaattttttttffffnnnnaaaannntttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuuttttttta\
+    ttttttttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttatttttt\
+    ttuuuftttttttattttttttttttttttttuuuuttttttttttttttttuuuftttttttatttauuuutttttttattttttttuuuf\
+    tttttttattttttttttttnnnnnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaa\
+    aannntttttttttnnnnnnffffttttnnntnnntnnntffffnnnnnnnaaaaaffffnnntaaaattttttttffffnnnnaaaannnt\
+    ttttttttaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffn\
+    ntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttn\
+    nnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnanffnntnnnnnnnttnnnnnnnnnnnnn\
+    nnnnnnnnnnnnnffnntnnnnnnnttnnnnnnnnnnnnnnnnnnnnnnnnnnffnntnnnnnnnttnnnnnnnnnnnnnnnnnnnnnnnnn\
+    nffnntnnnnnnnttnnnnnnnnnnnnnnnnnnnnnnnnnnffnntnnnnnnnttnnnnnnnnnnnnnnnnnnnnnnnnnnffnntnnnnnn\
+    nttnnnnntnaaftfftttffffnnnnnaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaa\
+    ftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffn\
+    nnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnn\
+    nnnnnttnnnnntnaaftfftttffffnnnnanffnntnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnaffnntnnnnnnnttnnnnn\
+    tnaaftfftttffffnnnnanffnntnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnffnntnnnnnnnnnnnnnnnnnnnnnnnnnn\
+    nnnnnnnnnffnntnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnffnntnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnaffn\
+    ntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttn\
+    nnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnanffnntnnnnnnnttnnnnnnnnnnnnn\
+    nnnnnnnnnnnnaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnna\
+    tffnntnnnnnnnttnnnnntnaaftttttttttttttttaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnafffnntnnnnnn\
+    nttnnnnntnaaffffffffffffffffnffnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnaffnntnnnnnnnttnnnnntnaa\
+    aaaaaaaaaaaaaaaaaffnntnnnnnnnttnnnnntnaaaaaaaaaaaaaaaaaaaffnntnnnnnnnttnnnnntnaaftfftttffffn\
+    nnnatffnntnnnnnnnttnnnnntnaaftffttttttttttttfffnntnnnnnnnttnnnnntnaaftfffffffffffffffffnntnn\
+    nnnnnttnnnnntnaaftfffffffffffffffffnntnnnnnnnttnnnnntnaaftfftttffffffffffffnntnnnnnnnttnnnnn\
+    tnaaftfftttffffffffffffnntnnnnnnnttnnnnntnaaftfftttffffffffffffnntnnnnnnnttnnnnntnaaftfftttf\
+    fffffffffffnntnnnnnnnttnnnnntnaaftfftttffffffffffffnntnnnnnnnttnnnnntnaaftfftttfffffffffaffn\
+    ntnnnnnnnttnnnnntnaaftfftttffffnnnnaaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnaffffffffffffffff\
+    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffaffnntnnnnnnnttnnnnntnaaftff\
+    tttffffnnnnaffnntnnnnnnnttnnnnntnaaftfftttffffnnnnannnaaaaatfffaaannaaa\
+";
+
+/// The rows of [`MAIN_THOUGHT_COLUMN`] that read the thought otherwise than the legacy parsers
+/// did, counted by the kind of the row (`N` names, `P` parts of a served name, `X` the interim
+/// lines) and by its letter before and now. A letter adds 12 for the thought between the
+/// common tags, 6 for the text that begins in a thought, 2 or 4 for the rule's own markers
+/// (left in the content, told apart) and 1 for the text the rule's own legacy parser reads as
+/// a thought:
+/// - `n->t` and `t->n`: the text that begins in a thought, read with no prompt, and no other
+///   text: a table takes a closer with nothing open as the end of a thought (`n->t`), and the
+///   thought of a rule whose legacy parser began inside it begins outside (`t->n`);
+/// - `n->a`: the table of `hy_v4` reads no common tags;
+/// - `t->a`: the reasoning name `minimax` reads by the table of its newer line, where the
+///   legacy rule read the common tags;
+/// - `f->r` and `f->x`: the table of `kimi` reads the common tags beside its own markers;
+/// - `a->t`: the reasoning name `step3` alone in the labels beside a tool-call name of the
+///   flags (36 rows), and `passthrough` in the labels beside a reasoning name of the flags
+///   over a model the registry knows (2 rows);
+/// - `f->u`: `passthrough` beside a reasoning name over a model the registry knows.
+const MOVED: &[(&str, usize)] = &[
+    ("N a->t", 38),
+    ("N f->r", 48),
+    ("N f->u", 10),
+    ("N f->x", 12),
+    ("N n->a", 47),
+    ("N n->t", 124),
+    ("N t->a", 60),
+    ("N t->n", 162),
+    ("P f->r", 53),
+    ("P f->x", 1),
+    ("P n->a", 140),
+    ("P n->t", 558),
+    ("P t->n", 240),
+    ("X n->a", 2),
+    ("X n->t", 1),
+];
+
+/// One reader reads a model where two stood, so the pairs are walked as a matrix: every legacy
+/// tool-call name beside every legacy reasoning name (and each alone, and none), in the flags
+/// (FF), in the labels (LL) and across the two sources (LF: the tool-call name in the labels;
+/// FL: in the flags), over four served names; every tool part beside every thought part of a
+/// served name; and the served names of the interim lines. Each row reads the thought as
+/// before the tables read these names ([`MAIN_THOUGHT_COLUMN`]): told apart where the legacy
+/// parsers told it apart, left in the content where they left it, for a thought between the
+/// common tags, one the text begins in, one between the rule's own markers, and the text the
+/// rule's own legacy parser reads as a thought. The rows that read otherwise are [`MOVED`]'s.
+#[test]
+fn every_pair_of_legacy_names_and_parts_reads_the_thought_as_the_legacy_parsers_did() {
+    use std::collections::BTreeMap;
+
+    use reasoning_parser::ParserFactory as ReasoningFactory;
+    use symphony::{adapt, Declared, Engine, EngineFinish, Events, Input, Parser as _};
+    use tool_parser::ParserFactory as ToolFactory;
+
+    use crate::routers::{common::snapshot::WorkerRegistry, grpc::utils::create_reasoning_parser};
+
+    // The starred stems of the legacy tool registry and the ordered rules of the legacy
+    // reasoning registry, lowercased: the first rule a name holds reads the thought.
+    const TOOL_PARTS: &[&str] = &[
+        "gpt-4",
+        "gpt-3.5",
+        "gpt-4o",
+        "claude-",
+        "mistral-",
+        "mixtral-",
+        "qwen3.5",
+        "qwen3.6",
+        "qwen3.8",
+        "qwen3-coder",
+        "qwen",
+        "nemotron-3",
+        "llama-4",
+        "meta-llama-4",
+        "llama-3.2",
+        "meta-llama-3.2",
+        "llama-",
+        "meta-llama-",
+        "deepseek-v3",
+        "deepseek-v3.1",
+        "deepseek-v3.2",
+        "deepseek-v4",
+        "deepseek-v4.1",
+        "deepseek_v41",
+        "deepseek-v41",
+        "deepseek-",
+        "glm-4.5",
+        "glm-4.6",
+        "glm-4.7",
+        "glm-5",
+        "glm-",
+        "sarashina",
+        "step3",
+        "step-3",
+        "kimi-k2",
+        "hy4",
+        "kimi-k3",
+        "kimi_k3",
+        "inkling",
+        "minimax",
+        "minimax-m3",
+        "mm-m3",
+        "command-r",
+        "command-r-plus",
+        "command-a",
+        "c4ai-command",
+        "cohere",
+        "cohereforai",
+        "gemini-",
+        "palm-",
+        "gemma-4",
+        "gemma4",
+        "gemma-",
+    ];
+    const THOUGHT_PARTS: &[(&str, &str)] = &[
+        ("gemma-4", "gemma4"),
+        ("gemma4", "gemma4"),
+        ("hy4", "hy_v4"),
+        ("hy_v4", "hy_v4"),
+        ("deepseek-r1", "deepseek_r1"),
+        ("deepseek-v4.1", "deepseek_v41"),
+        ("deepseek_v41", "deepseek_v41"),
+        ("deepseek-v41", "deepseek_v41"),
+        ("deepseek-v4", "deepseek_v4"),
+        ("deepseek_v4", "deepseek_v4"),
+        ("deepseek-v3.1", "deepseek_v31"),
+        ("deepseek-v3-1", "deepseek_v31"),
+        ("qwen3-thinking", "qwen3_thinking"),
+        ("qwen-thinking", "qwen3_thinking"),
+        ("qwen3", "qwen3"),
+        ("qwen", "qwen3"),
+        ("glm45", "glm45"),
+        ("glm47", "glm45"),
+        ("glm-5", "glm45"),
+        ("kimi-k2-thinking", "kimi_thinking"),
+        ("kimi-k2.5", "kimi_k25"),
+        ("kimi-k3", "kimi_k3"),
+        ("kimi_k3", "kimi_k3"),
+        ("kimi", "kimi"),
+        ("step3", "step3"),
+        ("minimax-m3", "minimax_m3"),
+        ("mm-m3", "minimax_m3"),
+        ("minimax", "minimax"),
+        ("minimax-m2", "minimax"),
+        ("mm-m2", "minimax"),
+        ("command-r", "cohere_cmd"),
+        ("command-a", "cohere_cmd"),
+        ("c4ai-command", "cohere_cmd"),
+        ("cohere", "cohere_cmd"),
+        ("nemotron-nano", "nano_v3"),
+        ("nemotron-super", "nano_v3"),
+        ("nano-v3", "nano_v3"),
+        ("nemotron-3", "nano_v3"),
+        ("inkling", "inkling"),
+    ];
+    const TAGS: &str = "<think>alpha</think>beta";
+    const OPEN: &str = "alpha</think>beta";
+    const OWN: [(&str, &str); 4] = [
+        ("gemma4", "<|channel>thought\nalpha<channel|>beta"),
+        (
+            "kimi",
+            "\u{25c1}think\u{25b7}alpha\u{25c1}/think\u{25b7}beta",
+        ),
+        ("minimax_m3", "<mm:think>alpha</mm:think>beta"),
+        ("cohere_cmd", "<|START_THINKING|>alpha<|END_THINKING|>beta"),
+    ];
+    const UNLISTED: &str = "acme/unlisted-model";
+
+    fn own_text(rule: &str) -> Option<&'static str> {
+        OWN.iter()
+            .find(|(name, _)| *name == rule)
+            .map(|(_, text)| *text)
+    }
+
+    // Whether a table tells the thought of a text apart, fed whole as the parse route feeds it.
+    fn by_table(format: &Arc<Format>, text: &str) -> bool {
+        let prompt = format.unprompted(text);
+        let mut engine = Engine::shared(Arc::clone(format), Declared::default());
+        let mut events = Events::new();
+        if !prompt.is_empty() {
+            let replay = Input::Prompt {
+                token_ids: &[],
+                text: &prompt,
+            };
+            engine
+                .feed(replay, &mut events)
+                .expect("the prompt is replayed");
+        }
+        let delta = Input::Delta {
+            token_ids: &[],
+            text,
+            spans: &[],
+        };
+        engine.feed(delta, &mut events).expect("the text is read");
+        let end = Input::End {
+            finish: EngineFinish::Stop,
+        };
+        engine.feed(end, &mut events).expect("the turn ends");
+        let message = adapt::chat::message(0, &events).message;
+        message
+            .reasoning_content
+            .unwrap_or_default()
+            .contains("alpha")
+    }
+
+    // Whether a legacy reasoning parser tells it apart (a fresh parser a text).
+    fn by_legacy(factory: &ReasoningFactory, name: Option<&str>, model: &str, text: &str) -> bool {
+        create_reasoning_parser(factory, name, model).is_some_and(|mut parser| {
+            let read = parser
+                .detect_and_parse_reasoning(text)
+                .expect("the text is read");
+            read.reasoning_text.contains("alpha")
+        })
+    }
+
+    fn rule_of_model(model: &str) -> Option<&'static str> {
+        let lower = model.to_lowercase();
+        THOUGHT_PARTS
+            .iter()
+            .find(|(part, _)| lower.contains(part))
+            .map(|(_, rule)| *rule)
+    }
+
+    let tools = ToolFactory::new();
+    let reasoning = ReasoningFactory::new();
+    // The text a rule's own legacy parser reads as a thought: its own markers, else the tags,
+    // else the text that begins in the thought.
+    let natural = |rule: Option<&str>| -> &'static str {
+        let Some(rule) = rule.filter(|rule| *rule != "passthrough") else {
+            return TAGS;
+        };
+        let reads = |text: &str| by_legacy(&reasoning, Some(rule), UNLISTED, text);
+        match own_text(rule) {
+            Some(text) if reads(text) => text,
+            _ if reads(TAGS) || !reads(OPEN) => TAGS,
+            _ => OPEN,
+        }
+    };
+    // One row: the letter of [`MAIN_THOUGHT_COLUMN`], as this tree reads the row.
+    let letter =
+        |model: &str, ft: Option<&str>, fr: Option<&str>, lt: Option<&str>, lr: Option<&str>| {
+            let labels = pair(lt, lr);
+            for names in [&pair(ft, fr), &labels] {
+                check_names(
+                    ParserChoice::Symphony,
+                    names,
+                    Some(&tools),
+                    Some(&reasoning),
+                )
+                .expect("the names are accepted");
+            }
+            let resolver = ParserResolver::new(
+                Arc::new(WorkerRegistry::new()),
+                ft.map(str::to_string),
+                fr.map(str::to_string),
+                &tools,
+                &reasoning,
+            );
+            let names = resolver.names_of(labels);
+            let in_force = lr
+                .or(fr)
+                .filter(|name| reasoning.registry().has_parser(name));
+            let rule = in_force.or_else(|| rule_of_model(model));
+            let texts = [
+                Some(TAGS),
+                Some(OPEN),
+                rule.and_then(own_text),
+                Some(natural(rule)),
+            ];
+            let told: Vec<Option<bool>> = match decision(&names, model) {
+                Decision::Template(_) => panic!("no row names the template"),
+                Decision::Table(format) => {
+                    let unread = thought_left_unread(&names);
+                    let read = |text| !unread && by_table(&format, text);
+                    texts.iter().map(|text| text.map(read)).collect()
+                }
+            };
+            let bit = |cell: Option<bool>| u8::from(cell == Some(true));
+            let own = told[2].map_or(0, |told| 1 + u8::from(told));
+            char::from(b'a' + 12 * bit(told[0]) + 6 * bit(told[1]) + 2 * own + bit(told[3]))
+        };
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut row = |section: &str,
+                   model: &str,
+                   ft: Option<&str>,
+                   fr: Option<&str>,
+                   lt: Option<&str>,
+                   lr: Option<&str>| {
+        let word = |name: Option<&str>| name.unwrap_or("-").to_owned();
+        let names = [ft, fr, lt, lr].map(word).join(" ");
+        rows.push((
+            format!("{section} {model} {names}"),
+            letter(model, ft, fr, lt, lr).to_string(),
+        ));
+    };
+    let named = |mut names: Vec<String>| -> Vec<Option<String>> {
+        names.sort();
+        std::iter::once(None)
+            .chain(names.into_iter().map(Some))
+            .collect()
+    };
+    let tool_names = named(tools.list_parsers());
+    let thought_names = named(reasoning.list_parsers());
+    assert_eq!((tool_names.len(), thought_names.len()), (27, 22));
+    for model in [
+        UNLISTED,
+        "Qwen/Qwen3-8B",
+        "acme/mistral-x-it",
+        "acme/qwen-x-it",
+    ] {
+        for tool in &tool_names {
+            for thought in &thought_names {
+                let (t, r) = (tool.as_deref(), thought.as_deref());
+                match (t, r) {
+                    (None, None) => row("N:--", model, None, None, None, None),
+                    (Some(_), Some(_)) => {
+                        row("N:FF", model, t, r, None, None);
+                        row("N:LL", model, None, None, t, r);
+                        row("N:LF", model, None, r, t, None);
+                        row("N:FL", model, t, None, None, r);
+                    }
+                    _ => {
+                        row("N:FF", model, t, r, None, None);
+                        row("N:LL", model, None, None, t, r);
+                    }
+                }
+            }
+        }
+    }
+    for tool in TOOL_PARTS {
+        row(
+            &format!("P:{tool}+-"),
+            &format!("acme/{tool}x-it"),
+            None,
+            None,
+            None,
+            None,
+        );
+        for (thought, _) in THOUGHT_PARTS {
+            let model = format!("acme/{tool}x-{thought}-it");
+            row(
+                &format!("P:{tool}+{thought}"),
+                &model,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+    for (thought, _) in THOUGHT_PARTS {
+        row(
+            &format!("P:-+{thought}"),
+            &format!("acme/x-{thought}-it"),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    for model in [
+        "hy_v4",
+        "acme/hy_v4-tune",
+        "acme/DeepSeek_V4_flash",
+        "acme/glm-4.6-awq",
+        "acme/step-3-x",
+        "acme/deepseek-v3-x",
+        "acme/deepseek-v3.2-x",
+        "acme/deepseek-chat",
+        "acme/deepseek-r1-x",
+        "acme/llama-cohere",
+        "acme/gpt-4o-cohere",
+        "acme/gemma-cohere",
+        "acme/gpt-3.5-inkling",
+        "acme/claude-inkling",
+        "acme/gemini-inkling",
+        "acme/mistral-nemotron-nano-x",
+        "acme/llama-4-nemotron-super-x",
+        "acme/Llama-4-Scout",
+        "acme/Mistral-7B-Instruct",
+        "acme/Mixtral-8x7B",
+    ] {
+        row("X", model, None, None, None, None);
+    }
+    assert_eq!(rows.len(), MAIN_THOUGHT_COLUMN.len());
+    let mut moved: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    for ((row, now), main) in rows.iter().zip(MAIN_THOUGHT_COLUMN.chars()) {
+        if *now != main.to_string() {
+            let section = row.split(' ').next().unwrap_or_default();
+            let kind = section.split(':').next().unwrap_or_default();
+            let group = moved.entry(format!("{kind} {main}->{now}")).or_default();
+            group.0 += 1;
+            group.1.push(row.clone());
+        }
+    }
+    let counted: Vec<(&str, usize)> = moved
+        .iter()
+        .map(|(group, (count, _))| (group.as_str(), *count))
+        .collect();
+    let told: Vec<String> = moved
+        .iter()
+        .map(|(group, (count, rows))| format!("{group}: {count} rows\n  {}", rows.join("\n  ")))
+        .collect();
+    assert_eq!(
+        counted,
+        MOVED,
+        "rows that read the thought otherwise:\n{}",
+        told.join("\n")
+    );
+}
+
+/// The table one source's parser names select by a name a table answers to: the tool-call
+/// name's, else the reasoning name's when no tool-call name is set.
+fn named_table(names: &Names) -> Option<Table> {
+    names
+        .tool
+        .as_deref()
+        .or(names.reasoning.as_deref())
+        .and_then(answering_to)
 }

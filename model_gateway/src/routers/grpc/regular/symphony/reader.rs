@@ -11,8 +11,8 @@ use openai_protocol::{
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use symphony::{
-    grammar::GrammarStart, Declared, DropReason, Engine, EngineFinish, Event, Events, ForcedCall,
-    Format, Input, Parser as _, Text, TokenSpan,
+    formats::Table, grammar::GrammarStart, Declared, DropReason, Engine, EngineFinish, Event,
+    Events, ForcedCall, Format, Input, Parser as _, Text, TokenSpan,
 };
 use tracing::{debug, Span};
 
@@ -167,6 +167,49 @@ pub(crate) fn handing_on(format: Arc<Format>) -> Arc<Format> {
         },
     )
 }
+
+/// The table that reads the calls as `calls` reads them and the thought as `thought` reads it
+/// ([`Format::with_thought_of`]): the one reader of a model whose names give the two apart, a
+/// tool-call name or a part of the served name for the calls and a reasoning name or part for
+/// the thought. A `thought` that reads none leaves `calls` without its own. The pair is built
+/// once and kept by the two shared tables' addresses, as [`asked`]'s variants are, so a request
+/// pays one lookup; where the two thought sides are equal the pair is `calls` itself.
+pub(crate) fn paired(calls: Arc<Format>, thought: Table) -> Arc<Format> {
+    let thought = thought.shared();
+    let key = (Arc::as_ptr(&calls) as usize, Arc::as_ptr(&thought) as usize);
+    if let Some(kept) = PAIRS.read().get(&key) {
+        return Arc::clone(&kept.variant);
+    }
+    let pair = (*calls).clone().with_thought_of(&thought);
+    let pair = if pair == *calls {
+        Arc::clone(&calls)
+    } else {
+        Arc::new(pair)
+    };
+    let mut kept = PAIRS.write();
+    // Another request may have kept the same pair between the read and the write: theirs is
+    // the one every reader shares from here on.
+    if let Some(kept) = kept.get(&key) {
+        return Arc::clone(&kept.variant);
+    }
+    if kept.len() >= ASKED_VARIANTS_KEPT {
+        kept.clear();
+    }
+    kept.insert(
+        key,
+        AskedVariant {
+            table: calls,
+            variant: Arc::clone(&pair),
+        },
+    );
+    pair
+}
+
+/// The pairs [`paired`] made, by the address of the table that reads the calls and the address
+/// of the shared table whose thought is laid on it, which the registry holds for the process's
+/// life; bounded as [`ASKED_VARIANTS`] is.
+static PAIRS: LazyLock<RwLock<FxHashMap<(usize, usize), AskedVariant>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
 
 /// What a request asks of the table's calls: read as the table reads them, none
 /// ([`Format::without_calls`]), none with each message's frame kept as written
@@ -330,9 +373,8 @@ pub(crate) fn assign(
 /// ([`grammar_start_of`](super::constraint::grammar_start_of)); it is asked for a forced call
 /// alone, so no other request pays for the answer.
 ///
-/// `None` where the legacy parsers read the response, which the response's header then says; a
-/// request Symphony was configured for is counted once here, by the reason
-/// ([`telemetry::record_fallback`]): request building asks once per request, and nothing else
+/// `None` where the legacy parsers read the response, which the response's header then says:
+/// request building asks once per request, and nothing else
 /// decides the reader. `provider` is the model's provider profile as the preparation stage derived
 /// it once per request; request building passes it. The tests ask through `assign`, which reads
 /// the decision and derives the profile first.
@@ -348,10 +390,6 @@ pub(crate) fn assign_for(
     let format = match read {
         Reading::Table(format, _) => format,
         Reading::Legacy => return None,
-        Reading::Fallback(why) => {
-            telemetry::record_fallback(why);
-            return None;
-        }
     };
     // The word of the table that reads the response, read once for the rule's two uses below
     // (`Asks::no_calls_for`, `Asks::forbids_for`); request building reads the word of the table

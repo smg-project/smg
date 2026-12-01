@@ -1,15 +1,27 @@
 //! Name resolution: which table reads a model's responses, from the parser names set for it and
 //! the registry, and the checks on those names at startup and at a worker's registration.
 
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 use llm_tokenizer::traits::Tokenizer;
 use symphony::{
-    formats::{for_model_shared, table_for, table_for_name_part, NamePart, Table},
+    formats::{
+        for_model_shared, sarashina, table_for, table_for_name_part, thought_table_for_name_part,
+        NamePart, Table,
+    },
     Format,
 };
 
-use super::{reader::asked, telemetry, template::Templates, SymphonyError};
+use super::{
+    reader::{asked, paired},
+    telemetry,
+    template::Templates,
+    SymphonyError,
+};
 use crate::{
     config::{ParserChoice, TEMPLATE_PARSER},
     routers::grpc::utils::{answering_to, gives_way, thought_only, ModelNames, Names},
@@ -30,6 +42,54 @@ fn is_passthrough(name: Option<&str>) -> bool {
 /// The name of one kind that names a reader: none where it is `passthrough`, which names none.
 fn reader_named(name: Option<&str>) -> Option<&str> {
     name.filter(|name| !is_passthrough(Some(name)))
+}
+
+/// The legacy tool-call name the `llama4` table answers to. Its legacy parser read the calls
+/// beside whatever reasoning parser read the thought, and the table reads no thought: the table
+/// reads the calls and the thought is read as the reasoning side names it ([`decided_by`]).
+const PYTHONIC: &str = "pythonic";
+
+/// The legacy tool-call name the `steptml` table answers to, read as [`PYTHONIC`] is: its
+/// legacy parser read the calls alone, beside whatever reasoning parser read the thought.
+const STEP3: &str = "step3";
+
+/// The legacy tool-call name no table of the registry answers to: its own table
+/// (`symphony::formats::sarashina`) reads the calls ([`unanswered`]).
+const SARASHINA: &str = "sarashina";
+
+/// [`SARASHINA`]'s table, built once and shared with every request that reads with it.
+static SARASHINA_TABLE: LazyLock<Arc<Format>> = LazyLock::new(|| Arc::new(sarashina()));
+
+/// The table whose thought side reads the thought of `model` where another table reads the
+/// calls ([`with_thought`]), as the legacy parsers chose the reasoning side apart from the
+/// tool-call side: the table the reasoning name in force answers to or reads the thought for,
+/// the labels' name before the flags' (`passthrough` names no reader, and neither does a name
+/// no table knows); with no reasoning name set, the table a part of the served name marks for
+/// its thought (`symphony::formats::thought_table_for_name_part`).
+fn thought_table(names: &ModelNames<'_>, model: &str) -> Option<Table> {
+    match reasoning_in_force(names) {
+        Some(name) => reader_named(Some(name))
+            .and_then(|name| answering_to(name).or_else(|| thought_only(name))),
+        None => thought_table_for_name_part(model),
+    }
+}
+
+/// `calls` with the thought read as `thought` reads it, the pair built once and kept
+/// ([`paired`]). With no such table nothing reads the thought, which stays in the content as
+/// written, as under a legacy tool-call parser with no reasoning parser beside it: `calls`
+/// without its own thought, which is its pair with the plain table, that reads none.
+fn with_thought(calls: Arc<Format>, thought: Option<Table>) -> Arc<Format> {
+    paired(calls, thought.unwrap_or(Table::Plain))
+}
+
+/// The reasoning name in force for a model: the labels' before the flags', as the legacy
+/// parsers take it.
+fn reasoning_in_force<'a>(names: &'a ModelNames<'_>) -> Option<&'a str> {
+    names
+        .labels
+        .reasoning
+        .as_deref()
+        .or(names.flags.reasoning.as_deref())
 }
 
 /// What the `passthrough` names set for a model leave unread of the table that reads it: its
@@ -92,27 +152,16 @@ pub(crate) fn names_template(names: &Names) -> bool {
         || is_named(names.reasoning.as_deref(), TEMPLATE_PARSER)
 }
 
-/// The table the parser names set for a model select, when they do: the tool-call name's, else
-/// the reasoning name's when no tool-call name is set. A name is one a table answers to
-/// ([`answering_to`]): its own, a legacy parser's that reads its format, or a launcher's
-/// for a family whose table has no older parser; any other name selects none, `passthrough` and
-/// [`TEMPLATE_PARSER`] among them, and so do no names at all.
-pub(crate) fn named_table(names: &Names) -> Option<Table> {
-    names
-        .tool
-        .as_deref()
-        .or(names.reasoning.as_deref())
-        .and_then(answering_to)
-}
-
 /// What one source's parser names select: the response template's table ([`TEMPLATE_PARSER`] in
-/// either name); a table ([`named_table`]); the legacy parsers, by a tool-call name no table
-/// answers to, which is the way back for one model when its table misbehaves; or nothing, by no
-/// name at all, or a reasoning name alone that no table answers to, since every table reads the
-/// thought channel, or one that gives way ([`gives_way`]). A `passthrough` name names no reader
-/// ([`reader_named`]): the other name of the source selects as if it stood alone, and
-/// `passthrough` alone, or in both names, selects nothing. None of it is asked for a model whose
-/// cards mark a table: [`decided`] takes the mark first ([`read_over_by_the_mark`]).
+/// either name); a table, the tool-call name's, else the reasoning name's when no tool-call
+/// name is set, where the name is one a table answers to ([`answering_to`]: its own, a legacy
+/// parser's that reads its format, or a launcher's for a family whose table has no older
+/// parser); a legacy tool-call name no table of the registry answers to ([`unanswered`]); or
+/// nothing, by no name at all, or a reasoning name alone that no table answers to, since every
+/// table reads the thought channel, or one that gives way ([`gives_way`]). A `passthrough` name
+/// names no reader ([`reader_named`]): the other name of the source selects as if it stood
+/// alone, and `passthrough` alone, or in both names, selects nothing. None of it is asked for a
+/// model whose cards mark a table: [`decided`] takes the mark first ([`read_over_by_the_mark`]).
 enum Selection {
     Template,
     Table(Table),
@@ -154,65 +203,16 @@ pub(crate) fn read_over_by_the_mark(names: &Names, marked: Table) -> bool {
         && !matches!(selection(names), Selection::Table(named) if named == marked)
 }
 
-/// Whether `names`, one source's, select the legacy parsers ([`Selection::Legacy`]): a tool-call
-/// name that names a reader (`passthrough` names none) and that no table answers to
-/// ([`named_table`]), [`TEMPLATE_PARSER`] aside. The start warns of flags that do, since every
-/// model then keeps the legacy parsers.
-pub(crate) fn names_select_legacy(names: &Names) -> bool {
-    reader_named(names.tool.as_deref()).is_some()
-        && named_table(names).is_none()
-        && !names_template(names)
-}
-
-/// Why the legacy parsers read a request Symphony was configured for: the precedence among the
-/// names and the registry decides it ([`decision`]), and nothing else does. A request so read is
-/// counted once under its reason ([`telemetry::record_fallback`]); its response's header says
-/// `legacy`, as before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fallback {
-    /// No table reads the model and no name set for it names a reader: the registry does not know the
-    /// model's served name, no `--model-alias` it is served under reads it ([`read_by_alias`];
-    /// an alias declared on a worker's own card is not consulted), and neither its labels nor
-    /// the flags name anything.
-    NoTable,
-    /// A reasoning name a table reads the thought for (`deepseek_r1`), alone, in the labels or
-    /// the flags, for a model the registry does not know, where the longest part of the served
-    /// name marks no row (`sarashina`): the legacy tool-call rule of that part reads calls no
-    /// table reads, beside the name's reasoning parser ([`thought_named`]). Every other legacy
-    /// reasoning name that names a reader is answered to by a table.
-    ReasoningNameOnly,
-    /// A legacy tool-call parser's name no table answers to (`sarashina`): the way back
-    /// to the legacy parsers for one model (the labels) or for every model (the flags), the
-    /// registry's included; not for a model whose cards mark a table, which that table reads
-    /// ahead of every name ([`decision`]).
-    LegacyToolName,
-}
-
 /// What reads a model's responses under Symphony ([`decision`]).
 pub(super) enum Decision {
     /// The response template's table, compiled when the request comes ([`Templates`]), and
     /// whether it reads without the calls a `passthrough` tool-call name leaves unread.
     Template(bool),
     /// A table, shared with every request and engine that reads with it: the registry's, or
-    /// the one the names select, or its kept variant without the calls a `passthrough`
+    /// the one the names select, or the pair of two where the names give the calls and the
+    /// thought apart ([`with_thought`]), or its kept variant without the calls a `passthrough`
     /// tool-call name leaves unread.
     Table(Arc<Format>),
-    /// The legacy parsers, for the reason the precedence names.
-    Legacy(Fallback),
-}
-
-/// Why nothing reads a model the registry does not know when both sources select nothing
-/// ([`Selection::Nothing`]) and no table reads by the reasoning name in force ([`thought_named`]):
-/// a reasoning name alone that no table answers to, in either, or no name that names a reader
-/// at all (`passthrough` names none).
-fn nothing_reason(names: &ModelNames<'_>) -> Fallback {
-    if reader_named(names.labels.reasoning.as_deref()).is_some()
-        || reader_named(names.flags.reasoning.as_deref()).is_some()
-    {
-        Fallback::ReasoningNameOnly
-    } else {
-        Fallback::NoTable
-    }
 }
 
 /// The reader of `model`'s responses under Symphony: what the precedence gives ([`decided`]),
@@ -223,8 +223,11 @@ fn nothing_reason(names: &ModelNames<'_>) -> Fallback {
 /// is content, which is the plain table for any model. Alone as the reasoning name it changes
 /// nothing here: the table reads the model whole, so what a request asks of the table (its
 /// constraint, its whole turn's grammar, the decoder's special tokens) is answered as without
-/// the name, and the assignment alone hands the thought on unread ([`thought_left_unread`]). A
-/// model no table reads keeps the legacy parsers, under the reason the other names give.
+/// the name, and the assignment alone hands the thought on unread ([`thought_left_unread`]).
+/// Beside a reasoning name in force that a table reads the thought alone for (`deepseek_r1`), a
+/// `passthrough` tool-call name gives that name's table without its calls for every model: the
+/// calls are handed on as written and the thought is read by the name. Every model has a
+/// reader: one nothing else reads is read by the plain table ([`by_name_part`]).
 pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
     let unread = Unread::of(names);
     if !unread.calls {
@@ -233,10 +236,12 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
     if unread.thought {
         return Decision::Table(Table::Plain.shared());
     }
+    if let Some(table) = reasoning_in_force(names).and_then(thought_only) {
+        return Decision::Table(asked(table.shared(), true, false));
+    }
     match decided(names, model) {
         Decision::Table(format) => Decision::Table(asked(format, true, false)),
         Decision::Template(_) => Decision::Template(true),
-        legacy @ Decision::Legacy(_) => legacy,
     }
 }
 
@@ -244,25 +249,23 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
 /// set for the model ([`ModelNames`]) and the registry: the names of the model's card (its
 /// workers' labels), when they select anything; else the gateway's `--tool-call-parser` and
 /// `--reasoning-parser`, when they select anything; else the registry's table, for a model it
-/// knows (`symphony::formats::for_model`); else, where no name names a reader, the table a part of
-/// the served name marks (`symphony::formats::table_for_name_part`), whole or, where the part
-/// marks it for the thought alone, without its calls; else the registry's table
-/// for a configured alias the model is served under (`--model-alias`), the first the registry
-/// knows in the aliases' sorted order, for a served name the legacy parsers' own detection reads
-/// nothing by ([`read_by_alias`]); else the legacy parsers, with their own detection, the
-/// reason named ([`Fallback`]). The flags' legacy tool-call name keeps the legacy
-/// parsers for a model the registry knows too. A reasoning name alone in the flags does not come
+/// knows (`symphony::formats::for_model`); else the table the reasoning name in force gives
+/// ([`thought_named`]); else the table a part of the served name marks, the registry's table
+/// for a configured alias the model is served under (`--model-alias`) or the plain table
+/// ([`by_name_part`]). A reasoning name alone in the flags does not come
 /// before the registry ([`flags_read_first`]): a table that answers to it reads only the models
 /// the registry does not know, and one no table answers to selects nothing. A table the labels or
 /// the flags select reads a model the registry gives the same table with the model's own turn
 /// opener; another model, or one the registry does not know, replays from the table's own. A
 /// reasoning name alone that gives way ([`gives_way`]: `kimi`) is passed over in either source,
-/// as before its table came, and its table reads the model where the legacy parsers would read
-/// with the name: neither source selects anything, and it is the reasoning name in force, the
-/// labels' before the flags'. In that place a reasoning name a table reads the thought for
-/// (`deepseek_r1`) is read by a table too: the one a part of the served name marks, whole, else
-/// the name's own without its calls ([`thought_named`]); a served name whose longest part marks
-/// no row keeps the legacy parsers there. The registry is asked once per path, as before the flags came
+/// as before its table came, and its table reads the model where neither source selects
+/// anything and it is the reasoning name in force, the labels' before the flags'. Where the
+/// legacy parsers chose the reader of the calls apart from the reader of the thought, one table
+/// reads both as they did, the calls' table with the thought side of the other laid on it
+/// ([`with_thought`]): under the tool-call names [`PYTHONIC`], [`STEP3`] and [`SARASHINA`]
+/// ([`decided_by`]), under a reasoning name alone beside a part of the served name
+/// ([`thought_named`]) and under a part of the served name ([`by_name_part`]).
+/// The registry is asked once per path, as before the flags came
 /// apart: the path that reaches the aliases reads what the start recorded of them. Ahead of every
 /// name stands the table the facts of the model's cards mark
 /// (`symphony::formats::table_for_card`), when they mark one: it reads the model whatever the
@@ -276,11 +279,11 @@ fn decided(names: &ModelNames<'_>, model: &str) -> Decision {
     if let Some(table) = names.labels.table {
         return Decision::Table(format_of(table, model));
     }
-    if let Some(decided) = decided_by(&names.labels, model) {
+    if let Some(decided) = decided_by(&names.labels, names, model) {
         return decided;
     }
     if flags_read_first(names.flags) {
-        if let Some(decided) = decided_by(names.flags, model) {
+        if let Some(decided) = decided_by(names.flags, names, model) {
             return decided;
         }
     }
@@ -291,51 +294,52 @@ fn decided(names: &ModelNames<'_>, model: &str) -> Decision {
         None => match selection(names.flags) {
             Selection::Template => Decision::Template(false),
             Selection::Table(table) => Decision::Table(table.shared()),
-            Selection::Legacy => Decision::Legacy(Fallback::LegacyToolName),
-            Selection::Nothing => match thought_named(names, model) {
-                Some(format) => Decision::Table(format),
-                None => match nothing_reason(names) {
-                    // No name names a reader and the registry does not know the served name: the
-                    // table a part of the name marks reads the model, from the table's own
-                    // opener (`symphony::formats::table_for_name_part`: the legacy parsers'
-                    // name rules as marks of the rows, asked last): whole, or without its
-                    // calls where the part marks it for the thought alone, as the legacy
-                    // reasoning parser of that rule read the thought and nothing read a call.
-                    // Where no part marks a row and the legacy parsers detect nothing by the
-                    // name, the registry's table for an alias the model is served under reads
-                    // the model.
-                    Fallback::NoTable => match table_for_name_part(model) {
-                        Some(NamePart::Whole(table)) => Decision::Table(table.shared()),
-                        Some(NamePart::Thought(table)) => {
-                            Decision::Table(asked(table.shared(), true, false))
-                        }
-                        Some(NamePart::NoRow) | None => by_alias(names, model)
-                            .map_or(Decision::Legacy(Fallback::NoTable), |(_, format, _)| {
-                                Decision::Table(Arc::clone(format))
-                            }),
-                    },
-                    why => Decision::Legacy(why),
-                },
-            },
+            Selection::Legacy => Decision::Table(unanswered(names.flags, names, model)),
+            Selection::Nothing => Decision::Table(
+                thought_named(names, model).unwrap_or_else(|| by_name_part(names, model)),
+            ),
         },
     }
+}
+
+/// The table that reads a model nothing else reads ([`decided`]: the registry does not know the
+/// served name, and no name names a reader or the reasoning name in force is one no table
+/// knows), from the table's own opener: the table a part of the name marks
+/// (`symphony::formats::table_for_name_part`: the legacy parsers' name rules as marks of the
+/// rows, asked last). A part that marks a table whole reads the calls by it and the thought by
+/// the table a part of the name marks for its thought ([`with_thought`]), as the legacy
+/// tool-call rule and the legacy reasoning rule of the name read the two apart; a part that
+/// marks a table for the thought alone reads without its calls, as the legacy reasoning parser
+/// of that rule read the thought and nothing read a call. Where no part marks a row, the
+/// registry's table for an alias the model is served under reads the model ([`by_alias`]); with
+/// no such alias, [`SARASHINA`]'s table reads the calls where the longest part marks no row,
+/// and the plain table reads a name no part of which marks anything: its whole output is
+/// content.
+fn by_name_part(names: &ModelNames<'_>, model: &str) -> Arc<Format> {
+    let aliased = || by_alias(names, model).map(|(_, format, _)| Arc::clone(format));
+    let calls = match table_for_name_part(model) {
+        Some(NamePart::Whole(table)) => table.shared(),
+        Some(NamePart::Thought(table)) => return asked(table.shared(), true, false),
+        Some(NamePart::NoRow) => match aliased() {
+            Some(format) => return format,
+            None => Arc::clone(&SARASHINA_TABLE),
+        },
+        None => return aliased().unwrap_or_else(|| Table::Plain.shared()),
+    };
+    with_thought(calls, thought_table_for_name_part(model))
 }
 
 /// The table the reasoning name in force gives a model nothing else reads ([`decided`]: both
 /// sources select nothing and the registry does not know `model`). The name in force is the
 /// labels' before the flags', as the legacy parsers take it. One that gives way ([`gives_way`])
 /// reads with its table, whole. One a table reads the thought for ([`thought_only`]:
-/// `deepseek_r1`, `qwen3_thinking`, `base`, `glm45`, `nano_v3`) lets the table a part of the
-/// served name marks read the model whole, its calls and its thought, where the legacy
-/// tool-call rule of that part read the calls beside the named reasoning parser
-/// (`symphony::formats::table_for_name_part`); where the served name holds no part, or one
-/// that marks a table for the thought alone, the name's own table
-/// reads the thought and hands the calls on unread, in the content as written: the variant
-/// kept for the table without its calls, which a `passthrough` tool-call name takes too
-/// ([`decision`]). `None` for any other name, and for none; and `None` where the longest part
-/// of the served name marks no row (`sarashina`): no table reads the calls the legacy
-/// tool-call rule of that part reads, so the legacy parsers keep the model
-/// ([`Fallback::ReasoningNameOnly`]).
+/// `deepseek_r1`, `qwen3_thinking`, `base`, `glm45`, `nano_v3`) reads the thought with the
+/// name's own table: without its calls where the served name holds no part, or one that marks a
+/// table for the thought alone (`symphony::formats::table_for_name_part`), so the calls are
+/// handed on unread, in the content as written; laid on the table that reads the calls
+/// ([`paired`]) where a part of the served name marks a table whole, or where its longest part
+/// marks no row ([`SARASHINA`]'s table), as the legacy tool-call rule of that part read the
+/// calls beside the named reasoning parser. `None` for any other name, and for none.
 fn thought_named(names: &ModelNames<'_>, model: &str) -> Option<Arc<Format>> {
     let name = reader_named(names.labels.reasoning.as_deref())
         .or_else(|| reader_named(names.flags.reasoning.as_deref()))?;
@@ -343,24 +347,46 @@ fn thought_named(names: &ModelNames<'_>, model: &str) -> Option<Arc<Format>> {
         return answering_to(name).map(Table::shared);
     }
     let table = thought_only(name)?;
-    match table_for_name_part(model) {
-        Some(NamePart::Whole(marked)) => Some(marked.shared()),
-        Some(NamePart::NoRow) => None,
-        Some(NamePart::Thought(_)) | None => Some(asked(table.shared(), true, false)),
-    }
+    Some(match table_for_name_part(model) {
+        Some(NamePart::Whole(calls)) => paired(calls.shared(), table),
+        Some(NamePart::NoRow) => paired(Arc::clone(&SARASHINA_TABLE), table),
+        Some(NamePart::Thought(_)) | None => asked(table.shared(), true, false),
+    })
 }
 
 /// What one source's names decide for `model` ahead of the registry ([`decision`]): the response
-/// template, the legacy parsers with the reason, or a table, the registry's own format of it where
-/// the registry gives `model` the same table, so the model keeps its own turn opener; `None` when
-/// they select nothing, which leaves the decision to the next source.
-fn decided_by(names: &Names, model: &str) -> Option<Decision> {
-    Some(match selection(names) {
+/// template, or a table, the registry's own format of it where the registry gives `model` the
+/// same table, so the model keeps its own turn opener; `None` when they select nothing, which
+/// leaves the decision to the next source. Under the tool-call names [`PYTHONIC`] and [`STEP3`]
+/// the table reads the calls and the thought is read as the reasoning side names it among all
+/// the names set for the model, `names` ([`thought_table`], [`with_thought`]): the legacy
+/// parsers read the two apart under these names.
+fn decided_by(source: &Names, names: &ModelNames<'_>, model: &str) -> Option<Decision> {
+    let tool = source.tool.as_deref();
+    Some(match selection(source) {
         Selection::Nothing => return None,
         Selection::Template => Decision::Template(false),
-        Selection::Legacy => Decision::Legacy(Fallback::LegacyToolName),
+        Selection::Legacy => Decision::Table(unanswered(source, names, model)),
+        Selection::Table(table) if is_named(tool, PYTHONIC) || is_named(tool, STEP3) => {
+            Decision::Table(with_thought(
+                format_of(table, model),
+                thought_table(names, model),
+            ))
+        }
         Selection::Table(table) => Decision::Table(format_of(table, model)),
     })
+}
+
+/// The table for a legacy tool-call name of `source` that no table of the registry answers to
+/// ([`Selection::Legacy`]): under [`SARASHINA`] its own table reads the calls and the thought is
+/// read as the reasoning side names it ([`thought_table`], [`with_thought`]); any other such
+/// name names no reader, and the plain table reads the model: its whole output is content.
+fn unanswered(source: &Names, names: &ModelNames<'_>, model: &str) -> Arc<Format> {
+    if is_named(source.tool.as_deref(), SARASHINA) {
+        with_thought(Arc::clone(&SARASHINA_TABLE), thought_table(names, model))
+    } else {
+        Table::Plain.shared()
+    }
 }
 
 /// `table`'s format for `model`: the registry's own format of it where the registry gives `model`
@@ -400,15 +426,12 @@ pub(crate) enum Reading {
     Table(Arc<Format>, bool),
     /// The legacy parsers, by the gateway's choice: `--parser legacy`, or the request's header.
     Legacy,
-    /// The legacy parsers under Symphony: no table reads the request, for the reason the
-    /// precedence names.
-    Fallback(Fallback),
 }
 
 /// What reads `model`'s responses under `parser`: the legacy parsers under `legacy`; else what
 /// [`decision`] gives, the response template's table compiled for the model (an error when the
 /// model has none that compiles, which refuses the request, since the names ask for what the
-/// model cannot give), another table, or the legacy parsers with the reason.
+/// model cannot give), or another table.
 pub(crate) fn reading(
     parser: ParserChoice,
     names: &ModelNames<'_>,
@@ -428,13 +451,11 @@ pub(crate) fn reading(
             !without_calls,
         ),
         Decision::Table(format) => Reading::Table(format, false),
-        Decision::Legacy(why) => Reading::Fallback(why),
     })
 }
 
 /// The table that reads `model`'s responses under `parser`, if one does ([`reading`]), and whether
-/// it is the response template's. `None` under `legacy`, and when the legacy parsers read the
-/// response.
+/// it is the response template's. `None` under `legacy`.
 pub(super) fn table_reading(
     parser: ParserChoice,
     names: &ModelNames<'_>,
@@ -443,7 +464,7 @@ pub(super) fn table_reading(
 ) -> Result<Option<(Arc<Format>, bool)>, SymphonyError> {
     Ok(match reading(parser, names, model, templates)? {
         Reading::Table(format, compiled) => Some((format, compiled)),
-        Reading::Legacy | Reading::Fallback(_) => None,
+        Reading::Legacy => None,
     })
 }
 
@@ -463,17 +484,15 @@ pub(crate) fn reads(
     table_reading(parser, names, model, templates).map(|read| read.map(|(format, _)| format))
 }
 
-/// The `table` label under which Symphony counts `model`'s outputs ([`telemetry`]), when a table
-/// reads them: the table [`decision`] gives for the names set for the model, or the response
-/// template's name for a model read through its template. `None` when the legacy parsers read the
-/// model: its requests count under `none`, whose series exist from start-up. Asked at the model's
+/// The `table` label under which Symphony counts `model`'s outputs ([`telemetry`]): the table
+/// [`decision`] gives for the names set for the model, or the response template's name for a
+/// model read through its template. Asked at the model's
 /// first registration, so the table's series exist at zero before its first output
 /// (`workflow::steps::local::check_local_worker`).
-pub(crate) fn table_label_read(names: &ModelNames<'_>, model: &str) -> Option<&'static str> {
+pub(crate) fn table_label_read(names: &ModelNames<'_>, model: &str) -> &'static str {
     match decision(names, model) {
-        Decision::Template(_) => Some(telemetry::TEMPLATE),
-        Decision::Table(format) => Some(telemetry::table_label(format.name())),
-        Decision::Legacy(_) => None,
+        Decision::Template(_) => telemetry::TEMPLATE,
+        Decision::Table(format) => telemetry::table_label(format.name()),
     }
 }
 
@@ -508,8 +527,9 @@ pub(crate) type ByAlias = (String, Arc<Format>, Vec<(String, Table)>);
 /// served name among `aliases` (`--model-alias`, the alias and the name it is served under) that
 /// the registry does not know and neither legacy registry detects a parser for, the registry's
 /// table for the first of its aliases the registry knows, in their sorted order. A served name a
-/// legacy registry detects a parser for keeps the legacy parsers, as before the aliases were
-/// read, whatever table an alias of it names; an absent registry detects nothing. The context
+/// legacy registry detects a parser for gets no record, whatever table an alias of it names:
+/// the parts of its own name say what reads it ([`by_name_part`]); an absent registry detects
+/// nothing. The context
 /// that asked keeps the record and hands it on with the names of a model ([`ModelNames`]), and
 /// [`decision`] reads it where no name set for the model names a reader: a request asks neither the aliases
 /// nor the legacy registries, and one context reads nothing another recorded.
@@ -717,7 +737,7 @@ pub(crate) fn reasoning_open_for(read: &Reading, prompt: &str) -> Option<PromptT
             closed: format.thought_closed(prompt),
             alone: format.name() == Table::Gemma4.name(),
         }),
-        Reading::Legacy | Reading::Fallback(_) => None,
+        Reading::Legacy => None,
     }
 }
 
@@ -765,7 +785,7 @@ pub(crate) fn keeps_special_tokens(
     tokenizer: &Arc<dyn Tokenizer>,
 ) -> Option<bool> {
     match reading(parser, names, model, templates) {
-        Ok(read) => keeps_special_tokens_for(&read, names, model, templates, tokenizer),
+        Ok(read) => keeps_special_tokens_for(&read, model, templates, tokenizer),
         Err(_) => None,
     }
 }
@@ -783,26 +803,21 @@ pub(crate) fn keeps_special_tokens(
 /// answer depends on the tokenizer and the markers alone, so it is decided once per model and kept
 /// with them ([`Templates::markers_hidden`]). `None` when no table reads the response: the legacy
 /// parsers answer for themselves then, and where a table reads they are not built to be asked,
-/// since the table's markers alone decide what its reader needs. `None` too under a `passthrough`
-/// tool-call name set for the model (`names`): the engine receives what it received before a
-/// table read under that name, by the legacy reasoning parser's own word and then the request's,
-/// and the calls reach the content as the decoder then writes them. The tests ask through
+/// since the table's markers alone decide what its reader needs. The tests ask through
 /// `keeps_special_tokens`, which reads the decision first.
 pub(crate) fn keeps_special_tokens_for(
     read: &Reading,
-    names: &ModelNames<'_>,
     model: &str,
     templates: &Templates,
     tokenizer: &Arc<dyn Tokenizer>,
 ) -> Option<bool> {
     match read {
-        Reading::Table(..) if Unread::of(names).calls => None,
         Reading::Table(format, _) => {
             Some(templates.markers_hidden(model, format, tokenizer, || {
                 markers_hidden_by_the_decoder(format, tokenizer.as_ref())
             }))
         }
-        Reading::Legacy | Reading::Fallback(_) => None,
+        Reading::Legacy => None,
     }
 }
 

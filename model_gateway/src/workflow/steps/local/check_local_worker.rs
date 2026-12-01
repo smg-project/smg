@@ -311,14 +311,14 @@ fn symphony_table_of(
         return None;
     }
     let labels = card_names(card);
-    table_label_read(
+    Some(table_label_read(
         &ModelNames {
             labels,
             flags,
             by_alias,
         },
         &card.id,
-    )
+    ))
 }
 
 /// Under `--parser symphony`, the gateway's flags read a model ahead of the registry for every

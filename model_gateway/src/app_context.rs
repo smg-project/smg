@@ -48,7 +48,7 @@ use tracing::{debug, info};
 use crate::policies::UnderController;
 use crate::{
     admin::worker_service::WorkerService,
-    config::{validation::ConfigValidator, ParserChoice, RouterConfig},
+    config::{validation::ConfigValidator, RouterConfig},
     middleware::{AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
     policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
@@ -67,7 +67,7 @@ use crate::{
         grpc::{
             backend_client::{BackendConnector, Fronting},
             multimodal::MultimodalConfigRegistry,
-            regular::symphony::{check_names, names_select_legacy, read_by_alias, ByAlias},
+            regular::symphony::{check_names, read_by_alias, ByAlias},
             utils::{Names, ALIASES},
         },
     },
@@ -709,21 +709,6 @@ impl AppContextBuilder {
                 "Unknown parser name"
             );
             return Err(AppContextBuildError::InvalidConfig(why.into()));
-        }
-        // `hf` names no table either, but selects the response template's, and `passthrough`
-        // names no reader (the table that reads a model hands its calls on unread), so neither
-        // is warned of here.
-        if router_config.parser == ParserChoice::Symphony && names_select_legacy(&names) {
-            tracing::warn!(
-                tool_call_parser = ?names.tool,
-                reasoning_parser = ?names.reasoning,
-                "The configured tool-call parser name selects no Symphony table, so under \
-                 --parser symphony every model, the registry's included, is read by the legacy \
-                 parsers (a worker's own labels aside); a table's name, a legacy name that reads a table's format (qwen, \
-                 qwen_xml, ...), a launcher's name for a family whose table has no older \
-                 parser (muse), or an engine's exact name for a table (llama4_pythonic), reads \
-                 those models with that table"
-            );
         }
         // A served model the registry does not know and no parser name is set for is read,
         // under Symphony, by the registry's table for a `--model-alias` it is served under,
@@ -3270,38 +3255,6 @@ policy:
             .await;
         assert!(logs_contain("Starting KV event subscription"));
         monitor.stop().await;
-    }
-
-    /// The start warns of flags that keep the legacy parsers for every model: a tool-call name
-    /// that names a reader and that no table answers to, whatever the reasoning name beside
-    /// it. `passthrough` names no reader and `hf` names the response template's table, so
-    /// neither is warned of, and neither is a reasoning name alone or a name a table answers
-    /// to.
-    #[test]
-    fn the_start_warns_of_a_tool_call_name_no_table_answers_to_alone() {
-        use crate::routers::grpc::utils::Names;
-        let warned = |tool: Option<&str>, reasoning: Option<&str>| {
-            names_select_legacy(&Names {
-                table: None,
-                tool: tool.map(str::to_string),
-                reasoning: reasoning.map(str::to_string),
-            })
-        };
-        for reasoning in [None, Some("qwen3"), Some("passthrough")] {
-            assert!(warned(Some("sarashina"), reasoning), "{reasoning:?}");
-        }
-        for (tool, reasoning) in [
-            (None, None),
-            (None, Some("deepseek_r1")),
-            (Some("passthrough"), None),
-            (Some("passthrough"), Some("deepseek_r1")),
-            (Some("qwen"), None),
-            (Some("pythonic"), None),
-            (Some("step3"), Some("step3")),
-            (Some("hf"), Some("hf")),
-        ] {
-            assert!(!warned(tool, reasoning), "{tool:?} {reasoning:?}");
-        }
     }
 }
 

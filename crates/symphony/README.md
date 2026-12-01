@@ -233,8 +233,9 @@ group names it; where neither names a reader, a part of its served name marks it
 (`formats::table_for_name_part`, the name rules of the older parsers): `NamePart::Whole` gives the
 table for the whole output, `NamePart::Thought` the table without its calls, so the thought is read
 and the rest is content as written, and a name whose longest part marks no row (`NamePart::NoRow`)
-keeps the older parsers; a name that holds no part takes the table of a `--model-alias` of it that
-is a listed name (of several, the first in sorted order), else it keeps the older parsers). The flags stay: under `--parser symphony` the gateway maps a legacy tool-call or reasoning parser's
+is read by the table the gateway keeps for the calls of that part; a name that holds no part takes
+the table of a `--model-alias` of it that is a listed name (of several, the first in sorted
+order), else the plain table reads it and its whole output is content). The flags stay: under `--parser symphony` the gateway maps a legacy tool-call or reasoning parser's
 name whose format a table reads to that table (`qwen` for `qwen3`, `qwen_xml` for `qwen3_tagged`, a
 launcher's `muse` for `muse_spark`; a family's name reads with the table of the family's current
 line, `minimax` for `minimax_m3`, and the M2 line names `minimax_m2`; the map is the gateway's `routers::grpc::utils::ALIASES`, beside

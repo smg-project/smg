@@ -1113,6 +1113,190 @@ impl Format {
         self
     }
 
+    /// The table for a pair of names, one that picks the reading of the calls and one that picks
+    /// the reading of the thought: this table's calls with the thought of `other`'s table. This
+    /// table keeps its calls and every row of them; its own thought becomes content as written
+    /// ([`Self::without_reasoning`]); and the thought side of `other` is laid on the state the
+    /// turn starts in, the first one. That side is data of `other`'s table alone: its reasoning
+    /// states with their text rows; every row on a marker of the thought (a terminal with a row
+    /// into or out of a reasoning state) whose two ends are each a reasoning state or a state
+    /// outside `other`'s calls, the latter standing for this table's first state; and where a
+    /// turn begins (the turn opener or the anchors, the unopened row, whether the thought's
+    /// close ends every message), which this table takes in place of its own where `other`
+    /// names an opener or an anchor and this table has no start row. A row of `other` into its
+    /// calls is not laid, so a call's marker inside the thought is the thought's text, as a
+    /// reader of thoughts alone leaves it. A marker of this table's own calls stays a call's:
+    /// no row of the thought is laid on it. A marker both tables write is one terminal, dropped
+    /// as the thought's: this table's rows on it go where a row of the thought takes their
+    /// place or where they enter or leave its own former thought. Two tables whose thought
+    /// sides are equal, and two with none, give this table unchanged, with the rows between
+    /// its thought and its calls. The laid rows are the parser's alone (a boundary row stays
+    /// one, every other row is a recovery row), so the grammar of the result is this table's
+    /// without its thought, and a table that reads its calls from the output's first byte
+    /// reads them so behind the thought too. The variants of a request
+    /// ([`Self::without_reasoning`], [`Self::without_calls`]) are made of the result as of any
+    /// table: where the request does not separate the thought, its markers are content as
+    /// written and move nothing.
+    #[must_use]
+    pub fn with_thought_of(self, other: &Format) -> Self {
+        let side = other.thought_side();
+        if self.thought_side() == side {
+            return self;
+        }
+        let bare = self.without_reasoning();
+        if side.is_none() {
+            // A table that reads no thought lays none: this table without its own.
+            return bare;
+        }
+        bare.laid_with(other)
+    }
+
+    /// The table's thought side as [`Self::with_thought_of`] lays it, on a table of one content
+    /// state: two tables read a thought alike where these are equal. `None` for a table without
+    /// a reasoning state.
+    fn thought_side(&self) -> Option<Format> {
+        let thinks = |state: &State| state.emits == Emits::Reasoning;
+        self.states.iter().any(thinks).then(|| {
+            Format::new("")
+                .state("answer", Emits::Content)
+                .laid_with(self)
+        })
+    }
+
+    /// This table with the thought side of `other` on its first state
+    /// ([`Self::with_thought_of`]).
+    fn laid_with(mut self, other: &Format) -> Self {
+        let own_calls = self.terminals_of_calls();
+        let regions = other.calls_regions();
+        // Where a state of `other` stands here: a reasoning state behind this table's own, any
+        // other state outside a call on the first state.
+        let mut places: Vec<Option<usize>> = Vec::with_capacity(other.states.len());
+        for (state, region) in other.states.iter().zip(&regions) {
+            if state.emits == Emits::Reasoning {
+                places.push(Some(self.states.len()));
+                self.states.push(State {
+                    name: format!("thought:{}", self.states.len()),
+                    ..state.clone()
+                });
+            } else {
+                places.push((!region).then_some(0));
+            }
+        }
+        let thinks = |state: usize| other.emits(state) == Emits::Reasoning;
+        let lists = [
+            &other.leading_transitions,
+            &other.transitions,
+            &other.recovery_transitions,
+        ];
+        let markers: Vec<usize> = lists
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .filter(|row| thinks(row.from) || thinks(row.to))
+            .map(|row| row.on)
+            .collect();
+        // The rows are laid for the parser alone: a boundary row as one, every other row as a
+        // recovery row. So no canonical row enters this table's first state, whose calls read
+        // as before where it holds them from the output's first byte, and the grammar of the
+        // result is this table's.
+        let mut laid: [Vec<Transition>; 2] = Default::default();
+        for (list, rows) in lists.into_iter().enumerate() {
+            let laid = &mut laid[list.min(1)];
+            for row in rows.iter().filter(|row| markers.contains(&row.on)) {
+                let (Some(from), Some(to)) = (places[row.from], places[row.to]) else {
+                    continue;
+                };
+                let Some(on) = self.thought_terminal(&other.terminals[row.on], &own_calls) else {
+                    continue;
+                };
+                if !laid.iter().any(|have| have.from == from && have.on == on) {
+                    laid.push(Transition { from, on, to });
+                }
+            }
+        }
+        // This table's rows on a marker of the thought: one a laid row replaces, and one into
+        // or out of its own former thought, which the marker no longer opens or closes.
+        let on_thought = |on: usize| laid.iter().flatten().any(|row| row.on == on);
+        let replaced = |row: &Transition| {
+            let taken = |have: &Transition| have.from == row.from && have.on == row.on;
+            on_thought(row.on)
+                && (laid.iter().flatten().any(taken)
+                    || self.states[row.from].remade
+                    || self.states[row.to].remade)
+        };
+        let kept = |rows: &[Transition]| -> Vec<Transition> {
+            rows.iter().filter(|row| !replaced(row)).copied().collect()
+        };
+        let own = [
+            kept(&self.transitions),
+            kept(&self.leading_transitions),
+            kept(&self.recovery_transitions),
+        ];
+        let [canonical, mut leading, mut recovery] = own;
+        let [laid_leading, laid_recovery] = laid;
+        leading.extend(laid_leading);
+        recovery.extend(laid_recovery);
+        self.transitions = canonical;
+        self.leading_transitions = leading;
+        self.recovery_transitions = recovery;
+        // Where a turn begins is the thought's to say: the prompt opens it or closes it.
+        let begins = other.turn_opener.is_some() || !other.anchors.is_empty();
+        if begins && self.start.is_none() {
+            self.turn_opener.clone_from(&other.turn_opener);
+            self.anchors = other
+                .anchors
+                .iter()
+                .filter_map(|anchor| {
+                    Some(Anchor {
+                        text: anchor.text.clone(),
+                        state: places[anchor.state]?,
+                    })
+                })
+                .collect();
+            let holds_a_call = |state: usize| self.emits(state) == Emits::Arguments;
+            self.unopened = other.unopened.as_ref().and_then(|row| {
+                let state = places[row.state].filter(|&state| !holds_a_call(state))?;
+                Some(Unopened {
+                    state,
+                    end: row.end.clone(),
+                })
+            });
+            self.close_ends_every_message = other.close_ends_every_message;
+        }
+        self.rebuild_scanner_markers();
+        self
+    }
+
+    /// The terminal of this table that reads `marker`, a marker of a thought laid on it
+    /// ([`Self::with_thought_of`]): the one of the same text, dropped where it moves the
+    /// engine, or a new one. `None` where that text is a marker of this table's calls
+    /// (`calls`), which stays a call's.
+    fn thought_terminal(&mut self, marker: &Terminal, calls: &[usize]) -> Option<usize> {
+        let found = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.text == marker.text);
+        match found {
+            Some(index) if calls.contains(&index) => None,
+            Some(index) => {
+                let terminal = &mut self.terminals[index];
+                terminal.ignored = false;
+                terminal.shown = false;
+                terminal.frames_messages = false;
+                Some(index)
+            }
+            None => {
+                self.terminals.push(Terminal {
+                    name: format!("thought:{}", marker.text),
+                    text: marker.text.clone(),
+                    ignored: false,
+                    shown: false,
+                    frames_messages: false,
+                });
+                Some(self.terminals.len() - 1)
+            }
+        }
+    }
+
     /// The table for a request that declares no tools or whose `tool_choice` is `none`, as the
     /// legacy path runs no tool parser then: the arguments states and the calls wrappers are
     /// content, with no call syntax to read them, and a call's markers are shown, read as content
@@ -3022,6 +3206,222 @@ mod tests {
         let format = with_calls().thinks_first();
         assert!(format.validate().is_ok());
         assert!(format.without_reasoning().validate().is_ok());
+    }
+
+    /// A table that thinks between two tags and reads no call.
+    fn thinks(open: &str, close: &str, opener: &str) -> Format {
+        Format::new("t")
+            .terminal("think_open", open)
+            .terminal("think_close", close)
+            .state("content", Emits::Content)
+            .state("reasoning", Emits::Reasoning)
+            .transition("content", "think_open", "reasoning")
+            .transition("reasoning", "think_close", "content")
+            .opens_turn(opener)
+    }
+
+    const A_CALL: &str = "<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>";
+
+    #[test]
+    fn with_thought_of_lays_the_other_tables_thought_and_keeps_the_calls() {
+        let laid = with_calls().with_thought_of(&thinks("[THINK]", "[/THINK]", "<|turn|>"));
+        assert_eq!(laid.validate(), Ok(()));
+        // The other table's thought is read, the receiver's own tags are content as written,
+        // and its call reads behind them.
+        let output = format!("[THINK]a thought[/THINK]<think>mine</think>an answer{A_CALL}");
+        let (content, reasoning, calls) = said(&events(laid.clone(), "", &output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("<think>mine</think>an answer", "a thought", 1)
+        );
+        // A call's marker inside the laid thought is the thought's text: no row of the other
+        // table's calls is laid, and the receiver had none from that thought.
+        let output = format!("[THINK]a thought{A_CALL}");
+        let (content, reasoning, calls) = said(&events(laid.clone(), "", &output));
+        assert_eq!((content.as_str(), calls), ("", 0));
+        assert_eq!(reasoning, format!("a thought{A_CALL}"));
+        // Where a turn begins is the thought's to say: a prompt that opens the thought behind
+        // the other table's opener leaves the output inside it.
+        let output = format!("inside[/THINK]out{A_CALL}");
+        let (content, reasoning, calls) = said(&events(laid.clone(), "<|turn|>[THINK]", &output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("out", "inside", 1)
+        );
+        assert!(laid.reasoning_open("<|turn|>[THINK]"));
+        assert!(!laid.reasoning_open("<|turn|>"));
+        // The variants of a request are made of it as of any table.
+        let output = format!("[THINK]a thought[/THINK]an answer{A_CALL}");
+        let shown = laid.clone().without_reasoning();
+        assert_eq!(shown.validate(), Ok(()));
+        let (content, reasoning, calls) = said(&events(shown, "", &output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("[THINK]a thought[/THINK]an answer", "", 1)
+        );
+        let read = laid.without_calls();
+        assert_eq!(read.validate(), Ok(()));
+        let (content, reasoning, calls) = said(&events(read, "", &output));
+        assert_eq!(reasoning, "a thought");
+        assert_eq!((content, calls), (format!("an answer{A_CALL}"), 0));
+    }
+
+    #[test]
+    fn with_thought_of_keeps_the_stop_tokens_and_marker_tokens_of_the_receiver_alone() {
+        // The graft names neither list: the laid table tells the receiver's two lists as they
+        // stood and nothing of the other table's, though its markers are terminals of the pair.
+        let receiver = with_calls()
+            .stop_tokens(["</tool_call>"])
+            .marker_tokens(["<tool_call>", "</tool_call>"]);
+        let other = thinks("[THINK]", "[/THINK]", "<|turn|>")
+            .stop_tokens(["[/THINK]"])
+            .marker_tokens(["[THINK]", "[/THINK]"]);
+        assert!(other.is_stop_token("[/THINK]"));
+        assert_eq!(other.marker_token_texts(), ["[/THINK]", "[THINK]"]);
+        let laid = receiver.with_thought_of(&other);
+        assert_eq!(laid.validate(), Ok(()));
+        assert!(laid.terminal_texts().any(|text| text == "[/THINK]"));
+        assert!(laid.is_stop_token("</tool_call>"));
+        assert!(!laid.is_stop_token("[/THINK]"));
+        assert_eq!(laid.marker_token_texts(), ["</tool_call>", "<tool_call>"]);
+    }
+
+    #[test]
+    fn with_thought_of_takes_a_marker_both_tables_write_for_the_thought() {
+        // The same tags behind another opener: the sides differ, so the thought is laid, on
+        // the receiver's own terminals.
+        let laid = with_calls().with_thought_of(&thinks("<think>", "</think>", "<|turn|>"));
+        assert_eq!(laid.validate(), Ok(()));
+        assert_eq!(
+            laid.terminal_texts().count(),
+            with_calls().terminal_texts().count(),
+            "no terminal is written twice"
+        );
+        assert!(!laid.shown(0) && !laid.shown(1), "the tags are dropped");
+        let output = format!("<think>a thought</think>an answer{A_CALL}");
+        let (content, reasoning, calls) = said(&events(laid.clone(), "", &output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("an answer", "a thought", 1)
+        );
+        // The receiver's row from its thought into the call went with its thought: the table
+        // itself reads this call, the pair reads a thought that never closed.
+        let output = format!("<think>a thought{A_CALL}");
+        assert_eq!(said(&events(with_calls(), "", &output)).2, 1);
+        let (content, reasoning, calls) = said(&events(laid, "", &output));
+        assert_eq!((content.as_str(), calls), ("", 0));
+        assert_eq!(reasoning, format!("a thought{A_CALL}"));
+    }
+
+    #[test]
+    fn with_thought_of_leaves_a_table_whose_thought_side_is_equal_and_bares_one_for_none() {
+        let own = with_calls();
+        let same = thinks("<think>", "</think>", "<|im_start|>assistant");
+        assert_eq!(
+            own.clone().with_thought_of(&same),
+            own,
+            "equal sides: the table as it is, with its row from the thought into the call"
+        );
+        assert_eq!(own.clone().with_thought_of(&own), own);
+        let plain = Format::new("p").state("c", Emits::Content);
+        assert_eq!(
+            own.clone().with_thought_of(&plain),
+            own.without_reasoning(),
+            "a table that reads no thought lays none"
+        );
+        assert_eq!(plain.clone().with_thought_of(&plain), plain);
+    }
+
+    #[test]
+    fn with_thought_of_lays_a_thought_on_a_table_whose_one_state_holds_the_call() {
+        use crate::formats::registry::Table;
+        let laid = Table::Llama4
+            .format()
+            .with_thought_of(&Table::Qwen3.shared());
+        assert_eq!(laid.validate(), Ok(()));
+        let (content, reasoning, calls) = said(&events(
+            laid.clone(),
+            "",
+            "<think>a thought</think>an answer",
+        ));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("an answer", "a thought", 0)
+        );
+        // The call reads from the first byte behind the thought, as from the output's first.
+        let (content, reasoning, calls) = said(&events(
+            laid.clone(),
+            "",
+            "<think>a thought</think>[f(x=1)]",
+        ));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("", "a thought", 1)
+        );
+        assert_eq!(said(&events(laid.clone(), "", "[f(x=1)]")).2, 1);
+        let prompt = "<|im_start|>assistant\n<think>\n";
+        assert!(laid.reasoning_open(prompt));
+        let (content, reasoning, calls) = said(&events(laid, prompt, "a thought</think>an answer"));
+        assert_eq!(
+            (content.as_str(), reasoning.trim(), calls),
+            ("an answer", "a thought", 0)
+        );
+    }
+
+    #[test]
+    fn with_thought_of_lays_a_thought_on_the_table_of_dict_calls() {
+        use crate::formats::{registry::Table, sarashina};
+        let laid = sarashina().with_thought_of(&Table::Qwen3.shared());
+        assert_eq!(laid.validate(), Ok(()));
+        let call = "<|tool_calls|>[{'name': 'ping', 'arguments': {}}]";
+        // With no thought in the text the pair reads as the table alone.
+        for output in [call, "Let me check.<|tool_calls|>[]", "an answer"] {
+            assert_eq!(
+                said(&events(laid.clone(), "", output)),
+                said(&events(sarashina(), "", output)),
+                "{output}"
+            );
+        }
+        let output = format!("<think>a thought</think>Let me check.{call}");
+        let (content, reasoning, calls) = said(&events(laid.clone(), "", &output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("Let me check.", "a thought", 1)
+        );
+        let output = "<think>a thought</think>an answer";
+        let (content, reasoning, calls) = said(&events(laid, "", output));
+        assert_eq!(
+            (content.as_str(), reasoning.as_str(), calls),
+            ("an answer", "a thought", 0)
+        );
+    }
+
+    /// Every table of the registry takes the thought of every table, and the result and the
+    /// variants a request makes of it are tables the engine accepts.
+    #[test]
+    fn every_table_takes_every_tables_thought_and_stays_valid() {
+        use crate::formats::registry::Table;
+        for receiver in Table::ALL {
+            for other in Table::ALL {
+                let laid = receiver.format().with_thought_of(&other.shared());
+                let pair = format!("{receiver:?} with the thought of {other:?}");
+                assert_eq!(laid.validate(), Ok(()), "{pair}");
+                assert_eq!(
+                    laid.clone().without_reasoning().validate(),
+                    Ok(()),
+                    "{pair}"
+                );
+                assert_eq!(laid.clone().without_calls().validate(), Ok(()), "{pair}");
+                let thinks = |format: &Format| {
+                    let reasons = |state: &&State| state.emits == Emits::Reasoning;
+                    format.states.iter().filter(reasons).count()
+                };
+                let other = other.shared();
+                if other.thought_side().is_some() {
+                    assert_eq!(thinks(&laid), thinks(&other), "{pair}: its thought states");
+                }
+            }
+        }
     }
 
     #[test]

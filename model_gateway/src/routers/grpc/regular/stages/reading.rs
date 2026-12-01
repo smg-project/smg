@@ -251,13 +251,7 @@ pub(crate) fn prepare(
             if constraint.is_json_schema()
     );
     let keeps_special_tokens = match reading.as_ref().ok().and_then(|read| {
-        symphony::keeps_special_tokens_for(
-            read,
-            &names,
-            model,
-            &ctx.components.templates,
-            tokenizer,
-        )
+        symphony::keeps_special_tokens_for(read, model, &ctx.components.templates, tokenizer)
     }) {
         Some(kept) => kept,
         None => {
@@ -868,7 +862,8 @@ mod tests {
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         ));
         assert!(!reasoning_decision(&ctx, MODEL, PROMPT, |_| false).1);
-        // A model no table reads, under the Symphony choice: preparation keeps the table's `None`
+        // A model no rule reads, under the Symphony choice, is read by the plain table:
+        // preparation keeps what that table tells of the prompt (no thought open, none closed)
         // and the decision reads it as it would read a fresh replay's.
         ctx.state.parser = Some(ParserChoice::Symphony);
         ctx.state.prompt_thought = None;
@@ -880,7 +875,10 @@ mod tests {
             &ctx.components.templates,
             PROMPT,
         ));
-        assert_eq!(ctx.state.prompt_thought, Some(None));
+        assert!(matches!(
+            &ctx.state.prompt_thought,
+            Some(Some(kept)) if !kept.open && !kept.closed && !kept.alone
+        ));
         assert_eq!(
             reasoning_decision(&ctx, NO_TABLE_MODEL, PROMPT, |_| false),
             replayed
@@ -1065,6 +1063,13 @@ mod tests {
 
     /// A tokenizer whose decoder drops each of `markers` as a special token.
     fn hiding(markers: &[&str]) -> Arc<dyn Tokenizer> {
+        hiding_among(markers, &[])
+    }
+
+    /// [`hiding`] over a vocabulary that holds `words` too, each one token, decoded with nothing
+    /// between the tokens: an output written in the markers and the words decodes as written
+    /// while the special tokens are kept.
+    fn hiding_among(markers: &[&str], words: &[&str]) -> Arc<dyn Tokenizer> {
         let numbered = || markers.iter().zip(1_u32..);
         let added: Vec<serde_json::Value> = numbered()
             .map(|(marker, id)| {
@@ -1076,11 +1081,12 @@ mod tests {
             .collect();
         let mut vocab = serde_json::Map::new();
         vocab.insert("[UNK]".to_string(), json!(0));
-        for (marker, id) in numbered() {
-            vocab.insert((*marker).to_string(), json!(id));
+        for (entry, id) in markers.iter().chain(words).zip(1_u32..) {
+            vocab.insert((*entry).to_string(), json!(id));
         }
         let definition = json!({
             "version": "1.0", "added_tokens": added,
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]},
             "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab}
         });
         let file = tempfile::NamedTempFile::new().expect("a file");
@@ -1446,11 +1452,11 @@ mod tests {
 
     /// A card's `passthrough` tool-call name beside a table's reasoning name: the table reads the
     /// response without its calls, the forced call takes the older registry's JSON schema, and
-    /// the decoder is told what it was told before a table read under that name, though the
-    /// table's markers are special tokens of the vocabulary: the legacy reasoning parser's own
-    /// word where the request separates the reasoning, nothing where it keeps it in the content.
+    /// the decoder keeps the special tokens by the table's own word, its markers being special
+    /// tokens of the vocabulary, whether the request separates the reasoning or keeps it in the
+    /// content.
     #[test]
-    fn a_passthrough_tool_call_name_keeps_the_special_token_word_of_the_legacy_parsers() {
+    fn a_passthrough_tool_call_name_keeps_the_special_tokens_the_table_reads() {
         let components = pool_of(
             ModelCard::new(SERVED)
                 .with_tool_parser("passthrough")
@@ -1472,6 +1478,7 @@ mod tests {
                 &ctx,
                 Asks::Chat(&chat),
                 &tools,
+                None,
                 THINKING,
                 false,
                 &tokenizer,
@@ -1489,9 +1496,101 @@ mod tests {
                 "the older registry's schema, not a tag: {:?}",
                 prepared.constraint
             );
+            assert!(
+                prepared.keeps_special_tokens,
+                "separate_reasoning {separate_reasoning}"
+            );
+        }
+    }
+
+    /// A card's `passthrough` tool-call name over a table that frames the answer in special
+    /// tokens of the vocabulary (Kimi K3's regions), through preparation and decoding: the
+    /// decoder keeps the special tokens by the table's word, so the decoded output still holds
+    /// the frame, and the table reads the thought and the answer from it, whether the request
+    /// separates the reasoning or keeps it in the content.
+    #[test]
+    fn a_passthrough_tool_call_name_keeps_the_frame_the_table_reads_the_answer_in() {
+        use ::symphony::{adapt::chat, Parser as _};
+
+        const OPENED: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
+        const OUTPUT: &str = concat!(
+            "pondering<|close|>think<|sep|><|open|>response<|sep|>Paris",
+            "<|close|>response<|sep|><|close|>message<|sep|>"
+        );
+        let components = pool_of(
+            ModelCard::new(SERVED)
+                .with_tool_parser("passthrough")
+                .with_reasoning_parser("kimi_k3"),
+            &[],
+        );
+        let tokenizer = hiding_among(
+            &["<|open|>", "<|close|>", "<|sep|>"],
+            &["pondering", "think", "response", "Paris", "message"],
+        );
+        let ids = tokenizer.encode(OUTPUT, false).expect("encoded");
+        for separate_reasoning in [true, false] {
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": SERVED, "messages": [{"role": "user", "content": "hi"}],
+                    "separate_reasoning": separate_reasoning,
+                }))
+                .expect("chat request"),
+            );
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &[],
+                None,
+                OPENED,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let Some(Reading::Table(format, _)) = &prepared.reading else {
+                panic!("a table reads the response");
+            };
+            assert_eq!(format.name(), "kimi_k3");
+            // The decoder of a request that declares no tool drops the special tokens unless
+            // preparation keeps them (`chat::preparation`).
+            let dropped = chat.skip_special_tokens && !prepared.keeps_special_tokens;
+            let decoded = tokenizer.decode(ids.token_ids(), dropped).expect("decoded");
+            let mut engine =
+                ::symphony::Engine::shared(Arc::clone(format), ::symphony::Declared::default());
+            let mut events = ::symphony::Events::new();
+            let inputs = [
+                ::symphony::Input::Prompt {
+                    token_ids: &[],
+                    text: OPENED,
+                },
+                ::symphony::Input::Delta {
+                    token_ids: &[],
+                    text: &decoded,
+                    spans: &[],
+                },
+                ::symphony::Input::End {
+                    finish: ::symphony::EngineFinish::Stop,
+                },
+            ];
+            for input in inputs {
+                engine.feed(input, &mut events).expect("read");
+            }
+            let message = chat::message(0, &events).message;
             assert_eq!(
-                prepared.keeps_special_tokens, separate_reasoning,
-                "the legacy reasoning parser's word, as before"
+                (
+                    message.reasoning_content.as_deref(),
+                    message.content.as_deref()
+                ),
+                (Some("pondering"), Some("Paris")),
+                "separate_reasoning {separate_reasoning}: the decoder wrote {decoded:?}"
             );
         }
     }

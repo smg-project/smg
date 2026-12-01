@@ -1367,44 +1367,13 @@ fn whitespace_before_text_or_a_call_is_not_an_empty_output() {
 }
 
 #[test]
-fn a_request_the_legacy_parsers_read_is_counted_by_reason_under_none() {
-    let scrape = rendered(|| {
-        record_fallback(Fallback::NoTable);
-        record_fallback(Fallback::NoTable);
-        record_fallback(Fallback::LegacyToolName);
-    });
-    let none = line_with(
-        &scrape,
-        FALLBACK,
-        &["reason=\"no_table\"", "table=\"none\""],
-    )
-    .expect("the no_table counter");
-    assert!(none.ends_with(" 2"), "{none}");
-    let named = line_with(
-        &scrape,
-        FALLBACK,
-        &["reason=\"legacy_tool_name\"", "table=\"none\""],
-    )
-    .expect("the legacy_tool_name counter");
-    assert!(named.ends_with(" 1"), "{named}");
+fn the_fallback_series_keep_their_labels_under_none() {
+    // No decision ends in the legacy parsers, so nothing increments the counter: its series
+    // keep the spelling the dashboards read.
     assert_eq!(
-        scrape
-            .lines()
-            .filter(|line| line.starts_with(FALLBACK))
-            .count(),
-        2,
-        "{scrape}"
+        FALLBACK_REASONS,
+        ["no_table", "reasoning_name_only", "legacy_tool_name"]
     );
-    assert!(!scrape.contains(OUTPUTS), "{scrape}");
-    // Every reason has a label of its own, in the spelling the dashboards read.
-    let every = [
-        (Fallback::NoTable, "no_table"),
-        (Fallback::ReasoningNameOnly, "reasoning_name_only"),
-        (Fallback::LegacyToolName, "legacy_tool_name"),
-    ];
-    for (why, label) in every {
-        assert_eq!(FALLBACK_REASONS[fallback_index(why)], label);
-    }
     // `none` has a series of its own, apart from the template's and the hand-built formats'.
     assert!(!std::ptr::eq(series(NO_TABLE), series(OTHER_TABLE)));
     assert!(!std::ptr::eq(series(NO_TABLE), series(TEMPLATE)));

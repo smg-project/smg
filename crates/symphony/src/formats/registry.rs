@@ -226,8 +226,9 @@ struct Row {
 /// model nothing else reads. They are the name rules of the legacy parsers, each on the row of
 /// the table that reads what the rule's parsers read; `deepseek-` alone stands on the row of
 /// the table the registry gives every listed checkpoint of its line, whose calls its legacy
-/// rule did not read. The parts of a third kind mark a table
-/// for the thought alone and stand in a list of their own ([`THOUGHT_PARTS`]), asked last.
+/// rule did not read. The parts of a third kind name a table for its thought and stand in a
+/// list of their own ([`THOUGHT_PARTS`]): [`table_for_name_part`] asks it last, and
+/// [`thought_table_for_name_part`] asks it alone.
 struct Marks {
     architectures: &'static [&'static str],
     model_types: &'static [&'static str],
@@ -531,20 +532,54 @@ pub fn table_for_card<A: AsRef<str>>(
 /// a row holds too. Each is a name rule of a legacy parser no table answers to.
 const UNMARKING_PARTS: [&str; 1] = ["sarashina"];
 
-/// The parts of the third kind, each with the table it marks for the thought alone
-/// ([`NamePart::Thought`]): the name rules of the legacy reasoning parsers that read a served
-/// name no legacy tool-call rule reads, in the order those rules were asked. They are asked
-/// only of a name that holds no part of the first or second kind ([`Marks`]), and the first a
-/// name holds stands. The table is the one that reads the thought the rule's parser read:
-/// `mm-m2` names the line whose thought stands between `<think>` and `</think>`.
-const THOUGHT_PARTS: [(&str, Table); 7] = [
+/// The parts of the third kind, each with the table whose thought it names: the name rules of
+/// the legacy reasoning parsers, every one, in the order those rules were asked, so the first a
+/// name holds stands, as it did among the rules. The table is the one that reads the thought
+/// the rule's parser read: `minimax` and `mm-m2` name the line whose thought stands between
+/// `<think>` and `</think>`. `minimax-m2` is no row: `minimax` stands ahead of it and holds
+/// every name it holds. Two lookups ask the list. [`thought_table_for_name_part`] asks it of
+/// every name, whatever its other parts mark. [`table_for_name_part`] asks it only of a name
+/// that holds no part of the first or second kind ([`Marks`]) and gives the table for the
+/// thought alone ([`NamePart::Thought`]).
+const THOUGHT_PARTS: [(&str, Table); 38] = [
+    ("gemma-4", Table::Gemma4),
+    ("gemma4", Table::Gemma4),
+    ("hy4", Table::Hy4),
+    ("hy_v4", Table::Hy4),
+    ("deepseek-r1", Table::DeepSeekV3),
+    ("deepseek-v4.1", Table::DeepSeekV4_1),
+    ("deepseek_v41", Table::DeepSeekV4_1),
+    ("deepseek-v41", Table::DeepSeekV4_1),
+    ("deepseek-v4", Table::DeepSeekV4),
+    ("deepseek_v4", Table::DeepSeekV4),
+    ("deepseek-v3.1", Table::DeepSeekV3_1),
+    ("deepseek-v3-1", Table::DeepSeekV3_1),
+    ("qwen3-thinking", Table::Qwen3),
+    ("qwen-thinking", Table::Qwen3),
+    ("qwen3", Table::Qwen3),
+    ("qwen", Table::Qwen3),
     ("glm45", Table::Glm4),
     ("glm47", Table::Glm4),
+    ("glm-5", Table::Glm4),
+    ("kimi-k2-thinking", Table::KimiK2),
+    ("kimi-k2.5", Table::KimiK2),
+    ("kimi-k3", Table::KimiK3),
+    ("kimi_k3", Table::KimiK3),
     ("kimi", Table::Kimi),
+    ("step3", Table::Steptml),
+    ("minimax-m3", Table::MinimaxM3),
+    ("mm-m3", Table::MinimaxM3),
+    ("minimax", Table::MinimaxM2),
     ("mm-m2", Table::MinimaxM2),
+    ("command-r", Table::Command),
+    ("command-a", Table::Command),
+    ("c4ai-command", Table::Command),
+    ("cohere", Table::Command),
     ("nemotron-nano", Table::Qwen3Tagged),
     ("nemotron-super", Table::Qwen3Tagged),
     ("nano-v3", Table::Qwen3Tagged),
+    ("nemotron-3", Table::Qwen3Tagged),
+    ("inkling", Table::Inkling),
 ];
 
 /// What a part of a served name marks ([`table_for_name_part`]), for a model nothing else
@@ -607,12 +642,22 @@ pub fn table_for_name_part(id: &str) -> Option<NamePart> {
         .filter(|(_, part, _)| holds(id, part))
         .min_by_key(|(place, _, _)| *place)
         .map(|(_, _, table)| NamePart::Whole(table))
-        .or_else(|| {
-            THOUGHT_PARTS
-                .iter()
-                .find(|(part, _)| holds(id, part))
-                .map(|(_, table)| NamePart::Thought(*table))
-        })
+        .or_else(|| thought_table_for_name_part(id).map(NamePart::Thought))
+}
+
+/// The table whose thought a part of a served name names: the name rules of the legacy
+/// reasoning parsers ([`THOUGHT_PARTS`]), asked in their own order, and the first that `id`
+/// holds in any ASCII case stands. It is asked beside [`table_for_name_part`] and of every
+/// name, whatever that lookup answers: those parsers chose the reader of the thought apart
+/// from the reader of the calls, so one name can mark one table for its calls and name
+/// another for its thought, and a caller that reads such a model with one table lays the
+/// thought of this table on the other ([`Format::with_thought_of`]). `None` where `id` holds
+/// no such part. The name is scanned in place: nothing is allocated.
+pub fn thought_table_for_name_part(id: &str) -> Option<Table> {
+    THOUGHT_PARTS
+        .iter()
+        .find(|(part, _)| holds(id, part))
+        .map(|(_, table)| *table)
 }
 
 /// Every group the registry knows: the primary's id, its other checkpoints by repository name,
@@ -1477,18 +1522,92 @@ mod tests {
                 "{part} shares its place"
             );
         }
-        // A part of the third kind that held a part of the first or second kind, or one
-        // before it in its own list, would never be asked.
-        for (at, (part, _)) in THOUGHT_PARTS.iter().enumerate() {
+        // A part of the third kind that held one before it in its own list would never be
+        // asked. One that holds a part of the first or second kind is asked by the lookup of
+        // the thought alone: the other lookup never reaches it.
+        let mut asked_last = Vec::new();
+        for (at, (part, table)) in THOUGHT_PARTS.iter().enumerate() {
             assert!(!part.is_empty(), "an empty part");
-            assert!(first.iter().all(|kind| !holds(part, kind)), "{part}");
-            assert!(later.iter().all(|(_, kind)| !holds(part, kind)), "{part}");
             assert!(
                 THOUGHT_PARTS[..at]
                     .iter()
                     .all(|(other, _)| !holds(part, other)),
                 "{part} is hidden"
             );
+            assert_eq!(thought_table_for_name_part(part), Some(*table), "{part}");
+            let marked = table_for_name_part(part);
+            if first.iter().all(|kind| !holds(part, kind))
+                && later.iter().all(|(_, kind)| !holds(part, kind))
+            {
+                assert_eq!(marked, Some(NamePart::Thought(*table)), "{part}");
+                asked_last.push(*part);
+            } else {
+                assert!(
+                    matches!(marked, Some(NamePart::Whole(_) | NamePart::NoRow)),
+                    "{part}"
+                );
+            }
+        }
+        // The parts the lookup of a whole name reaches: every other rule of the legacy
+        // reasoning parsers holds a part of the first or second kind, so that lookup answers
+        // for every name as it did when these seven were the whole list.
+        assert_eq!(
+            asked_last,
+            [
+                "glm45",
+                "glm47",
+                "kimi",
+                "mm-m2",
+                "nemotron-nano",
+                "nemotron-super",
+                "nano-v3"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_thought_of_a_name_is_named_apart_from_what_its_other_parts_mark() {
+        // The rules stand in the order the legacy reasoning parsers asked them: the first a
+        // name holds stands, in either case, wherever it stands in the name.
+        for (id, table) in [
+            ("google/Gemma-4-12b-it", Some(Table::Gemma4)),
+            ("deepseek-r1-distill", Some(Table::DeepSeekV3)),
+            ("DeepSeek-V4.1-Flash", Some(Table::DeepSeekV4_1)),
+            ("deepseek-v4-pro", Some(Table::DeepSeekV4)),
+            ("deepseek-v3-1-terminus", Some(Table::DeepSeekV3_1)),
+            ("qwen3-thinking-8b", Some(Table::Qwen3)),
+            ("Qwen2.5-Coder", Some(Table::Qwen3)),
+            ("glm-5-air", Some(Table::Glm4)),
+            ("kimi-k2-thinking", Some(Table::KimiK2)),
+            ("Kimi-K2.5", Some(Table::KimiK2)),
+            ("kimi-k3-preview", Some(Table::KimiK3)),
+            ("kimi-k2-instruct", Some(Table::Kimi)),
+            ("step3-vl", Some(Table::Steptml)),
+            ("MiniMax-M3", Some(Table::MinimaxM3)),
+            ("MiniMax-M2.5", Some(Table::MinimaxM2)),
+            ("c4ai-command-r-plus", Some(Table::Command)),
+            ("Nemotron-3-Super", Some(Table::Qwen3Tagged)),
+            ("inkling-mini", Some(Table::Inkling)),
+            ("qwen-kimi", Some(Table::Qwen3)),
+            ("kimi-qwen", Some(Table::Qwen3)),
+            ("llama-4-scout", None),
+            ("mistral-large", None),
+            ("", None),
+        ] {
+            assert_eq!(thought_table_for_name_part(id), table, "{id}");
+        }
+        // A name marks one table by a part of the first kind and names another for its
+        // thought: the two lookups answer apart.
+        for (id, marked, thought) in [
+            ("llama-4-qwen3", Table::Llama4, Table::Qwen3),
+            ("llama-4-kimi", Table::Llama4, Table::Kimi),
+        ] {
+            assert_eq!(
+                table_for_name_part(id),
+                Some(NamePart::Whole(marked)),
+                "{id}"
+            );
+            assert_eq!(thought_table_for_name_part(id), Some(thought), "{id}");
         }
     }
 }

@@ -756,8 +756,8 @@ class TestOpenAIPythonicFunctionCalling:
     """Tests for pythonic function calling format.
 
     The gateway-wide ``pythonic`` name reads this model ahead of the registry's own table
-    (``json``) under Symphony too: no table answers to it, so it keeps the legacy parsers, whose
-    pythonic parser reads the list, as on the ``--parser legacy`` lane.
+    (``json``) under Symphony too: the ``llama4`` table answers to it and reads the list; on the
+    ``--parser legacy`` lane the older pythonic parser reads it.
     """
 
     def test_pythonic_tool_call_prompt(self, model, api_client):

@@ -871,10 +871,10 @@ mod api_routing_tests {
 
     /// The reasoning route under six names, each with a thought between its tags, with the
     /// closing tag alone and with no tag; a route carries no prompt to say where a text begins.
-    /// `deepseek_r1`, `qwen3_thinking` and `step3` are names no table answers to: their older
-    /// parsers begin inside the thought, so a text with no tag is a thought whole. The tables of
-    /// `qwen3` and `kimi_thinking` begin inside the thought where the closing tag comes first,
-    /// and a text with no tag is the answer. `minimax` reads with the table of its family's
+    /// `deepseek_r1` and `qwen3_thinking` are names no table answers to: their older parsers
+    /// begin inside the thought, so a text with no tag is a thought whole. The tables of
+    /// `qwen3`, `kimi_thinking` and `step3` begin inside the thought where the closing tag comes
+    /// first, and a text with no tag is the answer. `minimax` reads with the table of its family's
     /// current line, whose thought has other tags: these tags are text.
     #[tokio::test]
     async fn a_thought_name_reads_its_tag_pair_the_closing_tag_alone_and_no_tag() {
@@ -893,7 +893,7 @@ mod api_routing_tests {
             ("qwen3_thinking", none, "", none),
             ("step3", pair, "answer", "plan"),
             ("step3", close, "answer", "plan"),
-            ("step3", none, "", none),
+            ("step3", none, none, ""),
             ("qwen3", pair, "answer", "plan"),
             ("qwen3", close, "answer", "plan"),
             ("qwen3", none, none, ""),
@@ -912,6 +912,36 @@ mod api_routing_tests {
             assert_eq!(body, read, "{name}: {text}");
         }
         ctx.shutdown().await;
+    }
+
+    /// A text that closes a thought it never opened (`plan</think>answer`), through each route
+    /// under `step3`, a name of both kinds that a table answers to. A route carries no prompt,
+    /// so the table is told that nothing is open, and it takes the closing tag for the end of a
+    /// thought, as the older parser of the name does, which begins inside its thought. Under
+    /// either parser choice the reasoning route answers the thought and the answer, and the
+    /// function-call route, which leaves a thought to the reasoning route, hands the text on
+    /// whole.
+    #[tokio::test]
+    async fn a_text_that_closes_a_thought_it_never_opened_reads_alike_on_each_route() {
+        let text = "plan</think>answer";
+        let tools = weather_tools();
+        let mut read = Vec::new();
+        for choice in [ParserChoice::Legacy, ParserChoice::Symphony] {
+            let mut config = ParserTestContext::config();
+            config.parser = choice;
+            let ctx = ParserTestContext::new_with_config(config, vec![]).await;
+            let app = ctx.create_app();
+            let payload = json!({"text": text, "reasoning_parser": "step3"});
+            let reasoning = answer(&app, "/parse/reasoning", payload).await;
+            let payload = json!({"text": text, "tool_call_parser": "step3", "tools": tools});
+            let calling = answer(&app, "/parse/function_call", payload).await;
+            read.push((reasoning, calling));
+            ctx.shutdown().await;
+        }
+        let told = json!({"normal_text": "answer", "reasoning_text": "plan", "success": true});
+        let handed_on = json!({"remaining_text": text, "tool_calls": [], "success": true});
+        let both = ((StatusCode::OK, told), (StatusCode::OK, handed_on));
+        assert_eq!(read, [both.clone(), both]);
     }
 
     /// The size limit of a table's read, on the reasoning route under `qwen3`. A text of exactly
