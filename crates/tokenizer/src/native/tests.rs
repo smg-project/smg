@@ -5333,12 +5333,17 @@ fn callers_of_texts_they_encode_themselves_are_counted() {
         "the text is not one the calling thread encodes alone"
     );
     let together = std::sync::Barrier::new(LEARNED_FROM_THREADS);
+    // Each caller stays alive until all of them have encoded: a thread that
+    // had ended could hand its place, and its piece cache, to the next.
+    let all_called = std::sync::Barrier::new(LEARNED_FROM_THREADS);
     let ids_of_callers: Vec<Vec<u32>> = std::thread::scope(|scope| {
         let callers: Vec<_> = (0..LEARNED_FROM_THREADS)
             .map(|_| {
                 scope.spawn(|| {
                     together.wait();
-                    native.encode(Some(model), &text, false).expect("ids")
+                    let ids = native.encode(Some(model), &text, false).expect("ids");
+                    all_called.wait();
+                    ids
                 })
             })
             .collect();
