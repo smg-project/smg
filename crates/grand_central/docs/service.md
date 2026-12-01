@@ -713,9 +713,12 @@ For example, the watch may start again while a request is running. Its lease sta
 - The wait starts again at 250 ms once the watch tells an event at a place. A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 - A watch that fails while the session stands opens again on that session, behind the same wait. The asks the session carries go on.
 - `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
+- `under_controller(objects)` hands a cell with what the host's requests ask through: the keeper's link and the host's `Objects`. A request takes its own from the cell with `get()` and keeps it until its last report.
 - `read_pushes()` starts the reader of [a pushed policy spec](#a-pushed-policy-spec) on a blocking thread, with what `apply_pushes` takes. Call it once: a second call starts no reader, drops its function and logs one warning.
-- `stop()` ends that reader first and waits for it, for one push at most: a push that waits behind that one is not read. Then it ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
-- A keeper that is dropped without `stop()` ends both without the wait. The reader does not hold a runtime that ends.
+- `stop()` is the host's one call at its leave, and it keeps this order. It empties each cell first, so a request behind it asks no controller and its host decides it.
+- Then it ends that reader and waits for it, for one push at most: a push that waits behind that one is not read. Then it ends the task.
+- A session that stands ends with the link's last clone, so a request in flight still reports its end. A clone of `link()` that the host keeps for long holds the session up past the stop: the cell is the clone that goes there.
+- A keeper that is dropped without `stop()` empties its cells and ends both without the wait. The reader does not hold a runtime that ends.
 
 ## Worker credentials
 

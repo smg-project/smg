@@ -39,8 +39,6 @@ use tokio::sync::broadcast::error::RecvError;
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, info};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::policies::UnderController;
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, ParserChoice, RouterConfig},
@@ -124,7 +122,8 @@ pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ListFollower {
     /// Ends the gateway's side of its controller and waits for it
-    /// ([`LinkKeeper::stop`]): the reader of the pushed specs first, on its
+    /// ([`LinkKeeper::stop`]): the cell the gateway's requests ask through
+    /// is emptied first, then the reader of the pushed specs ends, on its
     /// blocking thread, then the keeper's task. The link's last clone goes
     /// with them, so the session ends here, and the controller reads its
     /// end. The start's exit calls this behind the drain: the worker list
@@ -1490,12 +1489,10 @@ impl AppContextBuilder {
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
             let denied = config.denied_view_headers().map(str::to_owned);
-            // The registry's cell: a request's ask of the controller goes
-            // through the link, and names each worker by the holder's record.
-            policies.set_controller(UnderController {
-                link: keeper.link().clone(),
-                objects,
-            });
+            // The registry's cell is the keeper's: a request's ask of the
+            // controller goes through the link, and names each worker by
+            // the holder's record. The keeper empties it where it stops.
+            policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 policies.put_pushed(engine, &workers, document, spec)
