@@ -1,9 +1,9 @@
 use std::{
-    future::poll_fn,
+    future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -14,13 +14,14 @@ use http_body::Frame;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
+    task::coop::{consume_budget, has_budget_remaining},
 };
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
     connection::{
-        drive, open, Connection, End, CONNECTION_WINDOW, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
-        STREAM_WINDOW,
+        drive, open, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW, KEEPALIVE_INTERVAL,
+        KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
@@ -922,6 +923,165 @@ async fn pings_go_out_on_the_interval_while_the_peer_answers_them() {
         !driven.is_finished(),
         "the connection outlives many intervals"
     );
+    assert!(
+        pings.load(Ordering::SeqCst) >= 3,
+        "pings on the interval: {}",
+        pings.load(Ordering::SeqCst)
+    );
+    driven.abort();
+}
+
+/// A waker that records that it was woken.
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The frames of a busy connection do not ask the keep-alive clock: the
+/// peer sends pings one at a time and waits for each answer, so the
+/// connection's task is polled at least once a ping, and the clock is asked
+/// once, where it takes its waker. The clock of the test stands still.
+#[tokio::test(start_paused = true)]
+async fn a_connection_under_frames_asks_its_clock_once_an_interval() {
+    const FRAMES: u64 = 64;
+    CLOCK_POLLS.with(|polls| polls.set(0));
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
+    let peer = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut preface = [0u8; 24];
+        reader
+            .read_exact(&mut preface)
+            .await
+            .expect("client preface");
+        write_frame(&mut writer, 0x4, 0, 0, &[]).await;
+        for n in 0..FRAMES {
+            write_frame(&mut writer, 0x6, 0, 0, &n.to_be_bytes()).await;
+            loop {
+                let (kind, flags, _id, payload) =
+                    read_frame(&mut reader).await.expect("the client answers");
+                match kind {
+                    0x4 if flags & 0x1 == 0 => write_frame(&mut writer, 0x4, 0x1, 0, &[]).await,
+                    0x6 if flags & 0x1 == 0x1 && payload == n.to_be_bytes() => break,
+                    _ => {}
+                }
+            }
+        }
+    });
+    let (_connection, mut driver) = open(client_io, STREAM_WINDOW, CONNECTION_WINDOW)
+        .await
+        .expect("h2 handshake");
+    let ping_pong = driver.ping_pong().expect("the connection's pings");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only connection task, aborted below"
+    )]
+    let driven = tokio::spawn(drive_alone(
+        driver,
+        ping_pong,
+        KEEPALIVE_INTERVAL,
+        KEEPALIVE_TIMEOUT,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .expect("every ping is answered")
+        .expect("the peer");
+    assert_eq!(
+        CLOCK_POLLS.with(std::cell::Cell::get),
+        1,
+        "the clock is asked once an interval, not once a frame"
+    );
+    driven.abort();
+}
+
+/// A connection polled under another waker arms its clock there: the clock
+/// wakes the waker of the last poll. The test's clock is paused and runs on
+/// to the next timer whenever every task waits.
+#[tokio::test(start_paused = true)]
+async fn a_connection_polled_under_another_waker_arms_its_clock_there() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let pings = Arc::new(AtomicUsize::new(0));
+    #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
+    tokio::spawn(serve_frames(server_io, true, Arc::clone(&pings)));
+    let (_connection, mut driver) = open(client_io, STREAM_WINDOW, CONNECTION_WINDOW)
+        .await
+        .expect("h2 handshake");
+    let ping_pong = driver.ping_pong().expect("the connection's pings");
+    let mut driven = std::pin::pin!(drive_alone(
+        driver,
+        ping_pong,
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    ));
+    let (first, second) = (Arc::new(Woken::default()), Arc::new(Woken::default()));
+    let first_waker = std::task::Waker::from(Arc::clone(&first));
+    let second_waker = std::task::Waker::from(Arc::clone(&second));
+    // The handshake settles under the first waker.
+    for _ in 0..32 {
+        assert!(driven
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert!(driven
+        .as_mut()
+        .poll(&mut Context::from_waker(&second_waker))
+        .is_pending());
+    tokio::task::yield_now().await;
+    assert!(
+        !second.0.load(Ordering::SeqCst),
+        "the connection is quiet before the interval ends"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        second.0.load(Ordering::SeqCst),
+        "the clock wakes the waker of the last poll"
+    );
+}
+
+/// A clock turned away on a spent task budget holds no waker and is asked
+/// again: the pings go out on the interval behind a first poll that found
+/// the budget spent. The connection is driven in a spawned task, whose
+/// waker reads as one waker at every poll; the test's clock is paused.
+#[tokio::test(start_paused = true)]
+async fn a_clock_turned_away_on_a_spent_budget_is_asked_again() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let pings = Arc::new(AtomicUsize::new(0));
+    #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
+    tokio::spawn(serve_frames(server_io, true, Arc::clone(&pings)));
+    let (_connection, mut driver) = open(client_io, STREAM_WINDOW, CONNECTION_WINDOW)
+        .await
+        .expect("h2 handshake");
+    let ping_pong = driver.ping_pong().expect("the connection's pings");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only connection task, aborted below"
+    )]
+    let driven = tokio::spawn(async move {
+        let mut driven = std::pin::pin!(drive_alone(
+            driver,
+            ping_pong,
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+        ));
+        // The first poll of the connection finds the task's budget spent.
+        poll_fn(|cx| {
+            while has_budget_remaining() {
+                let _ = std::pin::pin!(consume_budget()).poll(cx);
+            }
+            assert!(driven.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        driven.await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!driven.is_finished(), "the connection lives");
     assert!(
         pings.load(Ordering::SeqCst) >= 3,
         "pings on the interval: {}",
