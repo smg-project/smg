@@ -176,7 +176,8 @@ impl PoolRecords {
         // asked again behind them: where a worker of either published a
         // veto meanwhile the draw gives up, and the whole pass behind it
         // reads its workers. A pair read whole reads each row it writes
-        // from its worker object.
+        // behind those answers too: from its worker object, or from the
+        // state its list keeps of the worker where the list stands then.
         if RESTS && !stand() {
             return None;
         }
@@ -187,8 +188,8 @@ impl PoolRecords {
         if decode_rows.len() < decodes.len() {
             decode_rows.resize(decodes.len(), Candidate::default());
         }
-        let prefill_singly = Singly::new(&prefills.reported, prefill_workers, prefill_live);
-        let decode_singly = Singly::new(&decodes.reported, decode_workers, decode_live);
+        let prefill_singly = Singly::new(prefills, prefill_workers, prefill_live);
+        let decode_singly = Singly::new(decodes, decode_workers, decode_live);
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
             prefill_singly.write(fixed, row);
             prefill_stamp(row);

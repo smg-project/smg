@@ -1279,7 +1279,7 @@ lends the engine in the same type **[built]**.
 | Structure | Written by | Read by classic | Read by the engine |
 |---|---|---|---|
 | a model's worker list | the registry, at each membership change | yes | yes, the same list |
-| the worker object's state | health checker, load monitor, load guard (on a controller, the leases on file), outcomes | yes | yes, at each decision, and once more for each worker of a target the placement call tests behind the pick; the rows of a pair's decision and of an encode request's are filled with no read of it where every worker of their lists has published that it is available and no stage reads a count |
+| the worker object's state | health checker, load monitor, load guard (on a controller, the leases on file), outcomes | yes | yes, at each decision, and once more for each worker of a target the placement call tests behind the pick; the rows of a pair's decision and of an encode request's are filled with no read of it where every worker of their lists has published that it is available and no stage reads a count; where a stage reads one, such a list's count is read of each worker's own state |
 | `LoadSnapshot` | the load monitor | `least_load`, `cache_aware`, `power_of_two` | yes, the latest snapshot; a controller's deciding thread gives it with each request, where the document keeps no report |
 | the index of cache events | the workers' event streams | `cache_aware` | yes, through `CacheIndex`; a controller lends its engine the index in its worker host's KV tables (`worker_host/kv_read.rs`) |
 | the two trees | the deciding policy: classic's, or the engine inside the tree's walk | `cache_aware` | the host's own trees, lent: the token tree **[built]**, the string tree **[built]** |
@@ -1565,6 +1565,12 @@ reads its workers as it did.
 An encode request that states several items is read from the worker objects all the same
 where an encoder of its list hands a prepared input on. The spread takes the encoders by
 their count of requests under every profile, and a record written ready states no count.
+
+A decision that reads a count reads no worker object's routing state either, where every worker
+of the list has published that it is available. The list keeps the handle of each worker's own
+state from its making (`Worker::runtime_state`). The record is written ready, and its count of
+requests in flight is one load of that state (`PoolRecords::counted`). A list that holds a
+worker of a host's own type, or a worker under a published veto, is read object by object.
 
 The field `engine` numbers the list's data-parallel engines: records that state one number are
 ranks of one engine. `InProcess` writes the numbers once for a list, where it finds the list's
