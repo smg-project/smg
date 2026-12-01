@@ -140,11 +140,11 @@ fn a_canary_beside_a_match_draws_no_request_that_names_another_profile() {
 }
 
 /// A header reader that panics while the call finds a named request's
-/// binding costs that request alone. The call makes the request for that
+/// binding costs that request alone. The call reads the request for that
 /// lookup under the engine's catch, as its decision is made: it answers a
 /// fault, the engine counts it as a decision's, and the next request is
-/// placed. The spec's view shows a stage one header, so a request's making
-/// reads it.
+/// placed. The spec's view shows a stage one header, so the lookup reads
+/// it, as a match may ask it.
 #[test]
 fn a_header_reader_that_panics_in_the_lookup_costs_its_request_alone() {
     /// The header the spec's view shows.
@@ -238,6 +238,75 @@ fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
     let (profile, read) = reads(FIRST_ALLOWED, true);
     assert_eq!(profile, "turns");
     assert!(read > plain.1, "{read} reads under the word, {plain:?}");
+}
+
+/// The call finds a named request's binding by every fact a match reads,
+/// as the request's host states each: its tenant, a header of the view,
+/// its priority band and the size of a prompt, here one of text. Each of
+/// the first four bindings asks one of them and says the word, and the
+/// last takes the rest and is locked. A request one of the four takes is
+/// decided by the profile it names, under that binding. A request that
+/// states none of the four falls to the last, and its name is ignored.
+/// The host is one that states a tenant and a band.
+#[test]
+fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "first":{"filter":["healthy"],"pick":"passthrough"},
+          "shade":{"filter":["healthy"],"pick":"passthrough"},
+          "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","tenant":"acme"},"profile":"first","override":"allowed"},
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
+           "profile":"first","override":"allowed"},
+          {"match":{"model":"*","priority":{"min":10}},"profile":"first","override":"allowed"},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},
+           "profile":"first","override":"allowed"},
+          {"match":{"model":"*"},"profile":"shade"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .stating_tenants()
+        .stating_priorities();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(applied.expect("the spec validates")));
+    let members = PublishedList::new(pool(4));
+    // What decided one request that names `turns`, and under which binding.
+    let named = |tenant: Option<&str>,
+                 priority: i32,
+                 headers: &dyn HeaderRead,
+                 text: Option<&str>,
+                 id: &str| {
+        let request = PlaceRequest {
+            tenant,
+            priority,
+            headers,
+            prompt: Prompt {
+                text,
+                ..Prompt::NONE
+            },
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placed = engine.place_overriding(&request, b"turns");
+        let profile = placed.expect("a placement").profile;
+        let record = engine.explained(id.as_bytes());
+        (profile, record.expect("the decision is kept").binding)
+    };
+    let (gold, bronze) = ([("x-tier", "gold")], [("x-tier", "bronze")]);
+    let (long, short) = ("x".repeat(32), "x".repeat(31));
+    let by_tenant = named(Some("acme"), 0, &(), None, "tenant");
+    assert_eq!(by_tenant, ("turns", Some(0)));
+    let by_header = named(None, 0, &gold, None, "header");
+    assert_eq!(by_header, ("turns", Some(1)));
+    let by_band = named(None, 10, &(), None, "band");
+    assert_eq!(by_band, ("turns", Some(2)));
+    let by_size = named(None, 0, &(), Some(long.as_str()), "size");
+    assert_eq!(by_size, ("turns", Some(3)));
+    // None of the four takes this one: the locked binding ignores its name.
+    let rest = named(Some("other"), 9, &bronze, Some(short.as_str()), "rest");
+    assert_eq!(rest, ("shade", Some(4)));
 }
 
 /// The spec in force says what a named request reads, beside a match too.

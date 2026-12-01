@@ -123,6 +123,11 @@ impl RequestMatch {
     /// Whether every field holds for the request of `facts`. The prompt's
     /// size is the one every stage reads ([`RequestFacts::prompt_size`]):
     /// the count of token ids, else the text's bytes over four.
+    ///
+    /// Each fact read here is stated a second time where the placing call
+    /// finds a binding with no request made (`Made::matched`, in the
+    /// engine's `place` module): a field added here is stated there too.
+    /// A debug build asserts at each making that the two find one binding.
     fn holds(&self, facts: &RequestFacts<'_>) -> bool {
         let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
         let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);

@@ -26,6 +26,14 @@
 //! the request's bare facts ([`Made::bare`]), under a seed drawn as a
 //! making draws it.
 //!
+//! What a binding's match reads of a request is stated in one more place,
+//! with no request made ([`Made::matched`]). A request that names its
+//! profile, under a document where no one binding answers for its model,
+//! has its binding found by those facts ahead of its decision
+//! ([`InProcess::place_overriding`]). A debug build asserts at each making
+//! that those facts and the facts made find one binding
+//! ([`Made::found_alike`]).
+//!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
 //! ([`Prompt::entry`]), by its own rule for a cache partition, and a
@@ -1048,6 +1056,57 @@ impl<'r, 'a> Made<'r, 'a> {
         whole.as_ref()
     }
 
+    /// What a binding's match reads of the request, in facts that hold
+    /// nothing else: its model, its phase, its tenant, its priority band,
+    /// the headers the view shows and the prompt's size. Each is stated as
+    /// the request's making states it ([`RequestMaker::make`]): the
+    /// headers are the list that making takes, and the size is the count
+    /// of the prompt's token ids, else its text's length in bytes. No
+    /// block is hashed and no character of a text is counted: no match
+    /// reads either. So the binding these facts find is the one the
+    /// request's decision finds by the facts made, with no request made
+    /// for the lookup.
+    fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+        let request = self.request;
+        let prompt = request.prompt;
+        RequestFacts {
+            model: request.model,
+            phase: request.phase(),
+            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            priority: request.priority,
+            headers: self.shown_unkeyed(spec),
+            prompt_tokens: prompt_tokens_of(prompt.tokens),
+            prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
+            ..RequestFacts::default()
+        }
+    }
+
+    /// The headers of `spec`'s view that the request carries, each read
+    /// off the request: the list a making takes where it holds no key's
+    /// text to state a header by ([`shown`]). Made once, and none for a
+    /// view that lists no header.
+    fn shown_unkeyed(&self, spec: &AppliedSpec) -> &[Header<'a>] {
+        if spec.view_headers().next().is_none() {
+            return &[];
+        }
+        let read = self.request.headers;
+        self.headers.get_or_init(|| shown(spec, read, |_| None))
+    }
+
+    /// Whether the binding found with no request made ([`Self::matched`])
+    /// is the one the made `facts` find, under a document that matches on
+    /// a fact of the request: the two statements of one request agree. A
+    /// debug build asserts it at each making, so a fact a match comes to
+    /// read is stated in both places.
+    fn found_alike(&self, spec: &AppliedSpec, facts: &RequestFacts<'_>) -> bool {
+        let engine = spec.engine();
+        if !engine.matches_requests() {
+            return true;
+        }
+        let ahead = engine.binding_position_of(&self.matched(spec), facts.phase);
+        ahead == engine.binding_position_of(facts, facts.phase)
+    }
+
     /// The request's routing value and its client's value, by the sources
     /// its binding names in `spec`, the decision's document, with where the
     /// value a ring places it by stands on a ring, as `place` answers for
@@ -1623,6 +1682,12 @@ impl RequestMaker for Made<'_, '_> {
                 items.holds_decode_to_images(request.media.holds_pixels())
                     || splits(&items, request.demands)
             });
+        // A binding found ahead of a making is found by the facts stated
+        // there, and the decision finds one by the facts made here.
+        debug_assert!(
+            self.found_alike(spec, &facts),
+            "the facts stated with no request made find the binding the made request finds"
+        );
         Request {
             id: request.request_id.map_or(&[], str::as_bytes),
             facts,

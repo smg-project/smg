@@ -74,11 +74,12 @@ impl InProcess {
     /// - Under a document a binding of which matches by a fact of the
     ///   request, the binding whose word counts is the one that takes the
     ///   request: the first in the document's order that names its model
-    ///   and its phase and whose every field holds for it. Where the
-    ///   model's first binding asks such a fact, the request is made once
-    ///   more to find that binding, ahead of its decision. The call looks
-    ///   only under a document a binding of which says the word: under any
-    ///   other the name is ignored, and nothing is looked up for it.
+    ///   and its phase and whose every field holds for it. Where no one
+    ///   binding answers for the request's model, the call finds that
+    ///   binding ahead of the decision, by what a match reads of the
+    ///   request: no request is made for it. It looks only under a
+    ///   document a binding of which says the word: under any other the
+    ///   name is ignored.
     ///
     /// The call reads the document in force once. The name is looked up in
     /// that document, and the request is decided under it. A document put
@@ -203,10 +204,12 @@ impl InProcess {
     }
 
     /// The place of the binding that takes `request` under `document`, by
-    /// the request's facts ([`Engine::binding_position_of`]): the lookup of
-    /// a request whose model's first binding asks a fact of it. The request
-    /// is made once for it, under the engine's catch and as a decision
-    /// makes it: a fact of a request is made in one place.
+    /// what a binding's match reads of the request
+    /// ([`Engine::binding_position_of`]): the lookup of a request whose
+    /// model's first binding asks a fact of it. Those facts are stated as
+    /// the request's making states them (`Made::matched`), under the
+    /// engine's catch: the view's headers are read off the request here.
+    /// No request is made for the lookup.
     ///
     /// The request's decision finds its binding again, under the document
     /// held for the name. The two findings agree: the two documents differ
@@ -222,11 +225,10 @@ impl InProcess {
         document: &InForce,
         request: &PlaceRequest<'_>,
     ) -> Result<Option<u32>, Unplaced> {
-        let (own, maker) = (self.under(document), Made::new(self, request, &[]));
+        let maker = Made::new(self, request, &[]);
         let found = self.caught(|| {
-            let made = own.made(&maker);
-            let engine = document.spec.engine();
-            Ok(engine.binding_position_of(&made.facts, request.phase()))
+            let (engine, phase) = (document.spec.engine(), request.phase());
+            Ok(engine.binding_position_of(&maker.matched(&document.spec), phase))
         });
         found.map_err(Unplaced::Refused)
     }

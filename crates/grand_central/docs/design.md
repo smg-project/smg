@@ -227,7 +227,8 @@ A named request reads what its profile reads. So for such a binding the engine's
 `needs_for_phase` and `needs_rows` hold every profile's needs.
 Under a document a binding of which states a fact of the request, the binding a name stands in
 is the one that takes the request. The call asks the model first. Where no one binding answers
-for the model, it makes the request once and finds the binding by the request's facts. It looks
+for the model, it finds the binding by what a match reads of the request: the prompt's size, the
+tenant, the priority band and the headers the view shows. It makes no request for that. It looks
 only under a document a binding of which says the word: under any other the name is ignored, and
 the call decides as it does for a request that names none. The
 decision finds the same binding again under the held document: the two documents differ in that
