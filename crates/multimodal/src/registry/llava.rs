@@ -38,8 +38,8 @@ enum VisionTower {
     /// A CLIP-style tower: a fixed-size crop, one feature token per patch,
     /// the `<image>` placeholder repeated.
     Clip,
-    /// The Pixtral tower: the image at its own aspect ratio within
-    /// `longest_edge`, one `[IMG]` per patch, `[IMG_BREAK]` closing every
+    /// The Pixtral tower: the image at its own aspect ratio within the box
+    /// its `size` names, one `[IMG]` per patch, `[IMG_BREAK]` closing every
     /// row of patches and `[IMG_END]` closing the last.
     Pixtral,
 }
@@ -172,7 +172,7 @@ impl ModelProcessorSpec for LlavaSpec {
     }
 
     /// The processor of the checkpoint's vision tower: the Pixtral processor
-    /// for a Pixtral tower (its `longest_edge` and `patch_size` from the
+    /// for a Pixtral tower (its `size` box and `patch_size` from the
     /// preprocessor config), the LLaVA processor otherwise.
     fn vision_processor(
         &self,
@@ -653,6 +653,79 @@ mod tests {
         assert_eq!(bare, grid(&config, &tower_config(map)));
     }
 
+    /// The Pixtral tower fits an image into the box its `size` names, a bound
+    /// for each side: `longest_edge` bounds both, `height` and `width` each
+    /// their own, a bare number both. The first seven rows are the tensors of
+    /// the reference image processor for a 1000 x 700 picture; the eighth
+    /// spelling it refuses, and it reads here as the bare number the config
+    /// reader hands on in that form. The last four it refuses as well; they
+    /// hold the order of the spellings: `longest_edge` ahead of `height` with
+    /// `width`, those two ahead of a lone `shortest_edge`, and one of the two
+    /// alone names no box.
+    #[test]
+    fn the_pixtral_tower_fits_an_image_into_the_box_its_size_names() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use crate::Modality;
+
+        let registry = ModelRegistry::new();
+        let tokenizer = pixtral_tokenizer();
+        let config = pixtral_config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let spec = registry.lookup(&metadata).expect("llava spec");
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(1000, 700, Rgb([90, 120, 200])));
+        for (size, height, width) in [
+            (r#"{"longest_edge": 1024}"#, 704, 1008),
+            (r#"{"longest_edge": 448}"#, 320, 448),
+            (r#"{"height": 448, "width": 448}"#, 320, 448),
+            ("448", 320, 448),
+            (r#"{"height": 448, "width": 320}"#, 224, 320),
+            (r#"{"height": 320, "width": 448}"#, 320, 448),
+            (r#"{"height": 224, "width": 448}"#, 224, 320),
+            (r#"{"shortest_edge": 448}"#, 320, 448),
+            (
+                r#"{"longest_edge": 448, "height": 224, "width": 224}"#,
+                320,
+                448,
+            ),
+            (
+                r#"{"height": 448, "width": 320, "shortest_edge": 224}"#,
+                224,
+                320,
+            ),
+            (r#"{"height": 448}"#, 704, 1008),
+            (r#"{"width": 448}"#, 704, 1008),
+        ] {
+            let preprocessor =
+                PreProcessorConfig::from_json(&format!(r#"{{"size": {size}}}"#)).unwrap();
+            let processor = spec
+                .vision_processor(&config, &preprocessor, Modality::Image)
+                .unwrap();
+            let preprocessed = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                preprocessed.encoder_input.shape(),
+                &[1, 3, height, width],
+                "size {size}"
+            );
+            let (rows, cols) = (height / 16, width / 16);
+            assert_eq!(
+                preprocessed.feature_token_counts,
+                vec![rows * cols],
+                "size {size}"
+            );
+            let replacements = spec.prompt_replacements(&metadata, &preprocessed).unwrap();
+            assert_eq!(
+                replacements[0].tokens.len(),
+                rows * cols + rows,
+                "size {size}"
+            );
+        }
+    }
+
     #[test]
     fn a_bare_crop_size_is_the_square_tile_of_llava_next() {
         let pinpoints = json!([[336, 672], [672, 336], [672, 672], [1008, 336], [336, 1008]]);
@@ -718,6 +791,53 @@ mod tests {
             out.encoder_input.shape().to_vec(),
             out.feature_token_counts.clone(),
         )
+    }
+
+    /// A zero side in `height` and `width`, in a bare number or in a lone
+    /// `shortest_edge` names no box: the stock bound of 1,024 stands for it,
+    /// as it did before those spellings were read. A side of one is a box,
+    /// and `longest_edge` keeps its own reading of a zero.
+    #[test]
+    fn a_zero_side_of_the_pixtral_size_keeps_the_stock_box() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use crate::Modality;
+
+        let registry = ModelRegistry::new();
+        let tokenizer = pixtral_tokenizer();
+        let config = pixtral_config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let spec = registry.lookup(&metadata).expect("llava spec");
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(1000, 700, Rgb([90, 120, 200])));
+        for (size, height, width) in [
+            (r#"{"height": 0, "width": 448}"#, 704, 1008),
+            (r#"{"height": 448, "width": 0}"#, 704, 1008),
+            ("0", 704, 1008),
+            (r#"{"shortest_edge": 0}"#, 704, 1008),
+            (r#"{"height": 1, "width": 448}"#, 16, 16),
+            (r#"{"longest_edge": 0}"#, 16, 16),
+        ] {
+            let preprocessor =
+                PreProcessorConfig::from_json(&format!(r#"{{"size": {size}}}"#)).unwrap();
+            let processor = spec
+                .vision_processor(&config, &preprocessor, Modality::Image)
+                .unwrap();
+            let preprocessed = processor.preprocess(&[&image]).unwrap();
+            assert_eq!(
+                preprocessed.encoder_input.shape(),
+                &[1, 3, height, width],
+                "size {size}"
+            );
+            assert_eq!(
+                preprocessed.feature_token_counts,
+                vec![(height / 16) * (width / 16)],
+                "size {size}"
+            );
+        }
     }
 
     fn pixtral_tokenizer() -> TestTokenizer {
