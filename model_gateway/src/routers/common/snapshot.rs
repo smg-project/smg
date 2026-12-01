@@ -226,9 +226,6 @@ pub struct ModelWorkerSnapshot {
     /// The compatible prefill/decode pairs per wire and pairing mode, built
     /// once from the pools above (see [`PdPairIndex`]).
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
-    /// Whether a worker of this generation serves a Harmony model, kept from
-    /// the first request's reading (see [`Self::harmony`]).
-    harmony: OnceLock<bool>,
     /// The pools' window floors, each kept with the model id it was read
     /// for (see [`Self::window_floor`]).
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
@@ -258,7 +255,6 @@ impl ModelWorkerSnapshot {
             pools: std::array::from_fn(|_| OnceLock::new()),
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
-            harmony: OnceLock::new(),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: OnceLock::new(),
             media: OnceLock::new(),
@@ -268,24 +264,13 @@ impl ModelWorkerSnapshot {
         }
     }
 
-    /// Whether a worker of this membership generation serves a Harmony
-    /// model: `decide` reads the snapshot's workers on the first request
-    /// after the membership change, every request after it reads the kept
-    /// answer. A registration, a removal and a property rebuild each publish
-    /// a new snapshot, and so does a model refresh that changes a worker's
-    /// cards in place ([`WorkerRegistry::refresh_models`]), so the
-    /// per-worker card scans run once, not per request. The rule itself
-    /// stays with the router's detector.
-    pub(crate) fn harmony(&self, decide: impl FnOnce(&[Arc<dyn Worker>]) -> bool) -> bool {
-        *self.harmony.get_or_init(|| decide(&self.all))
-    }
-
     /// The window floor of `pool` for `model_id`: `read` reads the pool's
     /// workers on the first request after the membership change, every
     /// request after it reads the kept figure. Whatever changes a card
-    /// publishes a new snapshot (see [`Self::harmony`]). The rule that reads
-    /// a worker's window stays with the pipeline's context check, as
-    /// `harmony`'s stays with the router's detector.
+    /// publishes a new snapshot: a registration, a removal and a property
+    /// rebuild each do, and so does a model refresh that changes a worker's
+    /// cards in place ([`WorkerRegistry::refresh_models`]). The rule that
+    /// reads a worker's window stays with the pipeline's context check.
     ///
     /// The figure is kept with the model id it was read for, as spelled: a
     /// worker answers an id by the card that matches it and, with none, by
@@ -315,10 +300,9 @@ impl ModelWorkerSnapshot {
     /// them on the first request after the membership change, every request
     /// after it reads the kept answers, so preparing a request walks no
     /// worker, whatever the size of the fleet. Whatever changes a card
-    /// publishes a new snapshot (see [`Self::harmony`]), and a worker's
+    /// publishes a new snapshot (see [`Self::window_floor`]), and a worker's
     /// labels are read once, at its construction. The rules stay with the
-    /// stage that prepares a request's reading, as `harmony`'s stays with
-    /// the router's detector.
+    /// stage that prepares a request's reading.
     ///
     /// The answers are kept with the model id they were read for, as
     /// spelled, like a window floor ([`Self::window_floor`]). `None` for
@@ -357,7 +341,7 @@ impl ModelWorkerSnapshot {
     /// there are. The HTTP router asks the snapshot of the whole membership
     /// alone. A built-in worker holds what the answers hang on from its
     /// construction (the cards and the rank of its spec), so whatever
-    /// changes one publishes a new snapshot (see [`Self::harmony`]). A
+    /// changes one publishes a new snapshot (see [`Self::window_floor`]). A
     /// worker of another type may change an answer on the handle this
     /// snapshot holds: `read` says `None` for a pool with one, and a caller
     /// that is told `None` reads that pool itself at every decision. The

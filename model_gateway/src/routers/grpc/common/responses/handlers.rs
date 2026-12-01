@@ -1,6 +1,6 @@
-//! Shared response handlers for both regular and harmony implementations
+//! Shared response handlers of the Responses implementation
 //!
-//! These handlers are used by both pipelines for retrieving and cancelling responses.
+//! These handlers retrieve and cancel stored responses.
 
 use axum::response::Response;
 

@@ -177,7 +177,8 @@ setting is ignored there.
 
 `router.parser` picks the parser that reads a chat completion's reasoning and
 tool calls: `symphony` (one table per model family, the gateway's default from
-the release after 1.13.0 on) or `legacy` (the older per-model parsers). Empty,
+the release after 1.13.0 on) or `legacy` (the older per-model parsers; a model
+whose cards mark a table is read by that table under either choice). Empty,
 the default, renders no `--parser`, so the image's own default applies and the
 value is safe on every image. A set value needs a gateway image of 1.13.0 or
 later: the flag arrived in 1.13.0 (with `legacy` as its default there), and an
@@ -354,7 +355,7 @@ shutdowns and local Ctrl+C exits. A value of 0 skips the propagation wait
 | `SmgNoHealthyWorker` | critical | no registered worker is healthy, or no worker is registered at all while the gateway's scrape is up, for `noHealthyWorkerFor` |
 | `SmgHighErrorRatio` | critical | the 5xx share of responses, the probe routes (`/health`, `/readiness`, `/liveness`) excluded, exceeds `errorRatio` for `errorRatioFor` |
 | `SmgHighRouterErrorRatio` | critical | the router's server-side failed share of its requests (upstream failures and streams that failed after their first token, which the edge counts as 200s; the client's own refusals are not counted) exceeds `errorRatio` for `errorRatioFor` |
-| `SmgTtftP99High` | critical | p99 time to first token of the gRPC router's streamed answers (the HTTP router records none; a collected answer, and a streamed Responses answer on the Harmony pipeline, records no first token) exceeds `ttftP99Seconds` for `ttftP99For`, evaluated per namespace and job |
+| `SmgTtftP99High` | critical | p99 time to first token of the gRPC router's streamed answers (the HTTP router records none; a collected answer records no first token) exceeds `ttftP99Seconds` for `ttftP99For`, evaluated per namespace and job |
 | `SmgKvUsageNearCapacity` | warning | a worker's KV token usage exceeds `kvUsage` for `kvUsageFor` |
 | `SmgCircuitBreakerOpen` | warning | a worker's circuit breaker is open or half-open for `circuitBreakerOpenFor` (a worker failing requests while passing its probes cycles between the two) |
 | `SmgAdmissionRejections` | warning | the concurrency limit's queue or the priority scheduler's per-class queues reject requests for `admissionRejectionsFor` |

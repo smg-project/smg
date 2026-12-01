@@ -75,6 +75,7 @@ impl BuildStage for TranscriptionRequestBuildingStage {
             FormatSetAside::default(),
             None,
             false,
+            Vec::new(),
             "transcription-",
             PlanSettings {
                 inject_pd_metadata: false,

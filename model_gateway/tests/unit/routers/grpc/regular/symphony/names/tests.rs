@@ -1416,20 +1416,73 @@ fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
 }
 
 #[test]
-fn under_the_legacy_parser_choice_a_table_the_cards_mark_reads_nothing() {
-    // The legacy choice is asked before any name or mark: the legacy parsers read the model.
+fn under_the_legacy_parser_choice_a_table_the_cards_mark_still_reads() {
+    // No legacy parser reads the format of a table the cards mark: the mark stands ahead of the
+    // legacy choice as it stands ahead of every name. With no mark the choice is asked before
+    // any name: the legacy parsers read the model, one the registry knows too.
     let no_flags = Names::default();
-    let names = ModelNames {
-        labels: Names {
-            table: Some(Table::GptOss),
-            ..pair(Some("mistral_v13"), None)
-        },
-        flags: &no_flags,
-        by_alias: &[],
+    let labels = pair(Some("mistral_v13"), None);
+    let read = |table: Option<Table>, model: &str| {
+        let names = ModelNames {
+            labels: Names {
+                table,
+                ..labels.clone()
+            },
+            flags: &no_flags,
+            by_alias: &[],
+        };
+        reads(ParserChoice::Legacy, &names, model, &templates())
+            .map(|format| format.map(|format| format.name().to_string()))
     };
     for model in ["acme/served-name", "Qwen/Qwen3-8B"] {
-        let read = reads(ParserChoice::Legacy, &names, model, &templates())
-            .map(|format| format.map(|format| format.name().to_string()));
-        assert_eq!(read, Ok(None), "{model}");
+        assert_eq!(
+            read(Some(Table::GptOss), model),
+            Ok(Some("gpt_oss".to_string())),
+            "{model}"
+        );
+        assert_eq!(read(None, model), Ok(None), "{model}");
+    }
+}
+
+/// A model marks its table itself by its cards or by its name in the registry, and by nothing
+/// else: a name of the labels or the flags that decides, the name of the same table too, is no
+/// mark of the model's.
+#[test]
+fn a_model_marks_its_table_by_its_cards_or_by_its_name_and_by_no_parser_name() {
+    let known = "Qwen/Qwen3-8B";
+    let unknown = "acme/served-name";
+    assert_eq!(table_for(known), Some(Table::Qwen3));
+    assert_eq!(table_for(unknown), None);
+    let none = Names::default();
+    let named = pair(Some("gpt_oss"), None);
+    let same = pair(Some("qwen3"), None);
+    let marked = Names {
+        table: Some(Table::GptOss),
+        ..Names::default()
+    };
+    fn labeled<'a>(labels: &Names, flags: &'a Names) -> ModelNames<'a> {
+        ModelNames {
+            labels: labels.clone(),
+            flags,
+            by_alias: &[],
+        }
+    }
+    for (way, labels, flags, model, marks) in [
+        ("the cards", &marked, &none, unknown, true),
+        ("the cards over a flag", &marked, &named, unknown, true),
+        ("the registry", &none, &none, known, true),
+        ("a label", &named, &none, unknown, false),
+        ("a label over the registry", &named, &none, known, false),
+        ("a label of its table", &same, &none, known, false),
+        ("a flag", &none, &named, unknown, false),
+        ("a flag over the registry", &none, &named, known, false),
+        ("a flag of its table", &none, &same, known, false),
+        ("no table", &none, &none, unknown, false),
+    ] {
+        assert_eq!(
+            marked_by_the_model(&labeled(labels, flags), model),
+            marks,
+            "{way}"
+        );
     }
 }

@@ -13,9 +13,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import openai
 import pytest
-import smg_client
 
 logger = logging.getLogger(__name__)
 
@@ -180,65 +178,69 @@ class TestLargeMaxNewTokens:
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 @pytest.mark.parametrize("api_client", ["openai", "smg"], indirect=True)
 class TestGptOssValidation:
-    """Validation tests for Harmony models (GPT-OSS)."""
+    """Validation tests for gpt-oss models."""
 
-    def test_ignore_eos_rejected(self, model, api_client):
-        """Test that ignore_eos is rejected for Harmony models with HTTP 400."""
+    def test_ignore_eos_served(self, model, api_client):
+        """Test that ignore_eos is served for gpt-oss models: the turn runs to max_tokens."""
 
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)) as exc_info:
-            api_client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "user", "content": "Hello"},
-                ],
-                extra_body={"ignore_eos": True},
-            )
-        assert exc_info.value.status_code == 400
-        assert exc_info.value.code == "ignore_eos_not_supported"
+        response = api_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "user", "content": "Hello"},
+            ],
+            max_tokens=64,
+            extra_body={"ignore_eos": True},
+        )
+        assert response.choices[0].finish_reason == "length"
 
-    def test_tool_choice_with_response_format_rejected(self, model, api_client):
-        """Test that tool_choice + response_format is rejected with HTTP 400."""
+    def test_tool_choice_with_response_format_served(self, model, api_client):
+        """Test that tool_choice + response_format is served, as for every other model."""
 
-        with pytest.raises((openai.BadRequestError, smg_client.BadRequestError)) as exc_info:
-            api_client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "user", "content": "List 2 fruits."},
-                ],
-                tools=[
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "get_fruits",
-                            "description": "Get a list of fruits",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {
-                                    "count": {"type": "integer"},
-                                },
-                                "required": ["count"],
-                            },
-                        },
-                    }
-                ],
-                tool_choice="required",
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "fruits",
-                        "strict": True,
-                        "schema": {
+        response = api_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "user", "content": "List 2 fruits."},
+            ],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_fruits",
+                        "description": "Get a list of fruits",
+                        "parameters": {
                             "type": "object",
                             "properties": {
-                                "items": {"type": "array", "items": {"type": "string"}},
+                                "count": {"type": "integer"},
                             },
-                            "required": ["items"],
-                            "additionalProperties": False,
+                            "required": ["count"],
                         },
                     },
+                }
+            ],
+            tool_choice="required",
+            max_tokens=1024,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "fruits",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "items": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["items"],
+                        "additionalProperties": False,
+                    },
                 },
-            )
-        assert exc_info.value.status_code == 400
+            },
+        )
+        assert len(response.choices) == 1
+        # The forced call stands over the response format: the answer is the call.
+        choice = response.choices[0]
+        assert choice.finish_reason == "tool_calls", choice
+        assert choice.message.tool_calls, choice
+        assert choice.message.tool_calls[0].function.name == "get_fruits", choice
 
 
 # =============================================================================

@@ -28,12 +28,12 @@ use crate::{
         error,
         grpc::{
             common::stages::helpers::TagForStart,
-            context::RequestContext,
+            context::{RequestContext, SharedComponents},
             regular::symphony::{
                 self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
                 ToolConstraint,
             },
-            utils::{self, ForcedCalls, Names},
+            utils::{self, CallTurns, ForcedCalls, Names},
         },
     },
 };
@@ -128,9 +128,9 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, Response> {
     let model = asks.model();
     // Only the chat and messages preparations choose a parser; a request
-    // that chose none (transcription shares the chat preparation) keeps the
-    // legacy parsers here and at the two sites below, whatever the enum's
-    // default.
+    // that chose none (transcription shares the chat preparation) takes the
+    // legacy choice here and at the two sites below, whatever the enum's
+    // default: the legacy parsers, or the table a model's cards mark.
     let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
     // What the model's workers say together, as the registry's membership
     // snapshot keeps it (`together`): the cards' parser names, and for a
@@ -314,6 +314,18 @@ fn forced_call_schema(
 /// walks the workers itself. `take` reads what its caller needs of the
 /// answers.
 fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels) -> T) -> T {
+    together_among(&ctx.components, &ctx.input.model_id, model, take)
+}
+
+/// [`together`] by what a request context holds of it: the shared components
+/// and the model id the request is routed under. The Responses tool loop,
+/// which holds no context of the turn it reads, asks through this.
+fn together_among<T>(
+    components: &SharedComponents,
+    model_id: &str,
+    model: &str,
+    take: impl FnOnce(&ModelLabels) -> T,
+) -> T {
     let read = |workers: &[Arc<dyn Worker>]| {
         let Names {
             tool,
@@ -328,16 +340,89 @@ fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels
             vocabulary: symphony::vocabulary_of(workers),
         }
     };
-    let snapshot = ctx
-        .components
-        .worker_registry
-        .model_routing_snapshot(&ctx.input.model_id);
+    let snapshot = components.worker_registry.model_routing_snapshot(model_id);
     match snapshot.as_deref() {
         Some(snapshot) => match snapshot.labels(model, read) {
             Some(kept) => take(kept),
             None => take(&read(snapshot)),
         },
         None => take(&read(&[])),
+    }
+}
+
+/// What reads `model`, by the rule that reads the request ([`prepare`]): the
+/// `parser` the flag and the request's header choose (the legacy choice for a
+/// request that chose none), the names the model's workers hold together,
+/// [`symphony::reading`]. `None` where the rule refuses the names.
+fn reading_of(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> Option<Reading> {
+    let parser = parser.unwrap_or(ParserChoice::Legacy);
+    let labels = together_among(components, model_id, model, ModelLabels::clone);
+    let names = components.parser_resolver.names_of(Names {
+        table: labels.table,
+        tool: labels.tool_parser,
+        reasoning: labels.reasoning_parser,
+    });
+    symphony::reading(parser, &names, model, &components.templates).ok()
+}
+
+/// What the table that reads `model` says of an assistant turn with calls
+/// ([`CallTurns`]): the key under which its chat template takes the thought
+/// of such a turn (`Format::thought_key_beside_calls`) and whether that
+/// template writes the first call of a message and no other
+/// (`Format::one_call_a_message`), by the rule that reads the request
+/// ([`reading_of`]). The default where the legacy parsers read the model and
+/// where its table names neither. Asked once a request at most: the chat
+/// preparation asks before it renders a history that holds a thought beside
+/// calls or a turn of several calls.
+pub(crate) fn call_turns(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> CallTurns {
+    match reading_of(components, parser, model_id, model) {
+        Some(Reading::Table(format, _)) => CallTurns {
+            thought_key: format.thought_key_beside_calls(),
+            one_call_a_message: format.one_call_a_message(),
+        },
+        Some(Reading::Legacy | Reading::Fallback(_)) | None => CallTurns::default(),
+    }
+}
+
+/// The key under which the chat template of the table that reads `model`
+/// takes the thought of an assistant turn with calls ([`call_turns`]). `None`
+/// where the legacy parsers read the model and where its table names no key.
+/// Asked by the Responses tool loop before it carries a turn's thought into
+/// its next request.
+pub(crate) fn thought_key_beside_calls(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> Option<&'static str> {
+    call_turns(components, parser, model_id, model).thought_key
+}
+
+/// Whether the chat template of the table that reads `model` joins the
+/// description of every declared tool to a text
+/// (`Format::needs_tool_descriptions`), by the rule that reads the request
+/// ([`reading_of`]). `false` where the legacy parsers read the model. Asked
+/// only for a request that declares a tool with no description: the chat
+/// preparation asks before it prepares the tools for the template.
+pub(crate) fn needs_tool_descriptions(
+    components: &SharedComponents,
+    parser: Option<ParserChoice>,
+    model_id: &str,
+    model: &str,
+) -> bool {
+    match reading_of(components, parser, model_id, model) {
+        Some(Reading::Table(format, _)) => format.needs_tool_descriptions(),
+        Some(Reading::Legacy | Reading::Fallback(_)) | None => false,
     }
 }
 
@@ -433,6 +518,12 @@ pub(crate) struct Decided {
     /// Symphony's assignment, for the response spec; `None` where the legacy
     /// parsers read the response.
     pub assignment: Option<Assignment>,
+    /// Whether the model itself marks the table that reads the response, by
+    /// its cards or by its name in the registry
+    /// (`regular::symphony::marked_by_the_model`), read for a table that names
+    /// stop tokens for the engine (`helpers::table_stop_ids`); `false` for
+    /// every other table, which is not asked.
+    pub marked_by_the_model: bool,
 }
 
 /// What constrains the output, decided on the worker selected for the
@@ -532,6 +623,12 @@ pub(crate) fn decide(
     let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
         together(ctx, model, |labels| labels.grammar_start)
     });
+    // Who marks a table that names stop tokens for the engine, read while the
+    // names are in hand: request building asks nothing again.
+    let marked_by_the_model = assignment
+        .as_ref()
+        .is_some_and(|assignment| !assignment.format.engine_stops().is_empty())
+        && symphony::marked_by_the_model(&names, model);
     ctx.state.parser = Some(match assignment {
         Some(_) => ParserChoice::Symphony,
         None => ParserChoice::Legacy,
@@ -554,6 +651,7 @@ pub(crate) fn decide(
         whole_turn: decided.whole_turn,
         first_token: decided.first_token,
         assignment,
+        marked_by_the_model,
     })
 }
 

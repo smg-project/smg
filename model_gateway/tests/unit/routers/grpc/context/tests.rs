@@ -721,19 +721,11 @@ async fn a_selection_of_the_other_shape_answers_the_mismatch() {
     server.abort();
 }
 
-/// The Harmony iteration result rides behind a pointer, and the dispatch
-/// context, boxed once per request, fits the allocator's 2,560-byte class
-/// on 64-bit targets: inline, the result's 208 bytes had taken the box
-/// from 2,520 to 2,584 bytes, one class up, when the usage object it and
-/// the final response carry grew by 32 bytes each. A field that grows
-/// the context past the class needs its own read.
+/// The dispatch context, boxed once per request, fits the allocator's
+/// 2,560-byte class on 64-bit targets. A field that grows the context past
+/// the class needs its own read.
 #[test]
-fn the_iteration_result_rides_behind_a_pointer_and_the_dispatch_context_fits_its_class() {
-    let state = ResponseState::default();
-    assert_eq!(
-        size_of_val(&state.responses_iteration_result),
-        size_of::<usize>()
-    );
+fn the_dispatch_context_fits_its_class() {
     assert!(
         size_of::<DispatchContext>() <= 2560,
         "the dispatch context is {} bytes",

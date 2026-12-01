@@ -149,36 +149,20 @@ fn a_local_workers_steps_write_the_data_one_after_another() {
     for pair in line[1..].windows(2) {
         assert_eq!(dependents(pair[0]), [pair[1]], "{}", pair[0]);
     }
-    assert_eq!(
-        dependents(CHECK_LOCAL_WORKER_STEP),
-        ["ensure_harmony_encoding", REGISTER_WORKERS_STEP]
-    );
-    let register = step(&workflow, REGISTER_WORKERS_STEP);
-    assert_eq!(
-        register.depends_on,
-        [
-            CHECK_LOCAL_WORKER_STEP,
-            "ensure_harmony_encoding",
-            "create_external_workers"
-        ]
-        .map(StepId::new)
-    );
-    assert!(register.depends_on_any.is_empty());
-}
-
-#[test]
-fn the_harmony_encoding_waits_on_the_check_step_alone() {
-    let workflow = create_worker_registration_workflow(&config_with(1800, 30));
+    assert_eq!(dependents(CHECK_LOCAL_WORKER_STEP), [REGISTER_WORKERS_STEP]);
+    // The check step as it is defined: one try of five seconds that fails the workflow.
     let check = step(&workflow, CHECK_LOCAL_WORKER_STEP);
     assert_eq!(check.id, StepId::new("check_local_worker"));
     assert_eq!(check.name, "Check Local Worker");
     assert_eq!(check.timeout, Some(Duration::from_secs(5)));
     assert!(check.retry_policy.is_none());
     assert!(matches!(check.on_failure, FailureAction::FailWorkflow));
-
-    let harmony = step(&workflow, "ensure_harmony_encoding");
-    assert_eq!(harmony.depends_on, [StepId::new(CHECK_LOCAL_WORKER_STEP)]);
-    assert!(harmony.depends_on_any.is_empty());
+    let register = step(&workflow, REGISTER_WORKERS_STEP);
+    assert_eq!(
+        register.depends_on,
+        [CHECK_LOCAL_WORKER_STEP, "create_external_workers"].map(StepId::new)
+    );
+    assert!(register.depends_on_any.is_empty());
 }
 
 #[tokio::test]

@@ -1,6 +1,5 @@
 //! Collecting a request's `Complete` frames from its worker stream(s), for
-//! the answers that are not streamed to the client. The regular and the
-//! Harmony processors both collect here.
+//! the answers that are not streamed to the client.
 
 use std::sync::Arc;
 

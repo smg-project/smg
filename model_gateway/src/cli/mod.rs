@@ -1700,7 +1700,8 @@ struct ModelArgs {
     tool_call_parser: Option<String>,
 
     /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy). With
+    /// Symphony (the default) or the per-model parsers (legacy); a model
+    /// whose cards mark a table is read by it under either choice. With
     /// Symphony, a model's worker labels decide, else --tool-call-parser and
     /// --reasoning-parser, else Symphony's registry for a model it knows (a
     /// reasoning name alone that a table answers to comes after the

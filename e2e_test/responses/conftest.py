@@ -344,7 +344,7 @@ def gateway_with_mock_mcp_grpc_sglang(
 ) -> Iterator[tuple]:
     """Launch a local SGLang gRPC gateway wired to the mock MCP server.
 
-    Uses the gpt-oss-20b model, which flows through the harmony path
+    Uses the gpt-oss-20b model, a Harmony-format model on the gRPC path
     (R6.3). AMD worker startup failures propagate; other environments retain
     the startup skip.
     """

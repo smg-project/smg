@@ -1,14 +1,13 @@
-//! The ways a Harmony Responses turn ends on a call to a server tool in the
-//! plain and streamed forms. The outcomes are alike except when the token
-//! limit cuts the first call inside its arguments: only the streamed form
-//! recovers that call.
+//! The ways a Responses turn of the `gpt_oss` table ends on a call to a server tool in the
+//! plain and streamed forms; the outcomes are alike.
 //! A turn that ended on its call runs it: the loop asks the model again and
-//! answers. A turn the token limit cut inside a tool's name read no call:
-//! nothing runs, and the response keeps the truncation.
+//! answers. A turn the token limit cut inside a call's arguments or inside a
+//! tool's name read no call: nothing runs, and the response keeps the
+//! truncation.
 
 use serde_json::{json, Value};
 
-use super::harmony_loop_harness::{serve, serve_with_input, token_ids, End, Served, Turn, ANSWER};
+use super::gpt_oss_loop_harness::{serve, serve_with_input, token_ids, End, Served, Turn, ANSWER};
 
 /// A call to the mock tool server's search tool up to its arguments, the
 /// arguments whole and cut, and the call's closing token.
@@ -32,8 +31,6 @@ struct Exit {
     end: End,
     /// Whether the call runs; the loop then asks the model again and answers.
     runs: bool,
-    /// Whether only the streamed form is checked because it recovers a cut call.
-    stream_only: bool,
     status: &'static str,
     reason: Option<&'static str>,
 }
@@ -52,15 +49,9 @@ impl Exit {
             turn: turn.concat(),
             end,
             runs,
-            stream_only: false,
             status,
             reason,
         }
-    }
-
-    fn stream_only(mut self) -> Self {
-        self.stream_only = true;
-        self
     }
 }
 
@@ -92,18 +83,16 @@ fn exits() -> Vec<Exit> {
             "completed",
             None,
         ),
-        // The streamed form recovers this cut call and runs it: its cut
-        // arguments do not parse, so the tool server gets `{}`. The plain form
-        // reads only completed messages and reports `incomplete` without running it.
+        // The token limit cut the first call inside its arguments: a call the
+        // generation did not finish does not run, in either form.
         Exit::new(
             "the token limit inside the first call",
             &[CALL, CUT],
             End::Finish("length"),
-            true,
-            "completed",
-            None,
-        )
-        .stream_only(),
+            false,
+            "incomplete",
+            Some("max_output_tokens"),
+        ),
         // The token limit cut the first call right behind its header: a
         // server tool's call with no argument bytes is not read, nothing runs.
         Exit::new(
@@ -355,7 +344,7 @@ async fn the_loop_runs_the_server_call_a_turn_ended_on() {
         for stream in [false, true] {
             // The plain form reads the terminal frame: an exit without one
             // is the stream's alone.
-            if !stream && (matches!(exit.end, End::Eof) || exit.stream_only) {
+            if !stream && matches!(exit.end, End::Eof) {
                 continue;
             }
             let served = serve(&turns, stream).await;
@@ -376,7 +365,7 @@ async fn the_loop_runs_the_server_call_a_turn_ended_on() {
 /// function-shaped tool, while the client receives raw patch text and a call id
 /// it can echo on the next turn.
 #[tokio::test]
-async fn harmony_replays_and_emits_codex_custom_patch_calls() {
+async fn gpt_oss_replays_and_emits_codex_custom_patch_calls() {
     let patch = "*** Begin Patch\n*** Add File: hello.txt\n+Hello\n*** End Patch\n";
     let reply = format!(
         "<|channel|>commentary to=functions.apply_patch <|constrain|>json<|message|>{}<|call|>",
@@ -434,10 +423,10 @@ async fn harmony_replays_and_emits_codex_custom_patch_calls() {
 }
 
 /// A generation returned an exec command and started a patch before it ended.
-/// The parser returned only the command. Close the announced patch item without
-/// telling the client that it received an empty patch to run.
+/// The turn's text ends at the stop token of the command's call: the client
+/// receives the command alone, and no patch item is announced in either form.
 #[tokio::test]
-async fn harmony_omits_a_cut_patch_after_a_complete_client_call() {
+async fn gpt_oss_omits_a_cut_patch_after_a_complete_client_call() {
     let text = concat!(
         "<|channel|>commentary to=functions.exec_command <|constrain|>json<|message|>",
         r#"{"cmd":"ls"}"#,
@@ -474,22 +463,141 @@ async fn harmony_omits_a_cut_patch_after_a_complete_client_call() {
             .collect();
         assert_eq!(calls, ["exec_command"]);
         if stream {
-            let patch = served
-                .events
-                .iter()
-                .find(|event| {
-                    event["type"] == "response.output_item.added"
-                        && event["item"]["name"] == "apply_patch"
-                })
-                .unwrap();
-            let id = &patch["item"]["id"];
             assert!(served
                 .events
                 .iter()
-                .any(|event| event["type"] == "response.output_item.done"
-                    && event["item"]["id"] == *id
-                    && event["item"]["status"] == "incomplete"));
-            assert!(served.events.iter().all(|event| event["item_id"] != *id));
+                .all(|event| event["item"]["name"] != "apply_patch"));
         }
     }
+}
+
+/// A final turn that thinks before it answers tells its thought once, in the
+/// plain and the streamed form alike: no second copy follows the answer. A
+/// final turn with no thought tells none.
+#[tokio::test]
+async fn a_final_turn_tells_its_thought_once() {
+    const THOUGHT: &str = "<|channel|>analysis<|message|>The search found it<|end|>";
+    let call = [CALL, WHOLE, CLOSE].concat();
+    let thinks = [THOUGHT, NEXT, ANSWER].concat();
+    let mut ids = token_ids(&[call.as_str(), thinks.as_str(), ANSWER]);
+    let final_turn = |output_ids| Turn {
+        output_ids,
+        prompt_tokens: 9,
+        end: End::Finish("stop"),
+    };
+    let answers = final_turn(ids.pop().unwrap());
+    let thinks = final_turn(ids.pop().unwrap());
+    let calls = Turn {
+        output_ids: ids.pop().unwrap(),
+        prompt_tokens: 7,
+        end: End::Finish("stop"),
+    };
+
+    // Every form is read before any is judged, so one run shows all of them.
+    let mut misread = Vec::new();
+    for (name, turn, thoughts) in [("a thought", thinks, 1), ("no thought", answers, 0)] {
+        let turns = [calls.clone(), turn];
+        for stream in [false, true] {
+            let served = serve(&turns, stream).await;
+            for (what, object) in [
+                ("the response", &served.response),
+                ("the stored object", &served.stored),
+            ] {
+                let told = object["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "reasoning")
+                    .count();
+                if told != thoughts {
+                    misread.push(format!(
+                        "{name} (stream={stream}), {what}: {told} reasoning items for {thoughts}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
+}
+
+/// The type, the status and the text of each thought and message of an output.
+fn thoughts_and_messages(object: &Value) -> Vec<(&str, &str, &str)> {
+    object["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| matches!(item["type"].as_str(), Some("reasoning" | "message")))
+        .map(|item| {
+            (
+                item["type"].as_str().unwrap_or_default(),
+                item["status"].as_str().unwrap_or_default(),
+                item["content"][0]["text"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// A streamed final turn is stored as the stream told it, also where its
+/// stream ended or failed before a finish: the thought, or the text behind
+/// it, under the status its closing events carried.
+#[tokio::test]
+async fn a_final_turn_is_stored_as_the_stream_told_it() {
+    const THOUGHT: &str = "<|channel|>analysis<|message|>The search found it<|end|>";
+    const TEXT: &str = "<|channel|>final<|message|>The answer";
+    let call = [CALL, WHOLE, CLOSE].concat();
+    let answers = [THOUGHT, NEXT, TEXT].concat();
+    let mut ids = token_ids(&[call.as_str(), THOUGHT, answers.as_str()]);
+    let answers = ids.pop().unwrap();
+    let thinks = ids.pop().unwrap();
+    let calls = Turn {
+        output_ids: ids.pop().unwrap(),
+        prompt_tokens: 7,
+        end: End::Finish("stop"),
+    };
+    // The final turn, its end, and the item its stream closes last.
+    let rows = [
+        (
+            "a thought, the stream ends",
+            &thinks,
+            End::Eof,
+            ("reasoning", "completed"),
+        ),
+        (
+            "a thought, a stop",
+            &thinks,
+            End::Finish("stop"),
+            ("reasoning", "completed"),
+        ),
+        (
+            "a thought, the stream fails",
+            &thinks,
+            End::Fails,
+            ("reasoning", "in_progress"),
+        ),
+        (
+            "a text, the stream ends",
+            &answers,
+            End::Eof,
+            ("message", "completed"),
+        ),
+    ];
+
+    // Every row is read before any is judged, so one run shows all of them.
+    let mut misread = Vec::new();
+    for (name, output_ids, end, last) in rows {
+        let turn = Turn {
+            output_ids: output_ids.clone(),
+            prompt_tokens: 9,
+            end,
+        };
+        let served = serve(&[calls.clone(), turn], true).await;
+        let told = thoughts_and_messages(&served.response);
+        let stored = thoughts_and_messages(&served.stored);
+        if told.last().map(|item| (item.0, item.1)) != Some(last) || stored != told {
+            misread.push(format!(
+                "{name}: the stream told {told:?}, the record holds {stored:?}"
+            ));
+        }
+    }
+    assert!(misread.is_empty(), "{}", misread.join("\n"));
 }
