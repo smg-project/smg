@@ -119,17 +119,14 @@
 //!   into a [`store::MemoryStore`] of its own, through the holder of the
 //!   gateway's worker objects as a standby's applier writes a followed
 //!   row, and names the place a watch opened again goes on from.
-//! - Behind the same feature, the worker follower
-//!   (`service::worker_follower::WorkerFollower`): the task a gateway
-//!   follows a controller's worker list with. It dials the controller,
-//!   keeps the watcher's watch open, waits and dials again after an error,
-//!   and goes to the leader a replica names.
 //! - Behind the same feature, the link keeper
-//!   (`service::worker_follower::LinkKeeper`): the task of a gateway that
-//!   asks a controller for its decisions. It keeps the gateway's one link
-//!   dialed, dials it again in place after a session's end, and follows
-//!   the same watch on the link's channel, under one session of the
-//!   gateway's name.
+//!   (`service::worker_follower::LinkKeeper`): the task of a gateway under
+//!   a controller. It keeps the gateway's one link dialed, waits and dials
+//!   it again in place after a session's end, and goes to the leader a
+//!   replica names. On the link's channel it keeps the watcher's watch
+//!   open, under one session of the gateway's name.
+//!   `service::worker_follower::WorkerFollower` is that keeper under its
+//!   older name, with the link kept to itself.
 //! - Behind the `worker-host` feature, a replica's worker objects
 //!   (`worker_host`): one object of the worker crate for every row of the
 //!   membership store, in a registry the host hands in, built, replaced and
