@@ -174,13 +174,15 @@ fn a_document_that_reads_no_sent_prefix_asks_for_no_tree() {
     assert!(program.tree(MODEL).is_none());
 }
 
-/// A pair's request is decided inside no tree. The engine decides a single
-/// request there and no other, and the program lends its tree to a single
-/// request alone. Two prefills and two decodes stand under the same policy,
-/// and a request states its prompt.
+/// A pair's request is decided inside no tree of the program's. The engine
+/// decides a side of a pair inside a tree its host lends for the side's
+/// phase, and the program lends its tree to a single request alone. Two
+/// prefills and two decodes stand under the same policy, and a request
+/// states its prompt.
 ///
-/// A gateway lends its trees to a single request alone:
-/// `EngineCaches::token_tree` (`model_gateway/src/policies/lent_trees.rs`).
+/// A gateway lends each side of a pair a token tree of the side's own:
+/// `EngineCaches::token_tree`
+/// (`crates/grand_central/src/engine/in_process/lent_trees.rs`).
 #[test]
 fn a_pairs_request_is_lent_no_tree() {
     let fleet = fleet(2, 2);

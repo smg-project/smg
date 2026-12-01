@@ -92,8 +92,9 @@ pub enum AffinitySource {
     Index,
     /// The record of the prefixes sent alone.
     Predictor,
-    /// Each worker by what it has: its cache events where it publishes
-    /// them, and the prefixes sent to it where it does not. That is for a
+    /// Each worker by what is held of it: its cache events where the
+    /// model's index holds a block for it, and the prefixes sent to it
+    /// where the index holds none. That is for a
     /// request no placement map names: under a hash index a single request
     /// whose host lends its map can be named by that map alone. Of the
     /// others, a request hashed by its text can read the prefixes sent to every
@@ -106,7 +107,11 @@ pub enum AffinitySource {
     /// request's profile is handed a whole column. Where it names any
     /// other single request its rows, it names sent prefixes only from a
     /// tree its host lends, by the entry the host names for the request:
-    /// with no tree lent, or no entry named, it names none.
+    /// with no tree lent, or no entry named, it names none. A side of a
+    /// pair is read worker by worker, as the first sentence says, unless
+    /// it is decided inside a token tree its host lends for the side's
+    /// phase: that tree then names the side's holders, and the record of
+    /// sent prefixes is neither read nor written for the side.
     #[default]
     Merged,
 }
