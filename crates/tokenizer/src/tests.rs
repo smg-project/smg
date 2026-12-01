@@ -988,6 +988,12 @@ fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
 /// byte token special: the word `x` (1), every byte (`<0x00>`..`<0xFF>` =
 /// 2..=257) and `<0x81>` among the added tokens.
 fn bare_byte_fallback_marking_a_byte_special() -> Arc<dyn crate::TokenizerTrait> {
+    bare_byte_fallback(true)
+}
+
+/// The bare ByteFallback file with `<0x81>` among its added tokens, special
+/// or not.
+fn bare_byte_fallback(byte_is_special: bool) -> Arc<dyn crate::TokenizerTrait> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
@@ -996,7 +1002,7 @@ fn bare_byte_fallback_marking_a_byte_special() -> Arc<dyn crate::TokenizerTrait>
     }
     let definition = serde_json::json!({
         "version": "1.0", "added_tokens": [{
-            "id": 0x81 + 2, "content": "<0x81>", "special": true, "single_word": false,
+            "id": 0x81 + 2, "content": "<0x81>", "special": byte_is_special, "single_word": false,
             "lstrip": false, "rstrip": false, "normalized": false
         }],
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
@@ -1629,6 +1635,37 @@ fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() 
         read(true),
         plain,
         "steps with text, largest window, ids rendered"
+    );
+}
+
+/// A byte behind a lost run is asked the skip test only in a file that marks
+/// a byte token special: only there can a byte be a token the stream skips.
+/// In every other file the bytes of a lost run go on without the test.
+#[test]
+fn byte_fallback_lost_run_asks_the_skip_test_of_a_byte_only_where_one_is_marked_special() {
+    use crate::{huggingface::skip_tests, StopSequenceConfig, StopSequenceDecoder};
+    let (word, stray) = (1u32, 0x80 + 2);
+    // The skip tests of 64 bytes behind a run the stream already told lost.
+    let asked = |tokenizer: Arc<dyn crate::TokenizerTrait>| {
+        let mut decoder = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
+        for id in [word, stray, stray, stray, stray, stray] {
+            decoder.process_token(id).unwrap();
+        }
+        let before = skip_tests();
+        for _ in 0..64 {
+            decoder.process_token(stray).unwrap();
+        }
+        skip_tests() - before
+    };
+    assert_eq!(
+        [
+            asked(byte_fallback_full_tokenizer(Vec::new())),
+            asked(bare_byte_fallback(false)),
+            asked(bare_byte_fallback(true)),
+        ],
+        [0, 0, 64],
+        "a piece table whose special token is no byte, no table and `<0x81>` \
+         an added token that is not special, no table and `<0x81>` special"
     );
 }
 
