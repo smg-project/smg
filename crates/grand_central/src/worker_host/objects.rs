@@ -31,7 +31,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
-    identity::basic::Worker,
+    identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
@@ -46,7 +46,7 @@ use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 use super::{
-    found::engine_of,
+    found::{as_built, engine_of},
     kv_tables::KvTables,
     membership_writer::RowRevision,
     object::{builder, dial_address, external, status, takes_default, thresholds, unchecked},
@@ -636,6 +636,12 @@ impl<G: Generation> Objects<G> {
     /// told the object's status.
     /// Where it does not, the table is not written, and the object takes
     /// the status its row holds.
+    ///
+    /// An object laid again shares its standing object's KV transfer
+    /// engine state: the id in force, and a re-read of it that is still
+    /// owed or that ends behind the lay. An id no row states yet stays
+    /// to tell: the tell behind the next probe that passes writes the
+    /// row.
     /// Return how many objects were laid again.
     pub fn state_overload_switch(
         &self,
@@ -673,7 +679,7 @@ impl<G: Generation> Objects<G> {
                 models: stood.models.clone(),
                 ..RowRemainder::of(&row)
             };
-            self.put_beside(&row, self.build(&row), beside);
+            self.put_beside(&row, self.build_again(&row), beside);
             // What lays an object in another's place settles the two.
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
@@ -1062,9 +1068,52 @@ impl<G: Generation> Objects<G> {
         held.state(row);
     }
 
+    /// Build the object of `row` for a lay that writes no row, where
+    /// `row` was read back off the object the holder holds for it. The
+    /// object is built of the labels its standing object was built of,
+    /// and shares that object's KV transfer engine state, as a worker's
+    /// metadata update shares it
+    /// ([`BasicWorker::share_kv_engine_state`]).
+    ///
+    /// The row read back states the id in force among its labels. An
+    /// object built of those labels would hold an id a health loop read
+    /// again as the one it was built with: the tell behind the next
+    /// probe that passes would find nothing to write
+    /// ([`Self::tell_engine_id`]), and the table, the journal and every
+    /// follower would keep the old id. Built of its standing object's
+    /// labels, it leaves the tell owed.
+    ///
+    /// The shared state is the id in force and the mark of a re-read
+    /// that did not complete. So a re-read still owed is made at the
+    /// next probe, and an id a probe of the standing object reads behind
+    /// the lay reaches the object laid in its place.
+    fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        let standing = {
+            let held = self.held.read();
+            let laid = held.objects.get(&row.id);
+            laid.map(|(_, laid)| Arc::clone(&laid.object))
+        };
+        let standing = standing
+            .as_deref()
+            .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
+        let Some(standing) = standing else {
+            return self.build(row);
+        };
+        let mut object = self.built(&as_built(row, standing));
+        object.share_kv_engine_state(standing);
+        Arc::new(object)
+    }
+
     /// Build `row`'s object from its facts, with what the host handed the
     /// holder for it.
     fn build(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        Arc::new(self.built(row))
+    }
+
+    /// [`Self::build`]'s object ahead of its place behind a shared
+    /// handle: a lay that shares a standing object's state writes it
+    /// there ([`Self::build_again`]).
+    fn built(&self, row: &WorkerRow) -> BasicWorker {
         // A row one gateway alone reaches is built unchecked where the
         // host asked for it: nothing here can dial its worker.
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
@@ -1110,7 +1159,7 @@ impl<G: Generation> Objects<G> {
                 }
             }
         }
-        Arc::new(worker.build())
+        worker.build()
     }
 
     /// Put `object` in the registry as `row`'s: registered under a new id

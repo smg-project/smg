@@ -113,6 +113,7 @@ use super::{leave_whole, Objects};
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Registrant, WorkerFacts, WorkerPatch, WorkerRow},
+    worker_host::found::untold_engine_id,
 };
 
 impl<G: Generation> Objects<G> {
@@ -237,8 +238,7 @@ impl<G: Generation> Objects<G> {
         if worker.revision() != revision {
             return None;
         }
-        let in_force = worker.kv_engine_id().filter(|id| !id.is_empty());
-        if in_force.is_none() || in_force == worker.metadata().spec.kv_engine_id {
+        if untold_engine_id(worker.as_ref()).is_none() {
             return Some(revision);
         }
         let _turn = self.turn.lock();
