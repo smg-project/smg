@@ -8234,6 +8234,13 @@ impl Engine {
     /// under such a document a request that is decided with none made is
     /// issued no lease: its placement owes its send, and counts it by
     /// [`Self::sent`].
+    ///
+    /// A count that credits a send's remainder reads one thing more of a
+    /// dispatch: what its decision states the worker holds
+    /// ([`Self::dispatched_held`]). Such a send loses nothing under no
+    /// lease: the profile's prefix stage writes the credit and reads the
+    /// request, so a request of that profile is made and keeps its lease,
+    /// and a decision with none made states no holding.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
         !self.sent_credits.is_empty()
