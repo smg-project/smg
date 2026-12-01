@@ -16,8 +16,9 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
+    cache::L1Cache,
     chat_template::ChatTemplateParams,
-    traits::{Encoder, PromptEncoding, Tokenizer},
+    traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
 };
@@ -452,6 +453,64 @@ fn a_prefix_cache_entry_costs_its_shared_ids_and_an_eviction_round_nothing() {
          {steady}: an eviction round draws its samples from the key index, reads them and removes \
          one without allocating; a sample list per round moves this up by one, an iterator over \
          a map per sample by one for every shard of that map it crosses"
+    );
+}
+
+/// Every byte its own id, in one block whatever the length of the text and
+/// the pool it is encoded on, so what a miss allocates beyond it is the
+/// prefix cache's own.
+struct OneBlockBytes;
+
+impl Encoder for OneBlockBytes {
+    fn encode(&self, input: &str, _add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        Ok(Encoding::Plain(input.bytes().map(u32::from).collect()))
+    }
+
+    fn encode_batch(
+        &self,
+        inputs: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        inputs
+            .iter()
+            .map(|input| self.encode(input, add_special_tokens))
+            .collect()
+    }
+}
+
+#[test]
+fn a_long_miss_with_one_boundary_allocates_what_a_short_one_does() {
+    // What a first request with `bytes` bytes in front of its one boundary
+    // allocates, on a prefix cache of its own with room for it.
+    let miss = |bytes: usize| {
+        let text = "a".repeat(bytes) + "|next";
+        let cache = L1Cache::new(1 << 30);
+        let (encoding, allocated) = allocations_during(|| {
+            cache
+                .populate_and_encode(&text, &OneBlockBytes, &["|"], false)
+                .expect("the miss encodes")
+        });
+        assert_eq!(encoding.token_ids().len(), text.len());
+        assert_eq!(cache.len(), 1, "one boundary seeds one prefix entry");
+        allocated
+    };
+    // A megabyte is far above the size the plain encoder takes a pool for and
+    // a kilobyte far below it; the pool has two threads, so the size alone
+    // decides. The first miss reads what is lazy and is not counted.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("a pool of two threads");
+    let (short, long) = pool.install(|| {
+        miss(1 << 10);
+        (miss(1 << 10), miss(1 << 20))
+    });
+    assert_eq!(
+        long, short,
+        "a miss with one boundary allocated {long} times with a megabyte in front of the boundary \
+         and {short} times with a kilobyte: one segment has nothing to share with a pool, so its \
+         ids go straight into the ids the miss returns, as they do below the pool's size; a \
+         vector of its own for the segment and a join of one move the long miss up by two or more"
     );
 }
 
