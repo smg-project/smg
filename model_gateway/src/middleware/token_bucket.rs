@@ -208,23 +208,36 @@ impl TokenBucket {
             tokens.is_finite() && tokens >= 0.0,
             "token amount must be non-negative and finite, got {tokens}"
         );
-        let mut inner = self.inner.lock();
+        // The log lines are written with the lock released: formatting a
+        // line and handing it to the subscriber must not lengthen the
+        // stretch every other admission waits on.
+        let (available, remaining) = {
+            let mut inner = self.inner.lock();
 
-        self.refill_locked(&mut inner);
-        self.grant_waiters_locked(&mut inner);
+            self.refill_locked(&mut inner);
+            self.grant_waiters_locked(&mut inner);
+
+            let available = inner.tokens;
+            let remaining = if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
+                inner.tokens -= tokens;
+                inner.inflight += tokens;
+                Some(inner.tokens)
+            } else {
+                None
+            };
+            (available, remaining)
+        };
 
         trace!(
             "Token bucket: {} tokens available, requesting {}",
-            inner.tokens,
+            available,
             tokens
         );
 
-        if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
-            inner.tokens -= tokens;
-            inner.inflight += tokens;
+        if let Some(remaining) = remaining {
             debug!(
                 "Token bucket: acquired {} tokens, {} remaining",
-                tokens, inner.tokens
+                tokens, remaining
             );
             Ok(())
         } else {
@@ -347,18 +360,22 @@ impl TokenBucket {
             tokens.is_finite() && tokens >= 0.0,
             "token amount must be non-negative and finite, got {tokens}"
         );
-        let mut inner = self.inner.lock();
-        inner.inflight = (inner.inflight - tokens).max(0.0);
-        if self.refill_rate == 0.0 {
-            inner.tokens = (inner.tokens + tokens).min(self.capacity);
-        }
-        self.grant_waiters_locked(&mut inner);
-        // A partial return shrinks the front's deficit without granting it;
-        // re-arm its refill timer at the new, earlier instant.
-        self.wake_front_locked(&inner);
+        let available = {
+            let mut inner = self.inner.lock();
+            inner.inflight = (inner.inflight - tokens).max(0.0);
+            if self.refill_rate == 0.0 {
+                inner.tokens = (inner.tokens + tokens).min(self.capacity);
+            }
+            self.grant_waiters_locked(&mut inner);
+            // A partial return shrinks the front's deficit without granting it;
+            // re-arm its refill timer at the new, earlier instant.
+            self.wake_front_locked(&inner);
+            inner.tokens
+        };
+        // Written with the lock released, as at the admission.
         debug!(
             "Token bucket: returned {} tokens, {} available",
-            tokens, inner.tokens
+            tokens, available
         );
     }
 
