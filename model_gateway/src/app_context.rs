@@ -1421,6 +1421,12 @@ impl AppContextBuilder {
     /// aliases. The engine decides over that list as over one this gateway
     /// registered, and under the spec the controller pushes over the link.
     ///
+    /// An object that dials over HTTP takes its client from a cache made
+    /// here of this gateway's settings, as a worker this gateway registers
+    /// takes one of the gateway's own cache. That cache holds no client
+    /// certificate ([`RouterConfig::followed_worker_http_client_settings`]),
+    /// and no object is handed the gateway's key for its workers.
+    ///
     /// The keeper reads those pushes too ([`LinkKeeper::read_pushes`]),
     /// over `stages`, the table the start was handed, or the stock one, and
     /// the header names this gateway denies a spec's view. A spec its pass
@@ -1471,9 +1477,14 @@ impl AppContextBuilder {
                 .ok_or_else(|| unset("policy_registry"))?;
             // The gateway's own names for models reach each followed worker's
             // card, as its registration settings reach a registered one's.
+            // A followed worker that dials over HTTP takes its client from a
+            // cache of this gateway's settings, less its client certificate.
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
-                .with_model_aliases(config.model_aliases.clone());
+                .with_model_aliases(config.model_aliases.clone())
+                .with_http_clients(Arc::new(WorkerHttpClientCache::new(
+                    config.followed_worker_http_client_settings(),
+                )));
             let objects = Arc::new(objects);
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             info!(

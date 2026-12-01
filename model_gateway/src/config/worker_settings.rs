@@ -70,6 +70,17 @@ impl RouterConfig {
         }
     }
 
+    /// [`Self::worker_http_client_settings`] for the workers this gateway
+    /// follows from a controller's list: each setting but the client
+    /// certificate and its key. The gateway did not write that list, so it
+    /// presents its identity to no worker of it.
+    pub fn followed_worker_http_client_settings(&self) -> WorkerHttpClientSettings {
+        WorkerHttpClientSettings {
+            client_identity: None,
+            ..self.worker_http_client_settings()
+        }
+    }
+
     /// The settings the worker's detection and creation steps read.
     pub fn registration_settings(&self) -> RegistrationSettings {
         let breaker = self.effective_circuit_breaker_config();

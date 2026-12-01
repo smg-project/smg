@@ -9,7 +9,8 @@
 //! request that names its model, one that names none, one the router
 //! streams through, and a multipart transcription. A request whose named
 //! worker cannot take it is refused under a controller as in process. And
-//! the name the gateway states to its controller.
+//! the name the gateway states to its controller. A followed HTTP worker is
+//! dialed with the gateway's client settings, less its client certificate.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2204,4 +2205,101 @@ async fn a_start_that_plans_no_pair_says_the_plans_default_until_the_first_push(
 
     push_a_spec_that_pairs_by(&app, PdPairingMode::Strict);
     assert_eq!(policies.pd_pairing_mode(), PdPairingMode::Strict);
+}
+
+/// A loopback worker that takes every connection and answers none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn silent_worker() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            held.push(connection);
+        }
+    });
+    format!("http://{address}")
+}
+
+/// What the client of a followed worker is made of, with the gateway's
+/// client certificate set: no certificate and no key of it, and each other
+/// setting as the gateway's own clients take it. The gateway did not write
+/// the list it follows, so it presents its identity to no worker of it.
+#[test]
+fn the_followers_client_settings_hold_no_client_certificate() {
+    let config = RouterConfig {
+        client_identity: Some(b"a certificate and its key".to_vec()),
+        ca_certificates: vec![b"a private CA".to_vec()],
+        upstream_http2: true,
+        request_timeout_secs: 21,
+        upstream_pool_idle_timeout_secs: 22,
+        ..RouterConfig::default()
+    };
+    let own = config.worker_http_client_settings();
+    let followed = config.followed_worker_http_client_settings();
+    assert!(own.client_identity.is_some());
+    assert_eq!(followed.client_identity, None);
+    assert_eq!(followed.ca_certificates, own.ca_certificates);
+    assert!(followed.upstream_http2);
+    assert_eq!(followed.request_timeout_secs, 21);
+    assert_eq!(followed.pool_idle_timeout_secs, 22);
+}
+
+/// A followed HTTP worker is dialed with the gateway's own request timeout,
+/// as a worker the gateway registers is. The controller tells a worker that
+/// takes a request and never answers it, and the gateway's request timeout
+/// is one second: the request ends in the gateway's 504, behind that second
+/// and well inside the case's own bound. The gateway's key for its workers
+/// is set, and the followed worker's object holds none.
+#[tokio::test]
+async fn a_followed_worker_that_never_answers_ends_its_request_in_504() {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let url = silent_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let settings = RouterConfig {
+            request_timeout_secs: 1,
+            api_key: Some("the-gateways-key".to_owned()),
+            ..RouterConfig::default()
+        };
+        let app = gateway_of(settings, address, &url).await;
+        let followed = app.worker_registry.get_all();
+        assert!(followed[0].api_key().is_none());
+        let router = Router::new(&app).await.expect("the HTTP router");
+
+        let began = Instant::now();
+        let bound = Duration::from_secs(5);
+        let answer = tokio::time::timeout(bound, generate(&router)).await;
+        assert_eq!(
+            answer.ok(),
+            Some(StatusCode::GATEWAY_TIMEOUT),
+            "the request ends inside {bound:?}"
+        );
+        assert!(began.elapsed() >= Duration::from_secs(1));
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
 }

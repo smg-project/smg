@@ -4803,8 +4803,16 @@ sent it.
 
 Of the list itself two things are not built. The dial is plain. Under TLS the contract holds
 the name to the certificate's subject, and the change that brings TLS settles the name there.
-A followed worker is dialed with the worker crate's own client and breaker settings, not the
-gateway's.
+A followed worker's breaker runs on the worker crate's own settings, not the gateway's.
+
+A followed HTTP worker is dialed with a client of the gateway's settings, as a worker the gateway
+registers is: its request timeout, the idle timeout of a pooled connection and its private CAs.
+For its followed workers the gateway makes a second client cache, of those settings and with no
+client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`):
+each object that dials over HTTP takes its client there. Two things of that client are not
+built. The gateway presents no client certificate to a followed worker and gives it no key: it
+did not write the list. And a followed worker on a clear-text URL is dialed over HTTP/1.1, also
+under `--upstream-http2`: the list states no HTTP version, and the gateway probes none.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
