@@ -1919,11 +1919,13 @@ mod tests {
     }
 
     /// A float tensor in row-major order asked as `float32` leaves as the
-    /// wire: the wire and its payload begin at the tensor's first value, a
-    /// tensor that begins inside its storage included, and hold the bytes a
-    /// write copies out.
+    /// wire on a little-endian target: the wire and its payload begin at the
+    /// tensor's first value, a tensor that begins inside its storage
+    /// included. On every target they hold the bytes a write copies out.
     #[test]
     fn a_row_major_float_tensor_leaves_as_its_float32_wire() {
+        // The tensor's storage is the wire only where its bytes are the wire's.
+        let own_wire = cfg!(target_endian = "little");
         let whole = float_tensor((3, 2, 4, 5));
         let tail = whole.clone().slice_move(ndarray::s![1.., .., .., ..]);
         for tensor in [whole, tail] {
@@ -1932,10 +1934,14 @@ mod tests {
             let expected = row_major_le(&input.as_f32());
             assert_eq!(input.write_as(EncoderDtype::Float32), expected);
             let wire = input.into_wire_bytes_as(EncoderDtype::Float32).unwrap();
-            assert_eq!(wire.as_ptr(), first);
+            if own_wire {
+                assert_eq!(wire.as_ptr(), first);
+            }
             assert_eq!(wire.as_slice(), expected);
             let payload = wire.into_payload();
-            assert_eq!(payload.as_ptr(), first);
+            if own_wire {
+                assert_eq!(payload.as_ptr(), first);
+            }
             assert_eq!(payload.as_ref(), expected);
         }
     }

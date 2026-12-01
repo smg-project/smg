@@ -45,7 +45,7 @@ use llm_multimodal::{
     types::{ImageDetail, ImageFrame, ImageSize, ImageSource, TransparencyPolicy},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processors::{LlavaNextProcessor, NemotronOmniProcessor, Qwen3VLProcessor},
+        processors::{NemotronOmniProcessor, Qwen3VLProcessor},
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
@@ -802,7 +802,8 @@ fn a_jpeg_s_header_read_copies_no_file() {
 /// A float tensor asked as `float32` is its own wire: the consuming write hands the
 /// tensor's storage out and allocates nothing, where a copy takes a buffer of the wire's
 /// size; the payload over it costs its owner record alone, and holds the bytes a write
-/// copies out.
+/// copies out. Pinned on a little-endian target alone: elsewhere the write copies.
+#[cfg(target_endian = "little")]
 #[test]
 fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
     let _window = window();
@@ -850,6 +851,7 @@ fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
 
 /// Empties the float pool's shelf by the call a host makes on a period: the second call
 /// in a row frees what the first set aside (the buffer pool's idle buffers with it).
+#[cfg(target_endian = "little")]
 fn empty_the_float_shelf() -> usize {
     buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
 }
@@ -859,8 +861,13 @@ fn empty_the_float_shelf() -> usize {
 /// batch's storage on the float pool's shelf, and the next batch of the preprocessing
 /// thread is written into that storage where it allocated its own. The call a host
 /// makes on a period empties the shelf: two of them in a row free the shelved batch.
+/// Pinned on a little-endian target alone: elsewhere the batch is copied into its wire.
+#[cfg(target_endian = "little")]
 #[test]
 fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
+    // Only this pin uses the processor: its import is gated with the pin.
+    use llm_multimodal::vision::processors::LlavaNextProcessor;
+
     let _window = window();
     // Every task on this thread: no pool thread allocates into a measured window.
     assert_eq!(
