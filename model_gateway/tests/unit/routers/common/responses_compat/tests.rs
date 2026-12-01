@@ -868,3 +868,67 @@ fn an_inline_member_meets_the_first_standing_member_of_its_name() {
     assert_eq!(members[0]["description"], "inline");
     assert_eq!(members[1]["description"], "second");
 }
+
+/// Where an inline declaration adds a member to a namespace declared before
+/// it, a later inline declaration of that member meets the added one: the
+/// namespace keeps one member of that name.
+#[test]
+fn a_later_inline_member_meets_the_member_an_earlier_one_added() {
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("b", "kept")]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "first")]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "second")]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    let members = tools[0]["tools"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["description"], "kept");
+    assert_eq!(members[1]["description"], "second");
+}
