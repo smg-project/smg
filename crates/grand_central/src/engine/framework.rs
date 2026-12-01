@@ -8136,6 +8136,17 @@ impl Engine {
         self.reads_as::<true>(model, phase)
     }
 
+    /// The last word of [`Self::reads_for`] alone, for a host that reads
+    /// no other of the three: a decision a controller serves asks it of
+    /// every request. It is that word's body with the shadow's word off:
+    /// a shadow's scope moves the second word and no other
+    /// ([`Marks::with_scope_of`]), so the two answer alike, and this one
+    /// reads no mark of a shadow.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn refuses_by_reports(&self, model: &str, phase: Phase) -> bool {
+        self.reads_as::<false>(model, phase).2
+    }
+
     /// The body of [`Self::reads_for`]. `SHADOWED` says its second word
     /// carries the shadow profile a binding names for the phase
     /// ([`Self::with_shadow_scope`]), and a pair's side with its shadow
