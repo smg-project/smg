@@ -6,8 +6,10 @@
 //! and that spec turns the two words the gateway's routes read of a spec.
 //! A single request of the regular HTTP router is decided by the controller,
 //! and by the gateway's own engine where the controller is gone or hangs: a
-//! request that names its model, one that names none, and one the router
-//! streams through. And the name the gateway states to its controller.
+//! request that names its model, one that names none, one the router
+//! streams through, and a multipart transcription. A request whose named
+//! worker cannot take it is refused under a controller as in process. And
+//! the name the gateway states to its controller.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -25,11 +27,16 @@ use axum::{
     body::Body,
     http::{
         header::{CONTENT_LENGTH, CONTENT_TYPE},
-        Method, Request, StatusCode,
+        HeaderMap, HeaderValue, Method, Request, StatusCode,
     },
 };
+use bytes::Bytes;
 use openai_protocol::{
-    generate::GenerateRequest, model_card::ModelCard, worker::WorkerStatus, UNKNOWN_MODEL_ID,
+    generate::GenerateRequest,
+    model_card::ModelCard,
+    transcription::{AudioFile, TranscriptionRequest},
+    worker::WorkerStatus,
+    UNKNOWN_MODEL_ID,
 };
 use smg_grand_central::{
     engine::Role,
@@ -50,6 +57,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::{
     config::PdPairingMode,
+    middleware::TenantRequestMeta,
     routers::{
         common::{
             pair_index::PdWire,
@@ -58,10 +66,14 @@ use crate::{
         },
         grpc::backend_client::BasicWorkerBuilder,
         http::router::Router,
+        RouterTrait,
     },
+    tenant::TenantKey,
 };
 
 const MODEL: &str = "sample-model";
+/// The path a worker answers a transcription on.
+const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// How long a step of another task may take: far more than a busy machine
 /// needs.
 const WITHIN: Duration = Duration::from_secs(20);
@@ -91,8 +103,8 @@ pub(crate) fn controller_config() -> Config {
     config
 }
 
-/// A loopback worker that answers every `/generate`, and the count of the
-/// requests it was sent.
+/// A loopback worker that answers every `/generate` and every
+/// transcription, and the count of the requests it was sent.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -100,13 +112,13 @@ pub(crate) fn controller_config() -> Config {
 async fn counting_worker() -> (String, Arc<AtomicUsize>) {
     let count = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&count);
-    let answers = axum::Router::new().route(
-        "/generate",
-        axum::routing::post(move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-            async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
-        }),
-    );
+    let answer = move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
+    };
+    let answers = axum::Router::new()
+        .route("/generate", axum::routing::post(answer.clone()))
+        .route(TRANSCRIPTIONS, axum::routing::post(answer));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -140,6 +152,25 @@ async fn generate(router: &Router) -> StatusCode {
             .expect("a generate request");
     router
         .route_typed_request(None, None, request, "/generate", MODEL)
+        .await
+        .status()
+}
+
+/// The status of one multipart transcription of [`MODEL`] through the
+/// gateway's regular HTTP router.
+async fn transcribe(router: &Router) -> StatusCode {
+    let body = TranscriptionRequest {
+        model: MODEL.to_string(),
+        ..Default::default()
+    };
+    let audio = AudioFile {
+        bytes: Bytes::from_static(b"RIFF-clip"),
+        file_name: "clip.wav".to_string(),
+        content_type: Some("audio/wav".to_string()),
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    router
+        .route_audio_transcriptions(None, &tenant, &body, audio, MODEL)
         .await
         .status()
 }
@@ -1645,6 +1676,10 @@ enum Sent {
     /// A request the router streams through: its body is not read here, so
     /// the route knows no model of it.
     Streamed,
+    /// A multipart transcription of [`MODEL`]. Its route asks over the
+    /// snapshot it reads its refusals from, and places the answer over the
+    /// same one.
+    Transcription,
 }
 
 impl Sent {
@@ -1654,6 +1689,7 @@ impl Sent {
     async fn through(self, router: &Router) -> StatusCode {
         match self {
             Self::Named => generate(router).await,
+            Self::Transcription => transcribe(router).await,
             Self::Unnamed => {
                 let request: GenerateRequest =
                     serde_json::from_value(serde_json::json!({ "text": "hello" }))
@@ -1693,6 +1729,11 @@ async fn a_request_that_names_no_model_goes_where_the_controller_decides() {
 #[tokio::test]
 async fn a_request_the_router_streams_through_goes_where_the_controller_decides() {
     Box::pin(the_controllers_worker_leads(Sent::Streamed)).await;
+}
+
+#[tokio::test]
+async fn a_transcription_goes_where_the_controller_decides() {
+    Box::pin(the_controllers_worker_leads(Sent::Transcription)).await;
 }
 
 /// A controller's shed is the request's answer. The controller holds a
@@ -1761,6 +1802,119 @@ async fn a_controllers_shed_is_the_requests_answer() {
         assert_eq!(own.load(Ordering::SeqCst), served_here);
 
         stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A spec that reads the worker a request names, by its number, from the
+/// header `x-smg-target-worker`. Its one profile scores by the hash ring,
+/// as a binding with a target entry asks.
+const READS_THE_NAMED_WORKER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  routing_key:\n    sources:\n    - header: x-smg-routing-key\n    - header: x-smg-target-worker\n      target: true\n";
+
+/// A request whose named worker cannot take it is answered under a
+/// controller as it is in process. The spec sheds a request whose number
+/// reaches no worker under the engine's own name `target-worker`, and a
+/// route answers that shed by the name. The controller knows one worker
+/// and the gateway holds a second. So the number `1` reaches no worker at
+/// the controller, and the second of two at the gateway: a request the
+/// controller decides is refused, and one whose answer came behind the
+/// wait is sent to a worker. The case asks until one is refused. Once the
+/// controller is gone the gateway's own engine decides, and the number `2`
+/// reaches none of its two workers. The two refusals read alike: the
+/// status, and the reason the refusal's line names.
+#[tokio::test]
+async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), READS_THE_NAMED_WORKER).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // The number of the spec this gateway's own flags mean: the pushed
+        // spec runs under the next, and the gateway reads a request's
+        // number by the spec in force on its own engine.
+        let flags = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let alone = AppContext::from_config(flags, 60, None, None)
+            .await
+            .expect("a gateway of its own flags starts");
+        let own_number = in_force(&alone).0;
+
+        let (told_url, told) = counting_worker().await;
+        tell(&store, &holder, &told_url, Role::Single, MODEL);
+        let app = gateway_following(address, &told_url).await;
+        until("the controller's spec in force", || {
+            in_force(&app).0 == own_number + 1
+        })
+        .await;
+        let (own_url, own) = counting_worker().await;
+        hold_here(&app, &own_url);
+        let router = Router::new(&app).await.expect("the HTTP router");
+
+        // What a request that names the worker of `number` is answered: its
+        // status, and the reason its refusal's line names.
+        let named = |number: &'static str| {
+            let router = &router;
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-smg-target-worker", HeaderValue::from_static(number));
+                let request: GenerateRequest =
+                    serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL }))
+                        .expect("a generate request");
+                let route =
+                    router.route_typed_request(Some(&headers), None, request, "/generate", MODEL);
+                let response = route.await;
+                let reason = placement::refusal_reason(&response).map(str::to_owned);
+                (response.status(), reason)
+            }
+        };
+
+        let mut served_here = 0;
+        let refused = async {
+            loop {
+                match named("1").await {
+                    (StatusCode::OK, _) => served_here += 1,
+                    refused => break refused,
+                }
+            }
+        };
+        let by_controller = tokio::time::timeout(WITHIN, refused)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the controller's refusal"));
+        let sent = told.load(Ordering::SeqCst) + own.load(Ordering::SeqCst);
+        assert_eq!(sent, served_here);
+
+        // The controller stops: the session ends, and the gateway's own
+        // engine decides under the spec its controller pushed.
+        stop.send(()).expect("the controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+        let in_process = named("2").await;
+        let shed = "Grand Central shed the request under target-worker";
+        let refusal = (StatusCode::SERVICE_UNAVAILABLE, Some(shed.to_owned()));
+        assert_eq!(in_process, refusal);
+        assert_eq!(by_controller, in_process);
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");

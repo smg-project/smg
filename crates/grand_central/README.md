@@ -181,7 +181,7 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. A multipart transcription and the pair router's token count are not asked either. Its regular HTTP router asks for a single request, typed or streamed through.
+- An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. The pair router's token count is not asked either. Its regular HTTP router asks for a single request, typed or streamed through, and for a multipart transcription.
 - A binding that matches on labels.
 - A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.

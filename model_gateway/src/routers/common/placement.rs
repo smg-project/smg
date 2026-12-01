@@ -1028,6 +1028,33 @@ impl OwnPlacer {
             .map(Placed::from)
             .ok_or(SingleMiss::UNSAID)
     }
+
+    /// [`select_single_of`], by the engine this placer holds.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    pub(crate) fn select_single_of(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+    ) -> Result<Placed, SingleMiss> {
+        if let Some(engine) = self.0 {
+            return single_of_by_engine(
+                engine, policies, model_id, snapshot, pool, wire, inputs, stated,
+            );
+        }
+        classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
+            .map(Placed::from)
+            .ok_or(SingleMiss::UNSAID)
+    }
 }
 
 /// [`select_single`] by the classic policies. Never inlined into its front:
@@ -1067,14 +1094,10 @@ pub(crate) fn select_single_of(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
-    if let Some(engine) = policies.engine() {
-        return single_of_by_engine(
-            engine, policies, model_id, snapshot, pool, wire, inputs, stated,
-        );
-    }
-    classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
-        .map(Placed::from)
-        .ok_or(SingleMiss::UNSAID)
+    let own = OwnPlacer(policies.engine());
+    own.select_single_of(
+        registry, policies, model_id, snapshot, pool, wire, inputs, stated,
+    )
 }
 
 /// How long a single request waits for its controller's decision before the
@@ -1138,9 +1161,24 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
+        self.ask_of(model_id, &snapshot, pool, wire, inputs, stated)
+    }
+
+    /// [`Self::ask`] over `pool` of a snapshot the caller read something
+    /// else from too ([`select_single_of`]). The route places the answer
+    /// over the same one ([`AskedSingle::place_of`]).
+    pub(crate) fn ask_of(
+        &self,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
         let (engine, under) = (self.engine, &*self.under);
         single_ask(
-            engine, under, model_id, &snapshot, pool, wire, inputs, stated,
+            engine, under, model_id, snapshot, pool, wire, inputs, stated,
         )
     }
 }
@@ -1152,6 +1190,19 @@ impl Asking {
         &self,
         _: &WorkerRegistry,
         _: &str,
+        _: RoutingPool,
+        _: Option<WireConstraint>,
+        _: &PlacementInputs<'_>,
+        _: Stated,
+    ) -> Ask<'_> {
+        match self.0 {}
+    }
+
+    /// Never called: no controller is asked.
+    pub(crate) fn ask_of(
+        &self,
+        _: &str,
+        _: &ModelWorkerSnapshot,
         _: RoutingPool,
         _: Option<WireConstraint>,
         _: &PlacementInputs<'_>,
@@ -1196,6 +1247,17 @@ impl AskedSingle<'_> {
     ) -> Result<Placed, SingleMiss> {
         match self.0 {}
     }
+
+    /// Never called: there is no answer to place.
+    pub(crate) fn place_of(
+        self,
+        _: &PolicyRegistry,
+        _: &str,
+        _: &ModelWorkerSnapshot,
+        _: PlacementInputs<'_>,
+    ) -> Result<Placed, SingleMiss> {
+        match self.0 {}
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1227,7 +1289,7 @@ impl AskedSingle<'_> {
     /// ([`smg_grand_central::engine::Asked::place`]). The answer is counted
     /// and traced as the engine's own is ([`placed_of`]): a controller's
     /// placement under the profile `controller`.
-    fn place_of(
+    pub(crate) fn place_of(
         self,
         policies: &PolicyRegistry,
         model_id: &str,

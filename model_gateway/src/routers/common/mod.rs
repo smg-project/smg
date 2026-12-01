@@ -491,6 +491,47 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] on the regular HTTP router of a gateway under a
+    /// controller's address. The route reads who decides the request, asks
+    /// the controller, waits for its answer and places the request by it:
+    /// the two halves that router takes around its wait (`Asking::ask`,
+    /// then `AskedSingle::place`). Where no controller decides, the
+    /// gateway's own placer places the request. A function of its own, so
+    /// that every other cell runs the code it ran before this one.
+    pub async fn route_asked(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+    ) -> Option<usize> {
+        let inputs = || PlacementInputs {
+            tokens,
+            headers,
+            ..Default::default()
+        };
+        let (pool, stated) = (RoutingPool::HttpRegular, Stated::nothing);
+        let placed = match OwnPlacer(policies.engine()).decider(policies) {
+            Decider::Here(own) => {
+                own.select_single(registry, policies, model, pool, None, inputs(), stated)
+            }
+            Decider::Controller(asking) => {
+                let ask = asking.ask(registry, model, pool, None, &inputs(), stated());
+                ask.await.place(registry, policies, model, inputs())
+            }
+        };
+        let worker = placed.ok()?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
     /// [`route_classic`] for a request whose route states a rule of its own
     /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's
     /// first worker and takes every other. A function of its own, so that

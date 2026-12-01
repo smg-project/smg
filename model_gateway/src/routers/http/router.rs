@@ -85,7 +85,7 @@ use crate::{
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils, overload, placement,
-            placement::{CandidateFilter, PlacementFailure, PlacementInputs, RefusalSite},
+            placement::{PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
@@ -1414,19 +1414,21 @@ impl Router {
         moves: bool,
     ) -> Response {
         let outcome = attempt.outcome;
-        let selected = {
-            let tried = attempt.tried.lock();
-            // No attempt goes back to a worker whose answer was definitive.
-            attempt.ledger.with_candidate_filter(|candidate_filter| {
-                self.select_transcription_worker(
-                    attempt.headers,
-                    attempt.model_id,
-                    attempt.routing,
-                    attempt.body.rid(),
-                    candidate_filter,
-                    &tried,
-                )
-            })
+        // Who decides is read under an engine alone, as a typed request's.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_transcription_worker_for_attempt(attempt, own)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_transcription_worker_for_attempt(attempt, own)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    self.ask_transcription_worker(attempt, &asking).await
+                }
+            }
         };
         let placed = match selected {
             Ok(placed) => placed,
@@ -1550,7 +1552,22 @@ impl Router {
         response
     }
 
-    /// The worker of a transcription, or the refusal this router answers.
+    /// The worker of one attempt of a transcription, as the gateway's own
+    /// placer answers it ([`Self::select_transcription_worker`]): selected
+    /// away from the workers the request already tried and from those whose
+    /// answer was definitive.
+    fn select_transcription_worker_for_attempt(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        own: placement::OwnPlacer,
+    ) -> Result<placement::Placed, Response> {
+        Self::with_transcription_inputs(attempt, |inputs| {
+            self.select_transcription_worker(own, attempt.model_id, inputs)
+        })
+    }
+
+    /// The worker of a transcription as the gateway's own placer answers
+    /// it, or the refusal this router answers.
     /// The route reads the model's snapshot once and places the request
     /// over its HTTP pool whole, by the selection every other single
     /// request takes ([`placement::select_single_of`]): a worker that
@@ -1563,44 +1580,101 @@ impl Router {
     /// same pool: the one read serves the refusals and the placement.
     fn select_transcription_worker(
         &self,
-        headers: Option<&HeaderMap>,
+        own: placement::OwnPlacer,
         model_id: &str,
-        routing: &RoutingDerivatives,
-        rid: Option<&str>,
-        candidate_filter: Option<CandidateFilter<'_>>,
-        tried: &[String],
+        inputs: PlacementInputs<'_>,
     ) -> Result<placement::Placed, Response> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if all_workers.is_empty() {
-            return Err(self.report_refusal(
-                "Router::route_multipart_transcription",
-                model_id,
-                error::model_not_found(model_id),
-            ));
+            return Err(self.no_transcription_pool(model_id));
         }
-        let miss = match placement::select_single_of(
-            &self.worker_registry,
-            &self.policy_registry,
-            model_id,
-            &snapshot,
-            RoutingPool::HttpRegular,
-            None,
-            PlacementInputs {
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
+        let placed = own.select_single_of(
+            workers, policies, model_id, &snapshot, pool, None, inputs, stated,
+        );
+        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
+    }
+
+    /// The worker of a transcription's attempt of a gateway under a
+    /// controller, or the refusal this router answers. The controller is
+    /// asked over the model's HTTP pool as one read of its snapshot gives
+    /// it, its answer is waited for, and the request is placed by it over
+    /// the same read, which serves the refusals too
+    /// ([`Self::select_transcription_worker`]).
+    ///
+    /// The placement stands in two halves around the wait, each over the
+    /// attempt's inputs as [`Self::with_transcription_inputs`] lends them:
+    /// the route waits with the attempt's locks let go.
+    async fn ask_transcription_worker(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        asking: &placement::Asking,
+    ) -> Result<placement::Placed, Response> {
+        let model_id = attempt.model_id;
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let all_workers = snapshot.pool(RoutingPool::HttpRegular);
+        if all_workers.is_empty() {
+            return Err(self.no_transcription_pool(model_id));
+        }
+        let pool = RoutingPool::HttpRegular;
+        let ask = Self::with_transcription_inputs(attempt, |inputs| {
+            let stated = placement::Stated::nothing();
+            asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
+        });
+        let asked = ask.await;
+        let policies = &self.policy_registry;
+        let placed = Self::with_transcription_inputs(attempt, |inputs| {
+            asked.place_of(policies, model_id, &snapshot, inputs)
+        });
+        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
+    }
+
+    /// One attempt's inputs for the placement of a transcription, lent to
+    /// `place`: what the request's routing derives, the workers the request
+    /// tried and the ledger's filter. They are borrows under the attempt's
+    /// locks, so they stand for the call and no longer, as a typed
+    /// request's do ([`Self::with_attempt_inputs`]).
+    fn with_transcription_inputs<R>(
+        attempt: &TranscriptionAttempt<'_>,
+        place: impl FnOnce(PlacementInputs<'_>) -> R,
+    ) -> R {
+        let routing = attempt.routing;
+        let tried = attempt.tried.lock();
+        // No attempt goes back to a worker whose answer was definitive.
+        attempt.ledger.with_candidate_filter(|candidate_filter| {
+            place(PlacementInputs {
                 text: routing.text.as_deref(),
                 tokens: routing.tokens.as_deref(),
-                headers,
+                headers: attempt.headers,
                 rid_key: routing.rid_key.as_deref(),
-                rid,
+                rid: attempt.body.rid(),
                 cache_namespace: routing.cache_namespace,
                 candidate_filter,
-                tried,
-            },
-            placement::Stated::nothing,
-        ) {
-            Ok(placed) => return Ok(placed),
-            Err(miss) => miss,
-        };
+                tried: &tried,
+            })
+        })
+    }
+
+    /// The refusal of a transcription whose model has no worker in its HTTP
+    /// pool.
+    fn no_transcription_pool(&self, model_id: &str) -> Response {
+        self.report_refusal(
+            "Router::route_multipart_transcription",
+            model_id,
+            error::model_not_found(model_id),
+        )
+    }
+
+    /// The refusal of a transcription whose placement over `all_workers`,
+    /// its model's HTTP pool, answered no worker.
+    fn transcription_refusal(
+        &self,
+        model_id: &str,
+        all_workers: &[Arc<dyn Worker>],
+        miss: placement::SingleMiss,
+    ) -> Response {
         // The verdict cannot tell a policy miss from a drained pool; the
         // pool can.
         let unavailable = || {
@@ -1634,7 +1708,7 @@ impl Router {
             | PlacementFailure::NoCompatiblePair { .. }
             | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(unavailable()),
         };
-        Err(self.report_refusal("Router::route_multipart_transcription", model_id, resp))
+        self.report_refusal("Router::route_multipart_transcription", model_id, resp)
     }
 
     /// The send of a transcription to its worker: the trace headers, the
