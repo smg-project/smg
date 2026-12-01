@@ -63,6 +63,8 @@ pub use framework::{
 #[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
 #[cfg(feature = "in-process")]
+pub use in_process::lent_trees::{EngineCaches, LentTree, LentTrees, TreeHost, TreeWord};
+#[cfg(feature = "in-process")]
 pub use in_process::lists::{LentList, ListCell, ModelLists, PublishedList};
 #[cfg(feature = "in-process")]
 pub use in_process::membership::Members;

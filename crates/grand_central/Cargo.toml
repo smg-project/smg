@@ -209,13 +209,15 @@ discovery = ["controller", "dep:smg-service-discovery"]
 # objects, which reads a worker's health where the worker crate keeps it. It
 # names nothing of the store. Off by default: it brings the worker crate's
 # runtime. The engine's own task takes Tokio's timer, which that runtime
-# builds already.
+# builds already. The owner of the trees a host lends starts a task and a
+# blocking task for its host (`tokio/rt`), which that runtime builds too.
 in-process = [
     "dep:http",
     "dep:smg-worker",
     "dep:tokio",
     "smg-worker/runtime",
     "tokio/macros",
+    "tokio/rt",
     "tokio/time",
 ]
 
@@ -236,6 +238,11 @@ wasm = ["dep:wasmtime", "dep:thread_local", "dep:tracing", "dep:rustix"]
 # case makes: `tracking::Placed::into_guard`, `into_worker`, `keeps_side`
 # and the answer made of a worker of the case's own type. `into_worker`
 # lets the engine's side go, so a build of a host gets none of them.
+#
+# And five calls on the owner of the trees a host lends that only a case
+# makes (`engine::LentTrees`): `follows`, `hold_stores`, and the three asks
+# the engine's one object makes of it, `token_tree`, `string_tree` and
+# `placement_map`.
 test-util = ["smg-worker?/test-util"]
 
 [dev-dependencies]
