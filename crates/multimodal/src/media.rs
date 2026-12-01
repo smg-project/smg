@@ -2868,6 +2868,10 @@ async fn refused_by_a_budget(
     if !selection.rate_assumed || !is_video_budget_error(&refusal) || is_out_of_memory(&refusal) {
         return Err(refusal);
     }
+    info!(
+        error = %refusal,
+        "a budget refused the selection at the assumed frame rate; the clip is decoded without one"
+    );
     decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, Some(probed), None).await
 }
 
