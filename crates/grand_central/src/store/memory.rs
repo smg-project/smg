@@ -2286,7 +2286,23 @@ struct Leases {
     /// When a sweep next asks the file, shared with the file so a sweep
     /// can pass it without taking its turn ([`NextDue`]).
     next_due: Arc<NextDue>,
+    /// Each gateway's leases on this file with a side in flight
+    /// ([`Leases::is_live`]), kept at the writes that turn that word
+    /// ([`Leases::flown`]). A gateway's entry is laid at its first such
+    /// lease on the file and leaves at its last. The table so holds the
+    /// gateways with a lease in flight here and nothing else. An
+    /// operator's snapshot reads it
+    /// ([`MemoryStore::in_flight_by_gateway`]).
+    #[cfg(feature = "controller")]
+    in_flight: FxHashMap<GatewayId, u32>,
 }
+
+/// How many gateways a file's table of leases in flight holds at least
+/// from the file's making ([`Leases::in_flight`]). Past what the table
+/// holds, a gateway's first lease in flight on the file grows it, under
+/// the turn of the write that lays its entry.
+#[cfg(feature = "controller")]
+const GATEWAYS_LAID: usize = 64;
 
 /// When a sweep next asks a file, as microseconds from the store's origin
 /// plus one. Zero while the sweep found its queue empty. One where the
@@ -2737,6 +2753,63 @@ impl Leases {
             minted: Minted::default(),
             due: VecDeque::new(),
             next_due: Arc::new(NextDue::new(origin)),
+            #[cfg(feature = "controller")]
+            in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
+        }
+    }
+
+    /// Turns `gateway`'s count of leases in flight on this file
+    /// ([`Self::in_flight`]) where a write turned that word of one lease
+    /// ([`Self::is_live`]): `was` before the write, `is` behind it. A
+    /// write that leaves the word as it was turns nothing.
+    ///
+    /// Six doors call it, each under the file's turn. Three put a lease in
+    /// flight: a record laid whole ([`Self::file`]), a decision's issue and
+    /// a pair's dispatch ([`Self::dispatched`]). Three land one: a pair's
+    /// side ended ([`Self::end_side`]), a decode issue undone and a record
+    /// that leaves ([`Self::gone`]). No other write turns the word.
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    fn flown(&mut self, gateway: GatewayId, was: bool, is: bool) {
+        if was != is {
+            self.turned(gateway, is);
+        }
+    }
+
+    /// [`Self::flown`] in a build with no controller: no count is kept
+    /// there, and every door calls the one name.
+    #[cfg(not(feature = "controller"))]
+    #[inline(always)]
+    #[expect(
+        clippy::unused_self,
+        reason = "the twin of the controller's body: every door calls one name"
+    )]
+    fn flown(&mut self, _gateway: GatewayId, _was: bool, _is: bool) {}
+
+    /// One lease of `gateway` on this file takes flight (`is`) or lands.
+    /// The gateway's entry is laid at its first lease in flight and leaves
+    /// at its last, so a lease that lands finds its entry at one or more.
+    #[cfg(feature = "controller")]
+    fn turned(&mut self, gateway: GatewayId, is: bool) {
+        use std::collections::hash_map::Entry;
+
+        let entry = self.in_flight.entry(gateway);
+        if is {
+            let count = entry.or_insert(0);
+            *count = count.saturating_add(1);
+            return;
+        }
+        debug_assert!(
+            matches!(entry, Entry::Occupied(_)),
+            "a lease lands on a file that counts one in flight of its gateway"
+        );
+        if let Entry::Occupied(mut entry) = entry {
+            let left = entry.get().saturating_sub(1);
+            if left == 0 {
+                entry.remove();
+            } else {
+                *entry.get_mut() = left;
+            }
         }
     }
 
@@ -2768,6 +2841,10 @@ impl Leases {
         // for its key wherever it has one.
         book_laid(&record, booked.as_deref(), side.as_ref(), true);
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
+        // A record is laid in the states it is handed: it takes flight
+        // here where a side of it is issued or dispatched.
+        let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
+        let flies = record.state.is_live() || decoding;
         let decode = side.map_or(0, |side| self.decodes.lay(key, side));
         let held = Held {
             record,
@@ -2776,6 +2853,7 @@ impl Leases {
             keyed: true,
         };
         self.records.insert(key, held);
+        self.flown(key.0, false, flies);
     }
 
     /// Queues the dispatch deadline of the lease laid under `key` where a
@@ -2845,16 +2923,20 @@ impl Leases {
             decode: Some(decode.side),
         };
         let side_key = keyed_decode(held.keyed, &decode.side);
+        let was = held.record.state.is_live() || decode.side.state.is_live();
         decode.side = before;
         held.record.dispatch_deadline = deadline;
-        let ended = !held.record.state.is_live() && !decode.side.state.is_live();
+        let flies = held.record.state.is_live() || decode.side.state.is_live();
         if let Some(booked) = decode.booked.take() {
             free(booked.as_ref(), side_key);
         }
-        if ended {
+        if !flies {
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
         }
+        // The side the undo puts back is chosen: where the prefill is not
+        // held either, the lease's flight ends at this write.
+        self.flown(key.0, was, flies);
         Some(found)
     }
 
@@ -2954,6 +3036,11 @@ impl Leases {
         } else {
             None
         };
+        // A record that leaves with a side still in flight lands here: a
+        // single's end, an end by key, a gateway that goes. A pair whose
+        // last side ended landed at that write.
+        let decoding = decode.as_ref().is_some_and(|side| side.state.is_live());
+        self.flown(key.0, held.record.state.is_live() || decoding, false);
         shape(held, decode)
     }
 
@@ -3017,10 +3104,20 @@ impl Leases {
             decode: None,
         };
         if held.record.decode.is_some() {
+            // A dispatch that names a target of a chosen decode side puts
+            // that side in flight and asks nothing of the prefill: a pair
+            // filed with its prefill ended takes flight at this write.
+            let mut flight = (false, false);
             if let Some(decode) = self.decodes.get_mut(held.decode, key) {
                 found.decode = Some(decode.side);
+                let was = held.record.state.is_live() || decode.side.state.is_live();
                 Self::dispatched_side(counts, held, decode, dispatch, at);
+                flight = (
+                    was,
+                    held.record.state.is_live() || decode.side.state.is_live(),
+                );
             }
+            self.flown(key.0, flight.0, flight.1);
             return Some(found);
         }
         if !held.record.state.is_issued() {
@@ -3144,6 +3241,7 @@ impl Leases {
             return Some(found);
         };
         found.decode = Some(decode.side);
+        let was = held.record.state.is_live() || decode.side.state.is_live();
         // The session the side books for on its worker's count, read while
         // it lives.
         let side_key = match side {
@@ -3163,10 +3261,14 @@ impl Leases {
         if let Some(booked) = booked.take() {
             free(booked.as_ref(), side_key);
         }
-        if !held.record.state.is_live() && !decode.side.state.is_live() {
+        let flies = held.record.state.is_live() || decode.side.state.is_live();
+        if !flies {
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
         }
+        // The lease lands where its last side in flight ends. A chosen
+        // side that ends beside an ended prefill was in no flight.
+        self.flown(key.0, was, flies);
         Some(found)
     }
 
@@ -3672,6 +3774,10 @@ impl MemoryStore {
             }
         };
         leases.queue_laid(key, &record, told.as_ref());
+        // The lease takes flight at its issue, where a side of it is
+        // issued or dispatched.
+        let decoding = told.as_ref().is_some_and(|side| side.state.is_live());
+        leases.flown(key.0, false, record.state.is_live() || decoding);
         // The file's write and its tell under one hold of the turn: the
         // lease is told issued before any holder can end it. The decode
         // is told after the prefill when both are issued together.

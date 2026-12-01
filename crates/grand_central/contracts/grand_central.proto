@@ -1467,7 +1467,12 @@ message GatewayRow {
   uint64 acknowledged_generation = 2;
   // The decide streams the gateway holds open at this replica.
   uint32 decide_streams = 3;
-  // Not told: it reads 0. The leases slice names each lease's gateway.
+  // The gateway's leases on file at this replica with a side in flight:
+  // issued or dispatched. A pair's lease counts one here, and the leases
+  // slice tells it as two rows of one id. The count is kept as leases are
+  // filed and end, and no lease is read for it: it is whole whatever the
+  // files hold, and sets no `truncated`. Each file of leases is read at
+  // its own instant, where its number is exact.
   uint32 leases = 4;
   // The zone the latest session's Hello stated. Empty where it stated
   // none, and where it stated one over 256 bytes.
