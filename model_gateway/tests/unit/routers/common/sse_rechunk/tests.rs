@@ -2029,3 +2029,93 @@ fn an_unmerged_field_does_not_make_a_snapshot_once_only() {
     assert_eq!(texts, ["abcd", "ef"], "{evs:?}");
     assert_eq!(snapshots(&evs), vec![2, 2, 2], "{evs:?}");
 }
+
+/// Where each slice an observer is shown lies in memory: its address and
+/// its length in bytes.
+#[derive(Clone, Default)]
+struct Places(Arc<Mutex<Vec<(usize, usize)>>>);
+
+impl DeltaObserver for Places {
+    fn on_slice(&mut self, slice: DeltaSlice<'_>) -> Verdict {
+        let place = (slice.text.as_ptr().addr(), slice.text.len());
+        self.0.lock().unwrap().push(place);
+        Verdict::Continue
+    }
+}
+
+/// Feeds one frame and asserts that each of its slices was read from the
+/// place right behind the slice before it: no cut moved the text that was
+/// still waiting.
+fn assert_one_frame_is_cut_in_place(frame: &str) {
+    let places = Places::default();
+    let mut r = SseRechunker::with_observer(policy(), places.clone());
+    let _ = r.feed(bytes(frame));
+    let places = places.0.lock().unwrap();
+    assert!(places.len() >= 50, "slices: {}", places.len());
+    for (n, pair) in places.windows(2).enumerate() {
+        let (at, len) = pair[0];
+        assert_eq!(
+            pair[1].0,
+            at + len,
+            "slice {} was moved before it was read",
+            n + 1
+        );
+    }
+}
+
+/// One large delta is cut where it lies. A cut that moves the waiting tail
+/// to the front of the buffer costs one delta of N bytes about
+/// N * N / (2 * slice) moved bytes inside a single feed, which never yields
+/// to the runtime. The text is two bytes a character, so the places step by
+/// bytes.
+#[test]
+fn the_slices_of_one_large_delta_are_cut_in_place() {
+    assert_one_frame_is_cut_in_place(&content_event(&"é".repeat(16_000)));
+}
+
+/// The arguments of a tool call wait in the same kind of buffer: one large
+/// piece of them is cut where it lies too.
+#[test]
+fn the_slices_of_one_large_argument_piece_are_cut_in_place() {
+    assert_one_frame_is_cut_in_place(&arguments_event(&"é".repeat(16_000)));
+}
+
+/// The slices that left are dropped from the front of the buffer when the
+/// next delta arrives, so the buffer of a long stream holds the waiting
+/// tail and the newest delta, never the stream so far.
+#[test]
+fn the_emitted_front_leaves_the_buffer_when_more_text_arrives() {
+    let delta = "é".repeat(1_000);
+    let frame = content_event(&delta);
+    let mut r = SseRechunker::new(policy());
+    let mut longest = 0;
+    for _ in 0..200 {
+        let _ = r.feed(bytes(&frame));
+        let held = r.fields.iter().map(|pending| pending.text.len()).max();
+        longest = longest.max(held.unwrap_or(0));
+    }
+    assert!(
+        longest <= 2 * delta.len(),
+        "the buffer reached {longest} bytes for deltas of {}",
+        delta.len()
+    );
+}
+
+/// The buffer by itself: a cut takes bytes and characters off the front of
+/// what waits, a push appends behind it, and a cleared buffer waits with
+/// nothing and takes text again.
+#[test]
+fn a_pending_buffer_reads_what_waits_behind_its_cuts() {
+    let mut pending = Pending::default();
+    pending.push("héllo wörld");
+    pending.cut(3, 2);
+    assert_eq!((pending.rest(), pending.chars), ("llo wörld", 9));
+    pending.push("!");
+    assert_eq!((pending.rest(), pending.chars), ("llo wörld!", 10));
+    assert_eq!(pending.text, "llo wörld!");
+    pending.cut(4, 4);
+    pending.clear();
+    assert_eq!((pending.rest(), pending.chars), ("", 0));
+    pending.push("again");
+    assert_eq!((pending.rest(), pending.chars), ("again", 5));
+}
