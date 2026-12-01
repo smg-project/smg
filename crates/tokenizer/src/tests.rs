@@ -984,23 +984,19 @@ fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
     assert!(compared > 50_000, "{compared} tokens compared");
 }
 
-#[test]
-fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
-    // A file with a bare ByteFallback decoder that marks one byte token
-    // (`<0x81>`) special: with special tokens skipped the stream drops that
-    // id from the pending bytes, so the window of a lost run drops it too.
-    // Kept there it stood where a byte of the run belongs, and the stream
-    // gave more replacement characters than the full decode.
+/// A file with a bare ByteFallback decoder (no piece table) that marks one
+/// byte token special: the word `x` (1), every byte (`<0x00>`..`<0xFF>` =
+/// 2..=257) and `<0x81>` among the added tokens.
+fn bare_byte_fallback_marking_a_byte_special() -> Arc<dyn crate::TokenizerTrait> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
     for byte in 0u32..=255 {
         vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
     }
-    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
     let definition = serde_json::json!({
         "version": "1.0", "added_tokens": [{
-            "id": marked, "content": "<0x81>", "special": true, "single_word": false,
+            "id": 0x81 + 2, "content": "<0x81>", "special": true, "single_word": false,
             "lstrip": false, "rstrip": false, "normalized": false
         }],
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
@@ -1008,8 +1004,18 @@ fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
     });
     let native =
         tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-    let tokenizer: Arc<dyn crate::TokenizerTrait> =
-        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native))
+}
+
+#[test]
+fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
+    // The file marks one byte token (`<0x81>`) special: with special tokens
+    // skipped the stream drops that id from the pending bytes, so the window
+    // of a lost run drops it too. Kept there it stood where a byte of the
+    // run belongs, and the stream gave more replacement characters than the
+    // full decode.
+    let tokenizer = bare_byte_fallback_marking_a_byte_special();
+    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
     let heads = [
         vec![word, stray, marked, stray, stray, stray],
         vec![word, stray, stray, marked, stray, stray],
@@ -1029,6 +1035,65 @@ fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
             let full = tokenizer.decode(&ids, true).unwrap();
             if text != full {
                 differing.push(format!("ids={ids:?}: stream {text:?}, full {full:?}"));
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+/// A byte token the file marks special, behind a run the stream already
+/// told lost. Skipped with the special tokens, it renders nothing and leaves
+/// no id in the window; kept, it is one more byte of the run. Both ways the
+/// stream gives the text of the full decode, whatever follows.
+#[test]
+fn marked_byte_token_behind_a_lost_run_streams_as_the_decode_reads_it() {
+    use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
+    let tokenizer = bare_byte_fallback_marking_a_byte_special();
+    let stream = |ids: &[u32], skip_special_tokens: bool| {
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer.clone(),
+            StopSequenceConfig::default(),
+            skip_special_tokens,
+        );
+        let mut text = String::new();
+        for &id in ids {
+            if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+            text.push_str(&delta);
+        }
+        text
+    };
+    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
+    // The word and four stray bytes, a run the stream tells lost.
+    let lost = [word, stray, stray, stray, stray];
+    let middles = [vec![marked], vec![marked; 8], vec![stray, marked, marked]];
+    let tails = [
+        vec![],
+        vec![word],
+        vec![stray, word],
+        vec![stray, stray, word],
+        vec![0xC3 + 2, 0xA9 + 2, word],
+        vec![stray, stray, stray, stray, stray, stray, word],
+    ];
+    let replacements = |text: &str| text.matches('\u{FFFD}').count();
+    let one = [lost.as_slice(), [marked, word].as_slice()].concat();
+    assert_eq!(replacements(&stream(&one, true)), 4, "skipped");
+    assert_eq!(replacements(&stream(&one, false)), 5, "kept");
+    let mut differing = Vec::new();
+    for skip_special_tokens in [true, false] {
+        for middle in &middles {
+            for tail in &tails {
+                let ids = [lost.as_slice(), middle.as_slice(), tail.as_slice()].concat();
+                let text = stream(&ids, skip_special_tokens);
+                let full = tokenizer.decode(&ids, skip_special_tokens).unwrap();
+                if text != full {
+                    differing.push(format!(
+                        "skip={skip_special_tokens} ids={ids:?}: stream {text:?}, full {full:?}"
+                    ));
+                }
             }
         }
     }
@@ -1468,6 +1533,52 @@ fn byte_fallback_lost_run_goes_on_behind_a_skipped_special_token() {
         assert_eq!(stream(&plain), full, "without the special token");
         assert_eq!(stream(&with_special), full, "with the special token");
     }
+}
+
+/// A seed that ends in a lost run is context the stream keeps. A special
+/// token the stream skips behind it renders nothing and does not split the
+/// run: the bytes behind the token stream as they do without it, step by
+/// step and at the end of the stream, a lead byte as the last token too.
+#[test]
+fn byte_fallback_seeded_lost_run_goes_on_behind_a_skipped_special_token() {
+    let tokenizer = byte_fallback_full_tokenizer(Vec::new());
+    let (word, lead_of_three, invalid, special) = (1, 0xE6 + 2, 0xFF + 2, 258);
+    let lost = [lead_of_three, lead_of_three, lead_of_three, invalid];
+    // The text of each generated byte, the end of the stream last, and what
+    // the special tokens rendered.
+    let steps = |seed: &[u32], generated: &[u32]| {
+        let mut sequence =
+            crate::Sequence::with_tokens_and_options(tokenizer.clone(), seed.to_vec(), true);
+        let (mut texts, mut by_special) = (Vec::new(), String::new());
+        for &id in generated {
+            let text = sequence.append_token(id).unwrap();
+            if id == special {
+                by_special.push_str(&text);
+            } else {
+                texts.push(text);
+            }
+        }
+        texts.push(sequence.finish().unwrap());
+        (texts, by_special)
+    };
+    let mut differing = Vec::new();
+    for seed in [[&[word][..], &lost[..]].concat(), lost.to_vec()] {
+        for last in [0xC3 + 2, lead_of_three, invalid, u32::from(b'a') + 2] {
+            for (plain, with_special) in [
+                (vec![last], vec![special, last]),
+                (vec![last, last], vec![special, last, last]),
+                (vec![last, last], vec![last, special, last]),
+            ] {
+                let (want, got) = (steps(&seed, &plain), steps(&seed, &with_special));
+                if want != got {
+                    differing.push(format!(
+                        "seed {seed:?} then {with_special:?}: {got:?}, without the token {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
 }
 
 /// Bytes behind a lost run and a special token the stream skips cost what

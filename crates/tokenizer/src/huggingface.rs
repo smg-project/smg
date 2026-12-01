@@ -2864,6 +2864,15 @@ impl HuggingFaceTokenizer {
         }
         let lost_run =
             self.has_byte_fallback && !eager && self.tainted_run(ids, prefix, *prefix_index);
+        if lost_run && self.skipped_in_window(token_id, skip_special_tokens) {
+            // A special token the stream skips renders nothing and does not
+            // split the run in the decode. It leaves no id in the window, so
+            // the window stays the lost run and the bytes behind the token
+            // stream as they do without it. Asked ahead of the byte test: a
+            // byte token the stream skips (a file can mark one special)
+            // renders nothing either.
+            return Ok(Stepped::Step(DecodeStep::default()));
+        }
         if lost_run && self.byte_fallback_value(token_id).is_some() {
             // A run that cannot become valid any more renders as one
             // replacement character per byte whatever follows: stream that
@@ -2882,13 +2891,6 @@ impl HuggingFaceTokenizer {
                 text: Some('\u{FFFD}'.to_string()),
                 prefix_mismatch: false,
             }));
-        }
-        if lost_run && self.skipped_in_window(token_id, skip_special_tokens) {
-            // A special token the stream skips renders nothing and does not
-            // split the run in the decode. It leaves no id in the window, so
-            // the window stays the lost run and the bytes behind the token
-            // stream as they do without it.
-            return Ok(Stepped::Step(DecodeStep::default()));
         }
         if let Some(table) = &self.pieces {
             // Nothing pending and a plain piece: the window's text grows by
