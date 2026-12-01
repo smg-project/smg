@@ -1571,6 +1571,120 @@ pub(crate) fn process_chat_messages_with_placeholders(
     .map(|(processed, encoding, _)| (processed, encoding))
 }
 
+/// The least text in a request's messages, in bytes, whose render takes the
+/// blocking pool.
+///
+/// A render copies the messages' text into the prompt and holds the thread it
+/// runs on for that long: 0.12 ms at 1 MiB and 10.6 ms at 16 MiB of one
+/// message (a short template, release build, measured 2026-12-01). The pool's
+/// round trip costs the render 16 us at 16 KiB (five times the render), 53 us
+/// at 1 MiB (44 percent) and 1.07 ms at 16 MiB (10 percent): under this bound
+/// a render holds its thread for about 10 ms at most and stays in place.
+const RENDER_OFFLOAD_MIN_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of text in the messages' content: what a render copies into the
+/// prompt, summed without rendering.
+fn message_text_bytes(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            let content = match message {
+                ChatMessage::System { content, .. }
+                | ChatMessage::User { content, .. }
+                | ChatMessage::Tool { content, .. }
+                | ChatMessage::Developer { content, .. }
+                | ChatMessage::Root { content, .. } => content,
+                ChatMessage::Assistant { content, .. } => match content {
+                    Some(content) => content,
+                    None => return 0,
+                },
+                ChatMessage::Function { content, .. } => {
+                    return content.as_ref().map_or(0, String::len);
+                }
+            };
+            match content {
+                MessageContent::Text(text) => text.len(),
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .map(|part| part.text().map_or(0, str::len))
+                    .sum(),
+            }
+        })
+        .sum()
+}
+
+/// [`process_chat_messages_with_kept_calls`] for the chat preparation: in
+/// place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text; from there on as
+/// one job on the blocking pool behind the [`encode_permits`], so a long
+/// render holds no runtime thread. `rendered` is [`request_as_rendered`] of
+/// `request`: the request itself is shared with the job, a narrowed copy is
+/// lent to it and handed back with the render, and neither is copied. A
+/// render that panics goes on unwinding in the request's task, where a render
+/// in place would have raised it; a job the pool ends before it ran (a
+/// runtime that shuts down) took the lent copy with it: the request is
+/// narrowed again and rendered in place.
+pub(crate) async fn render_chat_blocking<'a>(
+    request: &'a Arc<ChatCompletionRequest>,
+    rendered: &mut std::borrow::Cow<'a, ChatCompletionRequest>,
+    tokenizer: &Arc<dyn Tokenizer>,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
+    if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
+        return process_chat_messages_with_kept_calls(
+            rendered,
+            &**tokenizer,
+            placeholder_tokens,
+            media_order,
+            provider,
+        );
+    }
+    let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
+        std::borrow::Cow::Owned(narrowed) => Some(narrowed),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let (shared, on_pool, placeholders) = (
+        Arc::clone(request),
+        Arc::clone(tokenizer),
+        placeholder_tokens.cloned(),
+    );
+    // The semaphore is never closed, so a permit is always handed.
+    let permit = encode_permits().acquire().await.ok();
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let render = process_chat_messages_with_kept_calls(
+            narrowed.as_ref().unwrap_or(&*shared),
+            &*on_pool,
+            placeholders.as_ref(),
+            media_order,
+            provider,
+        );
+        (render, narrowed)
+    });
+    match job.await {
+        Ok((render, narrowed)) => {
+            if let Some(narrowed) = narrowed {
+                *rendered = std::borrow::Cow::Owned(narrowed);
+            }
+            render
+        }
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => {
+                *rendered = request_as_rendered(request);
+                process_chat_messages_with_kept_calls(
+                    rendered,
+                    &**tokenizer,
+                    placeholder_tokens,
+                    media_order,
+                    provider,
+                )
+            }
+        },
+    }
+}
+
 /// [`process_chat_messages_with_placeholders`] with what the prepared set of
 /// the request's tools keeps for its forced calls (`prepared_tools`), where
 /// the table keeps the set: the chat preparation hands it to the constraint

@@ -3707,3 +3707,292 @@ fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
         }
     }
 }
+
+/// A tokenizer with a chat template that records the thread of every render.
+struct RecordsRenders {
+    inner: llm_tokenizer::MockTokenizer,
+    seen: parking_lot::Mutex<Vec<std::thread::ThreadId>>,
+    /// Whether a render panics once its thread is recorded.
+    panics: bool,
+}
+
+impl RecordsRenders {
+    fn new() -> Self {
+        Self {
+            inner: llm_tokenizer::MockTokenizer::new()
+                .with_chat_template(
+                    "{% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
+                )
+                .unwrap(),
+            seen: parking_lot::Mutex::new(Vec::new()),
+            panics: false,
+        }
+    }
+
+    fn panicking() -> Self {
+        Self {
+            panics: true,
+            ..Self::new()
+        }
+    }
+}
+
+impl llm_tokenizer::traits::Encoder for RecordsRenders {
+    fn encode(&self, input: &str, add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        self.inner.encode(input, add_special_tokens)
+    }
+
+    fn encode_batch(
+        &self,
+        inputs: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        self.inner.encode_batch(inputs, add_special_tokens)
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for RecordsRenders {
+    fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
+        self.inner.decode(token_ids, skip_special_tokens)
+    }
+}
+
+impl Tokenizer for RecordsRenders {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::traits::SpecialTokens {
+        self.inner.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.inner.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn apply_chat_template(
+        &self,
+        messages: &[Value],
+        params: ChatTemplateParams<'_>,
+    ) -> anyhow::Result<String> {
+        self.seen.lock().push(std::thread::current().id());
+        assert!(!self.panics, "the render panics");
+        self.inner.apply_chat_template(messages, params)
+    }
+}
+
+/// A chat of one user message of `text`; with a tool choice, two declared
+/// tools beside it.
+fn chat_of_text(text: String, tool_choice: Option<Value>) -> Arc<ChatCompletionRequest> {
+    let mut body = json!({"model": "m", "messages": [{"role": "user", "content": text}]});
+    if let Some(tool_choice) = tool_choice {
+        let tool = |name: &str| {
+            json!({"type": "function", "function": {
+                "name": name, "parameters": {"type": "object", "properties": {}}
+            }})
+        };
+        body["tools"] = json!([tool("get_time"), tool("get_date")]);
+        body["tool_choice"] = tool_choice;
+    }
+    Arc::new(serde_json::from_value(body).unwrap())
+}
+
+/// Under [`RENDER_OFFLOAD_MIN_BYTES`] of message text the prompt is rendered
+/// on the thread that runs the request; from that much text on, on the
+/// blocking pool. Both render the prompt the render in place gives.
+#[test]
+fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    for (bytes, pooled) in [
+        (RENDER_OFFLOAD_MIN_BYTES - 1, false),
+        (RENDER_OFFLOAD_MIN_BYTES, true),
+    ] {
+        let request = chat_of_text("a".repeat(bytes), None);
+        assert_eq!(message_text_bytes(&request.messages), bytes);
+        let mut rendered = request_as_rendered(&request);
+        let (through, _, _) = runtime
+            .block_on(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+            ))
+            .unwrap();
+        let (in_place, _, _) = process_chat_messages_with_kept_calls(
+            &request,
+            &*tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+        )
+        .unwrap();
+        assert!(
+            through.text == in_place.text,
+            "the prompt of {bytes} bytes of text differs from the render in place"
+        );
+        assert_eq!(through.text.len(), bytes + "<user>".len());
+        let seen = std::mem::take(&mut *recorder.seen.lock());
+        assert_eq!(seen.len(), 2, "{bytes} bytes of text");
+        assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
+        assert_eq!(seen[1], here);
+    }
+}
+
+/// A request whose tool choice narrows its tools is rendered from a copy:
+/// the pool renders that copy and hands it back, so the stage reads the
+/// narrowed tools after the render as before it.
+#[test]
+fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text(
+        "a".repeat(RENDER_OFFLOAD_MIN_BYTES),
+        Some(json!({
+            "type": "allowed_tools", "mode": "auto",
+            "tools": [{"type": "function", "name": "get_time"}]
+        })),
+    );
+    let mut rendered = request_as_rendered(&request);
+    assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+    let provider = ProviderProfile::for_model("m");
+    let (through, _, _) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(render_chat_blocking(
+            &request,
+            &mut rendered,
+            &tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+        ))
+        .unwrap();
+    assert_ne!(
+        recorder.seen.lock().as_slice(),
+        [std::thread::current().id()]
+    );
+    assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+    let tools = rendered.tools.as_deref().unwrap_or_default();
+    assert_eq!(function_names(tools).collect::<Vec<_>>(), ["get_time"]);
+    assert_eq!(
+        function_names(request.tools.as_deref().unwrap_or_default()).count(),
+        2
+    );
+    assert_eq!(
+        through.text.len(),
+        RENDER_OFFLOAD_MIN_BYTES + "<user>".len()
+    );
+}
+
+/// A render that panics ends the task that asked for it with its own panic
+/// on both sides of [`RENDER_OFFLOAD_MIN_BYTES`]: raised on the blocking
+/// pool, it goes on unwinding where a render in place raises it.
+#[test]
+fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+    let recorder = Arc::new(RecordsRenders::panicking());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    for (bytes, pooled) in [
+        (RENDER_OFFLOAD_MIN_BYTES - 1, false),
+        (RENDER_OFFLOAD_MIN_BYTES, true),
+    ] {
+        let request = chat_of_text("a".repeat(bytes), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut rendered = request_as_rendered(&request);
+            runtime
+                .block_on(render_chat_blocking(
+                    &request,
+                    &mut rendered,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                ))
+                .is_ok()
+        }))
+        .unwrap_err();
+        assert_eq!(
+            raised.downcast_ref::<&str>().copied(),
+            Some("the render panics"),
+            "{bytes} bytes of text"
+        );
+        let seen = std::mem::take(&mut *recorder.seen.lock());
+        assert_eq!(seen.len(), 1, "{bytes} bytes of text");
+        assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
+    }
+}
+
+/// A render whose job the blocking pool ends before it ran (a runtime that
+/// shuts down) is narrowed again and rendered in place: the prompt and the
+/// narrowed copy of a render in place.
+#[test]
+fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text(
+        "a".repeat(RENDER_OFFLOAD_MIN_BYTES),
+        Some(json!({
+            "type": "allowed_tools", "mode": "auto",
+            "tools": [{"type": "function", "name": "get_time"}]
+        })),
+    );
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let ended = runtime();
+    let pool_of_the_ended = ended.handle().clone();
+    drop(ended);
+    let (through, _, _) = runtime()
+        .block_on(async {
+            let _entered = pool_of_the_ended.enter();
+            render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+            )
+            .await
+        })
+        .unwrap();
+    assert_eq!(
+        recorder.seen.lock().as_slice(),
+        [std::thread::current().id()]
+    );
+    assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+    let tools = rendered.tools.as_deref().unwrap_or_default();
+    assert_eq!(function_names(tools).collect::<Vec<_>>(), ["get_time"]);
+    assert_eq!(
+        through.text.len(),
+        RENDER_OFFLOAD_MIN_BYTES + "<user>".len()
+    );
+}
