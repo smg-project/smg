@@ -176,6 +176,8 @@ where
     OP: FnOnce(&Spawner<'_, 'scope>) -> R + Send,
     R: Send,
 {
+    #[cfg(test)]
+    SCOPES_ENTERED.set(SCOPES_ENTERED.get() + 1);
     let pool = match parallelism() {
         Parallelism::Inline => None,
         Parallelism::Pool(threads) => pool(threads),
@@ -252,6 +254,25 @@ pub(crate) fn task_count(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Scopes the thread has entered: what a test of a caller of [`scope`]
+    /// counts, untouched by what other tests' threads do.
+    static SCOPES_ENTERED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many scopes the calling thread has entered so far.
+#[cfg(test)]
+pub(crate) fn scopes_entered() -> usize {
+    SCOPES_ENTERED.get()
+}
+
+/// The tests that hold the shared pool take this, so none holds it under
+/// another; tests elsewhere in the binary spawn on the pool too, which is
+/// why their counts are read with slack.
+#[cfg(test)]
+pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -315,11 +336,6 @@ mod tests {
         };
         assert!(threads.get() <= DEFAULT_POOL_THREADS);
     }
-
-    /// The two tests of this module that hold the shared pool take this, so
-    /// neither holds it under the other; tests elsewhere in the binary spawn
-    /// on the pool too, which is why the counts below are read with slack.
-    static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn a_busy_pool_keeps_a_new_operation_whole() {
