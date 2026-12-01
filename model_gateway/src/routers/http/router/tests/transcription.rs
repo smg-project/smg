@@ -510,18 +510,7 @@ fn kinds_spread(bed: &Bed) -> (usize, usize) {
     };
     let (mut chats, mut forms) = (BTreeSet::new(), BTreeSet::new());
     for _ in 0..4 {
-        let placed = bed.router.select_worker_for_model(
-            MODEL,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            placement::Stated::nothing,
-        );
+        let placed = super::select_for(&bed.router, MODEL, None);
         chats.insert(at(placed.expect("a free pool places").url()));
         let placed = bed
             .router

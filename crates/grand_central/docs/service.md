@@ -1,6 +1,6 @@
 # Run the service
 
-Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and still decides by itself. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker on its regular HTTP router. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 The [README](../README.md#as-a-standalone-service) has the short start. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
@@ -280,7 +280,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
-- It asks for no decision and reports no request yet. Its own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
+- Its regular HTTP router asks the service for a single request's worker and waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
+- With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
+- A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
+- A pair, an encode request, a request on the gRPC routes, a multipart transcription and the pair router's token count are not asked yet. The gateway's own engine decides each.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
@@ -374,7 +377,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Nothing holds the number of such ends one gateway can say. Five failed ends in a row under own ids, with no good end between them from any gateway, hold the worker back for every gateway. A frame sent twice is counted twice.
 - The two kinds of end keep no order between them. A good end under a lease can be counted behind a failed end the gateway sent later under its own id.
 - A dispatch and a release under a gateway's own id are read whole and count nothing. No frame under such an id waits behind the leases' frames.
-- The crate's call tells such an end ([Placing a request under a controller](#placing-a-request-under-a-controller)). The SMG gateway places no request by that call yet, so it sends none.
+- The crate's call tells such an end ([Placing a request under a controller](#placing-a-request-under-a-controller)). The SMG gateway's regular HTTP router places a single request by that call, so it tells the end of one its own engine decided behind an ask.
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 - A standby's breakers start closed when it takes the lead. A worker the old leader held back is tried again, and five failed ends in a row hold it back again.
 - A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it. A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.

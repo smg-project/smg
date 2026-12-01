@@ -44,6 +44,8 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, info};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::policies::UnderController;
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, ParserChoice, RouterConfig},
@@ -1490,18 +1492,25 @@ impl AppContextBuilder {
                 .ok_or_else(|| unset("policy_registry"))?;
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector));
+            let objects = Arc::new(objects);
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             info!(
                 "Grand Central: gateway {name} follows the workers of the controller at {address}"
             );
             let settings = WorkerFollowerSettings::of(address.clone(), None, name);
             let store = Arc::new(MemoryStore::new());
-            let keeper = LinkKeeper::start(settings, store, Arc::new(objects), || {});
+            let keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
             // A pushed spec is checked over a table the gateway's maker
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             let link = keeper.link().clone();
+            // The registry's cell: a request's ask of the controller goes
+            // through the link, and names each worker by the holder's record.
+            policies.set_controller(UnderController {
+                link: link.clone(),
+                objects,
+            });
             let (reader, read) = Self::read_pushed_specs(link, policies, registry, stages, denied)?;
             let following = Following {
                 keeper,

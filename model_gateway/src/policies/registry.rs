@@ -16,6 +16,8 @@ use smg_grand_central::{
     document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, Phase},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use smg_grand_central::{service::client::Link, worker_host::Objects};
 use smg_worker::{
     identity::{
         basic::{RequestCompletionSink, Worker, WorkerType},
@@ -53,6 +55,18 @@ use crate::{
         snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
     },
 };
+
+/// What a gateway under a controller asks its controller through: the one
+/// link the gateway holds, and the holder of the worker objects the
+/// controller's list lays, which names each followed worker's record.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct UnderController {
+    /// The gateway's one link to its controller: its asks and its reports
+    /// ride it.
+    pub(crate) link: Link,
+    /// The holder of the followed worker objects.
+    pub(crate) objects: Arc<Objects<ModelWorkerSnapshot>>,
+}
 
 /// A side of a pair deployment: the place of one of the registry's side
 /// policies ([`PolicyRegistry::set_side_policy`]).
@@ -382,6 +396,15 @@ pub struct PolicyRegistry {
     /// every request.
     engine: Arc<OnceLock<&'static InProcess>>,
 
+    /// The gateway's side of its controller, where the gateway is under one
+    /// (`grand_central_address`): set once at start
+    /// ([`Self::set_controller`]), where the gateway's one link is dialed,
+    /// and emptied once, where the gateway leaves its controller
+    /// ([`Self::leave_controller`]). A request's ask of the controller goes
+    /// through it. Never set, it costs a request the read of one word.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    controller: Arc<OnceLock<RwLock<Option<Arc<UnderController>>>>>,
+
     /// The trees Grand Central is lent, in their cell: filled where a
     /// document put in force first reads sent prefixes, at the start
     /// ([`Self::lend_trees`]) or behind a worker's label
@@ -631,6 +654,8 @@ impl PolicyRegistry {
             mesh_tree_sync: Arc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
             engine: Arc::new(OnceLock::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            controller: Arc::new(OnceLock::new()),
             lent_trees: Arc::new(OnceLock::new()),
             routing_key_sticky,
             routing_key_override: routing_key_override.enabled,
@@ -1056,6 +1081,38 @@ impl PolicyRegistry {
     #[cfg(test)]
     pub(crate) fn keeps_sample(&self) -> bool {
         self.keeps_sample.load(Ordering::Acquire)
+    }
+
+    /// The gateway's side of its controller, where the start set one and
+    /// the gateway has not left it: the gateway is under a controller's
+    /// address. `None` for every other gateway, which reads one word for
+    /// it. The caller keeps the answer for as long as it asks through it:
+    /// the registry lets go of its own at the gateway's leave.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[inline]
+    pub(crate) fn controller(&self) -> Option<Arc<UnderController>> {
+        self.controller.get()?.read().clone()
+    }
+
+    /// Hands the registry the gateway's side of its controller, once, where
+    /// the start dials the gateway's one link: a second one is not taken.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn set_controller(&self, under: UnderController) {
+        let cell = RwLock::new(Some(Arc::new(under)));
+        if self.controller.set(cell).is_err() {
+            warn!("A controller's link is already set: the second one is not taken");
+        }
+    }
+
+    /// Lets go of the gateway's side of its controller, where the gateway
+    /// leaves it ([`crate::server::leave_the_controller`]). A request
+    /// behind this call asks no controller: the gateway's own engine
+    /// decides it. The registry's clone of the link goes here, or with the
+    /// last request that still asks through it, so the session can end.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn leave_controller(&self) {
+        // Dropped outside the cell's lock.
+        let _left = self.controller.get().and_then(|cell| cell.write().take());
     }
 
     /// Puts in force a spec this gateway's controller pushed: `spec`, the
