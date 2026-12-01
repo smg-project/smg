@@ -35,8 +35,18 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `System.alloc` with this `layout`.
+        // SAFETY: `ptr` came from `System.alloc` or `System.realloc` with this `layout`.
         unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        if new_size >= LARGE {
+            LARGE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        }
+        // SAFETY: `ptr` came from `System.alloc` or `System.realloc` with this `layout`; the
+        // caller upholds the contract of `GlobalAlloc::realloc` for `new_size`.
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
