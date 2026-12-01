@@ -1304,7 +1304,7 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
 /// is refused: no weight left out can bring it back.
 #[test]
 fn a_deferred_profile_is_refused_for_an_infinite_part_of_its_weights_alone() {
-    let deferred = r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#;
+    let deferred = r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#;
     let small = format!(r#"{{"least-load":{{"weight":1e-40}}}},{deferred}"#);
     let (path, what) = not_in_build(&spec_with_score(&small));
     assert_eq!(path, "profiles.p.score[1].prefix-affinity");
@@ -1829,20 +1829,17 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"prefix-affinity":{"threshold":0.5,"source":"merged","spill":{"abs":8,"rel":2.0}}}"#,
         r#"{"prefix-affinity":{"decay":0.9}}"#,
         r#"{"prefix-affinity":{"decay":0.9,"temperature":0.05}}"#,
+        r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
+        r#"{"prefix-affinity":{"accounting_ttl_ms":200,"source":"predictor"}}"#,
+        r#"{"prefix-affinity":{"accounting_ttl_ms":200,"decay":0.9,"temperature":0.05}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
     }
-    let with_params = [
-        (
-            r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
-            "prefix-affinity",
-        ),
-        (
-            r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
-            "prefix-affinity",
-        ),
-    ];
+    let with_params = [(
+        r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
+        "prefix-affinity",
+    )];
     for (score, name) in with_params {
         let (path, what) = not_in_build(&spec_with_score(score));
         assert_eq!(path, format!("profiles.p.score[0].{name}"), "{score}");
@@ -3361,7 +3358,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "cache_aware": {
               "filter": ["healthy", "not-overloaded", "not-tried"],
               "score": [
-                { "prefix-affinity": { "weight": 0.7, "threshold": 0.3, "decay": 0.9, "source": "merged", "accounting_ttl_ms": 200, "spill": { "abs": 64, "rel": 1.5, "prefix_margin_tokens": 0, "uncached_credit": false } } },
+                { "prefix-affinity": { "weight": 0.7, "threshold": 0.3, "decay": 0.9, "source": "merged", "accounting_ttl_ms": 200, "spill": { "abs": 64, "rel": 1.5, "prefix_margin_tokens": 0, "uncached_credit": true } } },
                 { "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } },
                 { "least-load": { "weight": 0.3, "kv_pressure_weight": 0.15 } },
                 { "warmup-slice": { "secs": 60, "share": 0.25, "blocks": 1024, "thin_ratio": 0.5, "divert_every": 8 } },
@@ -3405,7 +3402,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
         not_in_build(&spec),
         (
             "profiles.cache_aware.score[0].prefix-affinity".to_string(),
-            "the prefix-affinity accounting"
+            "the prefix-affinity uncached credit"
         )
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");

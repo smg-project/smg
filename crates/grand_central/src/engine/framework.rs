@@ -1290,6 +1290,9 @@ impl Profile {
             sent: needs.affinity && needs.sent_prefixes,
             sent_alone: self.reads_sent_alone(),
             tree_alone: self.reads_tree_alone(),
+            // The validator says a profile's accounting time behind the
+            // build ([`Engine::accounts_within`]): no stage is asked it.
+            accounting: 0,
             held,
         }
     }
@@ -5044,6 +5047,12 @@ pub(crate) struct NamedBy {
     /// the holders from the index. Read under a tree index, where the
     /// index then names it nothing.
     tree_alone: bool,
+    /// Its accounting time in milliseconds, the longest any prefix stage
+    /// of it writes above zero: `0` where none does. Under it the record
+    /// of sent prefixes speaks for every worker of a list whose model's
+    /// index holds a block, while a placement is inside the time
+    /// ([`Engine::accounting_for`]).
+    accounting: u32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -5066,6 +5075,7 @@ impl NamedBy {
         (self.cap, self.rule) == (other.cap, other.rule)
             && (self.sent, self.sent_alone) == (other.sent, other.sent_alone)
             && self.tree_alone == other.tree_alone
+            && self.accounting == other.accounting
             && (!fills || self.held.same_test(other.held))
     }
 }
@@ -8692,6 +8702,52 @@ impl Engine {
         let shadow = self.bindings.get(at as usize)?.binding.shadow?;
         let by = self.named_by.get(usize::from(shadow))?;
         by.sent.then_some(by.sent_alone)
+    }
+
+    /// Says the accounting time of the profile at `at`, in the spec's
+    /// order: `within` milliseconds, the longest any `prefix-affinity`
+    /// stage of it writes above zero. The validator calls it behind the
+    /// build, as it sets a profile's marks: the time is the document's
+    /// word, and no stage is asked it. An engine built by hand says none.
+    /// The index is the validator's own: one the engine does not hold is
+    /// a bug, and a debug build refuses it.
+    pub(crate) fn accounts_within(&mut self, at: usize, within: u32) {
+        let named = self.named_by.get_mut(at);
+        debug_assert!(named.is_some(), "profile {at} is not built");
+        if let Some(named) = named {
+            named.accounting = within;
+        }
+    }
+
+    /// The accounting time, in milliseconds, of the profile a decision of
+    /// `phase` for `model` resolves to: `0` where it writes none, and
+    /// where no binding matches. Under a time the engine over worker
+    /// lists reads and writes its record of sent prefixes for every worker
+    /// of a list whose model's index holds a block, and reads a placement
+    /// while it is inside the time: what the router decided and the
+    /// engines have not yet reported. It is the classic policy's
+    /// `selection_accounting_ttl_ms`. The pool's table reads the word
+    /// once, beside the record's ([`Self::pool_record_for`]), and of the
+    /// same profile ([`Self::holders`]): where the model's first binding
+    /// asks a fact of the request, the one of its bindings whose profile
+    /// reads who holds a prompt. A binding's shadow reads under no time.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn accounting_for(&self, model: &str, phase: Phase) -> u32 {
+        self.holders(model, phase).map_or(0, |(_, index, _)| {
+            self.named_by[usize::from(index)].accounting
+        })
+    }
+
+    /// [`Self::accounting_for`] of the profile that decides `side` of
+    /// `model`'s pair, as [`Self::side_reads_sent_alone`] finds it: the
+    /// time a side's column is read under. `0` where the model has no
+    /// pair binding, and for a phase its plan has no side for.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_accounting(&self, model: &str, side: Phase) -> u32 {
+        self.pair_binding(model)
+            .and_then(|binding| profile_index(binding, side))
+            .and_then(|index| self.named_by.get(usize::from(index)))
+            .map_or(0, |by| by.accounting)
     }
 
     /// The cap of each list of rows a host names in the affinity column's

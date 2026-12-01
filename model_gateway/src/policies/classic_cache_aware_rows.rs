@@ -81,9 +81,9 @@ enum Matcher {
 }
 
 /// The policy's configuration, each field in the spelling of the gateway's
-/// configuration file. A row writes a selection temperature and an overlap
-/// decay only where it sets one, and the policy's default stands elsewhere:
-/// zero.
+/// configuration file. A row writes a selection temperature, an overlap
+/// decay and an accounting time only where it sets one, and the policy's
+/// default stands elsewhere: zero.
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     cache_threshold: f32,
@@ -96,6 +96,8 @@ struct Config {
     selection_temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overlap_decay: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection_accounting_ttl_ms: Option<u64>,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -160,6 +162,8 @@ enum Step {
         prompt: Prompt,
         kept_blocks: usize,
     },
+    /// That many milliseconds pass before the next step.
+    Wait(u64),
 }
 
 #[derive(Serialize)]
@@ -467,6 +471,7 @@ impl Bed {
                 prompt,
                 kept_blocks,
             } => self.removed(*worker, prompt, *kept_blocks),
+            Step::Wait(millis) => thread::sleep(Duration::from_millis(*millis)),
         }
         None
     }
@@ -549,6 +554,7 @@ const PLAIN: Config = Config {
     overload_token_usage_threshold: 1.0,
     selection_temperature: None,
     overlap_decay: None,
+    selection_accounting_ttl_ms: None,
 };
 
 /// The gateway's command line defaults where the policy's own differ: a
@@ -1188,6 +1194,112 @@ fn rows() -> Vec<Row> {
                 }),
                 Some(usage(100)),
                 None,
+            ]),
+            pick(&WHOLE),
+        ],
+    ));
+
+    // Under an accounting time the policy books each dispatch for its
+    // worker, by the prompt's block hashes. A request inside the time reads
+    // the booking as blocks the worker holds, though the engines have
+    // reported none of them. A booking deeper than the index's view stands
+    // in for it, and takes no decay. The policy books beside its index of
+    // cache events alone, so these rows stand under the index matcher. A
+    // time of a minute holds every request of a row inside it. A time of
+    // twenty milliseconds with a wait of sixty holds the request behind it.
+    let timed = |selection_accounting_ttl_ms| Config {
+        selection_accounting_ttl_ms: Some(selection_accounting_ttl_ms),
+        ..PLAIN
+    };
+    // The first request goes to the idlest worker. The loads then move
+    // against that worker, so a miss goes elsewhere.
+    let again = |second: &[[u32; 2]], wait: Option<u64>| {
+        let mut steps = vec![
+            stored(0, &OTHER),
+            pick(&WHOLE),
+            Step::Loads(vec![0, 5, 9, 9]),
+        ];
+        steps.extend(wait.map(Step::Wait));
+        steps.push(pick(second));
+        steps
+    };
+    let idlest_second = free(&[3, 0, 2, 3]);
+    rows.push(sequence_row(
+        "events-inside-an-accounting-time-an-equal-prompt-follows-the-first",
+        Events,
+        timed(60_000),
+        idlest_second.clone(),
+        again(&WHOLE, None),
+    ));
+    rows.push(sequence_row(
+        "events-with-no-accounting-time-an-equal-prompt-is-a-miss",
+        Events,
+        PLAIN,
+        idlest_second.clone(),
+        again(&WHOLE, None),
+    ));
+    rows.push(sequence_row(
+        "events-behind-an-accounting-time-an-equal-prompt-is-a-miss",
+        Events,
+        timed(20),
+        idlest_second.clone(),
+        again(&WHOLE, Some(60)),
+    ));
+    // A prompt that shares the first one's leading blocks follows it.
+    rows.push(sequence_row(
+        "events-inside-an-accounting-time-a-prompt-follows-the-blocks-it-shares",
+        Events,
+        timed(60_000),
+        idlest_second.clone(),
+        again(&THREE, None),
+    ));
+    // The index holds half the prompt for the third worker, which the
+    // first request has tried: it goes to the idlest of the others. The
+    // booking of the whole prompt then leads over the index's half. With
+    // no time the index's holder takes the second request.
+    let deeper = vec![
+        stored(2, &HALF),
+        retry(&WHOLE, &[2]),
+        Step::Loads(vec![0, 5, 1, 9]),
+        pick(&WHOLE),
+    ];
+    rows.push(sequence_row(
+        "events-inside-an-accounting-time-a-booking-past-the-index-leads",
+        Events,
+        timed(60_000),
+        idlest_second.clone(),
+        deeper.clone(),
+    ));
+    rows.push(sequence_row(
+        "events-with-no-accounting-time-the-index-holder-takes-the-request",
+        Events,
+        PLAIN,
+        idlest_second.clone(),
+        deeper,
+    ));
+    // A booking takes no decay: the worker booked the whole prompt leads
+    // a hundred request's sizes behind, over three blocks the index holds
+    // for a worker with an empty queue.
+    rows.push(sequence_row(
+        "events-inside-an-accounting-time-a-booking-takes-no-decay",
+        Events,
+        Config {
+            overlap_decay: Some(0.5),
+            ..timed(60_000)
+        },
+        idlest_second,
+        vec![
+            stored(2, &MOST),
+            retry(&WHOLE, &[2]),
+            Step::Loads(vec![0, 5, 1, 9]),
+            Step::Reports(vec![
+                Some(usage(100)),
+                Some(Report {
+                    waiting_tokens: 6_400,
+                    ..usage(100)
+                }),
+                Some(usage(100)),
+                Some(usage(100)),
             ]),
             pick(&WHOLE),
         ],

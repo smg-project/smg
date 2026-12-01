@@ -623,6 +623,7 @@ fn a_pairs_decode_side_is_a_reader_by_its_prefill_alone() {
         sent_alone: false,
         tree_alone: false,
         held: Held::Unasked,
+        accounting: 0,
     };
     // Profile 0 reads no record and profile 1 reads it.
     let named_by = [named(false), named(true)];

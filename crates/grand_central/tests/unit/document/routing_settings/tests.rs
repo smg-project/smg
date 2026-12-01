@@ -1761,14 +1761,14 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         }
         mains.push((named, main, alone));
     }
-    // A selection temperature and an overlap decay are settings the
-    // build runs: the check takes each, as it takes a policy that sets
-    // none.
+    // A selection temperature, an overlap decay and an accounting time
+    // are settings the build runs: the check takes each, as it takes a
+    // policy that sets none.
     for (setting, alone) in [
         ("", false),
         ("overlap_decay", false),
         ("selection_temperature", false),
-        ("selection_accounting_ttl_ms", true),
+        ("selection_accounting_ttl_ms", false),
         ("balance_uncached_credit", true),
     ] {
         let mut main = at_flag_defaults("cache_aware");

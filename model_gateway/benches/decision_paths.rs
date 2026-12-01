@@ -187,6 +187,10 @@
 //! Both paths read them: the classic policy takes its configuration, and
 //! the engine's document is the one that configuration means. `0`, the
 //! default of each, leaves the policy as the command line does.
+//! `--selection-accounting-ttl-ms N` sets the policy's accounting time the
+//! same way. The bench tells no cache event, so no booked dispatch is read
+//! under a time: such a cell counts what the time costs a decision where
+//! the model's index holds no block.
 //!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
@@ -319,6 +323,9 @@ struct Cell {
     selection_temperature: f32,
     /// The cache-aware policy's overlap decay; `0` decays nothing.
     overlap_decay: f32,
+    /// The cache-aware policy's accounting time, in milliseconds; `0` books
+    /// no dispatch.
+    selection_accounting_ttl_ms: u64,
 }
 
 fn cell() -> Cell {
@@ -348,6 +355,7 @@ fn cell() -> Cell {
         end: None,
         selection_temperature: 0.0,
         overlap_decay: 0.0,
+        selection_accounting_ttl_ms: 0,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -389,6 +397,9 @@ fn cell() -> Cell {
             "--grow" => cell.grow = value.parse().unwrap(),
             "--selection-temperature" => cell.selection_temperature = value.parse().unwrap(),
             "--overlap-decay" => cell.overlap_decay = value.parse().unwrap(),
+            "--selection-accounting-ttl-ms" => {
+                cell.selection_accounting_ttl_ms = value.parse().unwrap();
+            }
             "--end" => {
                 cell.end = Some(match value.as_str() {
                     "passed" => Ended::Passed,
@@ -436,17 +447,19 @@ fn cell() -> Cell {
 fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
     // the ones the command line gives it with every switch left out, and
-    // its temperature and its decay are the cell's.
+    // its temperature, its decay and its accounting time are the cell's.
     if name == "cache_aware" {
         let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
         if let PolicyConfig::CacheAware {
             selection_temperature,
             overlap_decay,
+            selection_accounting_ttl_ms,
             ..
         } = &mut config
         {
             *selection_temperature = cell.selection_temperature;
             *overlap_decay = cell.overlap_decay;
+            *selection_accounting_ttl_ms = cell.selection_accounting_ttl_ms;
         }
         return config;
     }

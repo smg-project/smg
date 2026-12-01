@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use self::profile::{check_own_rings, check_profile};
+use self::profile::{accounting_of, check_own_rings, check_profile};
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
     IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
@@ -1486,6 +1486,9 @@ impl PolicySpec {
         // The built profiles the plain ring alone places by a request's
         // session key, by their place among the built ones.
         let mut keyed = Vec::new();
+        // The built profiles a `prefix-affinity` stage of which writes an
+        // accounting time, each with its longest, by the same place.
+        let mut accounted = Vec::new();
         // A registered stage reads a report through this reading, made of
         // the build's limit. A built-in stage that reads a report is made
         // under the limit it holds, and the build's engine checks a
@@ -1539,6 +1542,10 @@ impl PolicySpec {
                 }
                 if by_key {
                     keyed.push(build.len());
+                }
+                let within = accounting_of(profile);
+                if within != 0 {
+                    accounted.push((build.len(), within));
                 }
                 build.push(built, asked);
             }
@@ -1651,6 +1658,9 @@ impl PolicySpec {
         }
         for at in overridden {
             engine.allow_override(at);
+        }
+        for (at, within) in accounted {
+            engine.accounts_within(at, within);
         }
         // Each built binding stands at its place in the document: the
         // deferred check above passed.
