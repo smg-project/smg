@@ -10905,6 +10905,97 @@ pub(crate) mod tests {
         policies
     }
 
+    /// A gateway takes a spec that states a sessions rule beside a match on
+    /// a fact of the request: its table of stages says the word of the
+    /// placing calls, whose sum opens the rule (`RouterConfig::hosted_stages`).
+    /// The spec goes the start's own way: the builder reads the file, the
+    /// document in force is the supplied one, and the gateway's check takes
+    /// it over its stock table. The placement then pins a keyed request
+    /// under the binding that takes it. A session's long prompts go under
+    /// the first binding and its short ones under the second, to one
+    /// worker: the bindings of a model share a key's pin. A request that
+    /// carries no key takes the list's turns under either binding, and the
+    /// session's pin stands behind them.
+    #[test]
+    fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
+        use crate::config::RouterConfig;
+
+        fn sent(
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            tokens: &[u32],
+            headers: &HeaderMap,
+        ) -> String {
+            let inputs = PlacementInputs {
+                tokens: Some(tokens),
+                headers: Some(headers),
+                ..Default::default()
+            };
+            let placed = answered(registry, policies, inputs);
+            let url = placed.worker().url().to_owned();
+            // Sent and ended, as a route does: the guard is the send, and
+            // its drop the end.
+            drop(placed.into_guard(None));
+            url
+        }
+
+        let text = "apiVersion: smg.policy/v1\n\
+                    view:\n  headers: [x-talk]\n\
+                    profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
+                    bindings:\n\
+                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n\
+                    - match: {model: \"*\"}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n";
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("routing.yaml");
+        let path = path.to_str().expect("a UTF-8 path");
+        std::fs::write(path, text).expect("the document is written");
+        let config = RouterConfig::builder()
+            .regular_mode(vec!["http://h:1".to_string()])
+            .grand_central(true)
+            .maybe_policy_spec_path(Some(path))
+            .build()
+            .expect("the builder takes the supplied spec");
+        let in_force = config
+            .policy_document_in_force()
+            .expect("a document in force");
+        assert_eq!(in_force.bindings.len(), 2, "the supplied document");
+        assert!(in_force
+            .bindings
+            .iter()
+            .all(|binding| binding.sessions.is_some()));
+        let spec = config
+            .hosted_policy(&in_force, RouterConfig::stock_stages())
+            .expect("the gateway's check takes a rule beside a match");
+        let policies = PolicyRegistry::of_config(&config);
+        assert!(policies.runs_supplied_document());
+        engine_on(&policies, spec);
+
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3", "http://h:4"]);
+        let mut session = HeaderMap::new();
+        session.insert("x-talk", "s-1".parse().expect("a header value"));
+        let plain = HeaderMap::new();
+        let (long, short): (Vec<u32>, Vec<u32>) = ((0..300).collect(), (0..4).collect());
+
+        let owner = sent(&registry, &policies, &long, &session);
+        for turn in 0..8 {
+            let again = sent(&registry, &policies, &long, &session);
+            assert_eq!(again, owner, "turn {turn} of the session's long prompts");
+        }
+        for turn in 0..4 {
+            let again = sent(&registry, &policies, &short, &session);
+            assert_eq!(again, owner, "turn {turn} of the session's short prompts");
+        }
+        let turns = |tokens: &[u32]| -> std::collections::BTreeSet<String> {
+            (0..8)
+                .map(|_| sent(&registry, &policies, tokens, &plain))
+                .collect()
+        };
+        let (of_long, of_short) = (turns(&long), turns(&short));
+        assert!(of_long.len() > 1, "{of_long:?}");
+        assert!(of_short.len() > 1, "{of_short:?}");
+        assert_eq!(sent(&registry, &policies, &long, &session), owner);
+    }
+
     /// A traced single request Grand Central placed records one row, as
     /// a classic selection does (`PolicyRegistry::select_worker_for_model`,
     /// `model_gateway/src/policies/registry.rs:711-716`): the pool's list as

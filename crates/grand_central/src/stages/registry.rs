@@ -661,9 +661,11 @@ impl StageRegistry {
     /// carries is read by the sources of the binding the request's facts
     /// resolve to. A host that places through `InProcess::place` or
     /// `InProcess::place_overriding` keeps the word there: the call reads
-    /// the key. A host that makes its facts itself asks
-    /// [`AppliedSpec::key_sources_of`] with the request's facts, and not
-    /// [`AppliedSpec::key_sources_for`] with its model.
+    /// the key. One that asks the engine by the placing calls alone says
+    /// the word in their sum (`Self::asking_by_placing_calls`, in a build
+    /// with the `in-process` feature). A host that makes its facts itself
+    /// asks [`AppliedSpec::key_sources_of`] with the request's facts, and
+    /// not [`AppliedSpec::key_sources_for`] with its model.
     ///
     /// The validator takes a sessions rule in a document that matches by a
     /// fact of the request over this catalog. Over any other it refuses
@@ -739,6 +741,37 @@ impl StageRegistry {
     /// that carry its labels.
     pub(crate) fn holds_labels(&self) -> bool {
         self.holds_labels
+    }
+
+    /// The catalog of a host that asks the engine by its placing calls
+    /// alone: `InProcess::place`, `InProcess::place_by`,
+    /// `InProcess::place_overriding` and `InProcess::place_asked`, with
+    /// what their answers hand on. The host owes one thing for the word:
+    /// it asks the engine by no other road, and no maker of its own makes
+    /// a request (`RequestMaker`).
+    ///
+    /// The word is a sum. It says each word those calls keep with nothing
+    /// more asked of their host, and today that is one:
+    ///
+    /// - [`Self::keying_by_binding`]. Each call makes the request itself,
+    ///   and reads its key off the binding that takes it.
+    ///
+    /// A word joins the sum only where the placing calls keep it by
+    /// themselves, and a case through `InProcess::place` shows that they
+    /// do. From that landing every host that says the sum takes what the
+    /// word opens. A word of what a host states, lends, hands or holds is
+    /// that host's own to say, and the sum says none
+    /// ([`Self::stating_tenants`], [`Self::stating_priorities`],
+    /// [`Self::lending_rings`], [`Self::naming_profiles`],
+    /// [`Self::holding_labels`]). It says nothing of a request its host
+    /// places by no engine.
+    ///
+    /// A host with a maker or rows of its own does not say the sum. It
+    /// says each word it keeps, by that word's own call.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn asking_by_placing_calls(self) -> Self {
+        self.keying_by_binding()
     }
 
     /// Adds a filter under `name`: a document names it as it names a
