@@ -61,7 +61,11 @@
 #[path = "asked_placing/host.rs"]
 mod host;
 
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use host::{dialed, serve_fleet, Host, MODEL};
 use smg_grand_central::{
@@ -113,6 +117,9 @@ fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Place
         .place_asked(&host.link, &host.objects, request, WAIT);
     let placement = dials.block_on(asked).place(request);
     let placement = placement.expect("the controller's pair holds");
+    // A pair the host's own engine placed would be counted by the local
+    // road: the run stops on one.
+    assert_eq!(placement.profile, "controller", "the controller placed it");
     assert!(placement.decode_chosen(), "the decode is picked later");
     placement
 }
@@ -124,6 +131,8 @@ fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Place
 fn ordered(host: &Host, dials: &Runtime, request: &PlaceRequest<'_>) {
     let mut pair = chosen(host, dials, request);
     pair.sent(Side::Prefill);
+    // A controller that never takes the call ends the run by name.
+    let until = Instant::now() + WAIT;
     loop {
         let asked = dials.block_on(pair.decode_asked(&host.objects, request, WAIT));
         if pair.decode_placed(asked, request).is_ok() {
@@ -132,6 +141,10 @@ fn ordered(host: &Host, dials: &Runtime, request: &PlaceRequest<'_>) {
         assert!(
             pair.decode_chosen(),
             "a call refused leaves the decode chosen"
+        );
+        assert!(
+            Instant::now() < until,
+            "the controller takes the decode call"
         );
     }
     pair.sent(Side::Decode);
