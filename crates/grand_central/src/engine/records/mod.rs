@@ -1308,6 +1308,48 @@ impl PoolRecords {
         }
     }
 
+    /// [`Self::write`] into `kept`, the buffer a thread keeps for one list
+    /// of a pair between its decisions ([`KeptRows`]). Where the rows that
+    /// stand there are the ones this decision would copy, none is copied
+    /// ([`Self::write_over`]): a decision at rest behind one at rest
+    /// writes the age of each report and reads no worker, and one read
+    /// whole behind one read whole writes what each worker object says
+    /// over its row.
+    ///
+    /// A row is the row [`Self::write`] hands, but for what the caller
+    /// wrote on it behind the write before: its pair class and its two
+    /// admission bits stand as they were stamped. The caller stamps every
+    /// row behind this write, as a pair's decision and an encode request's
+    /// do, and writes nothing else on a row that may stand.
+    ///
+    /// Rows stand for a write of their own kind alone: one at rest behind
+    /// one that read its workers, and the other way round, is a whole one.
+    /// A row written at rest reads ready and carries the copy's counts,
+    /// which only the copy puts back behind a read of the workers.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn write_kept<'a, 'f>(
+        &'f self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'f>,
+        kept: &'a mut KeptRows,
+    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
+        let KeptRows {
+            rows,
+            stands,
+            rested,
+        } = kept;
+        if *rested != live.rest {
+            *stands = Standing::default();
+            *rested = live.rest;
+        }
+        if live.rest {
+            self.write_over::<true, true>(workers, live, rows, stands)
+        } else {
+            self.write_over::<true, false>(workers, live, rows, stands)
+        }
+    }
+
     /// [`Self::write`] into `rows`, where `stands` says which rows they
     /// hold since the write before ([`Standing`]).
     ///
@@ -1325,9 +1367,11 @@ impl PoolRecords {
     ///
     /// `REST` is whether the decision's records are written at rest
     /// ([`Live::rested_where`]): asked once a list, so neither form's loop
-    /// over the rows asks it of a row. Only into a buffer that keeps no
-    /// rows: a row written at rest takes its counts from the copy, and
-    /// rows that stand carry the counts of the decision before.
+    /// over the rows asks it of a row. A row written at rest takes its
+    /// counts from the copy and reads ready, so rows stand at rest only
+    /// behind a write at rest, which the buffer's one writer sees to
+    /// ([`Self::write_kept`]): they hold what this write would put there,
+    /// and the report's age alone is written over them.
     fn write_over<'a, 'f, const KEEPS: bool, const REST: bool>(
         &'f self,
         workers: &[Arc<dyn Worker>],
@@ -1335,19 +1379,17 @@ impl PoolRecords {
         rows: &'a mut Vec<Candidate>,
         stands: &mut Standing,
     ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-        debug_assert!(
-            !(KEEPS && REST),
-            "rows that stand are never written at rest"
-        );
         debug_assert_eq!(
             workers.len(),
             self.fixed.len(),
             "the records are those of the list they are written from"
         );
+        // A row at rest carries the copy's counts whatever the request
+        // counts: its word names none.
         let of = |source| Standing {
             source: Some(source),
-            keyed: live.counted_key.is_some(),
-            sessions: live.sessions,
+            keyed: !REST && live.counted_key.is_some(),
+            sessions: !REST && live.sessions,
         };
         let reported = match live.loads {
             Some(loads) => {
@@ -1366,9 +1408,13 @@ impl PoolRecords {
                     Some(reported) => {
                         let of = of(reported.serial);
                         if KEEPS && *stands == of && rows.len() == workers.len() {
-                            for (row, worker) in rows.iter_mut().zip(workers) {
-                                live.object_as::<REST>(worker.as_ref(), row);
-                                live.age(row);
+                            if REST {
+                                rows.iter_mut().for_each(|row| live.age(row));
+                            } else {
+                                for (row, worker) in rows.iter_mut().zip(workers) {
+                                    live.object_as::<REST>(worker.as_ref(), row);
+                                    live.age(row);
+                                }
                             }
                         } else {
                             *stands = of;
@@ -1405,8 +1451,11 @@ impl PoolRecords {
             None => {
                 let of = of(self.serial);
                 if KEEPS && *stands == of && rows.len() == workers.len() {
-                    for (row, worker) in rows.iter_mut().zip(workers) {
-                        live.object_as::<REST>(worker.as_ref(), row);
+                    // Rows at rest with no report stand as they are.
+                    if !REST {
+                        for (row, worker) in rows.iter_mut().zip(workers) {
+                            live.object_as::<REST>(worker.as_ref(), row);
+                        }
                     }
                 } else {
                     *stands = of;
@@ -1901,6 +1950,41 @@ struct Standing {
     /// handed zero in both, which only the copy puts back.
     keyed: bool,
     sessions: bool,
+}
+
+/// The rows of one list of a pair as a thread keeps them between its
+/// decisions, which rows they are ([`Standing`]) and whether they were
+/// written at rest ([`Live::rested_where`]): what
+/// [`PoolRecords::write_kept`] writes into. The words are private to the
+/// records. A writer that is handed the rows themselves ([`Self::taken`])
+/// leaves no word of what it wrote, so nothing it leaves stands for a later
+/// decision.
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+pub(crate) struct KeptRows {
+    rows: Vec<Candidate>,
+    stands: Standing,
+    rested: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The buffer for a writer that keeps no word of its rows: a draw, a
+    /// record written alone, and a list whose rows the decision writes
+    /// over behind the write. No rows stand in it from this call on, and
+    /// the next [`PoolRecords::write_kept`] is a whole one.
+    #[inline]
+    pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
+        self.stands = Standing::default();
+        &mut self.rows
+    }
+
+    /// The rows as the last write left them: a case reads what a decision
+    /// wrote.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> &[Candidate] {
+        &self.rows
+    }
 }
 
 /// What one thread keeps for its decisions over records: the records and

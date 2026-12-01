@@ -1014,6 +1014,7 @@ fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
 
         BUFFERS.with_borrow(|buffers| {
             let written: Vec<_> = buffers.rows[1]
+                .rows()
                 .iter()
                 .map(|row| (row.id, row.pair_class))
                 .collect();
