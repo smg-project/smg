@@ -49,7 +49,7 @@
 
 #[cfg(feature = "client")]
 use std::{fmt, future::Future, time::Duration};
-use std::{sync::Arc, time::Instant};
+use std::{num::NonZeroU16, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
 #[cfg(feature = "client")]
@@ -338,6 +338,15 @@ pub struct Placement<'a> {
     /// So too for a place of which nothing is owed, and for a single request
     /// that goes to a later target of its pick.
     pub overlap: Overlap,
+    /// The profile the request named, where a named profile decided it
+    /// ([`InProcess::place_overriding`]): the name's number in this
+    /// process. A pair's decode decided again is decided by the profile of
+    /// that name, under the spec in force at its own call
+    /// ([`Self::decode_again`]). A single request's placement keeps the
+    /// number too, and nothing reads it there. `None` for every other
+    /// placement. Two bytes beside the six of `overlap`: a placement is no
+    /// larger for it.
+    pub(crate) named: Option<NonZeroU16>,
     /// The pick's lease, where the pick has one: an encode request's
     /// always, a pair's and a single request's where the document takes a
     /// word of a lease (by a stage, a count of sends or its session
@@ -364,6 +373,7 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap: Overlap::NONE,
+            named: None,
             held: Held(None),
         }
     }
@@ -442,6 +452,7 @@ impl Placement<'_> {
             profile,
             decode_profile: None,
             overlap,
+            named: None,
             held,
         })
     }
@@ -488,6 +499,7 @@ impl Placement<'_> {
             routing_key: None,
             profile: CONTROLLER,
             overlap: Overlap::NONE,
+            named: None,
             held,
         })
     }
@@ -572,6 +584,7 @@ impl Placement<'_> {
             profile: self.profile,
             decode_profile: self.decode_profile,
             overlap: self.overlap,
+            named: self.named,
             held: self.held,
         }
     }
@@ -670,6 +683,15 @@ impl Placement<'_> {
     /// [`Placement::profile`] and [`Placement::decode_profile`] stay as
     /// the first call wrote them.
     ///
+    /// **A named pair.** A pair that named its profile
+    /// ([`InProcess::place_overriding`]) is decided again by the profile of
+    /// that name, as the spec in force at this call decides with both
+    /// sides of the binding written as that name. The placement keeps the
+    /// name: its caller hands it once. Behind a spec whose binding no
+    /// longer says `override: allowed` the name is ignored, as at a first
+    /// call. Behind one whose binding cannot take the name the call is
+    /// declined ([`Unplaced::Shed`], under `profile-override`).
+    ///
     /// **The order.** The call is made once the prefill's send was said
     /// ([`Placement::sent`]) and before the prefill's end is said
     /// ([`Placement::ended`]). A caller asks it, or says the send of the
@@ -741,7 +763,7 @@ impl Placement<'_> {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        let decode = InProcess::decode_placed(held, request)?;
+        let decode = InProcess::decode_placed(held, request, self.named)?;
         // The tell read the first decode's row, and nothing here reads the
         // row of the decode taken: its end is told nobody, unless the
         // call's holder reads that row behind this (`Self::tells_decode`).
@@ -831,7 +853,8 @@ impl Placement<'_> {
     /// decode's own object in the holder the first half named. The
     /// decode's end is told under that row. A decode the holder keeps no
     /// row for, or has laid another object in the place of, is told
-    /// nothing of.
+    /// nothing of. A placement whose prefill and first decode both read
+    /// no row tells nothing, and this half reads no row for it either.
     ///
     /// # Errors
     ///

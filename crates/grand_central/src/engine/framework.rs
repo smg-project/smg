@@ -544,6 +544,27 @@ pub trait Scorer: Lifecycle + Debug {
         Needs::default()
     }
 
+    /// Whether the scorer reads a fact of the request it scores for
+    /// beside the request's seed ([`RequestFacts::seed`]) and the
+    /// decision's instant ([`RequestFacts::now_micros`]): yes by default.
+    /// A scorer that reads the rows it is handed and nothing else of the
+    /// request answers no. [`RequestFacts::in_flight`] reads a row.
+    ///
+    /// Where every scorer and the picker of a profile answer no
+    /// ([`Picker::reads_request`]), the engine of a gateway's own process
+    /// decides a plain request of that profile's place with no request
+    /// made (`Engine::alone_for`). The stages are then handed facts that
+    /// state the request's model, its phase, its seed, the instant, its
+    /// budget and the sizes of its prompt, and every other fact at its
+    /// default: a stage that answers no and reads another fact reads that
+    /// default.
+    ///
+    /// Asked where an engine is built, as [`Self::needs`] is: no decision
+    /// asks.
+    fn reads_request(&self) -> bool {
+        true
+    }
+
     /// Whether the scorer weighs load against affinity by a gate of its
     /// own: it places a request by who holds its prefix, and its gate
     /// bounds where it sends the request by the workers' load. The default
@@ -893,6 +914,13 @@ pub trait Picker: Lifecycle + Debug {
     /// no membership write asks.
     fn needs(&self) -> Needs {
         Needs::default()
+    }
+
+    /// As [`Scorer::reads_request`], for a picker: whether it reads a fact
+    /// of the request it picks for beside the request's seed and the
+    /// decision's instant. Yes by default.
+    fn reads_request(&self) -> bool {
+        true
     }
 
     /// The per-decision scope this stage reads, if it holds one.
@@ -4247,6 +4275,27 @@ const DRAWS_BY_ITS_TEST: [&str; 6] = [
 #[cfg(feature = "in-process")]
 const PICKS_BY_NO_COUNT: [&str; 3] = ["passthrough", "random", "round-robin"];
 
+/// The crate's own scorer, by name, that reads no count a worker object
+/// alone holds where it places a keyed request by itself
+/// ([`Scorer::owns`]): the hash ring with no load bound. It orders the rows
+/// by the ring's walk from the request's key and reads a row's id, and it
+/// ranks no row for a request with no key. The ring bounded by load reads
+/// every survivor's requests in flight, and says that it owns no pool. On
+/// an encode side the ring's profile reads a count whatever its scorer
+/// says: the encode pass holds a key to the encoders under a load bound of
+/// its own where an encoder takes a prepared input. A scorer of this name
+/// is the crate's, as a picker of [`PICKS_BY_NO_COUNT`] is.
+#[cfg(feature = "in-process")]
+const SCORES_BY_NO_COUNT: &str = "consistent-hash";
+
+/// The crate's own picker, by name, that takes the best score and draws
+/// among equal ones: it reads the scores it is handed and nothing of a
+/// row. A profile of the engine's own filters, the one scorer of
+/// [`SCORES_BY_NO_COUNT`] and this picker reads no count where no binding
+/// runs it as its encode side ([`Engine::rows_stand_under`]).
+#[cfg(feature = "in-process")]
+const PICKS_THE_BEST_SCORE: &str = "best";
+
 /// The crate's own pickers that draw two rows and compare them, by name.
 /// Such a picker's draw and its whole pass place a request by one rule at
 /// every pool size: two distinct uniform rows among the rows every filter
@@ -5118,8 +5167,14 @@ impl ShadowRows {
         let column = needs.get(shadow).is_some_and(|needs| needs.affinity);
         match (live.cap, by.cap) {
             // A shadow that reads the record in the column it is handed
-            // whole: the pool of a live profile that reads none keeps none.
-            (0, 0) if by.sent && !live.sent => Self::Apart,
+            // whole reads it as the pool keeps it, for the live profile.
+            // The pool of a live profile that reads none keeps none. The
+            // column of one that reads the record by another source is
+            // filled by that source: the record's count stands for other
+            // rows there.
+            (0, 0) if by.sent && (live.sent, live.sent_alone) != (true, by.sent_alone) => {
+                Self::Apart
+            }
             // Neither is named a row: both read the view as it is handed.
             (0, 0) => Self::Same,
             // The live profile alone is named rows. A shadow that reads
@@ -5378,6 +5433,17 @@ pub struct Engine {
     /// this question ([`Self::turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Per profile, whether no stage of it reads a fact of a request
+    /// beside its seed and the decision's instant: every scorer and the
+    /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
+    /// the profile draws for every request, holds no scope and leaves no
+    /// placement to an assignment, and its needs are within the workers'
+    /// load reports. No run of the engine reads it: what decides a request
+    /// ahead of its making does, by its one lookup (`Engine::alone_for`).
+    /// It is a table beside the marks, whose sixteen are taken. A profile
+    /// kept from the engine before is one whose word there was the same
+    /// ([`Self::read_as`]).
+    reads_no_request: Box<[bool]>,
     /// Per profile, which of its leading stages are ranks ([`Order`]). A
     /// decision reads it where the profile's mark says so, and no other
     /// decision does.
@@ -6013,6 +6079,13 @@ impl Marks {
         self.0 & Self::TURNS != 0
     }
 
+    /// A profile that draws for every request, holds no scope and leaves no
+    /// placement to an assignment: the draw's mark alone of the four.
+    const fn draws_plainly(self) -> bool {
+        let asked = Self::DRAWS_FIRST | Self::JOINED | Self::SCOPED | Self::BY_ASSIGNMENT;
+        self.0 & asked == Self::DRAWS_FIRST
+    }
+
     /// A scorer that weighs load against affinity by a gate of its own.
     const fn weighs(self) -> bool {
         self.0 & Self::WEIGHS != 0
@@ -6032,6 +6105,17 @@ impl Marks {
     /// A scope to open, under the key's mark or under none.
     const fn scoped(self) -> bool {
         self.0 & (Self::SCOPED | Self::KEYED_SCOPE) != 0
+    }
+
+    /// These marks, with a scope to open where `other` holds one: the word
+    /// of a place a second profile may decide for
+    /// ([`Engine::with_canary_reads`]).
+    const fn with_scope_of(self, other: Self) -> Self {
+        if other.scoped() {
+            Self(self.0 | Self::SCOPED)
+        } else {
+            self
+        }
     }
 
     /// A stage that may refuse by a report of leases.
@@ -6312,12 +6396,13 @@ enum ByBinding {
 
 /// Whether rows read by these profiles and placed by these assignments may
 /// be written with no read of a worker object: each profile's own word
-/// (`reads_no_count`, by position: the engine's own filters, no scorer and
-/// a picker that reads no count) and no assignment that places by one
-/// ([`placed_by`]). The one predicate of rest, asked in two scopes: of
-/// every profile and every binding's placing for the document's word, and
-/// of a binding's own profiles and its own placing for the binding's
-/// ([`Engine::rows_stand_under`]).
+/// (`reads_no_count`, by position: the engine's own filters, and no scorer
+/// under a picker that reads no count, or the hash ring with no load bound
+/// under the picker of the best score on no encode side) and no assignment
+/// that places by one ([`placed_by`]). The one predicate of rest, asked in
+/// two scopes: of every profile and every binding's placing for the
+/// document's word, and of a binding's own profiles and its own placing
+/// for the binding's ([`Engine::rows_stand_under`]).
 #[cfg(feature = "in-process")]
 fn rest_under(
     reads_no_count: &[bool],
@@ -6390,14 +6475,13 @@ struct Entry {
     /// decision asks. A document's check refuses a canary under a pair's
     /// plan: the day a pair's is built it joins this word. A request that
     /// names its own profile ([`Engine::allow_override`]) asks this word
-    /// of no binding.
-    /// The name is a single request's: a document's check refuses the
-    /// word under a pair's plan, and a request over a pair's lists or an
-    /// encode request's is decided with its name ignored. The day a
-    /// pair's plan takes the name, such a request is held to the
-    /// document's whole word ([`Engine::rows_stand`]) and is asked by no
-    /// draw of its binding ([`Engine::pair_drawn_for`]): the binding's
-    /// words say nothing of a profile it does not name.
+    /// of no binding of this engine: the binding's words say nothing of a
+    /// profile it does not name. Such a request, a pair's among them, is
+    /// decided under the document held for that name. That document's
+    /// binding names the profile, on both sides of a pair, and its own
+    /// engine holds that binding's words: this one
+    /// ([`Engine::rows_stand`]) and the word of a pair's draws
+    /// ([`Engine::pair_drawn_for`]).
     ///
     /// Written once when the engine is built. A binding of the single
     /// plan holds the word of its one profile and its shadow, which no
@@ -6751,6 +6835,24 @@ impl Engine {
             .zip(&orders)
             .map(|(profile, &order)| Marks::of(profile, order))
             .collect();
+        // The stages say it themselves: a name can be answered by a
+        // host's stage that reads a request. A filter is held by the test
+        // of a place's filters, where the table is read.
+        let fed = Needs {
+            loads: true,
+            ..Needs::default()
+        };
+        let unread = |((profile, marks), needs): ((&Profile, &Marks), &Needs)| {
+            let reads = |stage: &WeightedScorer| stage.scorer.reads_request();
+            let read = profile.picker.reads_request() || profile.scorers.iter().any(reads);
+            marks.draws_plainly() && !read && needs.within(fed)
+        };
+        let reads_no_request: Box<[bool]> = profiles
+            .iter()
+            .zip(&marks)
+            .zip(&profile_needs)
+            .map(unread)
+            .collect();
         // Per phase, the bindings that cover it in the spec's order; a
         // binding behind a catch-all model glob decides no request of the
         // phase and adds nothing (the gateway's own document binds every
@@ -6877,25 +6979,53 @@ impl Engine {
         // assignment that places its request reads ([`placed_by`]): no
         // count under a random one, the requests in flight under
         // `delegate` and under no rule. One such profile holds every
-        // binding of its document to that reading.
+        // binding of its document to that reading: a picker of any name
+        // that says it places by the assignment, a host's own too.
         #[cfg(feature = "in-process")]
         let by_rule = |profile: &Profile| {
             profile.picker.by_assignment() && profile.picker.name() == PLACES_BY_ITS_RULE
         };
         #[cfg(feature = "in-process")]
-        let ruled = profiles.iter().any(by_rule);
-        // Each profile's own word: the engine's filters, no scorer, and a
-        // picker that reads no count or leaves its placement to the rule.
-        // The document stands whole where every profile says yes. A
-        // binding answers for the profiles its own decision runs, below.
+        let ruled = profiles
+            .iter()
+            .any(|profile| profile.picker.by_assignment());
+        // Each profile's own word: the engine's filters, and no scorer
+        // under a picker that reads no count or leaves its placement to
+        // the rule, or the one scorer of the hash ring with no load bound
+        // under the picker that takes the best score. The ring orders the
+        // rows by their ids, and that picker draws among equal scores:
+        // neither reads a count. Not so where a binding runs the ring's
+        // profile as its encode side: an encode request's pass holds a
+        // key to the encoders under a load bound of its own where an
+        // encoder takes a prepared input, and that bound reads their
+        // requests in flight. The document stands whole where every
+        // profile says yes. A binding answers for the profiles its own
+        // decision runs, below.
+        #[cfg(feature = "in-process")]
+        let encodes = |at: usize| {
+            bindings.iter().any(|binding| match binding.plan {
+                Plan::Epd { encode } => usize::from(encode) == at,
+                Plan::Single | Plan::PdPair => false,
+            })
+        };
         #[cfg(feature = "in-process")]
         let reads_no_count: Box<[bool]> = profiles
             .iter()
             .zip(&row_tests)
-            .map(|(profile, tests)| {
-                tests.is_some()
-                    && profile.scorers.is_empty()
-                    && (by_rule(profile) || PICKS_BY_NO_COUNT.contains(&profile.picker.name()))
+            .enumerate()
+            .map(|(at, (profile, tests))| {
+                let picker = profile.picker.name();
+                let by_no_count = match &*profile.scorers {
+                    [] => by_rule(profile) || PICKS_BY_NO_COUNT.contains(&picker),
+                    [ring] => {
+                        ring.scorer.name() == SCORES_BY_NO_COUNT
+                            && ring.scorer.owns()
+                            && picker == PICKS_THE_BEST_SCORE
+                            && !encodes(at)
+                    }
+                    _ => false,
+                };
+                tests.is_some() && by_no_count
             })
             .collect();
         #[cfg(feature = "in-process")]
@@ -7169,6 +7299,7 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            reads_no_request,
             orders,
             #[cfg(feature = "in-process")]
             written_from,
@@ -7450,6 +7581,11 @@ impl Engine {
     /// pass turns its set is read of the picker's name, in an engine a
     /// document's build made, and no other engine keeps a profile. A table
     /// added to the making is added here.
+    ///
+    /// Whether a profile's stages read a request is such a table, compared
+    /// as the picker's turns are: a standing stage whose word of it
+    /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
+    /// than its twin's of the later build is not kept.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
@@ -7461,6 +7597,7 @@ impl Engine {
         };
         self.marks[at] == standing.marks[stood]
             && self.takes_turns[at] == standing.takes_turns[stood]
+            && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
             && self.row_tests[at] == standing.row_tests[stood]
@@ -7615,12 +7752,17 @@ impl Engine {
     /// ([`EncodeItems::lays_a_pass`]). No stage of a profile the decision
     /// runs, live or shadow, and no sessions rule reads a row's requests
     /// in flight or a count of its sessions. Each such profile holds the
-    /// engine's own filters alone, no scorer, and a picker that reads no
-    /// count ([`PICKS_BY_NO_COUNT`]); a plugin's stage and a host's own
-    /// are taken as reading one. The binding's rule places no new key on
-    /// the worker with the fewest requests or the fewest keys, and no rule
-    /// of the document caps a key's requests. A profile whose picker
-    /// leaves the placement to its binding's rule
+    /// engine's own filters alone, and either no scorer under a picker
+    /// that reads no count ([`PICKS_BY_NO_COUNT`]), or the hash ring with
+    /// no load bound as its one scorer ([`SCORES_BY_NO_COUNT`]) under the
+    /// picker that takes the best score ([`PICKS_THE_BEST_SCORE`]). A
+    /// plugin's stage and a host's own are taken as reading a count, and
+    /// the ring bounded by load reads one. So does the ring's profile on
+    /// an encode side, by the encode pass's own load bound over the
+    /// encoders of a prepared input. The binding's rule places no
+    /// new key on the worker with the fewest requests or the fewest keys,
+    /// and no rule of the document caps a key's requests. A profile whose
+    /// picker leaves the placement to its binding's rule
     /// ([`PLACES_BY_ITS_RULE`]) reads no count where that rule assigns at
     /// random: under `delegate` and under no rule its request is placed by
     /// the fewest requests in flight ([`placed_by`]). The engine's own
@@ -7705,7 +7847,8 @@ impl Engine {
     /// beside a side that shows its rows: for a decode decision of a model
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
-    /// pair. Written rows are the safe side.
+    /// pair. It carries the binding's canary profile too: a request of the
+    /// binding may be that profile's. Written rows are the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -7724,10 +7867,8 @@ impl Engine {
                 let needs = self.profile_needs[usize::from(index)]
                     .or(self.shadow_needs(&entry.binding, phase))
                     .or(session_needs(&entry.binding, phase));
-                let reads = (
-                    self.with_canary_needs(entry.canary.as_ref(), needs),
-                    self.marks[usize::from(index)],
-                );
+                let reads = (needs, self.marks[usize::from(index)]);
+                let reads = self.with_canary_reads(entry.canary.as_ref(), reads);
                 if entry.override_allowed {
                     self.with_every_profile(reads)
                 } else {
@@ -8044,12 +8185,23 @@ impl Engine {
     /// its shadow's, and the profile's marks. Nothing where the model has
     /// no pair binding, and for the encode side of a `pd-pair` binding,
     /// which names none. One lookup of the binding answers both.
+    ///
+    /// Under a pair binding that says `override: allowed` the decode side
+    /// holds every profile's needs and marks: a pair that names its
+    /// profile is decided by it on that side, whatever binding covers the
+    /// decode phase first. The encode side stays the binding's own.
     fn pair_side(&self, model: &str, side: Phase) -> (Needs, Marks) {
-        let held = self.pair_binding(model).and_then(|binding| {
+        let held = self.pair_entry(model).and_then(|entry| {
+            let binding = &entry.binding;
             let index = usize::from(profile_index(binding, side)?);
             let needs = self.profile_needs.get(index).copied().unwrap_or_default();
             let marks = self.marks.get(index).copied().unwrap_or_default();
-            Some((needs.or(self.shadow_needs(binding, side)), marks))
+            let reads = (needs.or(self.shadow_needs(binding, side)), marks);
+            if entry.override_allowed && side == Phase::Decode {
+                Some(self.with_every_profile(reads))
+            } else {
+                Some(reads)
+            }
         });
         held.unwrap_or_default()
     }
@@ -8058,6 +8210,7 @@ impl Engine {
     /// to, where that binding's plan pairs (`pd-pair` or `epd`). Both sides
     /// of a pair decision run under it ([`Self::decide_pair`]), whatever
     /// binding covers the decode phase first.
+    #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
     }

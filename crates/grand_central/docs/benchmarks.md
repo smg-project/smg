@@ -11,6 +11,7 @@ cargo bench -p smg-grand-central --locked --bench decision
 - `--bench` names one target of the tables below. Each is a `[[bench]]` entry of the crate's manifest.
 - Some targets need a Cargo feature, which their rows name. Add `--features` with that name.
 - `in_process`, `decide_stream`, `asked_placing` and `asked_answered` are programs of their own. The second reads environment variables and the others take arguments: the head of each file lists them.
+- The `in_process` cells named `host_...` and `pair_host_...` add a stage of the host's own to a preset. [What a stage costs](extending.md#what-a-stage-costs) reads them.
 - Every other target runs under Criterion. A filter after `--` is a regular expression: only the rows whose ids match it run.
 - The head of each bench file says what its rows time.
 

@@ -384,6 +384,28 @@ impl Controller {
         Self::bind_with(config, StageRegistry::builtin()).await
     }
 
+    /// The catalog a controller validates a policy document over: the
+    /// stages `catalog` holds, with what the controller says of itself as
+    /// their host. Every controller says the same three words, over the
+    /// stock build's stages and over a host's own.
+    ///
+    /// It tells a lease's words off a file of leases, so the validator
+    /// refuses through it what needs the decision in a host's own hand: a
+    /// canary.
+    ///
+    /// It states each request's tenant and its priority band: a decision's
+    /// facts take both off the frame of the client that asks. The
+    /// controller checks no caller. A frame's tenant is as its client's own
+    /// check resolved it. A frame that states no tenant is of none, and one
+    /// that states no band is in band zero: a binding that matches by a
+    /// tenant takes no request of a client that states none.
+    fn served_catalog(catalog: StageRegistry) -> StageRegistry {
+        catalog
+            .without_lifecycle()
+            .stating_tenants()
+            .stating_priorities()
+    }
+
     /// Validates the configuration, installs the process crypto provider,
     /// reads and parses every listener's TLS material, binds every address,
     /// opens the lease's place and builds the store. Nothing is served yet
@@ -397,7 +419,12 @@ impl Controller {
     /// leave here and where its gateway is let go. One whose sessions rule
     /// keeps a request from its profile is served too, a single request's
     /// and each side's of a pair: the controller tells a lease's words off
-    /// its file, which keeps a word for each side.
+    /// its file, which keeps a word for each side. One that matches by a
+    /// request's tenant or its priority band is served as well: the
+    /// controller says of itself, over `catalog`, that it states both
+    /// facts. A decision takes them off the frame of the client that asks,
+    /// and the controller checks no caller. A frame that states no tenant
+    /// is of none, and one that states no band is in band zero.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -416,10 +443,7 @@ impl Controller {
         // does not leave or the gateway's own end of the lease's end: a
         // stage that needs the calls hears every one. Each word is told off
         // the file of leases, which keeps a word for each side of a pair.
-        // The catalog says that this host tells off a file, and the
-        // validator refuses by that word what needs the decision in a
-        // host's own hand: a canary.
-        let catalog = Arc::new(catalog.without_lifecycle());
+        let catalog = Arc::new(Self::served_catalog(catalog));
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {
             let name = listener.name.clone();
@@ -695,6 +719,12 @@ impl Controller {
     /// The stages a policy document may name in this controller, fixed at
     /// the bind: a spec file's document is validated against them
     /// ([`Controller::spec_file`]).
+    ///
+    /// It is the catalog the controller validates a document over, so it
+    /// says what a controller does for a request too. Among its words: it
+    /// states each request's tenant and its priority band. A host that
+    /// decides in its own process validates over a catalog of its own,
+    /// which says what that host does.
     ///
     /// A stage the host registered under a name the engine refuses
     /// requests under is among them, and no document may name it.

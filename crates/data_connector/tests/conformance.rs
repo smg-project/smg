@@ -351,8 +351,10 @@ async fn a_listing_asked_for_no_item_lists_none(bundle: StorageBundle) {
 
 /// A listing behind a cursor lists the rows behind the row the cursor names
 /// and nothing else, in both orders: not that row, no row before it and no
-/// row twice; behind the last row of an order it lists none. Every backend
-/// reads a cursor the conversation holds the same way.
+/// row twice; behind the last row of an order it lists none. The page read
+/// lists the same rows and says the list ended exactly where no row follows
+/// the last one it lists. Every backend reads a cursor the conversation holds
+/// the same way.
 async fn a_listing_behind_a_cursor_lists_the_rows_behind_it(bundle: StorageBundle) {
     let conversation = bundle
         .conversation_storage
@@ -423,6 +425,34 @@ async fn a_listing_behind_a_cursor_lists_the_rows_behind_it(bundle: StorageBundl
                 assert_eq!(
                     listed, behind,
                     "behind {cursor:?} with a limit of {limit} under {order:?}"
+                );
+
+                // The same page by the page read, with its end flag.
+                let (page, ended) = items
+                    .list_page(
+                        &conversation.id,
+                        ListParams {
+                            limit,
+                            order,
+                            after: Some(cursor.0.clone()),
+                        },
+                    )
+                    .await
+                    .expect("list page");
+                let page: Vec<ConversationItemId> = page.into_iter().map(|item| item.id).collect();
+                assert_eq!(
+                    page, behind,
+                    "the page behind {cursor:?} with a limit of {limit} under {order:?}"
+                );
+                let follow = ordered
+                    .iter()
+                    .skip_while(|id| *id != cursor)
+                    .skip(1)
+                    .count();
+                assert_eq!(
+                    ended,
+                    follow <= limit,
+                    "the end flag behind {cursor:?} with a limit of {limit} under {order:?}"
                 );
             }
         }

@@ -62,6 +62,16 @@ impl Engine {
         }
     }
 
+    /// Whether a request of the binding at `at`, in the spec's order, may
+    /// name the profile that decides it ([`Self::allow_override`]). The
+    /// binding's own word: it stands where no profile is one the binding
+    /// could take.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lets_name(&self, at: u32) -> bool {
+        let entry = self.bindings.get(at as usize);
+        entry.is_some_and(|entry| entry.override_allowed)
+    }
+
     /// The needs of every profile of the document, and their marks: what a
     /// request that names its profile may read ([`Self::allow_override`]).
     pub(super) fn every_profile(&self) -> (Needs, Marks) {

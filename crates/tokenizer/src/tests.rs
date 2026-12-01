@@ -33,6 +33,14 @@ fn byte_fallback_tokenizer() -> Arc<dyn crate::TokenizerTrait> {
 fn byte_fallback_full_tokenizer(
     extra_decoders: Vec<serde_json::Value>,
 ) -> Arc<dyn crate::TokenizerTrait> {
+    byte_fallback_full_with(extra_decoders, &[])
+}
+
+/// The full-byte fixture with `extra_tokens` (ids from 259) beside its own.
+fn byte_fallback_full_with(
+    extra_decoders: Vec<serde_json::Value>,
+    extra_tokens: &[(&str, u32)],
+) -> Arc<dyn crate::TokenizerTrait> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
@@ -40,6 +48,9 @@ fn byte_fallback_full_tokenizer(
         vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
     }
     vocab.insert("[EOS]".into(), serde_json::json!(258));
+    for &(token, id) in extra_tokens {
+        vocab.insert(token.into(), serde_json::json!(id));
+    }
     let mut decoders = vec![
         serde_json::json!({"type": "ByteFallback"}),
         serde_json::json!({"type": "Fuse"}),
@@ -1821,6 +1832,179 @@ fn skipped_specials_leave_every_step_as_it_was() {
                         specials[pick % specials.len()]
                     } else {
                         others[pick % others.len()]
+                    }
+                })
+                .collect();
+            for skip in [true, false] {
+                for stop_matching in [false, true] {
+                    let case = format!("{name} ids={ids:?} skip={skip} matching={stop_matching}");
+                    let build = || {
+                        let config = StopSequenceConfig::default();
+                        if stop_matching {
+                            StopSequenceDecoder::for_stop_matching(tokenizer.clone(), config, skip)
+                        } else {
+                            StopSequenceDecoder::new(tokenizer.clone(), config, skip)
+                        }
+                    };
+                    let (mut short, mut full) = (build(), build());
+                    let mut steps = Vec::with_capacity(ids.len());
+                    for &id in &ids {
+                        render_every_token(true);
+                        let want = full.process_token(id).unwrap();
+                        render_every_token(false);
+                        let got = short.process_token(id).unwrap();
+                        assert_eq!(got, want, "{case}");
+                        steps.push(got);
+                    }
+                    render_every_token(true);
+                    let want = full.finish().unwrap();
+                    render_every_token(false);
+                    assert_eq!(short.finish().unwrap(), want, "{case}");
+                    assert_eq!(
+                        short.prefix_mismatches(),
+                        full.prefix_mismatches(),
+                        "{case}"
+                    );
+                    compared += steps.len();
+                    let Some(reference) = reference.as_ref().filter(|_| !stop_matching) else {
+                        continue;
+                    };
+                    let (mut window, mut prefix, mut prefix_index) = (Vec::new(), String::new(), 0);
+                    for (&id, step) in ids.iter().zip(&steps) {
+                        let want = tokenizers::tokenizer::step_decode_stream(
+                            reference,
+                            vec![id],
+                            skip,
+                            &mut window,
+                            &mut prefix,
+                            &mut prefix_index,
+                        )
+                        .expect("the tokenizers step")
+                        .unwrap_or_default();
+                        let got = match step {
+                            SequenceDecoderOutput::Text(text) => text.as_str(),
+                            _ => "",
+                        };
+                        assert_eq!(got, want, "{case}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 100_000, "{compared} steps compared");
+}
+
+#[test]
+fn replacement_token_run_costs_each_token_no_render() {
+    // 4,096 tokens whose own text is U+FFFD behind one token of text: the
+    // step holds each as a possibly incomplete character (the rule of the
+    // `tokenizers` stream), so the run's text comes out with the token that
+    // ends it. The window step takes each without a render, so the ids the
+    // renders read stay a handful a token. They grew with the square of the
+    // run before: every such token rendered the window so far.
+    use crate::{
+        huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    const RUN: usize = 4_096;
+    let vocabularies = [
+        ("wordpiece", word_pieces().1, 1u32, 6u32),
+        (
+            "byte fallback",
+            byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]),
+            1,
+            259,
+        ),
+    ];
+    for (name, tokenizer, text, replacement) in vocabularies {
+        for stop_matching in [false, true] {
+            let mut ids = vec![replacement; RUN];
+            ids.insert(0, text);
+            ids.push(text);
+            let config = StopSequenceConfig::default();
+            let mut decoder = if stop_matching {
+                StopSequenceDecoder::for_stop_matching(tokenizer.clone(), config, true)
+            } else {
+                StopSequenceDecoder::new(tokenizer.clone(), config, true)
+            };
+            let before = rendered_ids();
+            let mut steps = Vec::with_capacity(ids.len() + 1);
+            for &id in &ids {
+                steps.push(decoder.process_token(id).unwrap());
+            }
+            steps.push(decoder.finish().unwrap());
+            let rendered = rendered_ids() - before;
+            let texts: Vec<&str> = steps
+                .iter()
+                .map(|step| match step {
+                    SequenceDecoderOutput::Text(text) => text.as_str(),
+                    _ => "",
+                })
+                .collect();
+            let case = format!("{name} stop_matching={stop_matching}");
+            assert!(texts[1..=RUN].iter().all(|text| text.is_empty()), "{case}");
+            assert_eq!(
+                texts.concat(),
+                tokenizer.decode(&ids, true).unwrap(),
+                "{case}"
+            );
+            assert!(
+                rendered > 0 && rendered <= 8 * ids.len() as u64,
+                "{case}: the renders read {rendered} ids for {} tokens",
+                ids.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn replacement_tokens_leave_every_step_as_it_was() {
+    // Streams made mostly of U+FFFD tokens, with text, bytes, special tokens
+    // and a token of no text between: with special tokens skipped and kept,
+    // each stop decoder gives at every token and at the end what it gives
+    // when its window step renders for every token (the step as it was
+    // before such a token took the short way), counts the same recoveries,
+    // and, where no byte run is in play, gives the client what the
+    // `tokenizers` stream gives.
+    use crate::{
+        huggingface::render_every_token, SequenceDecoderOutput, StopSequenceConfig,
+        StopSequenceDecoder,
+    };
+    let (pieces, pieces_wrapped) = word_pieces();
+    // A vocabulary's U+FFFD token, then its other ids; the byte fallback
+    // one: x, the bytes of é and of U+FFFD, a stray continuation, [EOS].
+    let vocabularies = [
+        (
+            "wordpiece",
+            Some(pieces),
+            pieces_wrapped,
+            6u32,
+            vec![1, 2, 3, 4, 5, 7],
+        ),
+        (
+            "byte fallback",
+            None,
+            byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]),
+            259,
+            vec![1, 197, 171, 241, 193, 191, 130, 258],
+        ),
+    ];
+    let mut state = 0x9E37_79B9u32;
+    let mut draw = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let mut compared = 0;
+    for (name, reference, tokenizer, replacement, others) in &vocabularies {
+        for round in 0..1_500usize {
+            let ids: Vec<u32> = (0..1 + round % 40)
+                .map(|_| {
+                    let drawn = draw();
+                    if drawn % 8 < 5 {
+                        *replacement
+                    } else {
+                        others[(drawn >> 8) as usize % others.len()]
                     }
                 })
                 .collect();

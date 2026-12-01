@@ -60,6 +60,40 @@ pub(crate) use prepared_tools::{forced_calls, prepare_tools, SERIAL as PREPARED_
 pub(crate) use prepared_tools::{ForcedCallKey, ForcedCalls, KeptCall};
 pub(crate) use stream_failure::{choice_mut, send_stream_failure, StreamFailure, StreamSource};
 
+/// The most tokens of a whole output decoded between two yields of
+/// [`decode_in_chunks`]. Measured on one runtime thread of a release build
+/// over an output of 131,072 tokens: a chunk of 256 tokens of ordinary text
+/// decodes in about 5 microseconds and a yield costs about 1, so the yields
+/// add a fifth to that decode (0.5 ms on 2.7 ms); a decode that takes 18 s
+/// in one piece holds the worker 0.13 s at its longest. At 64 tokens the
+/// yields add 69 percent to the decode of ordinary text; at 1,024 they add
+/// 6.5 percent and the longest hold reads 0.28 s.
+const DECODE_CHUNK_TOKENS: usize = 256;
+
+/// Decodes a whole output that is not streamed a chunk of tokens at a time:
+/// `read` gets at most [`DECODE_CHUNK_TOKENS`] of `token_ids` a call, in
+/// order, and between two chunks the request's task hands the runtime worker
+/// back, so that the other tasks of the worker run while a long output
+/// decodes. The decode runs on the request's own task: in one piece it holds
+/// the worker for as long as it takes, which a decoder that slows down along
+/// the output makes seconds. `read` says whether the decoder matched a stop,
+/// after which the rest of the tokens are not read; so does this. An output
+/// of one chunk never yields.
+pub(crate) async fn decode_in_chunks<E>(
+    token_ids: &[u32],
+    mut read: impl FnMut(&[u32]) -> Result<bool, E>,
+) -> Result<bool, E> {
+    for (nth, chunk) in token_ids.chunks(DECODE_CHUNK_TOKENS).enumerate() {
+        if nth > 0 {
+            tokio::task::yield_now().await;
+        }
+        if read(chunk)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// One WARN per choice whose stream recovered from a rewritten decode prefix
 /// (see `smg_detokenize_prefix_mismatch_total`): the client got the text as
 /// streamed plus the remainder, not the batch text.
@@ -90,3 +124,7 @@ pub(crate) fn reported(mut refusal: axum::response::Response) -> axum::response:
         .insert(crate::middleware::ReportedRefusal);
     refusal
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/utils/tests.rs"]
+mod tests;

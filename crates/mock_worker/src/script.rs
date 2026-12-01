@@ -117,6 +117,12 @@ pub struct Answer {
     /// request asks for logprobs too, as the engine computes the row only
     /// then; one that does not is refused.
     pub token_id_logprobs: Option<Vec<f32>>,
+    /// How long the call is held before it is answered (`stall_ms`): its
+    /// first frame comes behind the hold, with the head of the response on
+    /// the gRPC and HTTP wires, and so does the status of an answer that
+    /// states one. A call of several choices is held for the longest of
+    /// its answers.
+    pub stall: Duration,
     /// The pause before every frame but the first.
     pub delay: Duration,
     /// Tokens per frame.
@@ -234,6 +240,16 @@ pub struct Scripted {
 }
 
 impl Answer {
+    /// How long a call of `answers` is held before it is answered: the
+    /// longest stall among them.
+    pub(crate) fn stall_of(answers: &[Answer]) -> Duration {
+        answers
+            .iter()
+            .map(|answer| answer.stall)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Read one answer from its JSON object:
     ///
     /// ```json
@@ -242,7 +258,7 @@ impl Answer {
     ///  "finish_reason": "stop", "matched_stop": 2 | "</s>",
     ///  "cached_tokens": 0, "prompt_tokens": 12, "completion_tokens": 3,
     ///  "logprobs": [-0.1, ...],
-    ///  "token_id_logprobs": [-0.2, ...], "delay_ms": 0, "chunk_tokens": 1,
+    ///  "token_id_logprobs": [-0.2, ...], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1,
     ///  "chunks": [2, 1], "status": {"code": 3, "message": "...", "trailers": {}}}
     /// ```
     ///
@@ -275,6 +291,7 @@ impl Answer {
             "completion_tokens",
             "logprobs",
             "token_id_logprobs",
+            "stall_ms",
             "delay_ms",
             "chunk_tokens",
             "chunks",
@@ -467,6 +484,7 @@ impl Answer {
                 return Err(format!("token_id_logprobs: expected an array, got {other}"))
             }
         };
+        let stall = Duration::from_millis(count("stall_ms")?.unwrap_or(0));
         let delay = Duration::from_millis(count("delay_ms")?.unwrap_or(0));
         let chunk_tokens = match count("chunk_tokens")? {
             None => 1,
@@ -561,6 +579,7 @@ impl Answer {
                 logprobs,
                 sampled_logprobs,
                 token_id_logprobs,
+                stall,
                 delay,
                 chunk_tokens,
                 chunks,
@@ -1848,6 +1867,32 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_long_run_of_one_token_is_one_frame_under_a_chunk_of_its_length() {
+        let run = serde_json::json!({"output_ids": vec![65_533; 131_072], "chunk_tokens": 131_072});
+        let answer = Answer::parse(&run).expect("a long run").answer;
+        let frames = answer.chunk_frames();
+        assert_eq!(frames.len(), 1);
+        let frame = frames.first().expect("one frame");
+        assert_eq!(frame.ids.len(), 131_072);
+        assert!(frame.last);
+    }
+
+    #[test]
+    fn a_stall_is_read_in_milliseconds_and_a_call_takes_the_longest() {
+        let held = parse(r#"{"output_ids": [1], "stall_ms": 250}"#)
+            .expect("a stalled answer")
+            .answer;
+        assert_eq!(held.stall, Duration::from_millis(250));
+        let plain = parse(r#"{"output_ids": [1]}"#).expect("an answer").answer;
+        assert_eq!(plain.stall, Duration::ZERO);
+        assert_eq!(
+            Answer::stall_of(&[plain.clone(), held, plain]),
+            Duration::from_millis(250)
+        );
+        assert_eq!(Answer::stall_of(&[]), Duration::ZERO);
     }
 
     #[test]

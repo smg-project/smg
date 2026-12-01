@@ -26,6 +26,7 @@
 
 use std::{
     cell::Cell,
+    num::NonZeroU16,
     ops::Deref,
     rc::Rc,
     sync::{atomic::Ordering, Arc, OnceLock},
@@ -52,6 +53,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::{fingerprint, FixedFacts, WorkerId},
     },
+    names::numbered,
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
     tracking::lease::{EventKind, EventSet, Membership},
@@ -203,10 +205,17 @@ struct Named {
     binding: u32,
     /// The profile's name, as the document writes it.
     name: Box<str>,
+    /// The name's number in this process ([`numbered`]). A pair's placement
+    /// keeps the name it was placed under by it, and its later decision
+    /// finds the name again under the document in force then
+    /// ([`InForce::kept`]). `None` where the process has no number left: a
+    /// pair that names the profile is declined.
+    number: Option<NonZeroU16>,
     /// What the engine holds of the document that decides a request which
     /// names the profile. It is the document in force with that binding's
-    /// `profile` written as this one, over the same stage objects and the
-    /// same session table. `None` for the binding's own profile.
+    /// `profile` written as this one, or both sides of its pair, over the
+    /// same stage objects and the same session table. `None` for the
+    /// binding's own profile.
     document: Option<InForce>,
 }
 
@@ -250,6 +259,7 @@ impl InForce {
         // thread keeps of its own, it keeps under this document's number.
         let named = spec.take_named().into_iter().map(|named| Named {
             binding: named.binding,
+            number: numbered(&named.name),
             name: named.name,
             document: named.spec.map(|spec| Self {
                 thread_keeps_under: applied,
@@ -302,9 +312,10 @@ impl InForce {
 
     /// What decides a request of the binding at `binding` that names the
     /// profile `name` ([`InProcess::place_overriding`]): the document held
-    /// for that profile, or `None` where this document decides it. It
-    /// does under a binding that does not say `override: allowed`, where
-    /// the name is ignored, and for the name of the binding's own profile.
+    /// for that profile beside the name's number ([`numbered`]), or `None`
+    /// where this document decides it. It does under a binding that does
+    /// not say `override: allowed`, where the name is ignored, and for the
+    /// name of the binding's own profile.
     ///
     /// # Errors
     ///
@@ -312,16 +323,62 @@ impl InForce {
     /// where `name` is no profile the binding could name. The document
     /// writes none of that name, or the validator would refuse it with the
     /// binding's `profile` written so.
-    pub(super) fn named(&self, binding: u32, name: &[u8]) -> Result<Option<&Self>, NoSuchProfile> {
+    pub(super) fn named(
+        &self,
+        binding: u32,
+        name: &[u8],
+    ) -> Result<Option<(&Self, Option<NonZeroU16>)>, NoSuchProfile> {
+        let by_name = |named: &Named| named.name.as_bytes().cmp(name);
+        let found = self.nameable(binding, |allowed| allowed.binary_search_by(by_name).ok())?;
+        Ok(found.and_then(|named| Some((named.document.as_ref()?, named.number))))
+    }
+
+    /// [`Self::named`] for the name a pair's placement kept by `number`:
+    /// what decides a later decision of that pair under this document
+    /// ([`InProcess::decode_placed`]).
+    ///
+    /// # Errors
+    ///
+    /// [`NoSuchProfile`], as [`Self::named`] answers it: this document's
+    /// binding says `override: allowed` and cannot take the name.
+    pub(super) fn kept(
+        &self,
+        binding: u32,
+        number: NonZeroU16,
+    ) -> Result<Option<&Self>, NoSuchProfile> {
+        let by_number = |named: &Named| named.number == Some(number);
+        let found = self.nameable(binding, |allowed| allowed.iter().position(by_number))?;
+        Ok(found.and_then(|named| named.document.as_ref()))
+    }
+
+    /// The one `find` finds among the profiles a request of the binding at
+    /// `binding` may name, which stand in name order. `None` under a
+    /// binding that lets a request name none.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSuchProfile`] where the binding lets a request name a profile
+    /// and `find` finds none. So too where the binding says the word and
+    /// no profile stands for it. A pair's binding whose two sides differ
+    /// has no own profile to stand there, and every other one may be a
+    /// profile it could not take, or one whose document was let go
+    /// ([`AppliedSpec::take_named`]).
+    fn nameable(
+        &self,
+        binding: u32,
+        find: impl FnOnce(&[Named]) -> Option<usize>,
+    ) -> Result<Option<&Named>, NoSuchProfile> {
         let from = self.named.partition_point(|named| named.binding < binding);
         let upto = self.named.partition_point(|named| named.binding <= binding);
         let allowed = &self.named[from..upto];
         if allowed.is_empty() {
-            return Ok(None);
+            // No profile stands for the binding: the binding's own word
+            // says whether a name is ignored there or declined.
+            let says = self.spec.engine().lets_name(binding);
+            return if says { Err(NoSuchProfile) } else { Ok(None) };
         }
-        let found = allowed.binary_search_by(|named| named.name.as_bytes().cmp(name));
-        let at = found.map_err(|_| NoSuchProfile)?;
-        Ok(allowed[at].document.as_ref())
+        let at = find(allowed).ok_or(NoSuchProfile)?;
+        Ok(Some(&allowed[at]))
     }
 
     /// The documents held for the profiles a request may name

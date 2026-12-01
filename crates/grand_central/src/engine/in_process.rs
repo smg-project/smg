@@ -118,6 +118,7 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
+    fresh_seed,
     policies::round_robin::RoundRobin,
     stages::Lifecycle,
     store::GatewayId,
@@ -318,6 +319,21 @@ enum Second<'a> {
     Canary(&'a Canary, Option<ShadowWord>),
 }
 
+/// Whether a single request of `model` made under `spec` states nothing
+/// its whole decision reads beside its bare facts ([`Made::bare`]), at a
+/// place whose stages and binding read no other
+/// ([`AloneAsks::Bare`]). The stages' word and the binding's are the
+/// engine's. Two things more are the document's. The binding names no
+/// source of a routing value, so a request made states no key: none is
+/// counted, leased or named by its placement. And no single decision of
+/// the document reads who holds a prompt, so the lookup that names a
+/// request's holders, which reads the prompt's blocks, is asked of none
+/// ([`single::decide`]).
+fn bare_stands(spec: &AppliedSpec, model: &str) -> bool {
+    spec.key_sources_for(model, Phase::Single).is_none()
+        && !spec.engine().needs_for_phase(Phase::Single).affinity
+}
+
 /// One pool of one model as the engine keeps it: the gateway's shared list
 /// of worker objects and the pool's own word.
 ///
@@ -438,12 +454,19 @@ impl PoolMembers {
     /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
     /// sessions rule whose assignment makes that pick, and under a hash
     /// ring keyed by a key's own text, which ranks no row for it. `None`
-    /// where the place's decision asks more than one pick. Found once a
-    /// list, for the model of its first request: a gateway's list is one
-    /// model's. Another model's request is answered by the document at its
-    /// call.
+    /// where the place's decision asks more than one pick and reads a
+    /// request made: at a place whose decision reads of a request its seed
+    /// and the instant alone the word is that no pick decides and no
+    /// request is made ([`AloneAsks::Bare`]), under a document that leaves
+    /// a request made of such a place nothing more to state
+    /// ([`bare_stands`]). Found once a list, for the model of its first
+    /// request: a gateway's list is one model's. Another model's request is
+    /// answered by the document at its call.
     fn alone(&self, spec: &AppliedSpec, model: &str) -> Option<AloneWord> {
-        let find = || spec.engine().alone_for(model, Phase::Single);
+        let find = || {
+            let word = spec.engine().alone_for(model, Phase::Single)?;
+            (word.1 != AloneAsks::Bare || bare_stands(spec, model)).then_some(word)
+        };
         let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *alone
@@ -1117,7 +1140,14 @@ impl InProcess {
     /// shadow of a pair runs under a catch of its own here too
     /// (`pair::side_shadows`): its panic is counted the same and costs
     /// its request nothing.
-    #[inline]
+    ///
+    /// The catch is built into its caller, whatever the size of the
+    /// decision it guards. Left to the compiler's own count of that size
+    /// it stood out of line under the engine's own call
+    /// ([`place::decide`]), and that call's entry was then built into each
+    /// of its asks: about 30 instructions more on every decision the call
+    /// placed.
+    #[inline(always)]
     fn caught<R>(
         &self,
         decide: impl FnOnce() -> Result<R, DecisionRefused>,
@@ -1486,6 +1516,70 @@ impl Loaded<'_, '_> {
         )
     }
 
+    /// The whole decision of the plain single request `made` states, with
+    /// no request made: over its bare facts ([`Self::decide_bare_at`]),
+    /// under a seed drawn as a making draws one ([`fresh_seed`]) and at
+    /// the instant `clock` reads. For a place whose decision reads of a
+    /// request its seed and the instant alone ([`single::Ahead::Bare`]).
+    ///
+    /// Out of line, with the seed's draw and the clock's read in it: a
+    /// request that is made pays nothing for it.
+    #[inline(never)]
+    fn decide_bare(
+        self,
+        made: &Made<'_, '_>,
+        plain: Plain,
+        members: &PoolMembers,
+        clock: impl FnOnce() -> Instant,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) {
+        self.decide_bare_at(made, plain, members, fresh_seed(), clock(), whole);
+    }
+
+    /// [`Self::decide_bare`] under `seed` and at `now`: the decision over
+    /// the bare facts of the request ([`Made::bare`]), written into
+    /// `whole`. It is the decision the request made is given at that seed
+    /// and instant ([`Self::decide_made`]): the same pick, the same lease,
+    /// and the same word to each stage that takes one. It states no later
+    /// decode, as a single request over one list states none, and it steps
+    /// toward a sample as every whole decision does ([`sample::whole`]).
+    ///
+    /// The place's profile keeps no signal's column and its binding names
+    /// no shadow, so the decision is the live profile's alone
+    /// ([`single::Unmade`]), over the snapshot a made request's reads.
+    #[inline]
+    fn decide_bare_at(
+        self,
+        made: &Made<'_, '_>,
+        plain: Plain,
+        members: &PoolMembers,
+        seed: u64,
+        now: Instant,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) {
+        let mut request = made.bare(plain, seed);
+        request.facts.budget_micros = budget::shown(request.facts.budget_micros);
+        let engine = self.document.spec.engine();
+        debug_assert!(
+            !engine
+                .needs_for(request.facts.model, plain.phase)
+                .signal_cells,
+            "a profile that keeps a signal's column reads more than load reports"
+        );
+        debug_assert!(
+            engine
+                .shadow_for(request.facts.model, plain.phase)
+                .is_none(),
+            "a shadow decides behind a request made"
+        );
+        let read = self.loads_read(made);
+        let (loads, late) = (read.snapshot(), Some(made));
+        let unmade = single::Unmade;
+        let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
+        *whole = Some((single::issued(self, decision, &request, now), false));
+        sample::whole(self, made, &request, now, whole.as_ref(), None);
+    }
+
     /// The decision's pass: the place it answers, or its whole decision
     /// written into `whole` with whether the request made stated the later
     /// decode.
@@ -1497,6 +1591,10 @@ impl Loaded<'_, '_> {
     /// request its call held to the workers its route's rule takes is not
     /// plain: `late` says so, and its one pick is among those workers
     /// ([`Made::held`]).
+    ///
+    /// A plain request the engine's own call states (`late`) is not made
+    /// where its place's whole decision reads no fact of it beside its
+    /// seed and the instant ([`Self::decide_bare`]).
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -1518,7 +1616,23 @@ impl Loaded<'_, '_> {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
                 asked = Some((lent.cell, members));
-                single::alone(self, maker, plain, members).map(|pick| (pick, members, plain))
+                match single::alone(self, maker, plain, members) {
+                    single::Ahead::Place(pick) => Some((pick, members, plain)),
+                    // No pick decides the place, and its whole decision
+                    // reads of a request its seed and the instant alone. A
+                    // request the engine's own call states is decided over
+                    // its bare facts, under a seed drawn as its making
+                    // draws one: none is made. A host's own maker states
+                    // its request's seed at the making, so it makes it.
+                    single::Ahead::Bare => {
+                        if let Some(made) = late {
+                            self.decide_bare(made, plain, members, clock, whole);
+                            return Ok(None);
+                        }
+                        None
+                    }
+                    single::Ahead::Made => None,
+                }
             }
             // A call's request that was held ahead of its first ask to the
             // workers its route's rule takes, and is plain but for their
@@ -1620,6 +1734,7 @@ impl Loaded<'_, '_> {
                     loads,
                     now,
                     |page| maker.token_key(page),
+                    || late?.hashed_whole(spec),
                     sends_to,
                     counted,
                     &lends,
@@ -1677,9 +1792,6 @@ impl<M: LendsLists> Decides<M> for InProcess {
         self.decide_at(maker, move || now)
     }
 
-    // The guard asks only where the pair's prefill is held and its decode
-    // stands chosen. A call that hands no pair's lists is decided over no
-    // worker, and its guard keeps the decode the first pick named.
     fn decide_decode_under(
         &self,
         _: GatewayId,
@@ -1687,8 +1799,27 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        let document = self.in_force();
-        let own = self.under(&document);
+        self.decode_decided(&self.in_force(), maker, held, now)
+    }
+}
+
+impl InProcess {
+    /// The engine's decode entry ([`Decides::decide_decode_under`]) under
+    /// `document`: the one in force, or the one that document holds for
+    /// the profile a pair named (`InProcess::decode_named`).
+    ///
+    /// The guard asks only where the pair's prefill is held and its decode
+    /// stands chosen. A call that hands no pair's lists is decided over no
+    /// worker, and its guard keeps the decode the first pick named.
+    #[inline(always)]
+    fn decode_decided(
+        &self,
+        document: &InForce,
+        maker: &impl LendsLists,
+        held: &HeldDecision<'_>,
+        now: Instant,
+    ) -> Result<DecideOutcome, DecisionRefused> {
+        let own = self.under(document);
         self.caught(|| {
             let mut request = own.made(maker);
             Ok(match maker.workers() {
@@ -1710,6 +1841,8 @@ impl<M: LendsLists> Decides<M> for InProcess {
                         loads,
                         now,
                         |page| maker.token_key(page),
+                        // The decode asked again is hashed at its making.
+                        overlap::no_list,
                         sends_to,
                         counted,
                         &lends,

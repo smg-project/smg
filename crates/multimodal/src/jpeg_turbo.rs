@@ -557,6 +557,15 @@ fn segment(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> Option<(u8, &[u8], usiz
     }
 }
 
+/// The part of a JPEG before its entropy-coded data: the bytes up to the end
+/// of the first scan header, by [`segment`]'s walk. Every table, the frame
+/// header and the metadata a reader of the header wants stand in it. None
+/// where the walk meets no scan header.
+pub(crate) fn header_part(bytes: &[u8]) -> Option<&[u8]> {
+    let (_, _, end) = segment(bytes, |marker| marker == 0xDA)?;
+    bytes.get(..end)
+}
+
 /// Whether `marker` opens a frame header: SOF0 to SOF15, less DHT, JPG and
 /// DAC, which share the range.
 fn is_frame_header(marker: u8) -> bool {

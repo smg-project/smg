@@ -1834,7 +1834,7 @@ fn flat_renderer_joins_the_prefill_and_reports_from_text() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
     let ids = block_on(encode_prompt_blocking(
         tokenizer.clone(),
-        &processed.text,
+        &mut processed.text.clone(),
         encoding,
     ))
     .unwrap();
@@ -2503,7 +2503,12 @@ fn deferred_renderer_gets_the_prefill_and_its_job_runs_in_the_tokenize_step() {
     assert_eq!(flat.unbilled_prompt_tokens, 0);
 
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
-    let ids = block_on(encode_prompt_blocking(tokenizer, &processed.text, encoding)).unwrap();
+    let ids = block_on(encode_prompt_blocking(
+        tokenizer,
+        &mut processed.text.clone(),
+        encoding,
+    ))
+    .unwrap();
     assert_eq!(ids.token_ids(), &[7, 8, 9]);
 }
 
@@ -2570,7 +2575,12 @@ fn deferred_encode_takes_the_offload_path_for_large_prompts() {
             .unwrap()
     };
     let encode = |text: &str, encoding: PromptEncoding| {
-        block_on(encode_prompt_blocking(tokenizer.clone(), text, encoding)).unwrap()
+        block_on(encode_prompt_blocking(
+            tokenizer.clone(),
+            &mut text.to_owned(),
+            encoding,
+        ))
+        .unwrap()
     };
 
     let (processed, encoding) = render(&"x".repeat(ENCODE_OFFLOAD_MIN_BYTES * 4));
@@ -2640,7 +2650,7 @@ fn a_conversation_of_a_few_kilobytes_is_encoded_on_the_request_thread() {
     );
     block_on(encode_prompt_blocking(
         tokenizer.clone(),
-        &processed.text,
+        &mut processed.text.clone(),
         encoding,
     ))
     .unwrap();
@@ -2988,13 +2998,27 @@ fn a_tool_declared_without_a_schema_reaches_the_template_with_a_null_schema() {
 struct RecordsEncodes {
     inner: llm_tokenizer::MockTokenizer,
     seen: parking_lot::Mutex<Vec<(std::thread::ThreadId, usize)>>,
+    ends: EncodeEnds,
+}
+
+/// How a [`RecordsEncodes`] ends an encode it has recorded.
+#[derive(Clone, Copy)]
+enum EncodeEnds {
+    Encoded,
+    Failed,
+    Panicked,
 }
 
 impl RecordsEncodes {
     fn new() -> Self {
+        Self::ending(EncodeEnds::Encoded)
+    }
+
+    fn ending(ends: EncodeEnds) -> Self {
         Self {
             inner: llm_tokenizer::MockTokenizer::new(),
             seen: parking_lot::Mutex::new(Vec::new()),
+            ends,
         }
     }
 }
@@ -3004,7 +3028,11 @@ impl llm_tokenizer::traits::Encoder for RecordsEncodes {
         self.seen
             .lock()
             .push((std::thread::current().id(), input.as_ptr() as usize));
-        self.inner.encode(input, add_special_tokens)
+        match self.ends {
+            EncodeEnds::Encoded => self.inner.encode(input, add_special_tokens),
+            EncodeEnds::Failed => Err(anyhow::anyhow!("the encode failed")),
+            EncodeEnds::Panicked => panic!("the encode panicked"),
+        }
     }
 
     fn encode_batch(
@@ -3048,17 +3076,17 @@ impl Tokenizer for RecordsEncodes {
 fn a_prompt_below_the_offload_threshold_is_encoded_from_the_callers_own_text() {
     let recorder = Arc::new(RecordsEncodes::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
-    let short = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES - 1);
-    let long = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES);
+    let mut short = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES - 1);
+    let mut long = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES);
     block_on(encode_prompt_blocking(
         Arc::clone(&tokenizer),
-        &short,
+        &mut short,
         PromptEncoding::FromText,
     ))
     .unwrap();
     block_on(encode_prompt_blocking(
         tokenizer,
-        &long,
+        &mut long,
         PromptEncoding::FromText,
     ))
     .unwrap();
@@ -3073,11 +3101,85 @@ fn a_prompt_below_the_offload_threshold_is_encoded_from_the_callers_own_text() {
         seen[1].0, here,
         "a prompt at the threshold encodes on the blocking pool"
     );
-    assert_ne!(
+    assert_eq!(
         seen[1].1,
         long.as_ptr() as usize,
-        "the blocking task reads a copy of its own, which outlives the caller's borrow"
+        "the blocking task reads the caller's own text, lent for the encode, not a copy"
     );
+    assert_eq!(
+        long.len(),
+        ENCODE_OFFLOAD_MIN_BYTES,
+        "the lent text is the caller's again once the encode returns"
+    );
+}
+
+/// A prompt the encode sends to the blocking pool is lent to it, not copied:
+/// for the call the calling thread allocates a small part of the prompt's
+/// length, where a copy for the task allocated all of it.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsEncodes::new());
+    let mut prompt = "a".repeat(64 * ENCODE_OFFLOAD_MIN_BYTES);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let allocated = bytes_allocated_during(|| {
+        runtime
+            .block_on(encode_prompt_blocking(
+                tokenizer,
+                &mut prompt,
+                PromptEncoding::FromText,
+            ))
+            .unwrap();
+    });
+    assert_eq!(prompt.len(), 64 * ENCODE_OFFLOAD_MIN_BYTES);
+    assert!(
+        allocated < prompt.len() as u64 / 16,
+        "{allocated} bytes allocated on the calling thread for a prompt of {} bytes",
+        prompt.len()
+    );
+}
+
+/// A failed encode hands the lent text back beside its error; an encode that
+/// panics takes the text with its task: the call answers the pool's failure
+/// and leaves the text empty.
+#[test]
+fn a_failed_encode_hands_the_lent_text_back_and_a_panicked_one_does_not() {
+    let encode = |ends| {
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsEncodes::ending(ends));
+        let mut text = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES);
+        let error = block_on(encode_prompt_blocking(
+            tokenizer,
+            &mut text,
+            PromptEncoding::FromText,
+        ))
+        .err()
+        .map(|error| error.to_string());
+        (error, text.len())
+    };
+    assert_eq!(
+        encode(EncodeEnds::Failed),
+        (
+            Some("the encode failed".to_string()),
+            ENCODE_OFFLOAD_MIN_BYTES
+        )
+    );
+    let (error, left) = encode(EncodeEnds::Panicked);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("tokenizer task failed")),
+        "{error:?}"
+    );
+    assert_eq!(left, 0);
 }
 
 /// A pool call dropped while its job runs keeps the job's permit until the

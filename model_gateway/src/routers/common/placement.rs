@@ -12,13 +12,15 @@
 //! refresh-on-miss that the provider and realtime paths use; this is the
 //! policy-registry path over the self-hosted routing pools.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
     http::{header::RETRY_AFTER, HeaderMap, HeaderValue},
     response::Response,
 };
 use rand::RngExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use smg_grand_central::engine::Asked;
 pub(crate) use smg_grand_central::tracking::{
     Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
@@ -41,6 +43,8 @@ use smg_worker::{
 };
 use tracing::{debug, warn};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::policies::UnderController;
 use crate::{
     middleware::ReportedRefusal,
     observability::{
@@ -776,6 +780,29 @@ fn placed_by_engine(
     inputs: PlacementInputs<'_>,
     stated: Stated,
 ) -> Result<Placed, SingleMiss> {
+    with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
+        let seen = cache_trace::observe(lent.workers);
+        placed_of(policies, model_id, seen, engine.place(request))
+    })
+}
+
+/// Makes the engine's request for a single placement over `lent` and hands
+/// it to `with`: what [`placed_by_engine`] states of a request, for each
+/// call that states one. A gateway under a controller states its request
+/// twice, once on each side of its wait for the controller's answer.
+///
+/// A list of no workers is lent on with a cell of this call's own, as
+/// [`placed_by_engine`] says.
+#[inline(always)]
+fn with_single_request<R>(
+    model_id: &str,
+    lent: LentList<'_>,
+    ring: Option<&dyn LentRing>,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    with: impl FnOnce(&PlaceRequest<'_>) -> R,
+) -> R {
     // Made where the list holds no worker alone: a list with workers pays
     // the test of its length.
     let own;
@@ -792,14 +819,26 @@ fn placed_by_engine(
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
-        &inputs,
+        inputs,
         &tried,
         wire,
         stated,
     );
     request.ring = ring;
-    let seen = cache_trace::observe(lent.workers);
-    let answer = engine.place(&request);
+    with(&request)
+}
+
+/// What a route keeps of an answer for a single request, the engine's own
+/// or a controller's as placed here: the selection metric, the match ratio
+/// and the traced row of [`placed_by_engine`], over `seen`, the list as it
+/// stood ahead of the call that answered.
+#[inline(always)]
+fn placed_of(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    seen: Option<cache_trace::Observed>,
+    answer: Result<Placement<'_>, Unplaced>,
+) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
@@ -925,14 +964,70 @@ pub(crate) fn select_single(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
-    if let Some(engine) = policies.engine() {
-        return single_by_engine(
-            engine, registry, policies, model_id, pool, wire, inputs, stated,
-        );
+    let own = OwnPlacer(policies.engine());
+    own.select_single(registry, policies, model_id, pool, wire, inputs, stated)
+}
+
+/// The gateway's own placer of a single request: its engine where it
+/// started one, else the classic policies. It holds the registry's engine
+/// as its maker read it ([`PolicyRegistry::engine`]), so a route that read
+/// the engine to learn who decides its request ([`Self::decider`]) reads it
+/// once, as every other request does.
+#[derive(Clone, Copy)]
+pub(crate) struct OwnPlacer(pub(crate) Option<&'static InProcess>);
+
+impl OwnPlacer {
+    /// Who decides a single request this placer would place: the gateway's
+    /// controller where the gateway runs an engine and is under a
+    /// controller it has not left, else this placer.
+    ///
+    /// A route makes the placer of the registry's engine, read once as
+    /// [`select_single`] reads it, and asks this under an engine alone. With
+    /// no engine it places by the placer at once: a classic request reads
+    /// nothing more than it did. Under an engine the controller's cell is
+    /// read, one word more.
+    ///
+    /// A route calls this in its own frame and awaits in the asked arm
+    /// alone. No function here awaits over both arms: every request would
+    /// build and poll its future, also where no controller is asked.
+    #[inline(always)]
+    pub(crate) fn decider(self, policies: &PolicyRegistry) -> Decider {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(engine) = self.0 {
+            if let Some(under) = policies.controller() {
+                return Decider::Controller(Asking { engine, under });
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = policies;
+        Decider::Here(self)
     }
-    classic_single(registry, policies, model_id, pool, wire, inputs)
-        .map(Placed::from)
-        .ok_or(SingleMiss::UNSAID)
+
+    /// [`select_single`], by the engine this placer holds.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    pub(crate) fn select_single(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+    ) -> Result<Placed, SingleMiss> {
+        if let Some(engine) = self.0 {
+            return single_by_engine(
+                engine, registry, policies, model_id, pool, wire, inputs, stated,
+            );
+        }
+        classic_single(registry, policies, model_id, pool, wire, inputs)
+            .map(Placed::from)
+            .ok_or(SingleMiss::UNSAID)
+    }
 }
 
 /// [`select_single`] by the classic policies. Never inlined into its front:
@@ -980,6 +1075,215 @@ pub(crate) fn select_single_of(
     classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
         .map(Placed::from)
         .ok_or(SingleMiss::UNSAID)
+}
+
+/// How long a single request waits for its controller's decision before the
+/// gateway's own engine decides it. The round trip of one ask reads in
+/// tenths of a millisecond, so a controller that answers is heard, and one
+/// that hangs costs a request this much. One constant, and no option.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
+
+/// Who decides a single request a route is about to place
+/// ([`OwnPlacer::decider`]).
+pub(crate) enum Decider {
+    /// The gateway itself: the route places the request by its own placer
+    /// ([`OwnPlacer::select_single`]).
+    Here(OwnPlacer),
+    /// The gateway's controller: the route asks it ([`Asking::ask`]), waits
+    /// for its answer and places the request by it
+    /// ([`AskedSingle::place`]).
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(
+            dead_code,
+            reason = "only Linux and macOS build the controller's client"
+        )
+    )]
+    Controller(Asking),
+}
+
+/// A single placement that is asked of this gateway's controller. It holds
+/// the gateway's own engine, which makes the request and decides it where
+/// no answer comes, and the gateway's side of the controller. The route
+/// keeps it until the answer is placed: the ask borrows it. The registry
+/// lets go of its own at the gateway's leave
+/// ([`PolicyRegistry::leave_controller`]), and a request that asks then
+/// still asks and reports over the link it holds here.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct Asking {
+    engine: &'static InProcess,
+    under: Arc<UnderController>,
+}
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct Asking(std::convert::Infallible);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Asking {
+    /// The first half of the asked placement: asks the controller for the
+    /// worker of a single request, over the pool's list of the model's
+    /// snapshot as it stands now, and answers the wait ([`single_ask`]).
+    /// The route waits with nothing of its request borrowed, and states the
+    /// request again where the answer is placed ([`AskedSingle::place`]).
+    pub(crate) fn ask(
+        &self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let snapshot = registry.get_routing_snapshot(model_id);
+        let (engine, under) = (self.engine, &*self.under);
+        single_ask(
+            engine, under, model_id, &snapshot, pool, wire, inputs, stated,
+        )
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Asking {
+    /// Never called: no controller is asked.
+    pub(crate) fn ask(
+        &self,
+        _: &WorkerRegistry,
+        _: &str,
+        _: RoutingPool,
+        _: Option<WireConstraint>,
+        _: &PlacementInputs<'_>,
+        _: Stated,
+    ) -> Ask<'_> {
+        match self.0 {}
+    }
+}
+
+/// The wait for a controller's answer to one single request. It holds the
+/// ask's frame and nothing of the request, so a route waits on it with the
+/// request's borrows let go. It borrows the gateway's side of its
+/// controller from the route ([`Asking`]).
+pub(crate) type Ask<'k> = Pin<Box<dyn Future<Output = AskedSingle<'k>> + Send + 'k>>;
+
+/// A controller's answer for one single request, waited for and not placed
+/// yet, with what the first half stated of the request beside its inputs:
+/// the pool, the wire and the route's own statement.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AskedSingle<'k> {
+    asked: Asked<'k, ModelWorkerSnapshot>,
+    engine: &'static InProcess,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    stated: Stated,
+}
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl AskedSingle<'_> {
+    /// Never called: there is no answer to place.
+    pub(crate) fn place(
+        self,
+        _: &WorkerRegistry,
+        _: &PolicyRegistry,
+        _: &str,
+        _: PlacementInputs<'_>,
+    ) -> Result<Placed, SingleMiss> {
+        match self.0 {}
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl AskedSingle<'_> {
+    /// Places the request the controller was asked about, over the pool's
+    /// list of the model's snapshot as it stands now: the second half of
+    /// the asked placement ([`Asking::ask`]). `inputs` state the request
+    /// again.
+    pub(crate) fn place(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+    ) -> Result<Placed, SingleMiss> {
+        let snapshot = registry.get_routing_snapshot(model_id);
+        self.place_of(policies, model_id, &snapshot, inputs)
+    }
+
+    /// [`Self::place`] over `snapshot`, the one the first half read its
+    /// list from.
+    ///
+    /// The first of the controller's targets that holds is taken: the
+    /// gateway's own object of that worker stands in the list, is ready and
+    /// passes the route's own rule. The request's reports then ride the
+    /// placement to the controller over the link. Where the controller gave
+    /// no answer in time, or none of its targets holds, the gateway's own
+    /// engine decides over the same list, on the model's ring
+    /// ([`smg_grand_central::engine::Asked::place`]). The answer is counted
+    /// and traced as the engine's own is ([`placed_of`]): a controller's
+    /// placement under the profile `controller`.
+    fn place_of(
+        self,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        inputs: PlacementInputs<'_>,
+    ) -> Result<Placed, SingleMiss> {
+        let Self {
+            asked,
+            engine,
+            pool,
+            wire,
+            stated,
+        } = self;
+        let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
+        let lent = snapshot.lent(pool);
+        let ring = ring.lent();
+        with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
+            let seen = cache_trace::observe(lent.workers);
+            placed_of(policies, model_id, seen, asked.place(request))
+        })
+    }
+}
+
+/// Asks the controller this gateway is under for a single request's worker:
+/// the request is made over the pool's list of `snapshot` and its frame
+/// written, and the wait that is answered holds nothing of the request
+/// ([`InProcess::place_asked`]). The ring crosses in no frame: it is read
+/// where the answer is placed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, the engine and the controller's side it asks through"
+)]
+fn single_ask<'k>(
+    engine: &'static InProcess,
+    under: &'k UnderController,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+) -> Ask<'k> {
+    let lent = snapshot.lent(pool);
+    let ask = with_single_request(model_id, lent, None, wire, inputs, stated, |request| {
+        engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT)
+    });
+    Box::pin(async move {
+        AskedSingle {
+            asked: ask.await,
+            engine,
+            pool,
+            wire,
+            stated,
+        }
+    })
 }
 
 /// [`select_single_of`] by the classic policies.

@@ -367,51 +367,48 @@ impl Router {
 
     /// Select worker considering circuit breaker state.
     /// Filters to workers serving the specified model. When model is "unknown"
-    /// (generate endpoint without model), considers all HTTP workers. `tried`
-    /// are the engines the request's failed attempts dispatched to (see
-    /// `PlacementInputs::tried`). `stated` states what Grand Central
-    /// alone reads of the request ([`placement::Stated`]): the placement
-    /// calls it where the engine decides and nowhere else, so a body is read
-    /// for it under the engine alone. Always inlined, as the placement's
-    /// front is: a classic placement's way builds nothing for the call.
+    /// (generate endpoint without model), considers all HTTP workers.
+    /// `inputs` are the request's routing inputs, with the engines its
+    /// failed attempts dispatched to (see `PlacementInputs::tried`).
+    /// `stated` states what Grand Central alone reads of the request
+    /// ([`placement::Stated`]): the placement calls it where the engine
+    /// decides and nowhere else, so a body is read for it under the engine
+    /// alone. Always inlined, as the placement's front is: a classic
+    /// placement's way builds nothing for the call.
+    ///
+    /// `own` is the gateway's own placer, as the route was handed it where
+    /// it learned that no controller decides the request: with no engine,
+    /// or by the placer's own read ([`placement::OwnPlacer::decider`]). A
+    /// gateway under a controller asks it instead ([`Self::ask_worker`]).
     #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selection threads every routing input the policy consumes"
-    )]
     fn select_worker_for_model(
         &self,
+        own: placement::OwnPlacer,
         model_id: &str,
-        text: Option<&str>,
-        tokens: Option<&[u32]>,
-        headers: Option<&HeaderMap>,
-        rid_key: Option<&str>,
-        rid: Option<&str>,
-        cache_namespace: Option<CacheNamespace>,
-        candidate_filter: Option<CandidateFilter<'_>>,
-        tried: &[String],
+        inputs: PlacementInputs<'_>,
         stated: impl FnOnce() -> placement::Stated,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         // This router proxies plain HTTP to the worker's URL, so only HTTP
         // workers are candidates; nothing pins a wire on this path.
-        placement::select_single(
-            &self.worker_registry,
-            &self.policy_registry,
-            model_id,
-            RoutingPool::HttpRegular,
-            None,
-            PlacementInputs {
-                text,
-                tokens,
-                headers,
-                rid_key,
-                rid,
-                cache_namespace,
-                candidate_filter,
-                tried,
-            },
-            stated,
-        )
+        let pool = RoutingPool::HttpRegular;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        own.select_single(workers, policies, model_id, pool, None, inputs, stated)
+    }
+
+    /// Asks the controller this gateway is under for the worker of one
+    /// request, over the pool [`Self::select_worker_for_model`] places
+    /// over, and answers the wait. The route waits on it in its own frame
+    /// and places its request by the answer
+    /// ([`placement::AskedSingle::place`]).
+    fn ask_worker<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: &PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> placement::Ask<'k> {
+        let pool = RoutingPool::HttpRegular;
+        asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
     }
 
     /// Select a local, realtime-capable worker for the given model.
@@ -791,7 +788,22 @@ impl Router {
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
-        let placed = match self.select_worker_for_attempt(attempt) {
+        // Who decides is read under an engine alone: a classic gateway has
+        // no controller, and its request reads nothing for one.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_attempt(attempt, own)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => self.select_worker_for_attempt(attempt, own),
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    self.ask_worker_for_attempt(attempt, &asking).await
+                }
+            }
+        };
+        let placed = match self.selected_or_refusal(attempt.model_id, selected) {
             Ok(placed) => placed,
             Err(refusal) => return refusal,
         };
@@ -839,37 +851,55 @@ impl Router {
         self.account_attempt_outcome(attempt, &placed, response, head_success_recorded)
     }
 
-    /// The worker of one attempt, as the placement answered it: selected
-    /// away from the engines the request already tried and from those whose
-    /// answer was definitive, or the refusal this router answers when the
-    /// pool has none to give.
+    /// The worker of one attempt, as the gateway's own placer answers it
+    /// ([`Self::select_worker_for_model`]): selected away from the engines
+    /// the request already tried and from those whose answer was
+    /// definitive.
     fn select_worker_for_attempt<T: GenerationRequest>(
         &self,
         attempt: &TypedAttempt<'_, T>,
-    ) -> Result<placement::Placed, Response> {
+        own: placement::OwnPlacer,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        Self::with_attempt_inputs(attempt, |inputs, request| {
+            let stated = move || placement::Stated::of_limit(request.max_output_tokens());
+            self.select_worker_for_model(own, attempt.model_id, inputs, stated)
+        })
+    }
+
+    /// The worker of one attempt of a gateway under a controller: the
+    /// controller is asked, its answer waited for, and the request placed
+    /// by it.
+    ///
+    /// The placement stands in two halves around the wait, each over the
+    /// attempt's inputs as the lease lends them
+    /// ([`Self::with_attempt_inputs`]): the route waits with the lease's
+    /// lock let go and nothing of the request held, and the inputs are lent
+    /// again where the answer is placed.
+    async fn ask_worker_for_attempt<T: GenerationRequest>(
+        &self,
+        attempt: &TypedAttempt<'_, T>,
+        asking: &placement::Asking,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
         let model_id = attempt.model_id;
-        match attempt.lease.with_view(|view| {
-            // A retry re-selects away from the engines this request already
-            // tried, while another available worker is left to take it.
-            let tried = attempt.tried.lock();
-            // A retry never goes back to a worker whose answer was
-            // definitive. Until a worker gave one the ledger hands no
-            // filter, and a first attempt asks nothing of each candidate.
-            attempt.ledger.with_candidate_filter(|candidate_filter| {
-                self.select_worker_for_model(
-                    model_id,
-                    view.text,
-                    view.tokens,
-                    attempt.headers,
-                    view.rid_key,
-                    view.request.rid(),
-                    view.cache_namespace,
-                    candidate_filter,
-                    &tried,
-                    move || placement::Stated::of_limit(view.request.max_output_tokens()),
-                )
-            })
-        }) {
+        let ask = Self::with_attempt_inputs(attempt, |inputs, request| {
+            let stated = placement::Stated::of_limit(request.max_output_tokens());
+            self.ask_worker(asking, model_id, &inputs, stated)
+        });
+        let asked = ask.await;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        Self::with_attempt_inputs(attempt, |inputs, _| {
+            asked.place(workers, policies, model_id, inputs)
+        })
+    }
+
+    /// The worker a typed request's placement answered, or the refusal this
+    /// router answers when the pool has none to give.
+    fn selected_or_refusal(
+        &self,
+        model_id: &str,
+        selected: Result<placement::Placed, placement::SingleMiss>,
+    ) -> Result<placement::Placed, Response> {
+        match selected {
             Ok(placed) => Ok(placed),
             Err(miss) => {
                 // The verdict is judged from what the placement said of the
@@ -906,6 +936,37 @@ impl Router {
                 Err(self.report_refusal("Router::route_typed_request", model_id, refusal))
             }
         }
+    }
+
+    /// One attempt's inputs for the placement, lent to `place` with the
+    /// request: the lease's view, the engines the request tried, and the
+    /// ledger's filter. They are borrows under the lease's lock, so they
+    /// stand for the call and no longer.
+    fn with_attempt_inputs<T: GenerationRequest, R>(
+        attempt: &TypedAttempt<'_, T>,
+        place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
+    ) -> R {
+        attempt.lease.with_view(|view| {
+            // A retry re-selects away from the engines this request already
+            // tried, while another available worker is left to take it.
+            let tried = attempt.tried.lock();
+            // A retry never goes back to a worker whose answer was
+            // definitive. Until a worker gave one the ledger hands no
+            // filter, and a first attempt asks nothing of each candidate.
+            attempt.ledger.with_candidate_filter(|candidate_filter| {
+                let inputs = PlacementInputs {
+                    text: view.text,
+                    tokens: view.tokens,
+                    headers: attempt.headers,
+                    rid_key: view.rid_key,
+                    rid: view.request.rid(),
+                    cache_namespace: view.cache_namespace,
+                    candidate_filter,
+                    tried: &tried,
+                };
+                place(inputs, view.request)
+            })
+        })
     }
 
     /// The adapter of a `/v1/decisions` request bound for a worker that does
@@ -2787,21 +2848,35 @@ impl Router {
         // that needs partitioned affinity must take the buffered path.
         // Routing-key override is excluded by the body-path gate above.
         let hinted_tokens = header_utils::parse_routing_tokens_hint(Some(req.headers()));
+        let inputs = PlacementInputs {
+            tokens: hinted_tokens.as_deref(),
+            headers: Some(req.headers()),
+            ..Default::default()
+        };
+        // No body is parsed on this path: nothing is stated.
+        let stated = placement::Stated::nothing;
+        // Who decides is read under an engine alone, as the typed route
+        // reads it.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_model(own, model_id, inputs, stated)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_worker_for_model(own, model_id, inputs, stated)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+                    let ask = self.ask_worker(&asking, model_id, &inputs, stated());
+                    ask.await.place(workers, policies, model_id, inputs)
+                }
+            }
+        };
         // A miss is answered on the buffered path, which asks the placement
         // again and judges what it says of it.
-        let Ok(placed) = self.select_worker_for_model(
-            model_id,
-            None,
-            hinted_tokens.as_deref(),
-            Some(req.headers()),
-            None,
-            None,
-            None,
-            None,
-            &[],
-            // No body is parsed on this path: nothing is stated.
-            placement::Stated::nothing,
-        ) else {
+        let Ok(placed) = selected else {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
             return Err(req);
         };
@@ -4362,43 +4437,42 @@ mod tests {
         assert!(worker.is_healthy());
     }
 
+    /// The own placer of `router`, as its routes are handed it: no
+    /// controller stands behind a router of these cases.
+    fn own_placer(router: &Router) -> placement::OwnPlacer {
+        let own = placement::OwnPlacer(router.policy_registry.engine());
+        match own.decider(&router.policy_registry) {
+            placement::Decider::Here(own) => own,
+            placement::Decider::Controller(_) => panic!("no controller is asked"),
+        }
+    }
+
+    /// The selection of `router` for a request of `model_id` that states
+    /// nothing but `rid`.
+    fn select_for(
+        router: &Router,
+        model_id: &str,
+        rid: Option<&str>,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let inputs = PlacementInputs {
+            rid,
+            ..Default::default()
+        };
+        let stated = placement::Stated::nothing;
+        router.select_worker_for_model(own_placer(router), model_id, inputs, stated)
+    }
+
     #[test]
     fn model_less_selection_uses_live_availability_from_shared_pool() {
         let router = create_test_unhealthy_router();
 
-        let selected = router
-            .select_worker_for_model(
-                UNKNOWN_MODEL_ID,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                placement::Stated::nothing,
-            )
-            .unwrap();
+        let selected = select_for(&router, UNKNOWN_MODEL_ID, None).unwrap();
         assert!(selected.is_available());
 
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
         }
-        assert!(router
-            .select_worker_for_model(
-                UNKNOWN_MODEL_ID,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                placement::Stated::nothing,
-            )
-            .is_err());
+        assert!(select_for(&router, UNKNOWN_MODEL_ID, None).is_err());
     }
 
     #[tokio::test]
@@ -4731,8 +4805,9 @@ mod tests {
             usage_target: None,
         };
         let select = || {
+            let selected = router.select_worker_for_attempt(&attempt, own_placer(&router));
             let worker = router
-                .select_worker_for_attempt(&attempt)
+                .selected_or_refusal(UNKNOWN_MODEL_ID, selected)
                 .expect("the pool has a worker to give");
             worker.url().to_string()
         };
@@ -9373,20 +9448,7 @@ mod tests {
             vec![plain_worker("http://127.0.0.1:1")],
         );
         let heard = hearing_engine_on(&router.policy_registry);
-        let placed = router
-            .select_worker_for_model(
-                UNKNOWN_MODEL_ID,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                placement::Stated::nothing,
-            )
-            .expect("the one worker");
+        let placed = select_for(&router, UNKNOWN_MODEL_ID, None).expect("the one worker");
         let guard = placed.guard(None);
         let hook = Box::new(|bytes: Bytes| ChunkStep {
             last: bytes.as_ref() == b"data: [DONE]\n\n",
@@ -9591,19 +9653,7 @@ mod tests {
         for turn in 0..12 {
             let id = format!("conversation-{}", turn % 6);
             // The worker the engine names for the id, asked for it alone.
-            let owner = router
-                .select_worker_for_model(
-                    UNKNOWN_MODEL_ID,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&id),
-                    None,
-                    None,
-                    &[],
-                    placement::Stated::nothing,
-                )
+            let owner = select_for(&router, UNKNOWN_MODEL_ID, Some(&id))
                 .expect("a worker for the id")
                 .worker()
                 .url()

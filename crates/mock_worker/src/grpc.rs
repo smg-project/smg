@@ -1148,6 +1148,13 @@ impl MockScheduler {
                 .into_iter()
                 .map(|answer| answer.cut_to(input.max_new).counted_on(self.cfg.grpc_wire))
                 .collect();
+            // The answers' stall, ahead of all the call sends: the head of
+            // the call waits with its first frame, and with the status of a
+            // call that fails with nothing sent.
+            let stall = Answer::stall_of(&answers);
+            if !stall.is_zero() {
+                tokio::time::sleep(stall).await;
+            }
             // A call the recorded engine failed. With nothing to send ahead
             // of the status (every choice left open, none with a chunk for
             // this request) the status answers the call, as the engine
