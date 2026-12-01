@@ -688,6 +688,36 @@ mod tests {
         assert_eq!(plan(640, 480).crops, None);
     }
 
+    /// A side of whole windows and exactly a fifth of one more: the rule
+    /// compares a floating point fraction with 0.2, where 2.2 - 2 reads just
+    /// over 0.2 and the side rounds up, and 8.2 - 8 just under it and the
+    /// side rounds down. A whole-number form of the comparison lays one
+    /// window fewer on the first four rows. One pixel to either side of the
+    /// fifth, both forms agree.
+    #[test]
+    fn a_side_one_fifth_past_whole_windows_rounds_as_the_fraction_reads() {
+        for (width, height, window, source, columns, rows) in [
+            (660, 300, 300, (900, 300), 3, 1),
+            (300, 660, 300, (300, 900), 1, 3),
+            (480, 150, 150, (600, 150), 4, 1),
+            (2100, 500, 500, (2500, 500), 5, 1),
+            (2460, 300, 300, (2400, 300), 8, 1),
+            (661, 300, 300, (900, 300), 3, 1),
+            (659, 300, 300, (600, 300), 2, 1),
+        ] {
+            assert_eq!(
+                plan(width, height).crops,
+                Some(CropGrid {
+                    window,
+                    source,
+                    columns,
+                    rows,
+                }),
+                "{width}x{height}"
+            );
+        }
+    }
+
     /// The window starts of a side: one per window with the last pulled back
     /// to the edge, and one window at 0 for a side under the window.
     #[test]
