@@ -1184,6 +1184,64 @@ mod tests {
         assert_eq!(kept_answer(dir.path()), b"second", "one line, the second");
     }
 
+    /// A line states that its call had no chunk only where the call was
+    /// streamed and its completion alone carried output ids. Where no chunk
+    /// came, a call that asked no stream and a streamed call whose
+    /// completion holds no id write no cuts: a replay frames their answers
+    /// as it frames any other.
+    #[tokio::test]
+    async fn a_unary_call_and_a_completion_of_no_ids_write_no_cuts() {
+        use ts::generate_response::Response as Piece;
+        for (stream, tokens) in [(false, 3), (true, 0)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let call = exchange(
+                dir.path(),
+                "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+            );
+            let request = ts::GenerateRequest {
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids: vec![1, 2, 3],
+                    original_text: String::new(),
+                }),
+                stream,
+                ..Default::default()
+            };
+            call.asked(&Bytes::from(request.encode_to_vec()));
+            let output_ids: Vec<u32> = (7..7 + tokens).collect();
+            // A finish reason a line cannot read by leaving it out, and one
+            // token more than the ids.
+            let complete = ts::GenerateResponse {
+                response: Some(Piece::Complete(ts::GenerateComplete {
+                    output_ids: output_ids.clone(),
+                    finish_reason: "length".to_string(),
+                    completion_tokens: tokens + 1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            call.answered(&Bytes::from(complete.encode_to_vec()));
+            drop(call);
+
+            let record =
+                std::fs::read_to_string(dir.path().join("session.jsonl")).expect("the record file");
+            let line: Value = serde_json::from_str(record.trim_end()).expect("one line");
+            let answer = script::Answer::parse(&line)
+                .expect("a line the script reads")
+                .answer;
+            assert!(
+                line.get("chunks").is_none(),
+                "stream {stream}, {tokens} ids"
+            );
+            assert_eq!(answer.output_ids, output_ids);
+            assert_eq!(answer.chunk_frames(), answer.token_frames());
+            // The completion that came: one that was lost reads abort and
+            // counts no ids. Its reason is the one it states, and the count
+            // is of its ids, not of the tokens it reports.
+            assert_eq!(answer.finish_reason, "length");
+            assert_eq!(line["recorded"]["complete_ids"], json!(tokens));
+        }
+    }
+
     /// A streamed call whose chunks cut no token writes a line the script
     /// reads: the line keeps the completion's ids, and its cuts hold none of
     /// them, no cut for a completion alone and one for a chunk of no tokens
@@ -1611,7 +1669,12 @@ mod tests {
 
     /// A fetch that grows past what a gateway takes of a bundle is not kept:
     /// it holds nothing from there on and leaves no line where it ends well,
-    /// and the next fetch waits in its place.
+    /// and the next fetch waits in its place. The sum under the bound is the
+    /// bytes held, each piece behind its length, and the piece that comes in
+    /// as it is encoded: a piece that fills the bound to the byte is still
+    /// held, and one of a byte more is not. A gateway sums the data of the
+    /// pieces alone: the recorder refuses a little sooner than a gateway
+    /// does, and keeps nothing a gateway refuses.
     #[tokio::test]
     async fn a_tokenizer_fetch_past_the_bundle_bound_is_not_kept() {
         use smg_grpc_client::common_proto::GetTokenizerChunk;
@@ -1627,9 +1690,26 @@ mod tests {
         let large = exchange(dir.path(), "/vllm.grpc.engine.VllmEngine/GetTokenizer");
         let next = again(&large);
         let piece = chunk(vec![7; 1 << 20]);
-        for _ in 0..=MAX_STREAM_BUNDLE_SIZE / piece.len() {
+        for _ in 0..MAX_STREAM_BUNDLE_SIZE / piece.len() {
             large.answered(&piece);
         }
+        let held = large.tapped().fetched.len();
+        let room = MAX_STREAM_BUNDLE_SIZE - held;
+        let last = chunk(vec![7; room - (piece.len() - (1 << 20))]);
+        assert_eq!(last.len(), room, "a piece of exactly the room left");
+        large.answered(&last);
+        assert_eq!(
+            large.tapped().fetched.len(),
+            held + prost::length_delimiter_len(room) + room,
+            "held at the bound, behind its length"
+        );
+        // Back to the whole pieces: a piece of one byte more than the room
+        // crosses the bound from under it, where the bytes held alone do
+        // not tell.
+        large.tapped().fetched.truncate(held);
+        let over = chunk(vec![7; room + 1 - (piece.len() - (1 << 20))]);
+        assert_eq!(over.len(), room + 1, "a piece of one byte past the room");
+        large.answered(&over);
         assert!(large.tapped().fetched.is_empty(), "past the bound");
         next.answered(&chunk(b"the next fetch".to_vec()));
         large.answered(&piece);
