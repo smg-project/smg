@@ -533,7 +533,9 @@ trait LinkReads {
 
 /// The ids a list read keeps of one read of the index, `count` at most behind the
 /// cursor, and whether the index may hold more behind them: it answered every id asked
-/// for, or the cut dropped ids behind the kept ones.
+/// for, the cut dropped ids behind the kept ones, or the read does not hold the cursor
+/// its score read found (the link left the index between the two commands of the
+/// read), which tells nothing of what stands behind the cursor.
 fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) {
     let Links {
         mut ids,
@@ -544,11 +546,9 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
         ids.truncate(count);
         return (ids, full);
     };
-    let behind = ids
-        .iter()
-        .position(|id| id == cursor)
-        .map_or(ids.len(), |at| at + 1);
-    let more = full || ids.len() - behind > count;
+    let at = ids.iter().position(|id| id == cursor);
+    let behind = at.map_or(ids.len(), |at| at + 1);
+    let more = full || at.is_none() || ids.len() - behind > count;
     (ids.into_iter().skip(behind).take(count).collect(), more)
 }
 
