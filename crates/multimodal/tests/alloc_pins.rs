@@ -32,7 +32,6 @@ use std::{
     io::Cursor,
     path::Path,
     sync::{Arc, Barrier, Mutex, MutexGuard},
-    thread,
 };
 
 use bytes::Bytes;
@@ -92,7 +91,7 @@ fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
 fn a_counted_window_reads_its_own_thread_alone() {
     let _window = window();
     let (start, done) = (Barrier::new(2), Barrier::new(2));
-    thread::scope(|scope| {
+    std::thread::scope(|scope| {
         scope.spawn(|| {
             start.wait();
             for _ in 0..1000 {
