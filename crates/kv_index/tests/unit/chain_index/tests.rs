@@ -80,7 +80,7 @@ fn the_arena_holds_whole_chunks_and_keeps_them() {
         0,
         "nothing held before the first array"
     );
-    arena.alloc_array(&contents, contents.len());
+    arena.alloc_array(contents.iter().copied(), contents.len());
     assert_eq!(
         arena.chunk_bytes(),
         CHUNK_BYTES,
@@ -88,7 +88,7 @@ fn the_arena_holds_whole_chunks_and_keeps_them() {
     );
     held_is_rounded_up(&arena);
     while arena.used() as usize + ARRAY_WORDS <= WORD_CHUNK {
-        arena.alloc_array(&contents, contents.len());
+        arena.alloc_array(contents.iter().copied(), contents.len());
     }
     let before = arena.used();
     assert_eq!(
@@ -96,7 +96,7 @@ fn the_arena_holds_whole_chunks_and_keeps_them() {
         CHUNK_BYTES,
         "one chunk holds every array that fits"
     );
-    arena.alloc_array(&contents, contents.len());
+    arena.alloc_array(contents.iter().copied(), contents.len());
     assert_eq!(
         arena.chunk_bytes(),
         2 * CHUNK_BYTES,
@@ -1120,7 +1120,7 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     let mut mw = ChainBlockMap::default();
     // One freed array two classes above what 140 blocks ask for: the content array takes
     // it, the twin must not come out smaller.
-    let big = index.arena.alloc_array(&[0; 200], 200);
+    let big = index.arena.alloc_array([0; 200].into_iter(), 200);
     index.arena.array_release(big);
     let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
     let blocks = blocks_of(&chain);
@@ -1141,7 +1141,7 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         index.arena.array_capacity(block)
     );
     // Words bumped right behind the twin: an overflowing append would land here.
-    let guard = index.arena.alloc_array(&[7; 8], 8);
+    let guard = index.arena.alloc_array([7; 8].into_iter(), 8);
     index
         .apply_stored(w, &blocks[140..], Some(blocks[139].seq_hash), &mut mw)
         .expect("append");
@@ -1326,10 +1326,12 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     assert_eq!(index.slab.run(parent).len(), 5);
     // The child prepared for blocks after the old end must not be linked after the new one.
     let contents = [content(3, 0).0, content(3, 1).0];
-    let block = index.arena.alloc_array(&contents, capacity_for(2));
+    let block = index
+        .arena
+        .alloc_array(contents.iter().copied(), capacity_for(2));
     let engine = index
         .arena
-        .alloc_array(&[30, 31], index.arena.array_capacity(block));
+        .alloc_array([30, 31].into_iter(), index.arena.array_capacity(block));
     let child = index.slab.alloc(
         0,
         parent,
