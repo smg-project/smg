@@ -804,6 +804,13 @@ async fn a_one_call_message_stream_keeps_the_bytes_of_a_call_cut_behind_its_name
         let (result, events) = message_events(responses, spec, None).await;
         assert!(result.is_ok(), "{output}: {result:?}");
         assert_eq!(message_blocks(&events), blocks, "{output}: {events:?}");
+        // The engine cut the answer short of the request's budget: the stop reason says so, with
+        // a whole call ahead of the cut one as without.
+        assert_eq!(
+            message_stop_reason(&events),
+            "model_context_window_exceeded",
+            "{output}: {events:?}"
+        );
     }
 }
 
