@@ -3672,7 +3672,7 @@ Every classic route ends in one of four functions:
 
 | Function | Used by |
 |---|---|
-| `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route |
+| `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route; under an engine a realtime session's set-up, by the sibling that writes no row of the selection metric (`placement::OwnPlacer::select_single_uncounted`) |
 | `placement::select_single_of` | the gRPC regular stage; transcription, behind the same read of who decides it |
 | `placement::select_pair` | the HTTP and gRPC prefill-decode routes |
 | the encode stage's own selection | the gRPC encode-prefill-decode stage |
@@ -3681,9 +3681,18 @@ Three are in `model_gateway/src/routers/common/placement.rs`. They take what a c
 reads: the request's text or token ids, its headers, its request id, its cache partition, the
 route's own rule for a worker, and the workers already tried.
 
-Three places choose a worker with no policy at all (a proxied GET takes the first worker; a
-realtime session takes the least loaded; a third-party provider's router takes the first worker
-of its pool). They are not policy decisions and stay as they are.
+Two places choose a worker with no policy at all (a proxied GET takes the first worker; a
+third-party provider's router takes the first worker of its pool). They are not policy decisions
+and stay as they are.
+
+A realtime session's set-up was the third. With no engine it still takes the least loaded worker
+that advertises the `realtime` label. Under an engine it is a `single` request of its model, and
+no word of the document tells it apart. The engine places it over the regular HTTP pool, and the
+label is the route's own rule for a worker. A set-up placed nowhere is answered as a typed
+request is. The gateway's own engine decides it, under a controller too (section 11). It writes
+no row of the selection metric, as it wrote none before. A session keeps its placement to its
+end: its worker's handle holds the request's load guard. The engine hears the dispatch at the
+set-up and the end where the handle falls, with no outcome.
 
 ### 9.2 The change
 
@@ -4728,7 +4737,8 @@ stands, the request tells the controller its end as above, and no dispatch. With
 tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
 transcription's route reads that list itself, and judges its refusal from the same read. No
 other request is asked yet: a pair, an encode request, every request on the gRPC routes and the
-pair router's token count are decided by the gateway's own engine.
+pair router's token count are decided by the gateway's own engine. So is a realtime session's
+set-up: the controller is not asked, holds no lease of it and counts no send of it.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
@@ -5091,11 +5101,11 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The lease and its events; the guard | **[built]** | |
 | The host contract of section 8.2 (`place`, `Placement`) | **[partly]** | `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes; an encode request's header for a target holds its pair, but under a binding whose decode side alone reads it for a request with an item or a decode held to images (section 8.2) |
 | The crate's bench of the kept engine | **[built]** | |
-| The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals); every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
+| The gateway as a host | **[partly]** | section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals); every classic test of the gateway with the engine on (the bar's fourth point) is not met yet |
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router; a pair, an encode request and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router; a pair, an encode request, a realtime session's set-up and every request on the gRPC routes are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the

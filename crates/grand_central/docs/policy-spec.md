@@ -285,6 +285,8 @@ A seventh field, `match.labels`, takes no request. It holds the binding's reques
 
 An empty `bindings` list works with one profile. That profile then serves every model under the plan `single`.
 
+Under the SMG gateway a realtime session's set-up is a `single` request of its model, and no word of the spec tells it apart.
+
 A binding holds more than its match. The sections below cover the four fields that read the request, a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields. A host's own calls for keys and shadows stand on [the embedding page](embedding.md#keys-and-shadows-a-hosts-calls).
 
 ### The prompt's size
