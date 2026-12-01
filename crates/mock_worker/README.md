@@ -689,12 +689,14 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   with a `prompt_contains` text is filed for the first request whose prompt
   holds the text, served once, whatever order the requests arrive in: what
   a test states when its requests run concurrently, or when the gateway
-  picks the worker. `GET /admin/script/{worker}` reads `queued`, `marked`
+  picks the worker. A post is one JSON body of at most 2 MiB (the HTTP
+  framework's default; this crate sets none): a larger one reads 413 and
+  queues nothing. `GET /admin/script/{worker}` reads `queued`, `marked`
   (the answers filed under a text), `hits`, `misses` and the `keyed` count;
   `DELETE` drops the queue and the answers filed under a text; a name no
-  worker of the process has is a 404. This is the form a test wants: it
-  states the model's answer right before it sends the request, no tokenizer
-  prediction needed.
+  worker of the process has is a 404 for a request that is otherwise
+  valid. This is the form a test wants: it states the model's answer right
+  before it sends the request, no tokenizer prediction needed.
 
 For a request a worker looks in this order: its own queue, the shared queue,
 the answers filed under a text its prompt holds (its own, then the shared

@@ -5433,6 +5433,12 @@ pub struct Engine {
     /// this question ([`Self::turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Whether a binding lets a request name its profile
+    /// ([`Self::allow_override`]). Under a document where none does, a
+    /// request that names a profile has no binding looked up for the name
+    /// ([`Self::names_any`]).
+    #[cfg(feature = "in-process")]
+    names_any: bool,
     /// Per profile, whether no stage of it reads a fact of a request
     /// beside its seed and the decision's instant: every scorer and the
     /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
@@ -7299,6 +7305,8 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            #[cfg(feature = "in-process")]
+            names_any: false,
             reads_no_request,
             orders,
             #[cfg(feature = "in-process")]

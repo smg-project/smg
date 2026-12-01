@@ -9,7 +9,7 @@ use std::{hint::black_box, time::Duration};
 
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
-use smg::routers::common::sse_rechunk::{RechunkPolicy, SseRechunker};
+use smg::routers::common::sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker};
 
 /// MiniMax's contract numbers, the one policy the gateway runs
 /// (`routers::grpc::wire::minimax::RECHUNK`, which a bench cannot reach).
@@ -17,7 +17,7 @@ const POLICY: RechunkPolicy = RechunkPolicy {
     slice_chars: 160,
     emit_threshold: 80,
     min_tail_chars: 5,
-    idle_flush: Duration::from_millis(250),
+    flush: FlushTiming::Idle(Duration::from_millis(250)),
 };
 
 fn content_event(text: &str) -> Bytes {

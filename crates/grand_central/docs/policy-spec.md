@@ -365,13 +365,14 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
-| A binding with `override: allowed`. | `bindings[N].override` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice`. | `profiles.NAME`, the second by name |
 
 Such a spec can hold one profile that reads who holds a prompt, under any number of bindings. The engine names a request its holders where that profile decides it. A request that another profile decides is not recorded for it. The profile learns of such a prompt from the workers' cache events alone.
 
 A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profile) says how its requests are drawn there.
+
+A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
 ### Overload
 
@@ -791,7 +792,6 @@ A request that names no profile is decided by `chat`.
 - A name the binding cannot take declines the request under `profile-override`. The request takes the profile it names or none.
 - An empty name names no profile, and so does the binding's own profile's name.
 - A placement and a kept decision name the profile that decided.
-- A spec that matches on a fact of the request (`match.prompt_tokens`, `match.header`, `match.tenant`, `match.priority`) refuses the word.
 - For a binding that says the word, the engine tells its host every profile's needs. A named request reads what its profile reads.
 - Such a spec is validated once more for each other profile when it is applied. A spec without the word pays nothing.
 
@@ -804,12 +804,19 @@ A request that names no profile is decided by `chat`.
 - A profile that cannot decide both sides is one the binding cannot take. A `manual` picker is one where the sessions rule's `sides` leaves a side out.
 - A pair's placement keeps the name. Under `plans.pd-pair.decode: after-prefill` the decode decided again is decided by that profile, under the spec in force at that call. The host hands the name once.
 
+**Beside a match on the request.** The binding that takes the request says whether its name counts.
+
+- That binding is the first in the spec's order that names the request's model and phase and whose every request field holds for it.
+- Where it says `allowed`, the named profile decides the request. Where it says `locked`, the name is ignored. A name it cannot take declines the request.
+- Several bindings can take one model's requests there. Where one of them says the word, the engine tells its host every profile's needs for that model.
+
 **Limits.**
 
 - A spec applied between a pair's two decisions may leave the binding unable to take the name. The decode decided again is then declined under `profile-override`.
 - That decline comes with the prefill sent already. The decode that the first decision named still stands, booked nowhere: the host sends to it or answers its client.
 - Behind a spec whose binding says `locked`, the name is ignored: the binding's decode side decides.
 - The engine keeps a pair's name by a number. A process numbers 65,535 distinct profile names that a request may name. A pair that names one past them is declined.
+- Beside a match, the engine builds a named request's facts twice where the model's first binding states a request field: once to find its binding, and once to decide. A request that names no profile pays nothing more.
 
 **Who can name a profile today.**
 

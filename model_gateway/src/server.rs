@@ -1943,10 +1943,12 @@ async fn start_observability(
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
     // Under a controller the state holds the follower of its worker list:
-    // readiness waits for the first snapshot.
+    // readiness waits for the first snapshot. It holds the policy registry
+    // too, for the pairing mode in force.
     let probe_state = ProbeState::following(
         app_context.inflight_tracker.clone(),
         app_context.worker_follower.as_ref(),
+        Some(&app_context.policy_registry),
     );
     let _readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
