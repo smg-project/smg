@@ -47,11 +47,14 @@ use llm_multimodal::{
     types::{ImageDetail, ImageFrame, ImageSize, ImageSource, TransparencyPolicy},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processors::{MiniMaxM3VisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor},
+        processors::{
+            nemotron_omni::NemotronGeometry, MiniMaxM3VisionProcessor, NemotronOmniProcessor,
+            Qwen3VLProcessor,
+        },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
-    MediaConnector, Modality, Parallelism, RgbFrameRef,
+    MediaConnector, Modality, Parallelism, RgbFrameRef, VideoSamplingInfo,
 };
 
 #[global_allocator]
@@ -720,6 +723,133 @@ fn an_alpha_composite_allocates_its_output_alone() {
         ),
         (1, 3 * 640 * 480),
         "the composite of an RGBA8 image allocates its output alone"
+    );
+}
+
+/// The tensor goes out as a sent request's does: its storage returns to the scratch pool
+/// of the thread that preprocessed it.
+fn sent(inputs: PreprocessedEncoderInputs) {
+    drop(recycled_bytes(
+        inputs
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("wire"),
+    ));
+}
+
+fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
+    match &inputs.encoder_input {
+        EncoderInput::F32(array) => array.as_slice(),
+        _ => None,
+    }
+    .expect("a float tensor in its own layout")
+}
+
+/// A call takes the storage of the tensor a sent request returned: against a call that
+/// finds none it allocates one buffer less, the tensor's own, and it writes the same
+/// values into the storage it took. Every road of a processor that appends its tensor.
+#[test]
+fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    // Nothing on the float pool's shelf for a call to take: the call a host makes on a
+    // period, twice in a row.
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let geometry = |vision: serde_json::Value| {
+        NemotronGeometry::from_model_config(&serde_json::json!({
+            "patch_size": 16, "downsample_ratio": 0.5, "force_image_size": 512,
+            "use_thumbnail": true, "norm_mean": [0.5, 0.5, 0.5], "norm_std": [0.5, 0.5, 0.5],
+            "vision_config": vision
+        }))
+        .expect("geometry")
+    };
+    let packed = NemotronOmniProcessor::new();
+    let tiled = NemotronOmniProcessor::reference(geometry(serde_json::json!({"args": {}})));
+    let dynamic = NemotronOmniProcessor::reference(geometry(serde_json::json!({
+        "args": {"min_num_patches": 1024, "max_num_patches": 13312},
+        "video_target_num_patches": 1024, "video_temporal_patch_size": 2,
+        "video_maintain_aspect_ratio": true
+    })));
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    let frames = [vec![10_u8; 64 * 64 * 3], vec![240_u8; 64 * 64 * 3]];
+    let frames = frames.each_ref().map(|data| RgbFrameRef {
+        width: 64,
+        height: 64,
+        data,
+    });
+    let clip = VideoClipOptions::sampled_at(30.0);
+    let sampling = VideoSamplingInfo {
+        source_fps: 30.0,
+        frame_indices: vec![0, 15],
+    };
+    type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
+    let roads: [Road<'_>; 5] = [
+        (
+            "packed image",
+            Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "packed clip",
+            Box::new(|| {
+                packed
+                    .preprocess_video_rgb(&frames, &clip)
+                    .expect("preprocess")
+            }),
+        ),
+        (
+            "tiles",
+            Box::new(|| tiled.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "patches",
+            Box::new(|| dynamic.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "clip",
+            Box::new(|| {
+                dynamic
+                    .preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling))
+                    .expect("preprocess")
+            }),
+        ),
+    ];
+    let mut failures = Vec::new();
+    println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
+    for (road, run) in &roads {
+        let first = run();
+        let values = floats(&first).to_vec();
+        let tensor = size_of_val(values.as_slice());
+        sent(first);
+        let (second, with) = counted(run);
+        let same = floats(&second) == values.as_slice();
+        // `second` holds the storage until it drops: the third call finds none.
+        let (third, without) = counted(run);
+        drop((second, third));
+        println!(
+            "{road} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if !same {
+            failures.push(format!("{road}: the values differ on the storage it took"));
+        }
+        if (without.calls, without.bytes) != (with.calls + 1, with.bytes + tensor) {
+            failures.push(format!(
+                "{road}: {} calls and {} bytes with the returned storage, {} and {} without: \
+                 the difference is not the tensor's one buffer of {tensor} bytes",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a call does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
     );
 }
 
