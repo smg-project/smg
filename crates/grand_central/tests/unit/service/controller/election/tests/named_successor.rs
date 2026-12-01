@@ -49,7 +49,7 @@ impl Leads {
     /// waits none of it out, and every other candidate waits it out from
     /// its own first sight.
     fn leaves_for_a_successor(&mut self) {
-        self.elector.names_a_successor();
+        assert!(self.elector.names_a_successor(), "its take owes nothing");
         self.releases();
     }
 }

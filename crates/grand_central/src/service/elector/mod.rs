@@ -639,26 +639,30 @@ impl Elector {
         self.at_take = Some(Box::new(step));
     }
 
-    /// This run's leave names a successor: the release it writes next
-    /// states a wait of one renew deadline, or what the run's own take
-    /// still owed where that is longer. Every candidate waits it out from
-    /// its first sight of the release, and the named standby alone takes
-    /// inside it ([`Elector::named_under`]).
+    /// Whether this run's leave names a successor, asked ahead of the
+    /// leave ([`Elector::step_down`]). At a yes the release written next
+    /// states a wait of one renew deadline. Every candidate waits it out
+    /// from its first sight of the release, and the named standby alone
+    /// takes inside it ([`Elector::named_under`]).
+    ///
+    /// A run whose take still waits to lead answers no, and states no
+    /// wait ([`Elector::waits_to_lead`]). The named standby waits out
+    /// nothing of the release, so the release must cover no holder but
+    /// this run. Such a take covers a holder nobody saw, and its release
+    /// says what the take owed.
     ///
     /// The word stands to the run's next take, so a release that failed is
-    /// written again with it. An elector alone states none: it has no
+    /// written again with it. An elector alone states no wait: it has no
     /// standby, and its own next take would wait out what it wrote.
     ///
-    /// Said ahead of the leave ([`Elector::step_down`]), and only by a run
-    /// whose take owes nothing ([`Elector::waits_to_lead`]). The named
-    /// standby waits out nothing of this release, so the release must
-    /// cover no holder but this run. Built with the controller, its one
-    /// caller.
+    /// Built with the controller, its one caller.
     #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn names_a_successor(&mut self) {
-        if !self.alone {
+    pub(crate) fn names_a_successor(&mut self) -> bool {
+        let names = !self.waits_to_lead();
+        if names && !self.alone {
             self.stated = self.settings.renew_deadline;
         }
+        names
     }
 
     /// The leader of the term `term` named this run its successor as it

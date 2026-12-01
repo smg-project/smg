@@ -869,17 +869,13 @@ fn run_loop(
                 // The planned hand-over leaves the lease of its own term, as
                 // a word with no term does. One for a named successor is
                 // answered, and its release states a wait that the named
-                // standby does not wait out: but only where this replica's
-                // take owed nothing at the word. A take that still waits to
+                // standby does not wait out: but only where the elector
+                // says that this leave names. A take that still waits to
                 // lead covers a holder nobody saw, so it names nobody: its
                 // answer is dropped untold here, as for a term held no
                 // more, and its release says what the take owed.
                 Ok(Word::HandOver(under, told)) if holds_under(elector, under) => {
-                    let told = told.filter(|_| !elector.waits_to_lead());
-                    if told.is_some() {
-                        elector.names_a_successor();
-                    }
-                    (None, told)
+                    (None, told.filter(|_| elector.names_a_successor()))
                 }
                 // Planned under a term this replica no longer holds the lease
                 // under, it asks nothing: that lease is left already, and

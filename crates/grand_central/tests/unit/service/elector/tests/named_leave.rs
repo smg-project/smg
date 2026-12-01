@@ -35,7 +35,7 @@ fn follows(lease: &MemoryLease, identity: &str, t0: Instant) -> Elector {
 /// The leader's leave at `word` for a successor it names, as the election
 /// thread makes it: the word of the name, then the leave.
 fn names_and_leaves(a: &mut Elector, word: Instant) {
-    a.names_a_successor();
+    assert!(a.names_a_successor(), "its take owes nothing");
     assert!(a.step_down(None, word).expect("the release"));
 }
 
@@ -69,6 +69,45 @@ fn a_named_leave_states_one_renew_deadline_and_the_named_standby_takes_inside_it
         matches!(follow, TickOutcome::Following { term: 2, .. }),
         "{follow:?}"
     );
+}
+
+#[test]
+fn a_word_handed_behind_the_releases_first_sight_takes_it_at_the_next_step() {
+    // The leader says the name where it ends its streams, behind the
+    // release's write. So the named standby's own step can read the
+    // release first: it waits as every candidate does. The word that
+    // follows binds to the take seen held last, and the next step takes.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut a = leads(&lease, t0);
+    let mut b = follows(&lease, "b@host:2", t0);
+    let word = t0 + S / 2;
+    names_and_leaves(&mut a, word);
+    assert_eq!(b.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
+    b.named_under(1);
+    assert_eq!(
+        b.tick(word).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(b.fence().leader_term(word), Some(2));
+}
+
+#[test]
+fn a_take_that_still_waits_to_lead_names_no_successor_and_states_no_wait() {
+    // A take with no holder to wait for covers a holder nobody saw, to
+    // its opening. Its leave names nobody: the release says what the take
+    // still owed, and no stated wait beside it.
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let mut x = taken_again(&lease, t0);
+    let word = t0 + S + Duration::from_micros(1);
+    assert_eq!(
+        x.tick(word).expect("renew"),
+        TickOutcome::Renewed { term: 1 }
+    );
+    assert!(!x.names_a_successor(), "its take still waits to lead");
+    assert!(x.step_down(None, word).expect("the release"));
+    assert_eq!(stored(&lease), (String::new(), 1, 1_000));
 }
 
 #[test]
@@ -121,7 +160,7 @@ fn the_stated_wait_ends_at_the_next_take_and_an_elector_alone_states_none() {
     // would wait out what it wrote.
     let mut alone = Elector::alone("a@host:1", settings()).expect("settings");
     alone.lead_at(t0);
-    alone.names_a_successor();
+    assert!(alone.names_a_successor(), "its leave names, with no wait");
     assert!(alone.step_down(None, t0 + S).expect("the release"));
     let said = alone.observed().map(|record| record.duration_ms);
     assert_eq!(said, Some(0));
@@ -386,9 +425,9 @@ fn the_named_standby_inside_its_own_hold_waits_its_hold() {
     );
 }
 
-/// A leader of term 1 that named its standby and left at half a second
-/// past `t0`, and that standby: its last sight of the leader's take held
-/// is at `t0`, and the word is bound.
+/// The standby of a leader of term 1 that named it and left half a second
+/// past `t0`. Its last sight of the leader's take held is at `t0`, and the
+/// word is bound.
 fn named_at(lease: &MemoryLease, t0: Instant) -> Elector {
     let mut a = leads(lease, t0);
     let mut s = follows(lease, "b@host:2", t0);

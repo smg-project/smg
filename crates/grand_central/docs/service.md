@@ -460,6 +460,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 **`Replicate`.** Automatic following uses the advertised leader host and the same fixed replication port on each replica. A replica that follows refuses port 0 on its replication listener. It runs in cleartext with `--identity-as-told replication`.
 
+A standby leaves its stream at once when its lease names another leader or another term. While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
+
 ### A pushed policy spec
 
 Where a controller pushes its policy spec over a session, `apply_pushes` reads each push and has it put in force on the engine a host keeps beside the link.
