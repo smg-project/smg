@@ -132,6 +132,26 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     assert!(jobs.registry.get_by_url(&url).is_none());
 }
 
+/// The job dialed its worker and read its models, so the row it registers
+/// is ready when the job answers, with its checks on and no probe run: a
+/// worker takes traffic at its registration's end, as at a gateway. The
+/// row's object is ready with it.
+#[tokio::test]
+async fn a_registrations_row_is_ready_when_its_job_answers() {
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+    let row = store.by_key(&url).expect("the worker's row");
+    assert!(row.facts.health.probes, "its checks are on");
+    assert_eq!(row.status, WorkerStatus::Ready);
+    let object = jobs.registry.get_by_url(&url).expect("the row's object");
+    assert!(object.is_healthy(), "the object is ready with its row");
+}
+
 /// A listener that takes each caller's connection and closes it unanswered.
 /// Beside its address: a read of how many connections it has taken, and
 /// its task.

@@ -954,3 +954,86 @@ async fn a_client_identity_that_is_no_pem_is_refused_at_the_bind() -> Result<(),
     assert!(text.contains("--client-cert-path"), "{text}");
     Ok(())
 }
+
+/// A controller over `file`'s source that leads, served on `gateway`
+/// where one is given, in `served` until its stop is sent: the address of
+/// its gateway listener, and its stop.
+#[cfg(feature = "follower")]
+async fn leading_over(
+    file: &ManifestFile,
+    gateway: Option<std::net::SocketAddr>,
+    served: &mut JoinSet<()>,
+) -> Result<(std::net::SocketAddr, oneshot::Sender<()>), Box<dyn Error>> {
+    use crate::service::controller::{Scope, State};
+
+    let mut config = valid();
+    if let (Some(address), Some(listener)) = (gateway, config.listeners.first_mut()) {
+        listener.addr = address;
+    }
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let address = controller.addresses().of(Scope::Gateway);
+    let address = address.ok_or("no gateway listener")?;
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel();
+    served.spawn(async move {
+        let ended = controller.serve(async {
+            let _ = stopped.await;
+        });
+        ended.await.expect("the serve");
+    });
+    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+    Ok((address, stop))
+}
+
+/// A controller that starts again hands its gateways ready rows. A
+/// gateway's keeper follows a controller over a source that names one
+/// engine, and the worker's row is ready at its registration's end, with
+/// its checks on. The controller stops, and another run starts on its
+/// address with an empty store. The keeper is told to start again and
+/// takes the new run's list: the worker's row of that run, under another
+/// id, ready too. Neither row waits for a probe's second pass, which comes
+/// one check interval behind a registration: 60 seconds by default.
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Result<(), Box<dyn Error>>
+{
+    use smg_worker::registry::WorkerRegistry;
+
+    use crate::{
+        service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        store::WorkerStatus,
+    };
+
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut served = JoinSet::new();
+    let (address, stop) = leading_over(&file, None, &mut served).await?;
+
+    let followed = Arc::new(MemoryStore::new());
+    let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
+    let settings = WorkerFollowerSettings::of(address.to_string(), None, "gateway-a".to_owned());
+    let keeper = LinkKeeper::start(settings, Arc::clone(&followed), objects, || {});
+    let ready = || {
+        let row = followed.by_key(&url);
+        row.filter(|row| row.status == WorkerStatus::Ready)
+    };
+    let first = until(SERVED, ready).await;
+    let first = first.ok_or("the first run's row was not ready in time")?;
+    assert!(first.facts.health.probes, "its checks are on");
+
+    let _ = stop.send(());
+    let ended = time::timeout(WAIT, served.join_next()).await?;
+    ended.ok_or("no served controller")??;
+    let (_, stop) = leading_over(&file, Some(address), &mut served).await?;
+    let second = until(SERVED, || ready().filter(|row| row.id != first.id)).await;
+    keeper.stop().await;
+    let _ = stop.send(());
+    let ended = time::timeout(WAIT, served.join_next()).await?;
+    ended.ok_or("no served controller")??;
+    let second = second.ok_or("the second run's row was not ready in time")?;
+    assert_eq!(second.facts.key, url);
+    Ok(())
+}

@@ -81,6 +81,9 @@ The controller probes its workers while it leads.
 - A replica that does not lead moves no row by a probe: its rows keep the status its leader's log tells.
 - A row whose policy turns probes off is not probed. A registration that writes such a row sends it a connect signal, which leaves it ready.
 - The signal can be lost, as where the call's term ends first or a drain comes ahead of it. An upsert of equal facts sends it again to a row that still waits for it.
+- The controller's own registration of a worker it found sends the signal too, whatever the row's policy. Its job dialed the worker and read its models, so the row is ready at the registration's end, and the probes judge it from there.
+- That signal goes to a row the registration's write registered, and to a URL's next life. A row it left unmoved or changed in place keeps its status. A worker on the host-local wire waits for its handshake.
+- A found row whose signal was lost is pending until its probes pass. So is a row that a `RegisterWorker` call registered with its checks on: nobody dialed that worker.
 - A row that one gateway alone reaches is not probed either, whatever its policy says.
 - A probe removes no row.
 

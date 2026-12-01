@@ -281,7 +281,9 @@ pub(crate) trait Turn {
     /// takes its place, and nothing is written where the log has left it
     /// ([`Objects::connect_row_under`](super::Objects::connect_row_under)).
     /// A registration of equal facts sends it too, where its row waits for
-    /// it still ([`awaits_connect`]).
+    /// it still ([`awaits_connect`]). A controller's own writer is its
+    /// second sender: behind the write of a registration that built its
+    /// worker, for the row that write registered, checked or not.
     fn connect(&self, id: WorkerId, revision: u64);
 
     /// The turn's drain of the row `id`, read at `revision`, as

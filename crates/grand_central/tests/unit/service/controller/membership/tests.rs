@@ -461,7 +461,8 @@ impl Rows for ReplicaMembershipWriter {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        ReplicaMembershipWriter::rows(self, maker, expect, rows)
+        // Stated facts alone: no worker was built, so no row was dialed.
+        ReplicaMembershipWriter::lay_rows(self, maker, expect, rows, &[])
     }
 }
 
