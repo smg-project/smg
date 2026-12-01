@@ -30,7 +30,9 @@
 //! with no request made ([`Made::matched`]). A request that names its
 //! profile, under a document where no one binding answers for its model,
 //! has its binding found by those facts ahead of its decision
-//! ([`InProcess::place_overriding`]).
+//! ([`InProcess::place_overriding`]). A debug build asserts at each making
+//! that those facts and the facts made find one binding
+//! ([`Made::found_alike`]).
 //!
 //! One thing of the request the engine does not make: the prompt's entry in
 //! a tree or a placement map its caller lends. The caller names it
@@ -1091,6 +1093,20 @@ impl<'r, 'a> Made<'r, 'a> {
         self.headers.get_or_init(|| shown(spec, read, |_| None))
     }
 
+    /// Whether the binding found with no request made ([`Self::matched`])
+    /// is the one the made `facts` find, under a document that matches on
+    /// a fact of the request: the two statements of one request agree. A
+    /// debug build asserts it at each making, so a fact a match comes to
+    /// read is stated in both places.
+    fn found_alike(&self, spec: &AppliedSpec, facts: &RequestFacts<'_>) -> bool {
+        let engine = spec.engine();
+        if !engine.matches_requests() {
+            return true;
+        }
+        let ahead = engine.binding_position_of(&self.matched(spec), facts.phase);
+        ahead == engine.binding_position_of(facts, facts.phase)
+    }
+
     /// The request's routing value and its client's value, by the sources
     /// its binding names in `spec`, the decision's document, with where the
     /// value a ring places it by stands on a ring, as `place` answers for
@@ -1666,6 +1682,12 @@ impl RequestMaker for Made<'_, '_> {
                 items.holds_decode_to_images(request.media.holds_pixels())
                     || splits(&items, request.demands)
             });
+        // A binding found ahead of a making is found by the facts stated
+        // there, and the decision finds one by the facts made here.
+        debug_assert!(
+            self.found_alike(spec, &facts),
+            "the facts stated with no request made find the binding the made request finds"
+        );
         Request {
             id: request.request_id.map_or(&[], str::as_bytes),
             facts,
