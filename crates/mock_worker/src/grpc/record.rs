@@ -1047,6 +1047,70 @@ mod tests {
         );
     }
 
+    /// The info file keeps of a TokenSpeed server info the scheduler entries
+    /// the gateway reads as labels (the shared memory namespace and the cache
+    /// trace epochs) and the engine's constrained decoding policy, and no
+    /// scheduler entry nobody reads: the labels read as the engine's.
+    #[tokio::test]
+    async fn a_scheduler_entry_the_gateway_reads_stays_in_the_info_file() {
+        use prost_types::value::Kind;
+
+        let value = |kind: Kind| prost_types::Value { kind: Some(kind) };
+        let text = |text: &str| value(Kind::StringValue(text.to_string()));
+        let whole = ts::GetServerInfoResponse {
+            scheduler_info: Some(prost_types::Struct {
+                fields: [
+                    ("shm_namespace_id".to_string(), text("a-namespace")),
+                    (
+                        "cache_trace_epochs".to_string(),
+                        value(Kind::ListValue(prost_types::ListValue {
+                            values: vec![text("epoch-1"), text("epoch-2")],
+                        })),
+                    ),
+                    (
+                        "waiting_requests".to_string(),
+                        value(Kind::NumberValue(3.0)),
+                    ),
+                ]
+                .into(),
+            }),
+            tokenspeed_version: "4.5.6".to_string(),
+            constrained_decoding: "always".to_string(),
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        exchange(
+            dir.path(),
+            "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetServerInfo",
+        )
+        .answered(&Bytes::from(whole.encode_to_vec()));
+        let kept = ts::GetServerInfoResponse::decode(kept_answer(dir.path()).as_slice())
+            .expect("the kept answer reads as the wire's");
+        let mut names: Vec<&str> = kept
+            .scheduler_info
+            .iter()
+            .flat_map(|map| map.fields.keys().map(String::as_str))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["cache_trace_epochs", "shm_namespace_id"]);
+        assert_eq!(kept.constrained_decoding, "always");
+        let labels = Gateway::TokenSpeed(Box::new(kept)).to_labels();
+        assert_eq!(
+            labels.get("shm_namespace_id").map(String::as_str),
+            Some("a-namespace")
+        );
+        assert_eq!(
+            labels.get("cache_trace_epochs").map(String::as_str),
+            Some(r#"["epoch-1","epoch-2"]"#)
+        );
+        assert_eq!(
+            labels,
+            Gateway::TokenSpeed(Box::new(whole)).to_labels(),
+            "the gateway reads the kept answer as it reads the engine's"
+        );
+    }
+
     /// A frame that numbers a choice its request did not ask leaves no line
     /// (the calls of one key hold the same count of lines, on which the turn
     /// of a replay stands), and one numbered past the most a request asks
