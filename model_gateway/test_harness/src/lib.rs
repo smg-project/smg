@@ -461,9 +461,10 @@ tokio::task_local! {
 
 /// Runs `test` with `stages` lent to the Grand Central of every context it
 /// builds by [`create_test_context`] or one of its siblings in this file,
-/// which [`AppTestContext`] and the gRPC harness call. The builders of
-/// `test_app` start no engine and read no table. Where a context's
-/// configuration runs Grand Central
+/// which [`AppTestContext`] and the gRPC harness call. The contexts of
+/// `test_app` read no table: where the run's value starts their engine
+/// ([`GRAND_CENTRAL_ENV`]), it stands over the stock one inside this call
+/// too. Where a context's configuration runs Grand Central
 /// (`grand_central: true`), this harness starts the engine by the
 /// gateway's own start, over the document in force (a supplied one,
 /// `policy_spec`, too) validated against `stages`. It is the table a host
@@ -474,6 +475,7 @@ tokio::task_local! {
 /// The table is lent to the task that awaits this call: a context built on a
 /// task the test spawned does not see it.
 pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Output = T>) -> T {
+    let stages = RouterConfig::hosted_stages(Some(stages));
     POLICY_STAGES.scope(stages, test).await
 }
 
@@ -481,12 +483,12 @@ pub async fn with_policy_stages<T>(stages: StageRegistry, test: impl Future<Outp
 /// Central, whatever their configuration says:
 /// `SMG_TEST_GRAND_CENTRAL=on`. It reaches the contexts built by
 /// [`create_test_context`] or one of its siblings in this file, which
-/// [`AppTestContext`] and the gRPC harness call: a test binary built on
-/// them runs on Grand Central with no change to its tests. The
-/// builders of `test_app` (`create_test_app`, `create_test_app_context`
-/// and `create_test_app_context_with_config`) do not read it and start
-/// no engine: a case built on them runs on the classic policies under
-/// the value too.
+/// [`AppTestContext`] and the gRPC harness call, and the contexts of
+/// `test_app` (`create_test_app_context` and
+/// `create_test_app_context_with_config`): a test binary built on them
+/// runs on Grand Central with no change to its tests. `test_app`'s
+/// `create_test_app` wraps a router the test built in an app with a
+/// context of its own, which places no request and reads no value.
 pub const GRAND_CENTRAL_ENV: &str = "SMG_TEST_GRAND_CENTRAL";
 
 /// Whether this run turns Grand Central on for the contexts the

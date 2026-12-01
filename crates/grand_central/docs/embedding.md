@@ -11,6 +11,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 **The engine alone.**
 
 - Validate a `PolicySpec` to get an `Engine`.
+- A host with a check of its own hands it to its stage catalog (`StageRegistry::judged_by`). The validator asks it first, at every door that validates over the catalog. [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 - Call `Engine::decide` with request facts, pool facts, rows, constraints and a reusable `Scratch`.
 
 **With booking.**
@@ -65,6 +66,9 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - Nothing is rounded to a block. A request's size past 65,535 halves both numbers together until it fits.
 - Any other worker is a miss of the request's blocks.
 - Past the profile's sample the holders named are a draw.
+- A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
+- A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
+- `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
@@ -82,8 +86,10 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - The record of sent prefixes stands as a rule: [The record of sent prefixes](#the-record-of-sent-prefixes) names the new specs that can start one anew.
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 - That holds where the new spec changes no `signals`, and its `view` is the same or differs in its header list alone.
+- A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 - A profile is built anew too where one of its stages, built again, describes itself otherwise than the standing one. A host's own factory may build such a stage. A stage built again under another name is refused at validation.
 - A host with a stage table of its own validates both specs over the one table. A table built anew for each spec keeps no stage.
+- A judge of the host's own on that table builds no stage: the table keeps what it kept.
 - [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules, a tally of sends among them.
 
 **What starts anew.**
@@ -105,6 +111,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - What a stage hears of a lease, it hears of such a lease where it stood under the lease's spec and stands still. No stage built since hears it.
 - A plugin outlives its stage. Where an apply builds that stage anew, the new stage of the same name hears on for the plugin where it forwards, and its fallback stage hears nothing.
 - A spec that names the plugin under no `score` or `pick` ends that. The plugin then hears no more of a lease in flight, even where a later spec names it again.
+- A plugin that a spec names hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order. Where an apply builds that stage anew, the new one hears on.
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new. A dispatch told while an apply is under way can miss a tally that apply builds new.
 
 ## Worker objects
@@ -186,7 +193,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - A pick carries the decode side's lease under the pair's id, and a shed carries none.
 - That lease keeps the generation and the time of the pair's first issue.
 - The guard counts the decode's dispatch from the first decision.
-- Behind a new spec the engine in force decides the side. It tells the issue only to stages it kept since the pair's spec.
+- Behind a new spec the engine in force decides the side. It tells the issue to the stages it kept since the pair's spec, and to a plugin whose stage it built anew.
 - A refusal comes back as `DecisionRefused::Decode` with its reason, and a decision that panics as `DecisionRefused::Faulted`.
 
 ### What a stage hears
@@ -198,7 +205,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - As a rule a stage that keeps state by issue hears the issue of each decode it is told of, before that decode's dispatch.
 - Under a pair asked with `decode_later`, a decode call issues the decode side. That issue is the one the stage hears.
 - A decode sent with no call goes out as the first pick's. The stage hears its issue at that dispatch, just ahead of the dispatch's own word.
-- A stage that a later spec built new hears none of these words: it never heard the pair's issue.
+- A stage that a later spec built new hears none of these words: it never heard the pair's issue. A plugin still hears them through such a stage, as under a lease of an earlier spec.
 - The lease told at that dispatch names the target taken.
 - At that dispatch a guard lends the stage the decision it holds. A controller's file lends each target's workers and ranks, with no trace beside the generation and the default row position, 0: there a stage reads a worker by its id.
 - One issue can go unheard in a host's own process. Where a stage panics at an issue, the stages behind it do not hear that issue. `InProcess::unheard` counts it.
@@ -416,5 +423,6 @@ These calls belong to a host's own code, not to a spec.
 - A host says that it hands names where it validates a spec: its catalog is `StageRegistry::builtin().naming_profiles()`. Over any other catalog the validator refuses `override: allowed`.
 - The host hands the name to `InProcess::place_overriding`, beside the request. It reads the name where its client states it. The engine reads no header for it.
 - Under a binding that says `override: allowed`, the named profile decides the request. Under any other binding the call places the request as `InProcess::place` does.
+- Over a pair's two lists, or an encode request's three, the one name decides the prefill side and the decode side. The placement keeps it: `Placement::decode_again` goes by the same profile, and the host hands the name once.
 - For such a binding `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs. A host that feeds what they say feeds a named request too.
 - A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.

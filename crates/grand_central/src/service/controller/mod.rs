@@ -60,7 +60,6 @@ mod lifecycle;
 mod membership;
 pub mod metrics;
 mod principal;
-mod publications;
 pub(crate) mod readiness;
 mod replication;
 mod run;
@@ -385,6 +384,28 @@ impl Controller {
         Self::bind_with(config, StageRegistry::builtin()).await
     }
 
+    /// The catalog a controller validates a policy document over: the
+    /// stages `catalog` holds, with what the controller says of itself as
+    /// their host. Every controller says the same three words, over the
+    /// stock build's stages and over a host's own.
+    ///
+    /// It tells a lease's words off a file of leases, so the validator
+    /// refuses through it what needs the decision in a host's own hand: a
+    /// canary.
+    ///
+    /// It states each request's tenant and its priority band: a decision's
+    /// facts take both off the frame of the client that asks. The
+    /// controller checks no caller. A frame's tenant is as its client's own
+    /// check resolved it. A frame that states no tenant is of none, and one
+    /// that states no band is in band zero: a binding that matches by a
+    /// tenant takes no request of a client that states none.
+    fn served_catalog(catalog: StageRegistry) -> StageRegistry {
+        catalog
+            .without_lifecycle()
+            .stating_tenants()
+            .stating_priorities()
+    }
+
     /// Validates the configuration, installs the process crypto provider,
     /// reads and parses every listener's TLS material, binds every address,
     /// opens the lease's place and builds the store. Nothing is served yet
@@ -396,8 +417,14 @@ impl Controller {
     /// lease's issue, its dispatch, completion and release at its gateway's
     /// word, and its end at the dispatch deadline, where its answer does not
     /// leave here and where its gateway is let go. One whose sessions rule
-    /// keeps a pair's side from its profile is refused: the controller tells
-    /// a lease's words off its file, which keeps no word of a pair's side.
+    /// keeps a request from its profile is served too, a single request's
+    /// and each side's of a pair: the controller tells a lease's words off
+    /// its file, which keeps a word for each side. One that matches by a
+    /// request's tenant or its priority band is served as well: the
+    /// controller says of itself, over `catalog`, that it states both
+    /// facts. A decision takes them off the frame of the client that asks,
+    /// and the controller checks no caller. A frame that states no tenant
+    /// is of none, and one that states no band is in band zero.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -415,10 +442,8 @@ impl Controller {
         // completion or release, and the dispatch deadline, an answer that
         // does not leave or the gateway's own end of the lease's end: a
         // stage that needs the calls hears every one. Each word is told off
-        // the file of leases, which keeps no word of a pair's side: the
-        // catalog says so, and a sessions rule that keeps a pair's side
-        // from its profile stays refused by name.
-        let catalog = Arc::new(catalog.without_lifecycle());
+        // the file of leases, which keeps a word for each side of a pair.
+        let catalog = Arc::new(Self::served_catalog(catalog));
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {
             let name = listener.name.clone();
@@ -578,6 +603,7 @@ impl Controller {
                     Arc::new(door),
                     elector.fence(),
                     config.worker_overload,
+                    (&store, shared.generations.entries()),
                 )
                 .map(Box::new)
             })
@@ -693,6 +719,12 @@ impl Controller {
     /// The stages a policy document may name in this controller, fixed at
     /// the bind: a spec file's document is validated against them
     /// ([`Controller::spec_file`]).
+    ///
+    /// It is the catalog the controller validates a document over, so it
+    /// says what a controller does for a request too. Among its words: it
+    /// states each request's tenant and its priority band. A host that
+    /// decides in its own process validates over a catalog of its own,
+    /// which says what that host does.
     ///
     /// A stage the host registered under a name the engine refuses
     /// requests under is among them, and no document may name it.
@@ -944,6 +976,7 @@ impl Controller {
             role,
             store,
             shared,
+            workers,
             lag,
             spec_file,
             listeners,
@@ -1007,14 +1040,6 @@ impl Controller {
         let teller = tell_role(readiness.clone(), stop.subscribe(), doors, role);
         tasks.spawn(async move {
             teller.await;
-            Ok(())
-        });
-        // The store's publications are paid by one loop on every replica,
-        // whoever wrote the rows: a followed row reaches the published
-        // world as a leader's own does.
-        let (published, publications_stop) = (Arc::clone(&store), stop.subscribe());
-        tasks.spawn(async move {
-            publications::run(&published, publications_stop).await;
             Ok(())
         });
         // The load monitor's counts are read where they are rendered: the
@@ -1118,6 +1143,12 @@ impl Controller {
             loads,
             decides: Arc::clone(shared.deciders.counts()),
             store: Arc::clone(&store),
+            outside: {
+                // Counted at each render, by the holder of the rows, under
+                // the lists of the generation that stands.
+                let (rows, store) = (workers.holder(), Arc::clone(&store));
+                Arc::new(move || store.deciding(|world| rows.outside(world.spec().lists())))
+            },
         });
         let mut admin_stop = stop.subscribe();
         tasks.spawn(async move {
@@ -1276,6 +1307,13 @@ impl Controller {
 /// word that nobody leads here. The word told again ends it, the drain's
 /// included; told at the change alone, the drain would leave that watch
 /// open to the end of the grace period.
+///
+/// A standby's watch reads its sync at that word too. A move of this loop
+/// falls at the sync's lapse and at each turn of the lag
+/// ([`Readiness::moved_by`]), and the word told there wakes each parked
+/// watch. A watch under no term then reads that its replica is no longer
+/// synced, and ends. Told at the change alone, such a watch would stay
+/// open and silent at a standby cut off from its leader.
 ///
 /// The word is the fence's from the first take on ([`Readiness::led`]). A
 /// take lands ahead of the serve's turn to serving, and a move in between

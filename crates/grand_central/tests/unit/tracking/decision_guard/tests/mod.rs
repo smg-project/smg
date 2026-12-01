@@ -604,6 +604,8 @@ mod linked {
         tracking::ReleaseReason,
     };
 
+    mod later;
+
     fn picked() -> proto::Decision {
         proto::Decision {
             leases: vec![proto::Lease {
@@ -1047,15 +1049,16 @@ mod linked {
         .await;
     }
 
-    /// A handle asked over a link asks no decode later: the link's
-    /// request drops the word, so its controller issues both sides, and
-    /// the handle owes the decode its dispatch or its release. The
-    /// engine's own decode call on such a handle is refused as not chosen,
-    /// and nothing crosses the link for it.
+    /// A handle asked over a session of protocol 1 asks no decode later:
+    /// such a controller may predate the word, so the link's request drops
+    /// it. Its controller issues both sides, and the handle owes the
+    /// decode its dispatch or its release. The engine's own decode call on
+    /// such a handle is refused as not chosen, and nothing crosses the
+    /// link for it.
     #[tokio::test(start_paused = true)]
-    async fn a_linked_pair_asked_with_its_decode_later_is_held_as_issued_and_takes_no_call() {
+    async fn a_linked_pair_asked_with_its_decode_later_over_protocol_1_takes_no_call() {
         let now = Instant::now();
-        let mut peer = Peer::new(1);
+        let mut peer = Peer::speaking(1, 1);
         let mut ask = stated(&[1]);
         ask.facts.budget_micros = 200_000;
         ask.constraints.decode_later = true;
@@ -1294,20 +1297,18 @@ mod linked {
 
     /// An answer whose encoders do not fit its request is one the
     /// handle cannot read: a pick that names no encoder for its keys,
-    /// a count that is not one a key, an encoder that names a pair.
+    /// more encoders than keys, an encoder that names a pair.
     /// Its pair's lease is released late, whole, as any unreadable
     /// pair's is, and the room is left empty.
     #[tokio::test(start_paused = true)]
     async fn an_encode_answer_the_handle_cannot_read_is_released_late() {
-        let short = proto::EncodePlaced {
-            encoders: two_encoders().encoders[..1].to_vec(),
-            ..two_encoders()
-        };
+        let mut long = two_encoders();
+        long.encoders.push(long.encoders[0]);
         let mut paired_encoder = two_encoders();
         paired_encoder.encoders[1].pair = Some(proto::Pair::default());
         for (beside, path) in [
             (None, "encode:"),
-            (Some(short), "encode.encoders:"),
+            (Some(long), "encode.encoders:"),
             (Some(paired_encoder), "encode.encoders.pair:"),
         ] {
             let mut peer = Peer::new(1);

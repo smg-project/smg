@@ -249,13 +249,15 @@ fn said_behind(
     let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
     let lends: Lends<'_> = &|_| None;
     let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-    let decision = lists.decide_sides(
+    let decision = lists.decide_sides::<false>(
         own,
         sides,
         None,
         now,
         &mut request,
         held,
+        |_| None,
+        overlap::no_list,
         |_| true,
         counted,
         room,
@@ -1088,13 +1090,15 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
         let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
         let lends: Lends<'_> = &|_| None;
         let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-        let decision = lists.decide_sides(
+        let decision = lists.decide_sides::<false>(
             own,
             sides,
             None,
             now,
             &mut request,
             None,
+            |_| None,
+            overlap::no_list,
             |_| true,
             counted,
             room,

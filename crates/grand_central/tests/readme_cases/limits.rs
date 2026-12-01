@@ -21,7 +21,7 @@ type Limit = (
 );
 
 /// The guarantees page's limits, in the order of its table.
-const LIMITS: [Limit; 17] = [
+const LIMITS: [Limit; 18] = [
     (
         "An incoming `Decide` frame, unknown fields included",
         "64 KiB",
@@ -155,6 +155,14 @@ const LIMITS: [Limit; 17] = [
         &[(
             "store/memory/on_file.rs",
             "pub(crate) const SIDES_A_TURN: usize = 4_096;",
+        )],
+    ),
+    (
+        "The gateway rows of a snapshot",
+        "512 KiB",
+        &[(
+            "service/controller/snapshot.rs",
+            "const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;",
         )],
     ),
     (

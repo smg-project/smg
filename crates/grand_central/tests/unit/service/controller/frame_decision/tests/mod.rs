@@ -12,7 +12,9 @@
 //! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
-//!   worker's models.
+//!   worker's models;
+//! - `wildcard`: a frame that states the worker crate's wildcard for its
+//!   model, and one that states a name nobody serves.
 
 use std::{
     collections::BTreeSet,
@@ -87,6 +89,7 @@ mod pair;
 mod sessions;
 mod single;
 mod vetoes;
+mod wildcard;
 
 /// A gateway that is not the cases' own.
 const OTHER: GatewayId = GatewayId(12);
@@ -628,7 +631,7 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0);
+    let held = (held.0, held.1, Default::default(), 0, false);
     let decided = store.deciding(|world| {
         decide_decode(
             store,

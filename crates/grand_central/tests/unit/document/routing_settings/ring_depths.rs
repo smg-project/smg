@@ -5,7 +5,7 @@
 use super::*;
 
 /// A prefix ring of `depth` tokens over `boundaries`.
-fn ring(depth: usize, boundaries: &[usize]) -> PolicySettings {
+pub(super) fn ring(depth: usize, boundaries: &[usize]) -> PolicySettings {
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count,
@@ -19,7 +19,7 @@ fn ring(depth: usize, boundaries: &[usize]) -> PolicySettings {
 }
 
 /// The cache-aware policy over blocks of `blocks` and over `boundaries`.
-fn sized(blocks: usize, boundaries: &[usize]) -> PolicySettings {
+pub(super) fn sized(blocks: usize, boundaries: &[usize]) -> PolicySettings {
     let mut policy = cache_aware_over(blocks);
     if let PolicySettings::CacheAware {
         cache_boundaries, ..
@@ -35,7 +35,7 @@ fn sized(blocks: usize, boundaries: &[usize]) -> PolicySettings {
 /// which names the size, or it is the two sides' beside that main policy:
 /// in a pair of one router over HTTP, whose token count is the single
 /// request, and in the encode mode of many routers over each wire.
-fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
+pub(super) fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
     let ring = || ring(256, &[]);
     let sized = || sized(blocks, &[]);
     let encode_mode = |sides: PolicySettings| ModeSettings::EncodePrefillDecode {
@@ -82,7 +82,7 @@ fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
 fn two_families_refused(settings: &RoutingSettings) -> String {
     let planned = both_families(settings).expect("a plan of the settings");
     let both = planned.expect("a plan of two families");
-    let refusal = written(settings, both).expect_err("no document of both");
+    let refusal = written(settings, both, LENDS_NO_RING).expect_err("no document of both");
     refusal.to_string()
 }
 
@@ -163,7 +163,8 @@ fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
 /// sentence: no block of 32 ends on a depth or a boundary of 100, and a
 /// depth of 4096 holds more blocks of 8 than a request carries. A ring of
 /// 8 tokens beside blocks of 8 holds a block, and none of 16: its pair's
-/// own document has no start, and the document of both families has one.
+/// own document names blocks of 8 for it, and the document of both
+/// families counts it in the same size.
 #[test]
 fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     let beside = |depth: usize, boundaries: &[usize], blocks: usize| RoutingSettings {
@@ -203,14 +204,17 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     }
 
     // The ring is the pair's, beside a main policy that names blocks of
-    // 8: its pair's own document counts it in blocks of 16 and has no
-    // start, and the document of both families starts.
+    // 8: its pair's own document names that size for it, and each of the
+    // two documents starts.
     let short = RoutingSettings {
         mode: pair_mode(Some(ring(8, &[])), Some(ring(8, &[]))),
         ..config(sized(8, &[]))
     };
     let own = pair_alone(&short).expect("the pair's own document");
-    assert!(validated(&own).is_err());
+    assert_eq!(
+        (own.view.block_size, validated(&own).err()),
+        (Some(8), None)
+    );
     let both = short.policy_document().expect("the document of both");
     assert_eq!((both.bindings.len(), both.view.block_size), (2, Some(8)));
     assert_eq!(validated(&both).err(), None);

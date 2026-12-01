@@ -1251,6 +1251,70 @@ fn test_snapshot_empty_tree() {
     assert_eq!(snap.node_count(), 1);
 }
 
+/// A snapshot that lists one tenant twice on one node restores one
+/// membership, so the kept count credits the node once: the count
+/// `evict_tenant_by_size` reads equals what a walk of the nodes finds.
+#[test]
+fn a_restore_credits_a_tenant_listed_twice_on_a_node_once() {
+    let node = |edge: &str, tenants: Vec<(String, u64)>, child_count| SnapshotNode {
+        edge: edge.to_string(),
+        tenants,
+        child_count,
+    };
+    let listed_twice = vec![("worker-1".to_string(), 1), ("worker-1".to_string(), 2)];
+    let snap = TreeSnapshot {
+        nodes: vec![node("", Vec::new(), 1), node("hello", listed_twice, 0)],
+    };
+
+    let restored = Tree::from_snapshot(&snap);
+
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant(),
+        "the kept count equals the walk of the nodes"
+    );
+}
+
+/// A snapshot that lists two children under one first character keeps the
+/// later child, as before, and the replaced child gives its credit back
+/// with everything below it: no tenant keeps a count for a subtree the
+/// tree does not hold.
+#[test]
+fn a_restore_credits_nothing_for_a_child_that_a_later_child_replaces() {
+    let node = |edge: &str, tenant: &str, child_count| SnapshotNode {
+        edge: edge.to_string(),
+        tenants: vec![(tenant.to_string(), 1)],
+        child_count,
+    };
+    for (replaced, kept) in [("worker-1", "worker-1"), ("worker-1", "worker-2")] {
+        let snap = TreeSnapshot {
+            nodes: vec![
+                SnapshotNode {
+                    edge: String::new(),
+                    tenants: Vec::new(),
+                    child_count: 2,
+                },
+                node("hello", replaced, 1),
+                node(" world", replaced, 0),
+                node("help", kept, 0),
+            ],
+        };
+
+        let restored = Tree::from_snapshot(&snap);
+
+        assert_eq!(
+            restored.get_tenant_char_count(),
+            restored.get_used_size_per_tenant(),
+            "the kept count equals the walk of the nodes ({replaced}, {kept})"
+        );
+        assert_eq!(
+            restored.snapshot().node_count(),
+            2,
+            "the later child alone stands"
+        );
+    }
+}
+
 #[test]
 fn test_snapshot_round_trip_single_entry() {
     let tree = Tree::new();

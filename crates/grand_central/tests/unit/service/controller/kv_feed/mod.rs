@@ -567,7 +567,6 @@ mod tests {
                 id
             };
             let (id, idle) = (ready(row), ready(idle_row));
-            store.publish_now();
 
             let dialed = |url: &str| {
                 let worker = objects.registry().get_by_url(url);
@@ -724,7 +723,6 @@ mod tests {
             let id = written.expect("the store took the registration").id();
             let revision = store.row(id).expect("the row").revision;
             objects.connect_row(&store, id, revision);
-            store.publish_now();
 
             // The monitor marks a worker at the first record it takes, and
             // a poll marks none.

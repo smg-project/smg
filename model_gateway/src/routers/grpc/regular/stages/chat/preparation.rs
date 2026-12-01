@@ -3,7 +3,7 @@
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest,
-    common::{ToolChoice, ToolChoiceValue},
+    common::{Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
 use tracing::{error, warn};
@@ -167,39 +167,40 @@ pub(crate) async fn prepare_chat_like(
         ctx.state.provider = Some(provider);
 
         // Step 1: Process messages and apply chat template
-        let (processed_messages, prompt_encoding) = match utils::render_chat_messages(
-            &body_ref,
-            &*tokenizer,
-            media.placeholders(),
-            media_order,
-            provider,
-        )
-        .await
-        {
-            Ok(msgs) => msgs,
-            Err(e) => {
-                // Only a refusal typed as the request's own is the
-                // client's to fix: one WARN with the cause, the answer
-                // marked reported. Every other failure (a tokenizer with
-                // no chat template, a render the template did not refuse
-                // itself) keeps ERROR and stays unmarked; among them the
-                // failure that is the template's own whatever the request
-                // holds is answered in the server's class
-                // (`PromptError::answer`).
-                let refused = e.is_refusal();
-                if refused {
-                    warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
-                } else {
-                    error!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
+        let (mut processed_messages, prompt_encoding, forced_calls) =
+            match utils::render_chat_messages(
+                &body_ref,
+                &*tokenizer,
+                media.placeholders(),
+                media_order,
+                provider,
+            )
+            .await
+            {
+                Ok(msgs) => msgs,
+                Err(e) => {
+                    // Only a refusal typed as the request's own is the
+                    // client's to fix: one WARN with the cause, the answer
+                    // marked reported. Every other failure (a tokenizer with
+                    // no chat template, a render the template did not refuse
+                    // itself) keeps ERROR and stays unmarked; among them the
+                    // failure that is the template's own whatever the request
+                    // holds is answered in the server's class
+                    // (`PromptError::answer`).
+                    let refused = e.is_refusal();
+                    if refused {
+                        warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
+                    } else {
+                        error!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
+                    }
+                    let answer = e.answer();
+                    return Err(if refused {
+                        utils::reported(answer)
+                    } else {
+                        answer
+                    });
                 }
-                let answer = e.answer();
-                return Err(if refused {
-                    utils::reported(answer)
-                } else {
-                    answer
-                });
-            }
-        };
+            };
 
         // Steps 2 and 3: the prompt tokenized the way its renderer said to,
         // the media anchors checked, the media processed or kept as
@@ -211,7 +212,7 @@ pub(crate) async fn prepare_chat_like(
         } = prepare_rendered_prompt(
             ctx,
             &tokenizer,
-            &processed_messages.text,
+            &mut processed_messages.text,
             prompt_encoding,
             media.media,
             wire_pools,
@@ -245,6 +246,11 @@ pub(crate) async fn prepare_chat_like(
             ctx,
             symphony::Asks::Chat(request),
             &constraint_tools,
+            kept_for_callable(
+                forced_calls.as_deref(),
+                body_ref.tools.as_deref(),
+                &constraint_tools,
+            ),
             &processed_messages.text,
             utils::chat_reasoning_starts_in_rendered_prefill_for(
                 request,
@@ -320,6 +326,20 @@ fn skips_special_tokens(
     } else {
         request.skip_special_tokens
     }
+}
+
+/// What the prepared set of the tools the template rendered keeps for its
+/// forced calls (`kept`, `utils::prepared_tools`), for a constraint over
+/// `callable`: handed where the constraint reads the very list the template
+/// rendered (the same slice of the request, by address and length), and
+/// nothing where the choice narrows the tools or a message declares more: the
+/// tag is then of another list and is built for its request alone.
+fn kept_for_callable<'a>(
+    kept: Option<&'a utils::ForcedCalls>,
+    rendered: Option<&[Tool]>,
+    callable: &[Tool],
+) -> Option<&'a utils::ForcedCalls> {
+    kept.filter(|_| rendered.is_some_and(|rendered| std::ptr::eq(rendered, callable)))
 }
 
 #[cfg(test)]

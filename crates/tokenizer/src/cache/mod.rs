@@ -56,7 +56,8 @@ pub struct CacheConfig {
     pub l0_max_memory: usize,
     /// Enable L1 (prefix) cache
     pub enable_l1: bool,
-    /// Maximum memory for L1 cache in bytes
+    /// Byte budget of the L1 cache: what its entries keep (the ids of each
+    /// prefix and per-entry overhead)
     pub l1_max_memory: usize,
 }
 
@@ -307,13 +308,9 @@ impl Encoder for CachedTokenizer {
                                 break;
                             }
                             if speculative {
-                                l1.insert_prefix_speculative(
-                                    seed.digest,
-                                    seed.end,
-                                    &tokens[head..],
-                                );
+                                l1.insert_prefix_speculative(seed.digest, &tokens[head..]);
                             } else {
-                                l1.insert_prefix(seed.digest, seed.end, &tokens[head..]);
+                                l1.insert_prefix(seed.digest, &tokens[head..]);
                             }
                             from = seed;
                         }

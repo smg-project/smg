@@ -12,12 +12,14 @@ use std::sync::Arc;
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
-use crate::document::spec::{index_matching, IndexSpec, Override, ProfileSpec, SignalSpec};
+use crate::document::spec::{
+    index_matching, IndexSpec, NamedPlugin, Override, PlanName, ProfileSpec, SignalSpec,
+};
 #[cfg(feature = "in-process")]
 use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::{
-        routing_key::KeySources,
+        routing_key::{KeptName, KeySources},
         spec::{
             DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch, Pairing, PolicySpec,
             SpecError, ViewLists, ViewSpec, STOCK,
@@ -33,13 +35,14 @@ use crate::{
 };
 
 /// What a spec's profiles were built from: each profile's block by its
-/// name, and the two blocks every profile's build reads beside its own.
+/// name, and the three blocks every profile's build reads beside its own.
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
 struct BuiltFrom {
     profiles: BTreeMap<String, ProfileSpec>,
     view: ViewSpec,
     signals: BTreeMap<String, SignalSpec>,
+    plugins: BTreeMap<String, NamedPlugin>,
 }
 
 /// One profile a request may name under a binding that says
@@ -119,7 +122,9 @@ pub struct AppliedSpec {
     lists: ViewLists,
     /// The document's `view.headers`, in their order
     /// ([`AppliedSpec::view_headers`]).
-    view_headers: Box<[Box<str>]>,
+    /// Each stands with its name as a map of headers finds it
+    /// ([`AppliedSpec::view_headers_kept`]).
+    view_headers: Box<[(Box<str>, KeptName)]>,
     /// Each binding's routing key sources, by the binding's place in the
     /// document; none where a binding names none
     /// ([`AppliedSpec::key_sources_for`]).
@@ -133,6 +138,9 @@ pub struct AppliedSpec {
     /// bindings says so.
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
+    /// Whether every binding's sources hand a header's value whole
+    /// ([`AppliedSpec::hands_keys_whole`]).
+    keys_whole: bool,
     /// What the bindings say of the overload switch, taken together
     /// ([`AppliedSpec::overload_switch`]).
     overload_switch: OverloadSwitch,
@@ -219,6 +227,7 @@ impl AppliedSpec {
                 profiles: document.profiles.clone(),
                 view: document.view.clone(),
                 signals: document.signals.clone(),
+                plugins: document.plugins.clone(),
             },
             digest: Some(digest),
             depth: depth.read,
@@ -237,11 +246,15 @@ impl AppliedSpec {
                 .view
                 .headers
                 .iter()
-                .map(|name| name.as_str().into())
+                .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             #[cfg(feature = "in-process")]
             named: Box::default(),
+            keys_whole: key_sources
+                .iter()
+                .flatten()
+                .all(KeySources::hands_values_whole),
             overload_switch: OverloadSwitch::of(&document.bindings),
             key_sources,
         }
@@ -254,9 +267,12 @@ impl AppliedSpec {
     /// A named profile decides its request as `document` would with that
     /// binding's `profile` written as the named one and its canary left
     /// out: a request that names another profile is not the canary's to
-    /// draw. So that document is validated here, over the same `catalog`
+    /// draw. Under a pair plan the name is written on the prefill side and
+    /// on the decode side, and the encode side of `epd` stays as it is.
+    /// So that document is validated here, over the same `catalog`
     /// and denied headers, once for each such binding and each profile but
-    /// the binding's own.
+    /// the binding's own: the one profile of a single plan, and the one
+    /// that both sides of a pair hold.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -282,17 +298,31 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // The single plan's two spellings of its profile.
-            let own = binding.profile.as_ref();
-            let own = own.or_else(|| binding.profiles.get("single"));
+            // The single plan's two spellings of its profile. A pair's one
+            // name speaks for its two sides: it is the binding's own where
+            // both sides hold it.
+            let single = binding.plan.unwrap_or_default() == PlanName::Single;
+            let side = |side: &str| binding.profiles.get(side);
+            let own = if single {
+                binding.profile.as_ref().or_else(|| side("single"))
+            } else {
+                side("prefill").filter(|prefill| side("decode") == Some(prefill))
+            };
             for name in document.profiles.keys() {
                 let spec = if Some(name) == own {
                     None
                 } else {
                     let mut rewritten = document.clone();
                     let turned = &mut rewritten.bindings[at];
-                    turned.profile = Some(name.clone());
-                    turned.profiles.clear();
+                    if single {
+                        turned.profile = Some(name.clone());
+                        turned.profiles.clear();
+                    } else {
+                        // The encode side of `epd` stays the binding's.
+                        for side in ["prefill", "decode"] {
+                            turned.profiles.insert(side.into(), name.clone());
+                        }
+                    }
                     turned.canary = None;
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
@@ -345,6 +375,7 @@ impl AppliedSpec {
             names_target: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
+            keys_whole: true,
             overload_switch: OverloadSwitch::On,
         }
     }
@@ -437,9 +468,15 @@ impl AppliedSpec {
     /// Keeps `standing`'s stage objects, and with them what the stages
     /// hold, for each profile whose name and text did not change
     /// ([`Engine::keep_from`]). A profile's build reads three blocks of its
-    /// spec: its own, the spec's `view` and its `signals`. So a new spec
-    /// that changes `signals` builds every profile anew, and so does one
-    /// that changes `view`, with one exception.
+    /// spec whole: its own, the spec's `view` and its `signals`. So a new
+    /// spec that changes `signals` builds every profile anew, and so does
+    /// one that changes `view`, with one exception.
+    ///
+    /// Of the spec's `plugins` it reads the entry of each plugin it names.
+    /// So a changed entry builds anew the profiles that name its plugin,
+    /// and no other. A plugin's stage built anew takes over the hearing of
+    /// the standing stage of its name: its plugin hears a lease issued
+    /// before to its end.
     ///
     /// The exception is a view that differs in its header list alone
     /// ([`ViewSpec::same_but_for_headers`]). No stage is built from that
@@ -461,9 +498,15 @@ impl AppliedSpec {
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
         let read_alike = new.view.same_but_for_headers(&old.view) && new.signals == old.signals;
+        let moved = |stage: &str| new.plugins.get(stage) != old.plugins.get(stage);
         let same = |name: &str| {
             let block = new.profiles.get(name);
-            read_alike && block.is_some() && block == old.profiles.get(name)
+            let names_moved = block.is_some_and(|p| {
+                let filters = p.filter.iter().map(|stage| stage.name());
+                let scorers = p.score.iter().map(|stage| stage.name());
+                filters.chain(scorers).chain([p.pick.name()]).any(moved)
+            });
+            read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
         self.engine.keep_from(&standing.engine, same);
     }
@@ -680,7 +723,31 @@ impl AppliedSpec {
     /// [`Header`](crate::engine::view::Header), which names its header by
     /// its place here.
     pub fn view_headers(&self) -> impl Iterator<Item = &str> {
-        self.view_headers.iter().map(|name| &**name)
+        self.view_headers.iter().map(|(name, _)| &**name)
+    }
+
+    /// [`Self::view_headers`], each with its name as a map of headers
+    /// finds it ([`KeptName`]): the engine's own placing call reads a
+    /// request's headers by them.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) fn view_headers_kept(&self) -> impl Iterator<Item = (&str, &KeptName)> {
+        self.view_headers.iter().map(|(name, kept)| (&**name, kept))
+    }
+
+    /// Whether a routing key a header hands under this generation is that
+    /// header's whole value: no binding's sources take a lineage suffix off
+    /// ([`KeySources::derive`]). A key that leaves in the clear is then the
+    /// text of its header, and the engine's own call states that header to
+    /// a stage by the key's text: the header is read once a request.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) const fn hands_keys_whole(&self) -> bool {
+        self.keys_whole
     }
 }
 

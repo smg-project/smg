@@ -11,7 +11,7 @@ use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     above_zero, at_least_one, at_or_above_zero, named_term, unit_interval, At, Deferred, Named,
-    StageInputs,
+    NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
@@ -249,7 +249,12 @@ fn depth_edge(
 /// A consistent-hash stage's prefix depths against the view. A key ends
 /// with the last whole block at or under its depth, so `prefix_tokens` and
 /// each of the view's boundaries hold at least one block and no more blocks
-/// than a request carries.
+/// than a request carries. Under a host that lends its ring a profile the
+/// lent ring places is held to neither bound: that ring keys a prompt by
+/// its heads, cut in tokens
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
+/// Every other profile of such a host is held to both
+/// ([`check_own_rings`]).
 fn check_prefix_depth(
     stage: &ScoreStage,
     gates: Gates,
@@ -285,6 +290,29 @@ fn check_prefix_depth(
                 value: boundary.to_string(),
                 reason,
             });
+        }
+    }
+    Ok(())
+}
+
+/// [`check_prefix_depth`] for each `consistent-hash` stage of a profile
+/// that keys by its own blocks under a host that lends its ring. The
+/// document's check asks the built engine which profiles the lent ring
+/// places
+/// ([`Engine::placed_by_a_lent_ring`](crate::engine::Engine::placed_by_a_lent_ring)),
+/// and holds every other one here to what [`check_profile`] holds a
+/// profile to over any other catalog. A depth is written with its stage's
+/// parameters, and a stage named bare sets none.
+pub(super) fn check_own_rings(
+    name: &str,
+    p: &ProfileSpec,
+    view: &ViewSpec,
+) -> Result<(), SpecError> {
+    let gates = gates_of(p, view);
+    for (i, entry) in p.score.iter().enumerate() {
+        if let ScoreSpec::Params(stage) = entry {
+            let at = At::new(format!("profiles.{name}.score[{i}]")).sub(stage.name());
+            check_prefix_depth(stage, gates, view, &at)?;
         }
     }
     Ok(())
@@ -340,9 +368,6 @@ fn scorer_of(
         ScoreStage::LeastRequests(_) => built_scorer(LeastRequests),
         ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
         ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
-        ScoreStage::PrefixAffinity(p) if p.decay.is_some_and(|decay| decay > 0.0) => {
-            Resolved::NotInBuild("the prefix-affinity decay")
-        }
         ScoreStage::PrefixAffinity(p) if p.accounting_ttl_ms.is_some_and(|ttl| ttl > 0) => {
             Resolved::NotInBuild("the prefix-affinity accounting")
         }
@@ -363,10 +388,12 @@ fn scorer_of(
                 prefix_margin_tokens: own.prefix_margin_tokens,
                 ..gates
             };
-            // A temperature above zero builds the stage that draws among
-            // the holders. Without one the stage is the one it was: its
-            // passes hold nothing of the draw.
-            Resolved::Built(if p.temperature.is_some_and(|t| t > 0.0) {
+            // A decay or a temperature above zero builds the stage's
+            // second type: it ranks its holders by their decayed matches
+            // and draws among them. Without either the stage is the one
+            // it was: its passes hold nothing of them.
+            let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
+            Resolved::Built(if above(p.decay) || above(p.temperature) {
                 with_load_report_age_limit(PrefixAffinity::tempered(p, gates), max_age)
             } else {
                 with_load_report_age_limit(PrefixAffinity::new(p, gates), max_age)
@@ -459,7 +486,14 @@ fn picker_of(
                 name,
                 "a picker with its temperature: { best-with-temperature: { temperature } }",
             )),
-            None => Err(unknown()),
+            None => match named_plugin(name, from, path)? {
+                Some(plugin) => {
+                    let picker = plugin.hold.picker(plugin.failure);
+                    no_cells_in_a_plugins_row(picker.needs(), path)?;
+                    Ok(Resolved::Built(picker))
+                }
+                None => Err(unknown()),
+            },
         },
         PickSpec::Params(PickStage::Best(p)) => {
             if !(1..=MAX_SAMPLE).contains(&p.sample) {
@@ -506,6 +540,13 @@ fn picker_of(
             // A picker registered with no parameter is written by its name
             // alone: whatever stands under it is refused.
             Some(Found::Built(_)) => Err(SpecError::BadField {
+                path: path(),
+                value: written.to_string(),
+                reason: "left out: this picker takes no parameter, write its bare name",
+            }),
+            // A plugin's picker is written by its name alone, as a picker
+            // registered with no parameter is.
+            None if named_plugin(name, from, path)?.is_some() => Err(SpecError::BadField {
                 path: path(),
                 value: written.to_string(),
                 reason: "left out: this picker takes no parameter, write its bare name",
@@ -557,6 +598,34 @@ fn no_cells_without_a_context(
     path: impl FnOnce() -> String,
 ) -> Result<(), SpecError> {
     StageBuild::held_to_cells(false, needs, remedy).map_err(|error| error.at(&path()))
+}
+
+/// The document's hold on the plugin an entry names, where `name` is a
+/// plugin's: `None` for a name that is no plugin's. A plugin the catalog
+/// holds and the document's `plugins` block leaves out is refused at
+/// `path`, the entry's own.
+fn named_plugin<'a>(
+    name: &str,
+    from: StageInputs<'a>,
+    path: impl FnOnce() -> String,
+) -> Result<Option<&'a NamedHold>, SpecError> {
+    if let Some(named) = from.plugins.get(name) {
+        return Ok(Some(named));
+    }
+    if from.catalog.plugins().any(|held| held == name) {
+        return Err(SpecError::BadStage {
+            path: path(),
+            reason: format!("{name:?} is a loaded plugin: name it under `plugins` as well"),
+        });
+    }
+    Ok(None)
+}
+
+/// Holds a plugin's stage to the signal cells, as
+/// [`no_cells_without_a_context`] holds a stage the catalog built: it
+/// resolved no signal, so its row's needs declare no cells.
+fn no_cells_in_a_plugins_row(needs: Needs, path: impl FnOnce() -> String) -> Result<(), SpecError> {
+    no_cells_without_a_context(needs, "leave the need unset in the plugin's row", path)
 }
 
 /// What a filter entry stands for.
@@ -653,8 +722,27 @@ fn filtered<'a>(
             })?;
             made(build, params.clone(), sent)
         }
+        // A name the catalog holds no filter under: a plugin's, written by
+        // its name alone as a filter registered with no parameter is, or
+        // unknown.
+        (None, entry) => match (named_plugin(name, from, path)?, entry) {
+            (Some(plugin), FilterSpec::Name(_)) => {
+                let filter = plugin.hold.filter(plugin.failure);
+                no_cells_in_a_plugins_row(filter.needs(), path)?;
+                Ok(Filtered::Built(filter))
+            }
+            (Some(_), FilterSpec::Added { written, .. }) => Err(SpecError::BadField {
+                path: path(),
+                value: written.to_string(),
+                reason: "left out: this filter takes no parameter, write its bare name",
+            }),
+            _ => Err(SpecError::UnknownFilter {
+                profile: profile.to_string(),
+                name: name.to_string(),
+            }),
+        },
         // The catalog holds no filter by its type alone.
-        (None | Some(Found::Typed), _) => Err(SpecError::UnknownFilter {
+        (Some(Found::Typed), _) => Err(SpecError::UnknownFilter {
             profile: profile.to_string(),
             name: name.to_string(),
         }),
@@ -801,10 +889,25 @@ fn scored(
 ) -> Result<Scored, SpecError> {
     let name = entry.name();
     let Some(found) = from.catalog.find_scorer(name) else {
-        return Err(SpecError::UnknownScorer {
-            profile: profile.to_string(),
-            name: name.to_string(),
-        });
+        // A name the catalog holds no scorer under: a plugin's, bare or
+        // under its weight alone, or unknown.
+        let Some(plugin) = named_plugin(name, from, || at.field(name))? else {
+            return Err(SpecError::UnknownScorer {
+                profile: profile.to_string(),
+                name: name.to_string(),
+            });
+        };
+        let weight = match entry {
+            ScoreSpec::Added { written, .. } => added_weight(
+                written,
+                &at.sub(name),
+                "a parameter of a plugin's scorer, which takes its weight alone",
+            )?,
+            _ => 1.0,
+        };
+        let scorer = plugin.hold.scorer();
+        no_cells_in_a_plugins_row(scorer.needs(), || at.field(name))?;
+        return Ok(Scored::Built(WeightedScorer { scorer, weight }));
     };
     // A scorer the catalog built with no context, bare or under a weight.
     if let Found::Built(scorer) = &found {
@@ -845,7 +948,11 @@ fn scored(
         (ScoreSpec::Added { written, .. }, Found::Built(scorer)) => {
             Ok(Scored::Built(WeightedScorer {
                 scorer,
-                weight: added_weight(written, &at.sub(name))?,
+                weight: added_weight(
+                    written,
+                    &at.sub(name),
+                    "a parameter of a scorer added in code, which takes its weight alone",
+                )?,
             }))
         }
         (entry, Found::With(build)) => {
@@ -907,18 +1014,19 @@ fn added_parameters<'a>(
     })
 }
 
-/// The weight of a scorer whose factory takes no parameters. Any other key
-/// is refused by name. An empty map weighs one.
-fn added_weight(written: &serde_json::Value, at: &At) -> Result<f32, SpecError> {
+/// The weight of a scorer that takes no parameters: one whose factory takes
+/// none, or a plugin's. Any other key is refused by name, as no `parameter`
+/// of such a scorer. An empty map weighs one.
+fn added_weight(
+    written: &serde_json::Value,
+    at: &At,
+    parameter: &'static str,
+) -> Result<f32, SpecError> {
     let keys = added_parameters(written, at)?;
     let mut weight = 1.0;
     for (key, value) in keys {
         if key != "weight" {
-            return Err(at.bad(
-                key,
-                value,
-                "a parameter of a scorer added in code, which takes its weight alone",
-            ));
+            return Err(at.bad(key, value, parameter));
         }
         weight = check_added_weight(value, at)?;
     }
@@ -1055,7 +1163,12 @@ pub(super) fn check_profile(
                 spill_at.bad("rel", own.rel, reason)
             });
         }
-        check_prefix_depth(&stage, gates, view, &stage_at)?;
+        // A lent ring reads no block. Under a host that lends its ring a
+        // depth is held to the view's blocks behind the engine's build, in
+        // a profile the lent ring does not place (`check_own_rings`).
+        if !from.catalog.lends_rings() {
+            check_prefix_depth(&stage, gates, view, &stage_at)?;
+        }
         let count = || profile_sent(&mut sent, settings);
         match scorer_of(&stage, gates, &view.boundaries, from, count, &stage_at)? {
             Resolved::Built(scorer) => {

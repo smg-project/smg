@@ -140,17 +140,25 @@ enum OnePick {
     /// in the way of every other request, and of a caller that asks for
     /// picks of a picker alone.
     NoRingKey(InTheWay),
+    /// No request, and no request is made for the whole decision that
+    /// decides the place: the scorer or the picker that stands in the way
+    /// of one pick. No stage of the profile reads a fact of a request
+    /// beside its seed and the decision's instant
+    /// (`Engine::reads_no_request`), and the binding asks nothing beside
+    /// the profile: no sessions rule, no shadow, no canary and no fact of
+    /// the request in its `match`.
+    Unread(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
 }
 
 /// What the short path asks a request's maker ahead of the one pick that
-/// decides a place ([`Engine::alone_for`]).
+/// decides a place ([`Engine::alone_for`]). The two answers that ask of a
+/// key stand first: the short path tells their arm from the rest by one
+/// compare.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AloneAsks {
-    /// Nothing: the pick is every request's, and the profile's picker's.
-    Nothing,
     /// Whether the request states a key of the place's sessions rule: the
     /// pick is a request's that states none.
     SessionKey,
@@ -158,6 +166,12 @@ pub(crate) enum AloneAsks {
     /// session's or else a client's: the pick is a request's that states
     /// neither.
     RingKey,
+    /// Nothing: the pick is every request's, and the profile's picker's.
+    Nothing,
+    /// Nothing, and no pick decides the place. Its whole decision reads of
+    /// a request its seed and the instant alone, so that decision may run
+    /// over the bare facts of a plain request, with no request made.
+    Bare,
 }
 
 /// One place a binding names: the binding with its position in the
@@ -257,7 +271,8 @@ impl Engine {
     /// short path of an engine in a gateway's own process: the place's
     /// profile, and what that path asks a request's maker ahead of the
     /// pick ([`AloneAsks`]). `None` where the place's decision asks more
-    /// than one pick of every request.
+    /// than one pick of a request and reads more of it than its seed and
+    /// the decision's instant.
     ///
     /// That path asks one thing more than a caller of [`Self::place_for`]
     /// can: whether a request states a key. So it is answered two places
@@ -272,6 +287,13 @@ impl Engine {
     /// too. With [`AloneAsks::Nothing`] the pick is the profile's
     /// picker's, for every request the short path takes
     /// ([`Place::Alone`]).
+    ///
+    /// A third place is answered where no pick decides
+    /// ([`AloneAsks::Bare`]): no stage of its profile reads a fact of a
+    /// request beside its seed and the decision's instant, and its binding
+    /// asks nothing beside the profile ([`OnePick::Unread`]). The place's
+    /// whole decision stays what decides it. That path makes no request
+    /// for it.
     #[cfg(feature = "in-process")]
     pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, AloneAsks)> {
         let place = self.named(model, phase).ok()?;
@@ -280,6 +302,7 @@ impl Engine {
             OnePick::Every => Some((profile, AloneAsks::Nothing)),
             OnePick::NoKey(_) => Some((profile, AloneAsks::SessionKey)),
             OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
+            OnePick::Unread(_) => Some((profile, AloneAsks::Bare)),
             OnePick::No(_) => None,
         }
     }
@@ -331,6 +354,20 @@ impl Engine {
                 in_the_way,
             })
         })
+    }
+
+    /// Whether one pick of its profile's picker decides every single place
+    /// a binding of the document names ([`Self::place_for`]): each binding
+    /// that covers the single phase and whose plan has a side for it. A
+    /// document that names no single place answers yes. The engine of a
+    /// gateway's own process asks it once, where a document is put in
+    /// force: under such a document it asks a plain single request's place
+    /// ahead of the request's maker.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_alone(&self) -> bool {
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .all(|place| self.in_the_way(place).is_none())
     }
 
     /// The picker of `profile`, an alone place this document answered
@@ -439,6 +476,7 @@ impl Engine {
             OnePick::Every => None,
             OnePick::NoKey(in_the_way)
             | OnePick::NoRingKey(in_the_way)
+            | OnePick::Unread(in_the_way)
             | OnePick::No(in_the_way) => Some(in_the_way),
         }
     }
@@ -467,6 +505,13 @@ impl Engine {
     /// key the ring places by is one pick's too: the ring ranks no row
     /// for it, and the picker draws a worker among the ones the filters
     /// keep.
+    ///
+    /// A profile no stage of which reads a fact of a request beside its
+    /// seed and the decision's instant (`Engine::reads_no_request`) asks a
+    /// whole decision by its scorer or its picker, and that decision reads
+    /// no other fact of the request. Where the binding asks nothing beside
+    /// the profile ([`Self::asks_the_profile_alone`]) the place says so
+    /// ([`OnePick::Unread`]): one pick decides no request of it.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -477,8 +522,17 @@ impl Engine {
             }
             let by_ring =
                 matches!(stage, InTheWay::Scorer(_)) && marks.is_some_and(|marks| marks.keyed());
-            return if by_ring && self.keyed_by_its_ring_alone(place) {
-                OnePick::NoRingKey(stage)
+            if by_ring && self.keyed_by_its_ring_alone(place) {
+                return OnePick::NoRingKey(stage);
+            }
+            // A scorer or the picker asks a whole decision, and no stage
+            // of the profile reads the request it is made for. A filter in
+            // the way reads what the short path's tests do not hold.
+            let by_stage = matches!(stage, InTheWay::Scorer(_) | InTheWay::Picker(_));
+            let table = self.reads_no_request.get(usize::from(place.index));
+            let unread = by_stage && table.is_some_and(|&unread| unread);
+            return if unread && self.asks_the_profile_alone(place) {
+                OnePick::Unread(stage)
             } else {
                 OnePick::No(stage)
             };
@@ -498,6 +552,21 @@ impl Engine {
         } else {
             OnePick::Every
         }
+    }
+
+    /// Whether the binding of `place` asks nothing of a request beside its
+    /// profile's stages: the single plan, no sessions rule, no shadow, no
+    /// canary and no fact of the request in its `match`. A rule places by
+    /// a key the request made states, a shadow runs beside a decision of
+    /// the request made, a canary draws its requests by a fact of each, and
+    /// a `match` reads the request to find its binding.
+    fn asks_the_profile_alone(&self, place: Named<'_>) -> bool {
+        let binding = place.binding;
+        binding.plan == Plan::Single
+            && binding.sessions.is_none()
+            && !self.shadowed(place)
+            && self.canary_at(place.at).is_none()
+            && !self.asks_at(place.at)
     }
 
     /// Whether the binding of `place` hands a request with no key to a

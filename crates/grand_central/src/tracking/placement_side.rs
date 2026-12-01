@@ -33,11 +33,16 @@
 //! allocation a side, and a lock of the side's own at its send, at each
 //! report and at its drop. The document asked is the one the placement
 //! was decided under, whichever is in force when its host splits it.
+//! A placement that still tells its controller a side's end
+//! (`Asked::place`) shares itself with its handles the same way, under
+//! any document and under no lease: the outcome a handle reports is the
+//! one told.
 //!
 //! **A pair's two sides** share the pair's one placement behind a lock,
 //! where the pair holds a lease. A pair with no lease shares nothing: each
 //! side keeps a placement of its own worker alone, of which nothing is
-//! owed, and neither takes a lock.
+//! owed, and neither takes a lock. A pair with no lease that tells its
+//! controller shares its placement as a leased pair does.
 //! The lock is one request's own: its two sides alone take it, each for
 //! the time of one call or of its end, and no other request ever waits
 //! on it. The decode side holds it through its second decision
@@ -168,6 +173,10 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
         placement.reported(side, outcome, end.at);
         return;
     }
+    // A controller the placement tells hears nothing of an end with no
+    // outcome, and the placement owes it that end no more.
+    #[cfg(feature = "client")]
+    placement.tell(side, None);
     let Some(held) = placement.held.guard_mut() else {
         return;
     };
@@ -308,6 +317,12 @@ impl Placement<'static> {
     /// any other document a side keeps it by itself. A document put in
     /// force since the decision changes neither: a word of the placement's
     /// lease goes to the stages that stood at its issue.
+    ///
+    /// A placement that still tells its controller a side's end
+    /// (`Asked::place`) answers sides that share it with their handles too,
+    /// under any document and under no lease: the outcome a handle reports
+    /// is what the controller is told. A pair of it with no lease shares
+    /// its one placement, as a leased pair does.
     #[must_use]
     pub fn sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
         let profile = self.profile;
@@ -319,6 +334,15 @@ impl Placement<'static> {
         );
         let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
+        // A tell takes an end as a stage does, and a pair's two sides share
+        // the placement that tells, lease or none. Read where no stage
+        // takes an end: the sides of one that does are those already.
+        #[cfg(feature = "client")]
+        let (leased, told) = if !told && self.encoders.owes_tell() {
+            (true, true)
+        } else {
+            (leased, told)
+        };
         if !pair {
             if !told {
                 // One expression, so that a build can write the side where
@@ -442,7 +466,10 @@ impl PlacementSide {
     /// refused by name with no decision made, so the host states no request
     /// again and sends the decode it holds. A leased pair's is read under
     /// the pair's lock, as that call is. A pair with no lease holds no
-    /// lock, and answers `false`.
+    /// lock, and answers `false`. On a side of a placement a controller's
+    /// answer made, the call is the side's two halves (`decode_asked`, then
+    /// `decode_placed`): [`Self::decode_again`] refuses it by name where
+    /// this answers `true`.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         match &self.kept {

@@ -1,15 +1,16 @@
 //! A single request's decision under a binding that names a shadow profile.
 //!
 //! A binding may name a shadow: a second profile that decides each request
-//! of the binding after the live one. Its decision is counted, by the
-//! binding's position and by how it compares with the live decision
-//! ([`Shadowed::kind`]), and no request is ever sent by it.
+//! of the binding after the live one. Beside a canary it decides only the
+//! requests the canary leaves ([`super::by_canary`]). Its decision is
+//! counted, by the binding's position and by how it compares with the live
+//! decision ([`Shadowed::kind`]), and no request is ever sent by it.
 //!
 //! **The path.** A single request of a binding that names a shadow comes
-//! here for its whole decision ([`decide`]). Its list keeps the document's
-//! word of the binding. So a request of a binding that names no shadow is
-//! decided as it is under any other document, behind one read of that
-//! word.
+//! here for its whole decision ([`decide`]), less one its binding's canary
+//! decides. Its list keeps the document's word of the binding. So a
+//! request of a binding that names no shadow is decided as it is under any
+//! other document, behind one read of that word.
 //!
 //! A shadow profile runs inside the whole decision, over the records the
 //! live decision read and before that decision is returned
@@ -224,6 +225,12 @@ impl InProcess {
 /// of its prompt where another does. A request of any other model never
 /// asks.
 ///
+/// A second such word stands for a model one of whose bindings names a
+/// canary ([`Engine::SECOND_BY_REQUEST`]): its request is decided here
+/// alone too, and the canary of the binding the engine finds takes it
+/// there or leaves it ([`single::SecondByRequest`]). No shadow stands
+/// beside a binding that matches by the request.
+///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
 #[expect(
@@ -241,8 +248,21 @@ pub(super) fn decide(
     binding: (u32, ShadowRows),
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
-    if binding.0 == Engine::BY_REQUEST.0 {
-        let whole = single::ByRequest(spec.engine().names_holders(&request.facts));
+    // One test tells both words of a model whose requests ask by the
+    // request from a binding's position: a shadowed request pays what it
+    // paid under the one word.
+    if binding.0 >= Engine::SECOND_BY_REQUEST.0 {
+        let engine = spec.engine();
+        // Each word returns its own decision: one value of both would be
+        // copied into the answer.
+        if binding.0 == Engine::BY_REQUEST.0 {
+            // The word says a binding of the phase reads holders: the
+            // request's own profile is all that is asked.
+            let whole = single::ByRequest(engine.reads_holders_itself(&request.facts));
+            let decision = single::decide(own, request, members, maker, late, loads, now, whole);
+            return (decision, None);
+        }
+        let whole = single::SecondByRequest(engine.names_holders(&request.facts));
         let decision = single::decide(own, request, members, maker, late, loads, now, whole);
         return (decision, None);
     }

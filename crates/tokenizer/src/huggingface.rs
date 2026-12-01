@@ -1627,6 +1627,8 @@ impl HuggingFaceTokenizer {
     /// piece table or the token-text table when the vocabulary has one, else
     /// the `tokenizers` decode.
     fn window_decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
+        #[cfg(test)]
+        count_rendered(ids.len());
         if let Some(table) = &self.pieces {
             return Ok(table.render(ids, skip_special_tokens));
         }
@@ -1634,6 +1636,36 @@ impl HuggingFaceTokenizer {
             return Ok(table.render(ids, skip_special_tokens));
         }
         self.decode(ids, skip_special_tokens)
+    }
+
+    /// Whether `id` is a special token the stream skips: every window render
+    /// drops it before a piece is read (the tables by their own mark, the
+    /// `tokenizers` decode by the added vocabulary), so it adds nothing to a
+    /// window's text wherever it stands in it. A byte-level vocabulary
+    /// answers no: its streams do not step through a window.
+    fn skipped_in_window(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.skips(id, skip_special_tokens);
+        }
+        if let Some(table) = self.token_texts() {
+            return table.skips(id, skip_special_tokens);
+        }
+        skip_special_tokens && self.byte_level.is_none() && self.special_added_token(id)
+    }
+
+    /// Whether a window's text ends in a replacement character whenever `id`
+    /// is its last id: a token whose own text ends in one, by the table the
+    /// window renders from. A vocabulary without a table answers no (its
+    /// decoder chain decides what a token's text becomes), and so does a
+    /// byte token (what its run renders depends on the run).
+    fn ends_window_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.ends_in_replacement(id, skip_special_tokens);
+        }
+        if let Some(table) = self.token_texts() {
+            return table.ends_in_replacement(id, skip_special_tokens);
+        }
+        false
     }
 
     /// The window's end through a decoder chain that contains ByteLevel: the
@@ -2545,6 +2577,38 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         count: bool,
     ) -> Result<DecodeStep> {
+        if let [id] = *new_ids {
+            if self.skipped_in_window(id, skip_special_tokens) && !step_renders_every_token() {
+                // A skipped special token renders nothing, so this step's
+                // decode is the last step's: held then, held now. With text
+                // emitted from the window the full step does nothing but
+                // take the id, which it takes here without the two renders:
+                // a run of such tokens costs each its push, not the window
+                // so far.
+                if !prefix.is_empty() {
+                    ids.push(id);
+                    return Ok(DecodeStep::default());
+                }
+                // In front of a stream's first id it stands for nothing in
+                // any later decode, and the window stays empty.
+                if ids.is_empty() {
+                    return Ok(DecodeStep::default());
+                }
+            }
+            if !prefix.is_empty()
+                && self.ends_window_in_replacement(id, skip_special_tokens)
+                && !step_renders_every_token()
+            {
+                // The token's own text ends in a replacement character, so
+                // the window's text ends in one with it: the full step
+                // renders the window, holds it as a possibly incomplete
+                // character and returns with the id taken and nothing else
+                // changed. Taken here without the render, a run of such
+                // tokens costs each its push, not the window so far.
+                ids.push(id);
+                return Ok(DecodeStep::default());
+            }
+        }
         if prefix.is_empty() && !ids.is_empty() {
             let new_prefix = self.window_decode(ids, skip_special_tokens)?;
             if !new_prefix.ends_with('\u{FFFD}') {
@@ -2587,6 +2651,50 @@ impl HuggingFaceTokenizer {
             prefix_mismatch,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ids the window renders of this thread read: the decode work a
+    /// unit test counts, with the harness running each test on a thread of
+    /// its own.
+    static RENDERED_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the window step of this thread renders for every token.
+    static RENDERS_EVERY_TOKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts `ids` read by a window render on this thread.
+#[cfg(test)]
+fn count_rendered(ids: usize) {
+    RENDERED_IDS.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The ids this thread's window renders read so far.
+#[cfg(test)]
+pub(crate) fn rendered_ids() -> u64 {
+    RENDERED_IDS.with(std::cell::Cell::get)
+}
+
+/// Makes the window step of this thread render for every token (`true`), the
+/// step a skipped special token's short way is compared with, or take the
+/// short way again (`false`).
+#[cfg(test)]
+pub(crate) fn render_every_token(on: bool) {
+    RENDERS_EVERY_TOKEN.with(|every| every.set(on));
+}
+
+/// Whether the window step renders for every token: only where a unit test
+/// asked for the step the short way is compared with.
+#[cfg(test)]
+fn step_renders_every_token() -> bool {
+    RENDERS_EVERY_TOKEN.with(std::cell::Cell::get)
+}
+
+/// Whether the window step renders for every token: never outside the unit
+/// tests.
+#[cfg(not(test))]
+const fn step_renders_every_token() -> bool {
+    false
 }
 
 /// The part of `decoded` that follows what `emitted` already covers, when the

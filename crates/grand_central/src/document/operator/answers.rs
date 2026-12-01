@@ -195,6 +195,15 @@ impl SpecRejected {
             }
         }
     }
+
+    /// The plugin the refusal is about, as a `SpecIssue` writes it
+    /// ([`SpecError::plugin`]); empty where it is about none.
+    pub fn plugin(&self) -> &str {
+        match self {
+            Self::Invalid(invalid) => invalid.plugin().unwrap_or_default(),
+            _ => "",
+        }
+    }
 }
 
 impl Format {

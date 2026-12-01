@@ -17,7 +17,12 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/engine.md`.
 
-use std::{borrow::Cow, collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashSet, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 use crate::{
     event::{
@@ -49,8 +54,13 @@ enum Closed {
 }
 
 /// A [`Format`] running as a [`Parser`]. One per generated choice.
+///
+/// The layout is pinned (`repr(C)`) to keep the scanner, which [`Parser::feed`] reads at every
+/// delta, at the front whatever the size of the other fields; it is no interface.
 #[derive(Debug)]
+#[repr(C)]
 pub struct Engine {
+    scanner: Scanner,
     /// The table, shared with every engine that runs it.
     format: Arc<Format>,
     /// The request's tools, which type a tagged call's values and say which functions a call may
@@ -61,16 +71,16 @@ pub struct Engine {
     /// (one allocation, for an output with a call) and searched per call ([`Self::declares`]).
     /// A plain option behind `&mut self`, so the engine stays `Sync`.
     names: Option<Box<[usize]>>,
-    scanner: Scanner,
     state: usize,
     /// The call being assembled while the engine is in an arguments state.
     call: Option<Box<dyn CallAssembler>>,
     calls: u32,
     /// Where the output's call ids count from.
     ids: CallIds,
-    /// The ids this output's calls were given, in order: a table that carries the model's id
-    /// falls back to the minted one where a header repeats an id already given.
-    given_ids: Vec<String>,
+    /// The ids this output's calls were given, held where the table carries the model's id and
+    /// nowhere else: a header that repeats one of them gives way to the minted id. A set, so
+    /// settling a call's id costs the same wherever the call stands in the turn.
+    given_ids: HashSet<String>,
     tokens: Ledger,
     reasoning_tokens: u32,
     stage: Stage,
@@ -443,6 +453,11 @@ fn assembler(
                 json::list::Framing::ObjectOrList { opener }
             },
         )),
+        // The dicts' reader takes every byte of the output, the family's call marker among
+        // them, wherever the prose writes it.
+        Some(CallSyntax::PythonDicts(opener)) => {
+            Box::new(pythonic::dicts::Assembler::new(index, ids, opener))
+        }
         Some(CallSyntax::Xml) => Box::new(tagged::xml::Assembler::new(index, id())),
         Some(CallSyntax::Attributed(tags)) => {
             Box::new(tagged::attributed::Assembler::new(index, id(), tags))
@@ -473,7 +488,7 @@ fn assembler(
         // validates enters the state no other way.
         Some(CallSyntax::Shaped(shape)) => Box::new(ShapedCall {
             call: shape::Assembler::new(index, id(), shape, values, None)
-                .with_call_id(CallId::Minted, &[]),
+                .with_call_id(CallId::Minted),
             declared: declared.clone(),
         }),
     }
@@ -541,7 +556,7 @@ impl Engine {
             call: None,
             calls: 0,
             ids,
-            given_ids: Vec::new(),
+            given_ids: HashSet::new(),
             tokens: Ledger::new(),
             reasoning_tokens: 0,
             stage: Stage::Fresh,
@@ -849,7 +864,7 @@ impl Engine {
         let values = self.format.value_reader();
         let call =
             shape::Assembler::new(self.calls, id, shape, values, terminal.chars().next_back())
-                .with_call_id(self.format.call_id_source(), &self.given_ids);
+                .with_call_id(self.format.call_id_source());
         Some(Pending {
             terminal: index,
             from,
@@ -1555,10 +1570,20 @@ impl Engine {
         events: impl IntoIterator<Item = Event<'d>>,
         out: &mut Events<'d>,
     ) {
-        for event in events {
-            if let Event::ToolCallStart { id, name, .. } = &event {
+        for mut event in events {
+            if let Event::ToolCallStart {
+                index, id, name, ..
+            } = &mut event
+            {
+                // The id a header carries stands unless this output gave it already: a repeat
+                // gives way to the id minted for the call, so a response's ids stay distinct.
+                if self.format.call_id_source() == CallId::Header
+                    && !self.given_ids.insert(id.clone())
+                {
+                    *id = self.ids.id(*index);
+                    self.given_ids.insert(id.clone());
+                }
                 self.calls += 1;
-                self.given_ids.push(id.clone());
                 if !self.declared.tools().is_empty() && !self.declares(name) {
                     let unknown = Event::Malformed {
                         text: self.tokens.text(""),

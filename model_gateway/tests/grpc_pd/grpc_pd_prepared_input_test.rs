@@ -202,7 +202,8 @@ async fn chat_naming(
 /// and the encode worker counts no request. A turn with an image is
 /// answered the same way and the encode worker counts its one encode
 /// request: the prefill worker answered the layout first and the decode
-/// worker took it, or the turn had been refused. The gateway runs with its
+/// worker took it, or the turn had been refused. A turn with two images is
+/// answered so too: the one encode worker takes both. The gateway runs with its
 /// media processing mode unset: it hands the image's reference on because
 /// the encode worker reports that it processes references itself. A turn
 /// with an image that names a LoRA adapter is refused before any worker is
@@ -376,5 +377,30 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         [[0, 1], [2, 0], [2, 0]],
         "a prepared request holds no LoRA adapter: the turn is refused before the encode, the \
          prefill or the decode worker is asked"
+    );
+
+    let (status, body) = chat(
+        router.as_ref(),
+        json!([
+            {"type": "text", "text": "What is in these pictures?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "a turn with two images: {body}"
+    );
+    assert_eq!(
+        body["usage"]["completion_tokens"], OUTPUT_TOKENS,
+        "a turn with two images: {body}"
+    );
+    assert_eq!(
+        counted_since(ports, before),
+        [[0, 2], [3, 0], [3, 0]],
+        "the two images are one encode request of the one encode worker, and the turn one more \
+         request of the prefill and of the decode worker"
     );
 }

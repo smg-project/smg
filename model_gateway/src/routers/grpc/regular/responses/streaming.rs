@@ -636,7 +636,12 @@ async fn process_and_transform_sse_stream(
     // recorded, under the id it announced; the answer is the departure.
     drop(stream);
     if client_left {
-        return record_departure(
+        // The departure's future is boxed: only a stored stream its client
+        // left runs it, and awaited in place its state would size this
+        // future, and with it the task of every stream, for its whole life.
+        // Measured in an optimized build, this future was 12,440 B with the
+        // departure awaited in place and 9,008 B with it boxed.
+        return Box::pin(record_departure(
             event_emitter,
             usage.as_ref().map(ResponseUsage::from),
             &original_request,
@@ -646,7 +651,7 @@ async fn process_and_transform_sse_stream(
             tenant.as_deref(),
             request_context,
             &tx,
-        )
+        ))
         .await;
     }
 

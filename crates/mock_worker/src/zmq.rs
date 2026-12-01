@@ -1088,6 +1088,9 @@ async fn scripted_request(
         num_cached_tokens: answer.cached_tokens,
         ..Default::default()
     };
+    if !answer.stall.is_zero() {
+        tokio::time::sleep(answer.stall).await;
+    }
     for (n, frame) in frames.into_iter().enumerate() {
         if n > 0 && !answer.delay.is_zero() {
             tokio::time::sleep(answer.delay).await;

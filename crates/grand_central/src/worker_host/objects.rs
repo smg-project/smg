@@ -52,6 +52,8 @@ use super::{
     remainder::RowRemainder,
     steps::DISCOVERY,
 };
+#[cfg(feature = "controller")]
+use crate::document::spec::ViewLists;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -90,7 +92,7 @@ struct Laid {
     count: Arc<dyn HostCount>,
 }
 
-/// What stands, both ways.
+/// What stands, by each of its keys.
 #[derive(Default)]
 struct Held {
     /// A row's object, by the row's id: the object's id in the registry,
@@ -105,6 +107,13 @@ struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     /// An object's row, by the object's id in the registry.
     rows: HashMap<ObjectId, Laid>,
+    /// A standing object's row, by the object itself: its place in memory
+    /// ([`place_of`]). An entry stands exactly while the row's own entry
+    /// holds that object, so no other object lives at that place meanwhile
+    /// and the place names this very object. A reader that holds an object
+    /// finds its row by one lookup of a word ([`Objects::row_standing`]):
+    /// an object another was laid in the place of finds none.
+    by_object: FxHashMap<usize, WorkerId>,
     /// The rows of each engine's ranks, by the address they dial: what
     /// routes a rank's batch on the engine's one events stream.
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
@@ -169,20 +178,37 @@ impl Held {
         }
     }
 
-    /// Replace what stands for `row`, both ways: `laid` under its object's
-    /// id, or nothing where the row leaves. The one writer of the two
+    /// Replace what stands for `row`, every way: `laid` under its object's
+    /// id, or nothing where the row leaves. The one writer of the three
     /// maps. The row's own entry takes the two pointers its object's
     /// entry holds. So a read by the row's id and a read by the object's
     /// id find one remainder and one object. Answers the entry the write
     /// took out.
+    ///
+    /// The object's own entry ([`Self::by_object`]) follows the row's: the
+    /// entry of the object that stood for the row leaves ahead of the one
+    /// that comes. A lay in a standing object's place writes the object
+    /// that comes twice, and its entry stands behind both writes.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let Some((id, laid)) = laid else {
-            let (id, _) = self.objects.remove(&row)?;
+            let (id, stood) = self.objects.remove(&row)?;
+            self.by_object.remove(&place_of(&stood.object));
             return self.rows.remove(&id);
         };
-        self.objects.insert(row, (id.clone(), laid.clone()));
+        let stood = self.objects.insert(row, (id.clone(), laid.clone()));
+        if let Some((_, stood)) = &stood {
+            self.by_object.remove(&place_of(&stood.object));
+        }
+        let other = self.by_object.insert(place_of(&laid.object), row);
+        debug_assert!(other.is_none(), "one object stands for one row");
         self.rows.insert(id, laid)
     }
+}
+
+/// An object's place in memory, as a word: what names this very object
+/// among the objects that live ([`Held::by_object`]).
+fn place_of(object: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(object).cast::<()>().addr()
 }
 
 /// A replica's worker objects: for every row of the membership store that
@@ -705,6 +731,26 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.standing)
     }
 
+    /// The row the holder holds this very `object` for, found by the
+    /// object itself: one read of the entry under its read lock, one lookup
+    /// of a word. `None` for an object the holder laid no entry for, and
+    /// for one another object was laid in the place of: a key's next life
+    /// stands under the same URL with a row of its own, and an object of
+    /// the old life finds none here. What a host that placed a request on
+    /// the object reads its controller's row of the worker by.
+    ///
+    /// The answer is the holder's alone, where [`Self::standing_of`] is
+    /// asked behind a read of the registry. Inside the two steps of a
+    /// write the two differ: an object the registry has let go answers its
+    /// row here until the holder's own entry leaves.
+    #[cfg_attr(
+        not(any(test, feature = "client")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {
+        self.held.read().by_object.get(&place_of(object)).copied()
+    }
+
     /// The registry's id of the object that stands for `row`.
     pub fn object(&self, row: WorkerId) -> Option<ObjectId> {
         let held = self.held.read();
@@ -1209,6 +1255,50 @@ impl Objects<Members> {
     )]
     pub(crate) fn reach<'a>(&self, generation: &'a Members, role: Role) -> &'a ListReach {
         generation.reach(role, |members| self.fixed_facts(members))
+    }
+
+    /// How many of the holder's rows name an engine family, and how many
+    /// a zone, that `lists` do not hold: `engines`, then `zones`. A family
+    /// is a row's runtime name as the holder reads it ([`runtime`]), so
+    /// the spellings it knows of one runtime are one family. Lists that
+    /// name no family and no zone leave no row outside them, and no row is
+    /// read under them.
+    ///
+    /// Counted where it is read, at a scrape, with no turn taken and no
+    /// lock of the store. The read lock of the holder's own table is held
+    /// for one hold of each row ([`Self::every_remainder`]), and the names
+    /// are read behind it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn outside(&self, lists: &ViewLists) -> [u32; 2] {
+        let mut outside = [0_u32; 2];
+        if !lists.names_a_family_or_zone() {
+            return outside;
+        }
+        let names_a_family = lists.names_a_family();
+        for row in self.every_remainder() {
+            let family = if names_a_family {
+                runtime(&row.engine_kind)
+            } else {
+                ""
+            };
+            let (engine, zone) = lists.outside(family, row.zone.as_deref());
+            for (count, out) in outside.iter_mut().zip([engine, zone]) {
+                *count += u32::from(out);
+            }
+        }
+        outside
+    }
+
+    /// A hold of every row's remainder, taken under the read lock of the
+    /// holder's table: one count a row, and no name is read there. A
+    /// writer of a row waits for these holds. So does a decision's read
+    /// of the table that comes behind that writer: the lock lets no
+    /// reader pass a writer that waits.
+    #[cfg(feature = "controller")]
+    pub(crate) fn every_remainder(&self) -> Vec<Arc<RowRemainder>> {
+        let held = self.held.read();
+        let rows = held.objects.values();
+        rows.map(|(_, laid)| Arc::clone(&laid.remainder)).collect()
     }
 
     /// How many members were left out of the lists so far: a worker

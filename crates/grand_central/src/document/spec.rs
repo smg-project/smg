@@ -285,15 +285,20 @@ pub struct Needs {
     /// many rows and the rows the host names; `0` for none. A host that can
     /// name the request's holders and the pool's warming rows
     /// ([`AffinityRows`](crate::engine::AffinityRows)) hands those in the
-    /// column's place, each list capped at this many rows: the holders by
-    /// depth, whole depth groups from the deepest while they fit and the
+    /// column's place, each list capped at the decision's cap: the holders
+    /// by depth, whole depth groups from the deepest while they fit and the
     /// group at the cap's edge by a uniform draw from the decision's seed;
     /// the warming rows by that draw over their whole list. A host that
     /// cannot fills the column, and the pool is read whole. The cap of a
     /// decision is its own profile's, which
-    /// [`Engine::sample_for`](crate::engine::Engine::sample_for) says: the engine's
-    /// summary holds the largest sample of every profile, and a decode
-    /// worker's needs the larger of its two profiles'.
+    /// [`Engine::affinity_rows_cap`](crate::engine::Engine::affinity_rows_cap)
+    /// says, and it is not always this sample: a profile under a scorer
+    /// that weighs every holder keeps its sample and is named every row,
+    /// so a host that capped its lists at the sample would hide holders
+    /// from that scorer. The sample of a decision is its profile's too
+    /// ([`Engine::sample_for`](crate::engine::Engine::sample_for)): the
+    /// engine's summary holds the largest sample of every profile, and a
+    /// decode worker's needs the larger of its two profiles'.
     pub sample: u32,
     /// The signal cells beside the rows
     /// ([`RequestFacts::signal_cells`](crate::engine::RequestFacts::signal_cells)).
@@ -887,6 +892,19 @@ impl Default for Match {
     }
 }
 
+impl Match {
+    /// Whether the binding takes every request of the phases it covers: it
+    /// names every model, and states no fact of the request and no label.
+    fn takes_every_request(&self) -> bool {
+        self.model == "*"
+            && self.tenant.is_none()
+            && self.priority.is_none()
+            && self.header.is_none()
+            && self.prompt_tokens.is_none()
+            && self.labels.is_empty()
+    }
+}
+
 /// The queued requests, summed over an engine's ranks, at or above which
 /// a binding whose overload block is on vetoes the engine's rows, where
 /// the worker's registration states no count: the crate's default. No
@@ -1118,9 +1136,8 @@ pub struct SessionsSpec {
     /// plan each side of a pair follows the word on its own: a side the
     /// rule placed alone is kept from that side's profile, beside a side
     /// the stages placed, which is told. A controller keeps the word on
-    /// the lease it files for a single request, and tells such a request
-    /// off its file by it all the same. Its file keeps no word of a pair's
-    /// side: a controller takes `told` alone under the `pd-pair` plan.
+    /// the lease it files, a single request's and each side's of a pair,
+    /// and tells such a request off its file by it all the same.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rule_placed: RulePlaced,
     /// The sides of a pair the rule covers: `prefill` or `decode`, or both,
@@ -1260,8 +1277,8 @@ pub struct KeySourceSpec {
 /// A second profile deciding a share of the binding's requests, the
 /// deciding profile named in the decision's trace. Exactly one of
 /// `percent`, `tenants` and `header` chooses the share. This build decides
-/// a `percent` of a binding of one profile, and refuses every other
-/// canary by its path.
+/// the canary of a binding of one profile in a host's own process, and
+/// refuses every other canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1274,11 +1291,14 @@ pub struct CanarySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: Option<u8>,
-    /// The tenants whose requests the canary decides.
+    /// The tenants whose requests the canary decides, each by its id. A
+    /// host that states no request's tenant refuses the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("uniqueItems" = true))]
+    #[schemars(inner(length(min = 1)), extend("uniqueItems" = true))]
     pub tenants: Vec<String>,
-    /// A request header that selects the canary.
+    /// A request header that selects the canary: a header of the view's
+    /// list, carried with one of the values, or carried at all where no
+    /// value is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<HeaderMatch>,
 }
@@ -1289,8 +1309,8 @@ pub struct CanarySpec {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Override {
-    /// A request that names a profile of the document is decided by it.
-    /// Under the `single` plan alone.
+    /// A request that names a profile of the document is decided by it:
+    /// on both sides of a pair, whose encode side stays the binding's.
     Allowed,
     /// The binding's profile decides every request: a name is ignored.
     #[default]
@@ -1355,6 +1375,20 @@ impl PlanName {
                 (Phase::Prefill, "prefill"),
                 (Phase::Decode, "decode"),
             ],
+        }
+    }
+
+    /// How a request of the family this plan is the narrowest one for is
+    /// bound: the phase its binding is found by, and the side that
+    /// binding's plan must name. A single request is found by its own
+    /// phase and needs the `single` side. A pair is found by its prefill
+    /// and needs that side. An encode request is found by its pair's
+    /// prefill too, and needs the `encode` side.
+    fn family(self) -> (Phase, &'static str) {
+        match self {
+            Self::Single => (Phase::Single, "single"),
+            Self::PdPair => (Phase::Prefill, "prefill"),
+            Self::Epd => (Phase::Prefill, "encode"),
         }
     }
 }
@@ -1445,7 +1479,7 @@ pub struct BindingSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default
-    /// `locked`). `allowed` is the `single` plan's.
+    /// `locked`). One name speaks for both sides of a pair.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
     /// Fairness admission; reserved in v1.
@@ -1530,10 +1564,40 @@ const MAX_SIGNAL_UNIT: usize = 31;
 /// schema's length is the one `validate::check_signals` takes.
 const SIGNAL_UNIT_PATTERN: &str = "^[!-~]*$";
 
+/// What a stage does when its plugin cannot answer (a trap, an exhausted
+/// budget, a decline without a fallback stage, an open breaker).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum PluginFailure {
+    /// The stage steps aside: a filter keeps every row, a scorer writes a
+    /// flat score, a picker ranks by the combined scores.
+    #[default]
+    Open,
+    /// The decision sheds, naming the stage: a filter empties the pool, a
+    /// picker declines. A scorer has no shed path and writes a flat score
+    /// under either policy.
+    Closed,
+}
+
+/// One plugin the document names: a plugin its process holds loaded. The
+/// entry states no source: a document loads no code and dials no address.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct NamedPlugin {
+    /// What the plugin's stage does when the plugin cannot answer. Absent:
+    /// `open`. `closed` holds for a filter or a picker: it is refused for a
+    /// plugin that a profile names as a scorer.
+    #[serde(skip_serializing_if = "is_default")]
+    pub failure: PluginFailure,
+}
+
 /// The policy specification, version `smg.policy/v1`: what the host builds
 /// into the view, the per-model index settings, the signals its stages
-/// read, the profiles with their stages, the plans' rules and the ordered
-/// bindings. An unknown field at any level is refused by name. The JSON
+/// read, the plugins its profiles name, the profiles with their stages, the
+/// plans' rules and the ordered bindings. An unknown field at any level is
+/// refused by name. The JSON
 /// schema generated from these types does not hold every rule of
 /// validation: a binding can pass the schema while it names a profile the
 /// document never declares, so a document the schema admits can still be
@@ -1586,6 +1650,17 @@ pub struct PolicySpec {
         "propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }
     ))]
     pub signals: BTreeMap<String, SignalSpec>,
+    /// The plugins the document's profiles name, by the name each was
+    /// loaded under in this process. A profile names a plugin as it names
+    /// a stage, at one place: under `filter`, `score` or `pick`, and the
+    /// place says which stage the plugin serves. A name no loaded plugin
+    /// bears is refused, and so is an entry no profile names.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub plugins: BTreeMap<String, NamedPlugin>,
     /// From 1 to 65535 profiles by name, each name of at least one character.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
@@ -1698,6 +1773,15 @@ pub enum SpecError {
     HashIndexNeedsBoundaries { model: String },
     #[error("{path}: {reason}")]
     Reserved { path: String, reason: &'static str },
+    /// A refusal about one entry of the document's `plugins` block. `field`
+    /// is empty where it is about the entry as a whole, and a field of the
+    /// entry behind a dot otherwise.
+    #[error("plugins.{name}{field}: {reason}")]
+    Plugin {
+        name: String,
+        field: &'static str,
+        reason: &'static str,
+    },
     #[error("binding {index}: sessions {name} is not {reason}")]
     BadSessions {
         index: usize,
@@ -1757,7 +1841,18 @@ impl SpecError {
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
             | Self::Reserved { path, .. } => path.clone(),
+            Self::Plugin { name, field, .. } => format!("plugins.{name}{field}"),
             Self::UnknownPreset(_) | Self::NoCanonicalForm(_) => String::new(),
+        }
+    }
+
+    /// The plugin the error is about, where it is about an entry of the
+    /// document's `plugins` block: what a `SpecIssue` carries beside the
+    /// path.
+    pub fn plugin(&self) -> Option<&str> {
+        match self {
+            Self::Plugin { name, .. } => Some(name),
+            _ => None,
         }
     }
 }
@@ -1903,6 +1998,7 @@ impl PolicySpec {
             view: ViewSpec::default(),
             index: BTreeMap::new(),
             signals: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             profiles,
             plans: PlansSpec::default(),
             bindings: Vec::new(),
@@ -1915,6 +2011,46 @@ impl PolicySpec {
     #[must_use]
     pub fn index_for(&self, model: &str) -> Option<(&str, &IndexSpec)> {
         index_matching(&self.index, model)
+    }
+
+    /// Whether the document binds a plan for a family of requests, named
+    /// by the narrowest plan that binds it: a single request under
+    /// `single`, a pair under `pd-pair`, an encode request under `epd`.
+    ///
+    /// It is the engine's rule, read off the document. A request is
+    /// decided by the first binding that covers the phase it is found by
+    /// ([`PlanName::family`]), and declined where that binding's plan has
+    /// no side for it. So an `epd` binding binds a pair, and a binding of
+    /// the single plan that covers the prefill phase binds none.
+    ///
+    /// No model is read. A binding with the side binds the family, for the
+    /// requests it takes. One without it ends the walk where it takes
+    /// every request ([`Match::takes_every_request`]): no binding behind it
+    /// is reached. So the answer is no only where no request of the
+    /// family is bound, whatever its model. No pattern is compared with
+    /// another, so a yes can name a binding that a narrower pattern ahead
+    /// of it covers whole.
+    ///
+    /// A document with no binding binds its one profile to every request
+    /// under the `single` plan, so it binds that family alone.
+    pub(crate) fn binds(&self, family: PlanName) -> bool {
+        if self.bindings.is_empty() {
+            return family == PlanName::Single;
+        }
+        let (phase, side) = family.family();
+        for binding in &self.bindings {
+            let matcher = &binding.matcher;
+            if !(matcher.phase.is_empty() || matcher.phase.contains(&phase)) {
+                continue;
+            }
+            if binding.plan.unwrap_or_default().sides().contains(&side) {
+                return true;
+            }
+            if matcher.takes_every_request() {
+                return false;
+            }
+        }
+        false
     }
 
     /// The JSON schema of the document, generated from these types: the

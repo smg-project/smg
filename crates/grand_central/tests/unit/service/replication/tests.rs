@@ -19,8 +19,8 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::view::WorkerId,
     store::{
-        identity, GatewayId, Journal, MembershipChange, MemoryStore, OutsideLists, Position,
-        StoreCheckpoint, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
+        identity, GatewayId, Journal, MembershipChange, MemoryStore, Position, StoreCheckpoint,
+        WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
 };
 
@@ -270,7 +270,6 @@ fn a_write_the_store_refused_and_an_entry_off_the_journal_tell_nothing() {
     );
     // A gateway's own fact: its veto.
     store.gateway_veto(GatewayId(1), a, Some(now + Duration::from_secs(5)));
-    store.publish(now + Duration::from_secs(1));
     assert_eq!(
         log.head(),
         Position { seq: 1, term: 0 },
@@ -717,26 +716,19 @@ fn twins(standby: &MemoryStore, leader: &MemoryStore) {
         let found = standby.by_key(&row.facts.key).map(|found| found.id);
         assert_eq!(found, Some(row.id), "{}", row.facts.key);
     }
-    let at = later();
-    assert_eq!(pool(standby, at), pool(leader, at));
+    assert_eq!(pool(standby), pool(leader));
 }
 
-/// An instant past the window any earlier read of a pool opened: a second
-/// after the last one handed out, so each read publishes what waits.
-fn later() -> Instant {
-    static READS: AtomicU64 = AtomicU64::new(0);
-    Instant::now() + Duration::from_secs(READS.fetch_add(1, Ordering::SeqCst) + 1)
-}
-
-/// The workers on file that a world of the store lists at `at`, by id:
-/// none of them waits for a membership build. A world holds no row of a
-/// worker, and the rows of record are compared whole by the checkpoint.
-fn pool(store: &MemoryStore, at: Instant) -> Vec<WorkerId> {
-    store.publish(at);
+/// The workers on file that the store's standing world lists, by id. A
+/// world lists its members for a controller alone: in any other build
+/// these are the workers on file. A world holds no row of a worker, and
+/// the rows of record are compared whole by the checkpoint.
+fn pool(store: &MemoryStore) -> Vec<WorkerId> {
     let on_file = store.checkpoint().rows;
     let mut ids: Vec<WorkerId> = on_file.iter().map(|row| row.id).collect();
     ids.sort_unstable();
-    ids.retain(|&id| !store.unlisted(id));
+    #[cfg(feature = "controller")]
+    ids.retain(|&id| store.lists(id));
     ids
 }
 
@@ -787,7 +779,7 @@ fn a_standby_that_follows_holds_the_leaders_tables_and_its_log() {
     let entries = all(&led);
     assert!(entries.len() > 200, "{} entries", entries.len());
     assert_eq!(all(&followed), entries);
-    assert!(!pool(&standby, later()).is_empty());
+    assert!(!pool(&standby).is_empty());
     assert_eq!(standby.term(), 3, "the leader's term, told under its guard");
     assert_eq!(followed.followed(), Some(3));
 }
@@ -982,11 +974,9 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
     store.gateway_veto(ASKER, kept, Some(now + Duration::from_secs(3_600)));
     // Whether the published world hands the asker a held veto on the row.
     let held = |store: &MemoryStore| {
-        let at = later();
-        store.publish(at);
         let world = store.snapshot();
         let listed = [(kept, 0)];
-        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, at);
+        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, now);
         standing.any(|veto| veto.held)
     };
     assert!(held(&store));
@@ -999,46 +989,6 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
         store.upsert(facts("http://gone:8000", 1)),
         MembershipChange::Registered { id: gone }
     );
-}
-
-#[test]
-fn a_restore_reads_each_row_it_brings_under_the_lists_and_carries_no_field() {
-    // A generation that lists one zone: a member outside it is counted.
-    let listing = || {
-        let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
-        document.generation = 1;
-        document.view.zones = vec!["east".to_owned()];
-        AppliedSpec::validate(&document).expect("the document validates")
-    };
-    // Two leaders admit one key in two zones: each mints the same id at
-    // the same revision.
-    let lead = |zone: &str| {
-        let (leader, _led) = journaled(64);
-        leader.set_term(1);
-        let member = WorkerFacts {
-            zone: Some(zone.to_owned()),
-            ..facts("http://a:8000", 1)
-        };
-        let id = leader.upsert(member).id();
-        let at = revision(&leader, id);
-        (leader, id, at)
-    };
-    let (inside, id, at) = lead("east");
-    let (outside, again, revised) = lead("west");
-    assert_eq!((again, revised), (id, at));
-    let (standby, _log) = journaled(64);
-    standby.apply(listing()).expect("applied");
-    assert!(standby.restore_from(inside.checkpoint()));
-    assert_eq!(standby.outside_lists(), OutsideLists::default());
-    // The next cut brings a row at the id and the revision the standby's
-    // world read one at, in the other zone. No field of the row that left
-    // is carried: the row is read under the lists again.
-    assert!(standby.restore_from(outside.checkpoint()));
-    let counted = OutsideLists {
-        engines: 0,
-        zones: 1,
-    };
-    assert_eq!(standby.outside_lists(), counted);
 }
 
 #[test]

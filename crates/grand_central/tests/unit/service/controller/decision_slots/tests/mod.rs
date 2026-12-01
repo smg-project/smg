@@ -295,7 +295,6 @@ pub(crate) fn written_ready(
     let written = objects.upsert(store, facts, Registrant::Control);
     let written = written.expect("the store takes the write");
     let id = written.id();
-    store.publish_now();
     if matches!(
         written,
         MembershipChange::Registered { .. } | MembershipChange::Replaced { .. }
@@ -1643,7 +1642,6 @@ async fn a_worker_told_out_of_rotation_is_passed_over_with_no_publication() {
     for out in [WorkerStatus::NotReady, WorkerStatus::Draining] {
         let mut bed = bed(Some(preset("round_robin", 1)), true, (1, 8), []);
         let stays = bed.workers[0];
-        assert_eq!(bed.store.publish_due(), None, "no build waits");
         let published = bed.store.publications();
         for other in [bed.workers[1], bed.workers[2]] {
             set_status(&bed, other, out);

@@ -87,7 +87,7 @@ use smg_worker::{
 };
 
 pub use self::single::decide;
-pub(crate) use self::single::decide_by_canary;
+pub(crate) use self::single::{decide_by_canary, decide_by_request};
 use super::{
     demands::{DemandFacts, Demands, UnmetDemand},
     framework::{Engine, Scratch, WholeRows},
@@ -228,6 +228,9 @@ pub struct Live<'a> {
     /// Whether nobody reads the best rows of the decision's trace
     /// ([`Self::unread`]).
     unread: bool,
+    /// Whether the decision's caller reads its first target and no other
+    /// ([`Self::first_alone`]).
+    first_alone: bool,
     /// The list's own word, where the decision is over one list
     /// ([`Self::turning`]).
     word: Option<&'a AtomicU64>,
@@ -274,6 +277,7 @@ impl<'a> Live<'a> {
             counted_key: session_key.filter(|_| needs.session_in_flight),
             sessions: needs.active_sessions,
             unread: false,
+            first_alone: false,
             word: None,
             rest: false,
         }
@@ -288,8 +292,11 @@ impl<'a> Live<'a> {
     /// says, of the process's word of published states
     /// ([`published_word`]), that every list of the decision stands under
     /// it ([`PoolRecords::stands`]) and that its host states no veto beside
-    /// the rows. The word is read here, ahead of every question a list asks
-    /// its workers under it and of every record the decision writes.
+    /// the rows. An encode request's caller says no there as well for a
+    /// request its pass may spread: the spread reads each encoder's count
+    /// of requests under every profile. The word is read here, ahead of
+    /// every question a list asks its workers under it and of every record
+    /// the decision writes.
     ///
     /// Every list, because the engine's rule for an emptied pool picks by
     /// the count in flight, also of rows that carry no veto: it steers
@@ -301,6 +308,12 @@ impl<'a> Live<'a> {
             rest: stands && stand(published_word()),
             ..self
         }
+    }
+
+    /// Whether the decision's records are written at rest
+    /// ([`Self::rested_where`]).
+    pub(crate) const fn rests(&self) -> bool {
+        self.rest
     }
 
     /// Whether a list the decision writes behind a call of its host is
@@ -336,6 +349,21 @@ impl<'a> Live<'a> {
     pub(crate) fn turning(self, word: &'a AtomicU64) -> Self {
         Self {
             word: Some(word),
+            ..self
+        }
+    }
+
+    /// These reads for a decision whose caller reads its first target and
+    /// no other, where `first_alone`: the engine's own call on its first
+    /// ask, of a request that states no rule of its route, where nobody
+    /// reads the decision's best rows ([`Self::unread`]) and the document
+    /// names no shadow. The front that runs the decision states the word
+    /// to the engine's scratch ([`Scratch::first_alone`]), which the
+    /// borrow of the thread's buffers hands it cleared.
+    #[must_use]
+    pub(crate) fn first_alone(self, first_alone: bool) -> Self {
+        Self {
+            first_alone,
             ..self
         }
     }
@@ -743,6 +771,26 @@ pub struct PoolRecords {
     /// The claim to ask the list's workers ([`Self::ask`]): taken by one
     /// compare and exchange and never waited for, as the conversion's is.
     asking: Mutex<()>,
+    /// The instant on the decision clock, in microseconds, before which
+    /// no pair over this list as its prefills is asked by its draws
+    /// ([`Self::pair_drawn_now`]). Zero from the list's build: no instant
+    /// stands before it.
+    ///
+    /// One writer: a pair's draw whose question of its host's admission
+    /// answers no ([`Self::decide_pair_drawn`]). It stores its request's
+    /// instant and the window's length, a sum that saturates. One reader:
+    /// the word a pair's decision asks ahead of the road to its draws,
+    /// behind that word's other tests ([`Self::pair_drawn_now`]). So a
+    /// host that refuses a place pays the draw's wasted road once a
+    /// window, and a decision that is told no, or that draws, writes
+    /// nothing here.
+    ///
+    /// The instant is the host's own, as the request carries it
+    /// ([`RequestFacts::now_micros`](crate::engine::view::RequestFacts::now_micros)).
+    /// Two limits follow, each of speed alone. Under a host that hands
+    /// one instant to every decision a window never ends. A decision
+    /// stamped long before it is decided may write a window already past.
+    no_draw_before: AtomicU64,
     /// The key of the list's rows in their order, as a rotation keys the
     /// rows a pass kept: made once, here, and said to the engine's scratch
     /// with the rows a decision wrote whole ([`Self::whole_rows`]).
@@ -869,6 +917,7 @@ impl PoolRecords {
             serial: serial(),
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
+            no_draw_before: AtomicU64::new(0),
         }
     }
 
@@ -1714,7 +1763,9 @@ impl<'a> Singly<'a> {
     /// Writes into `row` the record of the worker `fixed` is the fixed
     /// half of: from the list's rows of the decision's snapshot where the
     /// list holds them, and by a look-up of the worker's own report where
-    /// it does not. What the worker object says is read here either way.
+    /// it does not. What the worker object says is read here either way,
+    /// or written ready by a decision whose records rest
+    /// ([`Live::object`]).
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
         let at = fixed.position as usize;
@@ -1836,7 +1887,9 @@ thread_local! {
 /// A live decision and the shadow profile decided behind it on this
 /// borrow share the word: the front states it once, for both. Its word on
 /// the rows written whole is taken back here too ([`Scratch::whole`]): a
-/// front states it behind its write, for the decisions of this borrow.
+/// front states it behind its write, for the decisions of this borrow. So
+/// is the word of a caller that reads a decision's first target alone
+/// ([`Live::first_alone`]), which no front states beside a shadow.
 #[inline]
 fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
     // The key's own call hands out the pointer alone: what a decision
@@ -1848,6 +1901,7 @@ fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
         return decide(&mut Buffers::default());
     };
     buffers.scratch.unread(false);
+    buffers.scratch.first_alone(false);
     buffers.scratch.no_whole();
     decide(&mut buffers)
 }

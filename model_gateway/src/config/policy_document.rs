@@ -8,6 +8,11 @@
 //! with the gateway's tenant header denied to it. No request path calls
 //! this module.
 //!
+//! The table of stages is made here too (`RouterConfig::hosted_stages`),
+//! with the gateway's word that it lends its ring to the engine. The
+//! settings are asked over that table, and the document is validated over
+//! it.
+//!
 //! The routing settings are described twice: by this crate's configuration
 //! types, which the flags, the configuration file and the bindings fill, and
 //! by the Grand Central crate's input type. The map below ties the two. It takes
@@ -15,13 +20,13 @@
 //! no `..`, so a setting added to one of them does not build until the map
 //! carries it.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use smg_grand_central::{
     document::{
-        AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LoadMetricSetting, ModeSettings,
-        OverloadSpec, Pairing, PolicySettings, PolicySpec, RoutingKeyOverrideSettings,
-        RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
+        AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
+        ModeSettings, OverloadSpec, Pairing, PolicySettings, PolicySpec,
+        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
     },
     engine::Phase,
     stages::StageRegistry,
@@ -51,8 +56,17 @@ impl RouterConfig {
     /// document where it is applied, and names there a stage its build
     /// does not run yet. What the settings check ahead of that is said at
     /// [`RoutingSettings::policy_document`].
+    ///
+    /// The settings are asked as a gateway's own process says them: over
+    /// its stock table of stages (`Self::stock_stages`), which says that
+    /// the gateway lends its ring. A prefix ring then stands beside any
+    /// block size. A standalone controller keeps its own ring and counts
+    /// it in blocks: its check refuses a ring whose depth holds no whole
+    /// block of the size, and it keys short a ring whose depth ends on
+    /// none.
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
-        self.routing_settings().policy_document()
+        self.routing_settings()
+            .policy_document_in(Self::stock_stages())
     }
 
     /// The policy document this configuration says, with a policy of its
@@ -70,7 +84,8 @@ impl RouterConfig {
         &self,
         labels: &BTreeMap<String, String>,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        self.routing_settings().policy_document_with_labels(labels)
+        self.routing_settings()
+            .policy_document_with_labels_in(labels, Self::stock_stages())
     }
 
     /// The document this gateway runs. Without a supplied document, it is
@@ -79,8 +94,33 @@ impl RouterConfig {
     /// configuration's document for this mode. A conflict names the first
     /// difference and the two values.
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
+        self.policy_document_in_force_over(Self::stock_stages())
+    }
+
+    /// [`Self::policy_document_in_force`] with the settings asked over
+    /// `stages`, a table of [`Self::hosted_stages`]. The start asks over
+    /// the table it validates the document over, so the settings' planner
+    /// and the check read one table.
+    pub(crate) fn policy_document_in_force_over(
+        &self,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
         let defaults = Self::default().routing_settings();
-        self.routing_settings().policy_document_in_force(&defaults)
+        self.routing_settings()
+            .policy_document_in_force_in(&defaults, stages)
+    }
+
+    /// The families of requests this gateway serves that `document`, its
+    /// document in force, binds no plan for, each with the settings' own
+    /// refusal where they have one ([`RoutingSettings::left_out_in`]). The
+    /// settings are asked over `stages`, the table the document was
+    /// validated over. The start says the families in one line.
+    pub(crate) fn left_out(
+        &self,
+        document: &PolicySpec,
+        stages: &StageRegistry,
+    ) -> Result<Vec<LeftOut>, RoutingSettingsError> {
+        self.routing_settings().left_out_in(document, stages)
     }
 
     /// Whether Grand Central places this process's requests. It does
@@ -115,12 +155,58 @@ impl RouterConfig {
     /// mean states too.
     pub(crate) fn pd_pairing_in_force(&self) -> PdPairingMode {
         match &self.policy_spec {
-            Some(document) if self.engine_decides() => match document.plans.pd_pair.pairing {
-                Pairing::Off => PdPairingMode::Off,
-                Pairing::Lenient => PdPairingMode::Lenient,
-                Pairing::Strict => PdPairingMode::Strict,
-            },
+            Some(document) if self.engine_decides() => Self::pd_pairing_of(document),
             _ => self.pd_pairing_mode,
+        }
+    }
+
+    /// How strictly `document` pairs a prefill with a decode, in this
+    /// gateway's form: its `plans.pd-pair.pairing`, which a document with
+    /// no pair plan says by the plan's default. No setting of a
+    /// configuration is read. A start reads its supplied document's word
+    /// here ([`Self::pd_pairing_in_force`]), and a gateway under a
+    /// controller the word of each document that controller pushes, where
+    /// the document takes force.
+    pub(crate) fn pd_pairing_of(document: &PolicySpec) -> PdPairingMode {
+        match document.plans.pd_pair.pairing {
+            Pairing::Off => PdPairingMode::Off,
+            Pairing::Lenient => PdPairingMode::Lenient,
+            Pairing::Strict => PdPairingMode::Strict,
+        }
+    }
+
+    /// The shed word `document`'s `overload` blocks say to this gateway's
+    /// routes, which read one word for the process. A binding with no
+    /// block says the block's default, and so does a document with no
+    /// binding. No setting of a configuration is read.
+    ///
+    /// A document whose bindings differ on the word says no one word. It
+    /// is answered in the words a start refuses it with
+    /// ([`Self::supplied_overload_words`]): the path of the first binding
+    /// that differs from the first, with both values.
+    ///
+    /// A gateway under a controller reads here the word of each document
+    /// that controller pushes, where the document takes force: on the two
+    /// targets that build the controller's client. A start reads its
+    /// supplied document's word beside the switch, in one pass.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
+        let stock = OverloadSpec::default().shed_when_all_vetoed;
+        let mut words = document.bindings.iter().map(|binding| {
+            binding
+                .overload
+                .as_ref()
+                .map_or(stock, |block| block.shed_when_all_vetoed)
+        });
+        let first = words.next().unwrap_or(stock);
+        match (1..).zip(words).find(|(_, word)| *word != first) {
+            Some((at, word)) => Err(overload_word_differs(
+                at,
+                "shed_when_all_vetoed",
+                word,
+                ONE_SHED_WORD,
+            )),
+            None => Ok(first),
         }
     }
 
@@ -181,7 +267,7 @@ impl RouterConfig {
                     at,
                     "shed_when_all_vetoed",
                     block.shed_when_all_vetoed,
-                    "a gateway's routes read one shed word for the process",
+                    ONE_SHED_WORD,
                 ));
             }
         }
@@ -195,6 +281,37 @@ impl RouterConfig {
             protection: first.enabled,
             shed: first.shed_when_all_vetoed,
         }))
+    }
+
+    /// The table of stages this gateway checks a policy document over:
+    /// `own`, the table a build of the host's own handed in, or the stock
+    /// one, with the gateway's word that it lends its ring
+    /// ([`StageRegistry::lending_rings`]).
+    ///
+    /// The word is the gateway's to say. It hands the engine the model's
+    /// hash ring with every request whose decision places by a ring (the
+    /// placement's `ModelRing`): a single request's, a pair's and three
+    /// sides', a later attempt's too. A prefix ring of its document then
+    /// keys a prompt by its head in tokens, as the classic policy does,
+    /// and reads no block. So the check holds such a ring's depth to no
+    /// block size, in a profile the lent ring places
+    /// ([`StageRegistry::lending_rings`]).
+    ///
+    /// Every table this process checks a document over is made here: the
+    /// start's, the one the maker of later specs keeps and the one the
+    /// launcher's print reads. The routing settings are asked over the
+    /// same table, so the planner and the check read one word. The test
+    /// harness makes the table a test lends here too, as the start makes
+    /// a host's.
+    pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
+        own.unwrap_or_else(StageRegistry::builtin).lending_rings()
+    }
+
+    /// The stock table as [`Self::hosted_stages`] makes it, built once for
+    /// the process: the table of a gateway whose host handed in none.
+    pub(crate) fn stock_stages() -> &'static StageRegistry {
+        static STOCK: LazyLock<StageRegistry> = LazyLock::new(|| RouterConfig::hosted_stages(None));
+        &STOCK
     }
 
     /// Validates the document over `stages`, with the gateway's own
@@ -237,11 +354,11 @@ impl RouterConfig {
 
     /// The checked spec this gateway hosts with a set of labels, numbered
     /// `generation`: the document of [`Self::policy_document_with_labels`]
-    /// under that number, validated over `stages` as the start validates
-    /// its own ([`Self::hosted_policy`]). `stages` is the table the start
-    /// was handed, or the stock one: an engine keeps a profile's stages
-    /// from one spec to the next only where both were validated over the
-    /// stock table or over one table of the host's own.
+    /// under that number, asked over `stages` and validated over it as the
+    /// start validates its own ([`Self::hosted_policy`]). `stages` is the
+    /// table the start was handed, or the stock one: an engine keeps a
+    /// profile's stages from one spec to the next only where both were
+    /// validated over the stock table or over one table of the host's own.
     ///
     /// The document is answered beside its checked spec, so a caller that
     /// reads both builds it once. The trees the engine is lent are sized by
@@ -256,7 +373,8 @@ impl RouterConfig {
         generation: u64,
         stages: &StageRegistry,
     ) -> Result<(PolicySpec, AppliedSpec), String> {
-        let mut document = match self.policy_document_with_labels(labels) {
+        let settings = self.routing_settings();
+        let mut document = match settings.policy_document_with_labels_in(labels, stages) {
             Ok(document) => document,
             Err(RoutingSettingsError::Label { reason, .. }) => return Err(reason),
             Err(refused) => return Err(refused.to_string()),
@@ -353,9 +471,13 @@ impl RouterConfig {
     }
 }
 
-/// The refusal of a supplied document whose binding `at` says `said` under
+/// Why the bindings of a gateway's document say the shed word once.
+const ONE_SHED_WORD: &str = "a gateway's routes read one shed word for the process";
+
+/// What is said of a document whose binding `at` says `said` under
 /// `field` of its `overload` block where the first binding says the other
-/// word. `one` is why a gateway reads the word once.
+/// word: a start's refusal of a supplied one, and the warning beside a
+/// pushed one. `one` is why a gateway reads the word once.
 fn overload_word_differs(at: usize, field: &str, said: bool, one: &str) -> String {
     format!(
         "bindings[{at}].overload.{field} = {said} is not the {} bindings[0] says, by its block or the block's default: {one}, so the bindings of its document say one word",
@@ -1524,11 +1646,15 @@ mod tests {
     }
 
     /// A gateway of many routers in the encode mode starts under a main
-    /// policy the controller's check refuses: a prefix ring the view carries
-    /// no block for, or a cache-aware setting the build does not run. The
-    /// validator takes the configuration, and the document the gateway hosts
-    /// is the mode's three sides alone, as it was before the mode bound a
-    /// single request. A main policy the check takes binds one.
+    /// policy its check refuses: a cache-aware setting the build does not
+    /// run. The validator takes the configuration, and the document the
+    /// gateway hosts is the mode's three sides alone, as it was before the
+    /// mode bound a single request. A main policy the check takes binds one.
+    /// So does a main prefix ring of any depth and over any boundary, which
+    /// the stock check holds to the view's blocks: the gateway lends its
+    /// ring, and its own table of stages says so
+    /// (`RouterConfig::hosted_stages`). The document is checked as the start
+    /// checks it, over that table.
     #[test]
     fn an_encode_gateway_of_many_routers_starts_under_a_main_policy_the_check_refuses() {
         use crate::config::validation::ConfigValidator;
@@ -1559,16 +1685,22 @@ mod tests {
             policy
         };
         for (row, policy, bindings) in [
-            ("a main ring of 15 tokens", ring(15, vec![]), 1),
-            ("a main ring of 4112 tokens", ring(4112, vec![]), 1),
-            ("a main ring over a boundary of 8", ring(256, vec![8]), 1),
+            ("a main ring of 15 tokens", ring(15, vec![]), 2),
+            ("a main ring of 8 tokens", ring(8, vec![]), 2),
+            (
+                "a main ring of 8 tokens over a boundary of 4096",
+                ring(8, vec![4096]),
+                2,
+            ),
+            ("a main ring of 4112 tokens", ring(4112, vec![]), 2),
+            ("a main ring over a boundary of 8", ring(256, vec![8]), 2),
             (
                 "a main ring over a boundary of 8192",
                 ring(256, vec![8192]),
-                1,
+                2,
             ),
             ("a main ring of 256 tokens", ring(256, vec![]), 2),
-            ("an overlap decay", cached("overlap_decay"), 1),
+            ("an overlap decay", cached("overlap_decay"), 2),
             (
                 "a selection temperature",
                 cached("selection_temperature"),
@@ -1601,7 +1733,7 @@ mod tests {
             let document = config
                 .policy_document_in_force()
                 .expect("the settings' document");
-            let hosted = config.hosted_policy(&document, &StageRegistry::builtin());
+            let hosted = config.hosted_policy(&document, RouterConfig::stock_stages());
             assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
             assert_eq!(document.bindings.len(), bindings, "{row}");
         }

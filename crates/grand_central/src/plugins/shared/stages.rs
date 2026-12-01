@@ -36,7 +36,11 @@ use crate::{
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
         view::{Candidate, Constraints, RequestFacts},
     },
-    stages::{lifecycle::Lifecycle, pickers::Best},
+    stages::{
+        lifecycle::Lifecycle,
+        pickers::Best,
+        registry::{PluginHold, StageKind},
+    },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
@@ -115,6 +119,65 @@ pub trait BoundPlugin: DecisionScope + 'static {
     fn observe_released(&self, lease: &Lease, reason: ReleaseReason);
     fn observe_membership(&self, change: &Membership<'_>);
     fn observe_signal(&self, signal: &Signal<'_>);
+}
+
+/// A loaded plugin as a stage catalog takes it
+/// ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)). This
+/// crate's plugin kinds implement it. It is public for the catalog's bound
+/// and no public path names it.
+pub trait Loaded: Send + Sync + 'static {
+    /// What the plugin binds to one place of a profile.
+    type Bound: BoundPlugin;
+    /// The name the plugin was loaded under: a document names the plugin
+    /// by it.
+    fn name(&self) -> &'static str;
+    /// The kinds of lifecycle event the plugin's row lists.
+    fn observes(&self) -> EventSet;
+    /// One engine build's hold on the plugin. Each call binds the plugin to
+    /// one more place of the build's profiles, and the places of one build
+    /// share one observer of the lifecycle.
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<Self::Bound>>;
+    /// Whether the plugin said, when it was loaded, that it serves a stage
+    /// of `kind`. Validation refuses a document that names the plugin at a
+    /// place of a kind it does not serve. A plugin kind whose plugins serve
+    /// all three keeps this answer.
+    fn serves(&self, kind: StageKind) -> bool {
+        let _ = kind;
+        true
+    }
+}
+
+/// One engine build's hold on a loaded plugin, as the validator asks it for
+/// the stage of a place: the adapters of this file over a binding of the
+/// place's own, with no fallback stage, under the failure word the document
+/// writes. Beside the binder stand whether the plugin's row lists a
+/// lifecycle event, and the plugin's word on each kind of stage it serves.
+pub(crate) struct BuildHold<B>(
+    pub(crate) Box<dyn Fn() -> Arc<B>>,
+    pub(crate) bool,
+    pub(crate) Box<dyn Fn(StageKind) -> bool>,
+);
+
+impl<B: BoundPlugin> PluginHold for BuildHold<B> {
+    fn listens(&self) -> bool {
+        self.1
+    }
+
+    fn serves(&self, kind: StageKind) -> bool {
+        (self.2)(kind)
+    }
+
+    fn filter(&self, failure: Failure) -> Box<dyn Filter> {
+        Box::new(PluginFilter::new((self.0)(), None).failing(failure))
+    }
+
+    fn scorer(&self) -> Box<dyn Scorer> {
+        Box::new(PluginScorer::new((self.0)(), None))
+    }
+
+    fn picker(&self, failure: Failure) -> Box<dyn Picker> {
+        Box::new(PluginPicker::new((self.0)(), None).failing(failure))
+    }
 }
 
 /// What one adapter needs from the host: its plugin's declared needs and
@@ -206,6 +269,9 @@ pub struct PluginFilter<B> {
     bound: Arc<B>,
     fallback: Option<Box<dyn Filter>>,
     soft: bool,
+    /// The failure word of a document that names the plugin, where one
+    /// does: the plugin's row's own otherwise.
+    failure: Option<Failure>,
 }
 
 impl<B: BoundPlugin> PluginFilter<B> {
@@ -215,6 +281,7 @@ impl<B: BoundPlugin> PluginFilter<B> {
             bound,
             fallback,
             soft: false,
+            failure: None,
         }
     }
 
@@ -222,6 +289,18 @@ impl<B: BoundPlugin> PluginFilter<B> {
     pub fn soft(mut self, soft: bool) -> Self {
         self.soft = soft;
         self
+    }
+
+    /// The stage fails as `failure` says, whatever its plugin's row says.
+    pub(crate) fn failing(mut self, failure: Failure) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+
+    /// What the stage does where its plugin does not answer and it has no
+    /// fallback: the word it was given, or its plugin's row's.
+    fn failure(&self) -> Failure {
+        self.failure.unwrap_or_else(|| self.bound.failure())
     }
 }
 
@@ -235,7 +314,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
             Ok(keep) => keep,
             Err(Fallback) => match &self.fallback {
                 Some(fallback) => fallback.keep(facts, candidate, cx),
-                None => self.bound.failure() == Failure::Open,
+                None => self.failure() == Failure::Open,
             },
         }
     }
@@ -260,7 +339,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
             Err(Fallback) => match &self.fallback {
                 Some(fallback) => fallback.retain(facts, candidates, cx, kept),
                 None => {
-                    if self.bound.failure() == Failure::Closed {
+                    if self.failure() == Failure::Closed {
                         kept.clear();
                     }
                 }
@@ -350,6 +429,9 @@ pub struct PluginPicker<B> {
     /// Whether the fallback said it keeps load reports where this adapter
     /// was made ([`Lifecycle::keeps_loads`]).
     keeps: bool,
+    /// The failure word of a document that names the plugin, where one
+    /// does: the plugin's row's own otherwise.
+    failure: Option<Failure>,
 }
 
 impl<B: BoundPlugin> PluginPicker<B> {
@@ -366,7 +448,20 @@ impl<B: BoundPlugin> PluginPicker<B> {
             fallback,
             forwards,
             keeps,
+            failure: None,
         }
+    }
+
+    /// The stage fails as `failure` says, whatever its plugin's row says.
+    pub(crate) fn failing(mut self, failure: Failure) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+
+    /// What the stage does where its plugin does not answer and it has no
+    /// fallback: the word it was given, or its plugin's row's.
+    fn failure(&self) -> Failure {
+        self.failure.unwrap_or_else(|| self.bound.failure())
     }
 }
 
@@ -405,7 +500,7 @@ impl<B: BoundPlugin> Picker for PluginPicker<B> {
         match &self.fallback {
             Some(fallback) => fallback.pick(facts, candidates, kept, scores, band, out),
             None => {
-                if self.bound.failure() == Failure::Open {
+                if self.failure() == Failure::Open {
                     Best.pick(facts, candidates, kept, scores, band, out);
                 }
             }

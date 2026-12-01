@@ -31,6 +31,87 @@ pub(crate) fn kept(n: u32) -> Vec<u32> {
     (0..n).collect()
 }
 
+/// A request unlike the default one ([`RequestFacts::default`]) in every
+/// fact but its seed and the decision's instant, which are `seed` and
+/// `now_micros`. A stage that says it reads no other fact of a request
+/// ([`Scorer::reads_request`], [`Picker::reads_request`]) answers this
+/// request as it answers the default one of that seed and instant.
+///
+/// Written with no base: a fact the record gains is stated here before
+/// the crate's cases build.
+pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'static> {
+    use crate::{
+        engine::view::{
+            AffinityFacts, AffinityRows, HashKind, Header, Identity, MediaCounts, ModelFingerprint,
+            Phase,
+        },
+        load::signals::SignalCells,
+        policies::consistent_hashing::LentRing,
+    };
+
+    /// A ring that puts every key at one position and names no worker.
+    #[derive(Debug)]
+    struct Empty;
+
+    impl LentRing for Empty {
+        fn position(&self, _: &str) -> u64 {
+            23
+        }
+
+        fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
+    }
+
+    let held = AffinityFacts {
+        overlap_blocks: 3,
+        predicted_blocks: 2,
+        ..AffinityFacts::default()
+    };
+    let cells: &'static SignalCells = Box::leak(Box::default());
+    let ring: &'static dyn LentRing = &Empty;
+    let header = Header {
+        name: 1,
+        value: "a-value",
+    };
+    RequestFacts {
+        model: "another-model",
+        namespace_seed: 7,
+        tenant: Identity::plain("a-tenant"),
+        priority: -3,
+        streaming: true,
+        max_output_tokens: 512,
+        prompt_tokens: 4_096,
+        block_hashes: &[11, 12, 13],
+        hash_kind: HashKind::Text,
+        session_key: Identity::plain("a-session"),
+        phase: Phase::Decode,
+        attempt: 2,
+        tried: &[WorkerId(1_000)],
+        budget_micros: 5,
+        headers: Box::leak(Box::new([header])),
+        media: MediaCounts {
+            images: 1,
+            audio: 1,
+            video: 1,
+            bytes: 9,
+        },
+        seed,
+        block_size: 64,
+        prompt_chars: 100,
+        prompt_bytes: 120,
+        now_micros,
+        session_counted: true,
+        affinity: Box::leak(Box::new([held])),
+        named: Some(AffinityRows::default()),
+        model_fingerprint: ModelFingerprint::of("another-model"),
+        signal_cells: Some(cells),
+        client_key: 9,
+        ring: Some(ring),
+        ring_positions: &[21],
+        decode_ring_positions: Some(&[22]),
+        session_key_from_rid: true,
+    }
+}
+
 #[test]
 fn a_report_age_limit_preserves_the_stages_methods() {
     #[derive(Debug, Default)]
@@ -102,6 +183,9 @@ fn a_report_age_limit_preserves_the_stages_methods() {
         fn row_wise(&self) -> bool {
             true
         }
+        fn weighs_every_holder(&self) -> bool {
+            true
+        }
         fn front_wise(&self) -> bool {
             true
         }
@@ -132,6 +216,9 @@ fn a_report_age_limit_preserves_the_stages_methods() {
                 loads: true,
                 ..Needs::default()
             }
+        }
+        fn reads_request(&self) -> bool {
+            false
         }
         fn balances_load_against_affinity(&self) -> bool {
             true
@@ -223,11 +310,17 @@ fn a_report_age_limit_preserves_the_stages_methods() {
     assert_eq!(score(wrapped.as_ref()), score(&bare));
     assert_eq!(score_front(wrapped.as_ref()), score_front(&bare));
     assert_eq!(wrapped.row_wise(), bare.row_wise());
+    assert!(bare.weighs_every_holder());
+    assert!(wrapped.weighs_every_holder());
     assert_eq!(wrapped.front_wise(), bare.front_wise());
     assert_eq!(wrapped.owns(), bare.owns());
     assert_eq!(own(wrapped.as_ref()), own(&bare));
     assert_eq!(wrapped.spread(), bare.spread());
     assert_eq!(wrapped.needs(), bare.needs());
+    // The limit reads the decision's instant and no fact of the request:
+    // what is read of a request under it is what its stage reads.
+    assert!(!bare.reads_request());
+    assert!(!wrapped.reads_request());
     assert!(bare.balances_load_against_affinity());
     assert!(wrapped.balances_load_against_affinity());
     assert!(std::ptr::addr_eq(

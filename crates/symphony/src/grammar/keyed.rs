@@ -183,6 +183,14 @@ mod tests {
         testing::{tool, weather_tools},
     };
 
+    /// The tags of the calls of a required turn on a table that says the text its template writes
+    /// between two calls: the calls repeat, that text allowed after each.
+    fn required_calls(payload: &serde_json::Value) -> &[serde_json::Value] {
+        payload["format"]["content"]["elements"][0]["elements"]
+            .as_array()
+            .expect("the calls' tags")
+    }
+
     #[test]
     fn ling_writes_each_call_with_the_templates_newlines() {
         // Ling's template: `<tool_call>` and the name, a newline, then per argument `<arg_key>`,
@@ -200,12 +208,15 @@ mod tests {
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
+        // The table says the newline its template writes between two calls: required calls repeat
+        // with that newline allowed after each, and no other text.
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
-                "tags": [
+                "type": "plus",
+                "content": {"type": "sequence", "elements": [{"type": "or", "elements": [
                     {
                         "type": "tag",
                         "begin": "<tool_call>get_weather\n",
@@ -249,8 +260,7 @@ mod tests {
                         ]}},
                         "end": "\n</tool_call>",
                     },
-                ],
-                "at_least_one": true,
+                ]}, newline, newline]},
             }})
         );
     }
@@ -265,7 +275,7 @@ mod tests {
             .grammar(&[tool("ping", value!({"type": "object"}))], true, false)
             .expect("a grammar")
             .payload();
-        let tag = &payload["format"]["tags"][0];
+        let tag = &required_calls(&payload)[0];
         let written = format!(
             "{}{}",
             tag["begin"].as_str().expect("begin"),
@@ -284,7 +294,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let tags = payload["format"]["tags"].as_array().expect("two tags");
+        let tags = required_calls(&payload);
         assert_eq!(tags[0]["begin"], "<tool_call>get_weather\n");
         assert_eq!(tags[0]["end"], "</tool_call>");
         let pairs = tags[0]["content"]["elements"]
@@ -317,7 +327,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let tags = payload["format"]["tags"].as_array().expect("two tags");
+        let tags = required_calls(&payload);
         assert_eq!(tags[0]["begin"], "<longcat_tool_call>get_weather\n");
         assert_eq!(tags[0]["end"], "</longcat_tool_call>");
         let pairs = tags[0]["content"]["elements"]

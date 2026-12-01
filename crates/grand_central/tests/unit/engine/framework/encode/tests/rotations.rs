@@ -42,11 +42,13 @@ fn the_encoders_offered_under_two_classes_turn_rotations_apart() {
     }
 }
 
-/// Two cuts of the prefills are two lists of one pool: two kinds of media,
-/// each served by a class of its own, alternate, and each kind's requests
-/// reach every prefill of its class. A side's run is a whole pass too.
+/// The prefills of two classes are two sets of one list's rows: two kinds
+/// of media, each served by a class of its own, alternate, and each
+/// kind's requests reach every prefill of its class. A side held to
+/// places runs its whole pass, which turns a rotation by the rows it
+/// keeps.
 #[test]
-fn two_cuts_of_the_prefills_turn_rotations_apart() {
+fn the_prefills_of_two_classes_turn_rotations_apart() {
     for size in TURNED {
         let engine = turning();
         // The first encoder takes images and the second references.

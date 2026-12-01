@@ -9,9 +9,9 @@
 //!
 //! A frame is read whole before its first write. One that reads wrong is
 //! refused by its field's name and writes nothing. A lease the store does
-//! not hold is no error: its dispatch deadline may have ended it, or the
-//! gateway decided that request itself. Nor is a ticket: this build
-//! issues none, so the one a `Released` names is one it does not hold.
+//! not hold is no error: its dispatch deadline may have ended it. Nor is a
+//! ticket: this build issues none, so the one a `Released` names is one it
+//! does not hold.
 //!
 //! What a frame says of a lease is handed to the leases' file, never
 //! written by its session ([`MemoryStore::hand`]): the file's decider
@@ -36,6 +36,20 @@
 //! place, so a worker whose requests keep failing is held back for every
 //! gateway.
 //!
+//! A frame under a gateway's own id goes another road ([`own`]). Such an
+//! id is one the gateway's own engine minted, for a request the gateway
+//! placed itself: no lease on file stands under it. The frame is read
+//! whole, as any, and handed to no file. A completion under such an id is
+//! recorded on the served worker's breaker where its session reads it
+//! ([`ended_own`]): the worker has an object here, of the role the frame's
+//! side names. A dispatch and a release under such an id say nothing a
+//! controller counts.
+//!
+//! The two roads keep no order between them. An end under a lease is
+//! recorded where its file applies it, and an end under an own id where
+//! its session reads it. So a gateway's good end under a lease can be
+//! counted behind a failed end it sent later under its own id.
+//!
 //! A pair's lease stands under one id: its record is the prefill side,
 //! and its decode side is filed beside the record. A frame moves the
 //! side it names: the engine is told of that side alone,
@@ -47,11 +61,14 @@
 use std::{sync::Arc, time::Instant};
 
 use tonic::Status;
-use tracing::error;
+use tracing::{debug, error};
 
 use super::lease_words;
 use crate::{
-    engine::{decision_slot::DecisionSlot, view::WorkerId},
+    engine::{
+        decision_slot::DecisionSlot,
+        view::{Role, WorkerId},
+    },
     service::proto::{
         self,
         completed::Class,
@@ -63,6 +80,7 @@ use crate::{
 };
 
 /// A `Dispatched` frame: the gateway's lease moves to dispatched at `now`.
+/// Under a gateway's own id the frame is handed to no file ([`own`]).
 ///
 /// # Errors
 ///
@@ -74,11 +92,16 @@ pub(crate) fn dispatched(
     now: Instant,
 ) -> Result<(), Status> {
     let (lease, dispatch) = dispatch(frame)?;
-    store.hand(hand, lease, Said::Dispatched(dispatch, now));
+    if !own(lease) {
+        store.hand(hand, lease, Said::Dispatched(dispatch, now));
+    }
     Ok(())
 }
 
-/// A `Completed` frame: the lease's side ends with its outcome.
+/// A `Completed` frame: the lease's side ends with its outcome. Under a
+/// gateway's own id the frame is handed to no file ([`own`]): the end is
+/// recorded here, on `objects`, the replica's worker objects
+/// ([`ended_own`]).
 ///
 /// # Errors
 ///
@@ -86,16 +109,22 @@ pub(crate) fn dispatched(
 pub(crate) fn completed(
     store: &MemoryStore,
     hand: &Hand,
+    objects: &Objects<Members>,
     frame: &proto::Completed,
 ) -> Result<(), Status> {
     let (lease, outcome) = outcome(frame)?;
-    store.hand(hand, lease, Said::Completed(outcome));
+    if own(lease) {
+        ended_own(objects, &outcome);
+    } else {
+        store.hand(hand, lease, Said::Completed(outcome));
+    }
     Ok(())
 }
 
 /// A `Released` frame: the gateway gives its lease up, on one side or on
 /// every side. A ticket is no error and writes nothing: a ticket this
-/// build never issued is a ticket not on file.
+/// build never issued is a ticket not on file. Under a gateway's own id
+/// the frame is handed to no file ([`own`]).
 ///
 /// # Errors
 ///
@@ -107,10 +136,20 @@ pub(crate) fn released(
     frame: &proto::Released,
 ) -> Result<(), Status> {
     let (lease, side, reason) = release(frame)?;
-    if let Some(lease) = lease {
+    if let Some(lease) = lease.filter(|&lease| !own(lease)) {
         store.hand(hand, lease, Said::Released(side, reason));
     }
     Ok(())
+}
+
+/// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]): one the
+/// gateway's own engine minted, for a request the gateway placed itself. A
+/// controller's id never carries the bit, so no lease on file stands under
+/// such an id. A frame under one is handed to no file: none could find a
+/// lease, and each would take a slot of a file's ring, where a full ring
+/// holds its hand.
+const fn own(lease: LeaseId) -> bool {
+    lease.0 & LeaseId::OWN != 0
 }
 
 /// Gives the store the word to the engine of a frame applied to a lease:
@@ -176,6 +215,65 @@ fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
     }
     if let Some(worker) = objects.object_of(outcome.served) {
         worker.record_outcome(status);
+    }
+}
+
+/// Records the end of a request its gateway placed itself on the circuit
+/// breaker of the worker that served it: an end under a gateway's own id
+/// ([`own`]). The record goes by the rules of a leased end ([`ended`]): the
+/// frame's class is read first ([`recorded_as`]), then the worker's own
+/// rule.
+///
+/// No lease stands under such an id, so the controller did not pick the
+/// worker and books it nowhere. Two things it knows of the worker stand in
+/// the lease's place. The replica's holder has an object for the worker
+/// the frame says served: a row that left records nothing. And that
+/// object's role is the frame's side ([`recorded_role`]): a host that
+/// places over the holder's lists says a prefill side of a prefill worker
+/// alone. A frame that fails either records nothing, and is not refused.
+///
+/// Nothing stands in the place of the count. Under a lease one gateway
+/// says as many ends of a worker as the controller sent it there. Under
+/// its own ids nothing holds the number one gateway can say: its five
+/// failed ends in a row, with no good end between them from any gateway,
+/// hold the worker back for every gateway. And no side is there to be
+/// live, so a frame sent twice is counted twice.
+///
+/// Its caller is the session that read the frame, and holds no file's
+/// turn. The holder's table is read for the lookup alone and is let go
+/// before the breaker is written, as for a leased end.
+fn ended_own(objects: &Objects<Members>, outcome: &Outcome) {
+    let Some(status) = recorded_as(outcome) else {
+        return;
+    };
+    let Some(role) = recorded_role(outcome.side) else {
+        return;
+    };
+    let served = objects.object_of(outcome.served);
+    if let Some(worker) = served.filter(|worker| Role::from(*worker.worker_type()) == role) {
+        worker.record_outcome(status);
+    } else {
+        // A row that left, or a worker of another role than the side. A
+        // host that tells in another id space than this holder's rows
+        // lands here every time, and nothing refuses its frame.
+        debug!(
+            worker = outcome.served.0,
+            side = ?outcome.side,
+            "an end under a gateway's own id names no worker of its side's role: not recorded"
+        );
+    }
+}
+
+/// The role of the worker a side's end is recorded on, under a gateway's
+/// own id ([`ended_own`]); `None` for the encode side. No lease books an
+/// encoder on a side of its own, so no encoder's end is recorded under a
+/// lease, and none is here.
+const fn recorded_role(side: Side) -> Option<Role> {
+    match side {
+        Side::Single => Some(Role::Single),
+        Side::Prefill => Some(Role::Prefill),
+        Side::Decode => Some(Role::Decode),
+        Side::Encode => None,
     }
 }
 

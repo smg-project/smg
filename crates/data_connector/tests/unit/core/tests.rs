@@ -610,3 +610,38 @@ async fn the_default_conditional_writes_write_nothing_over_a_record_they_cannot_
     ));
     assert_eq!(stores(), 2, "an open record takes both writes");
 }
+
+/// The default page read asks the list read for one row beyond the page and says the
+/// list ended where none came: a last page that is exactly full ends the list, and a
+/// count of 0 says whether the list holds a row at all.
+#[tokio::test]
+async fn the_default_page_read_says_the_list_ended_where_no_row_came_beyond_the_page() {
+    let store = crate::memory::MemoryConversationItemStorage::new();
+    let (conversation_id, ids) = crate::test_support::a_conversation_of(&store, 3).await;
+    let empty = ConversationId::from("conv_empty");
+    // The conversation, the row of the cursor, the count, then the rows listed and
+    // whether the list ended.
+    for (conversation, after, limit, rows, ended) in [
+        (&conversation_id, None, 3, &ids[..], true),
+        (&conversation_id, None, 2, &ids[..2], false),
+        (&conversation_id, Some(0), 2, &ids[1..], true),
+        (&conversation_id, Some(0), 1, &ids[1..2], false),
+        (&conversation_id, Some(2), 2, &ids[3..], true),
+        (&conversation_id, None, 0, &ids[..0], false),
+        (&empty, None, 0, &ids[..0], true),
+        (&empty, None, 2, &ids[..0], true),
+    ] {
+        let params = ListParams {
+            limit,
+            order: SortOrder::Asc,
+            after: after.map(|row: usize| ids[row].0.clone()),
+        };
+        let (page, said) = store.list_page(conversation, params).await.unwrap();
+        let listed: Vec<&ConversationItemId> = page.iter().map(|item| &item.id).collect();
+        assert_eq!(
+            (listed, said),
+            (rows.iter().collect(), ended),
+            "a page of {limit} behind row {after:?}"
+        );
+    }
+}

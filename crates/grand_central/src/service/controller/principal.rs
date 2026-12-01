@@ -26,7 +26,7 @@ use crate::{
 pub const ENTRY: &str = "x-smg-principal";
 
 /// The longest name a caller states: a DNS name's bound.
-const NAME_MAX: usize = 253;
+pub(crate) const NAME_MAX: usize = 253;
 
 /// How a listener's calls come by a principal: its one layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

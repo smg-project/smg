@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::document::spec::{tests::doc, AcrossRanks, Pairing, PdPairPlanSpec, PRESETS};
+use crate::document::spec::{
+    tests::doc, AcrossRanks, Pairing, PdPairPlanSpec, PluginFailure, PRESETS,
+};
 
 /// The digest copies none of the document: what it hashes is, byte for
 /// byte, the JSON the document itself writes under a zeroed line. Held
@@ -24,6 +26,12 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
                 unit: "tokens".to_owned(),
                 max_age_ms: Some(4_000),
                 across_ranks: AcrossRanks::Max,
+            },
+        )]),
+        plugins: BTreeMap::from([(
+            "named".to_owned(),
+            NamedPlugin {
+                failure: PluginFailure::Closed,
             },
         )]),
         plans: PlansSpec {

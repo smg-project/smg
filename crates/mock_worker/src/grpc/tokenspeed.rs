@@ -153,7 +153,7 @@ impl TokenSpeedScheduler for MockScheduler {
         }
         check_encode_bootstrap(&req)?;
         check_mm_inputs(&req, self.cfg.role)?;
-        let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
+        let asked = script::recorded().then(|| asked(&req));
         // An item's content hash, with its modality, keys each of the item's
         // placeholder spans.
         let media: Vec<MediaSpan> = req
@@ -197,7 +197,7 @@ impl TokenSpeedScheduler for MockScheduler {
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
-                ask,
+                asked,
             })
             .await?;
         let request_id = req.request_id;

@@ -478,12 +478,13 @@ impl RedisConversationItemStorage {
     }
 }
 
-/// How many ids a read of a conversation's index asks: the caller's count, and behind a
-/// cursor 32 more, for the cursor itself and the links that share its score. A sum past
-/// the largest signed value is asked as that value, which no index holds; added and cast
+/// How many ids a read of a conversation's index asks: from the head the caller's count
+/// and one more, which tells whether a link stands behind the count; behind a cursor 32
+/// more, for the cursor itself and the links that share its score. A sum past the
+/// largest signed value is asked as that value, which no index holds; added and cast
 /// unchecked it overflows or wraps.
 fn index_count(limit: usize, behind_cursor: bool) -> isize {
-    let slack = if behind_cursor { 32 } else { 0 };
+    let slack = if behind_cursor { 32 } else { 1 };
     isize::try_from(limit.saturating_add(slack)).unwrap_or(isize::MAX)
 }
 
@@ -560,14 +561,21 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
 /// asks `limit` further batches at most.
 /// Newest first, a batch that held a live row and ends in an expired one ends the read
 /// too: retention takes rows in link order, so nothing older is live.
+///
+/// The read also answers whether the list ended behind the rows it lists: `true` only
+/// where the index holds no link behind the last link the read read and that link is
+/// the last row listed; with no link read, where the index holds none behind the
+/// cursor. A link behind the last row leaves it `false`, also one whose row expired or
+/// lies past the count, and so does a read that ends on its own cursor.
 async fn list_walk<R: LinkReads + Send>(
     reads: &mut R,
     mut after: Option<String>,
     limit: usize,
-) -> ConversationItemResult<Vec<ConversationItem>> {
+) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
     let mut items: Vec<ConversationItem> = Vec::new();
     let mut count = limit;
     let mut first = true;
+    let mut ended = false;
     loop {
         let links = reads.links(after.as_deref(), count).await?;
         // A caller's cursor the index does not hold reads from the start; the read's
@@ -576,6 +584,11 @@ async fn list_walk<R: LinkReads + Send>(
             break;
         }
         let (mut ids, more) = cut(links, after.as_deref(), count);
+        // A batch that brings no link: the list ended where the index holds none behind
+        // the cursor and, in a further batch, that cursor is the last row listed.
+        ended = !more
+            && ids.is_empty()
+            && (first || after.as_ref() == items.last().map(|item| &item.id.0));
         // The links this batch read: one that brings no new row leaves the batch short.
         let read = ids.len();
         // The last link read where the drop takes it: the next batch starts behind it.
@@ -592,6 +605,10 @@ async fn list_walk<R: LinkReads + Send>(
             break;
         }
         let live = reads.rows(&ids, &mut items, limit).await?;
+        // A batch that brought links: the list ended where the index holds none behind
+        // them and the last of them is the last row listed. A link whose row expired,
+        // was listed before or lies past the count stands behind the rows.
+        ended = !more && listed_last.is_none() && items.last().map(|item| &item.id.0) == ids.last();
         let owed = limit.saturating_sub(items.len());
         let short = live < read;
         let run_of_expired = !first && live == 0;
@@ -608,7 +625,7 @@ async fn list_walk<R: LinkReads + Send>(
         count = owed.max(EXPIRED_STRIDE);
         first = false;
     }
-    Ok(items)
+    Ok((items, ended))
 }
 
 /// The store's reads of one list read: a conversation's index and the rows of its
@@ -879,6 +896,18 @@ impl ConversationItemStorage for RedisConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let (items, _) = self.list_page(conversation_id, params).await?;
+        Ok(items)
+    }
+
+    /// The list read of this store with what its index knows. A read can come back
+    /// short while rows follow (an expired row, links that share a score), so the list
+    /// ended only where the last read of the index found no link behind the rows.
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
         let cid = conversation_id.0.as_str();
         let key = self.conv_items_key(cid);
         let conn = self.conn().await?;

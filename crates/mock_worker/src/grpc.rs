@@ -550,11 +550,18 @@ pub(crate) struct GenerateInput {
     pub(crate) pin: Option<i32>,
     pub(crate) rendezvous: Rendezvous,
     pub(crate) media: Box<dyn FnOnce() -> Vec<MediaSpan> + Send>,
-    /// The fold of what the request asks beyond its prompt, for the recorded
-    /// lines of a script ([`script::ask_fold`]); read off the request only
-    /// while such lines are held.
-    pub(crate) ask: Option<u64>,
+    /// What the request asks beyond its prompt, as a recorder writes it under
+    /// `recorded.asked`: its fold keys the recorded lines of a script
+    /// ([`script::ask_fold`]), and the log says it where its prompt is
+    /// recorded asked otherwise; read off the request only while such lines
+    /// are held.
+    pub(crate) asked: Option<serde_json::Value>,
 }
+
+/// How many bytes of what a request asked the error log line of a replay
+/// miss holds: a longer ask is cut there, at a character boundary, and the
+/// line says how many bytes it leaves out.
+const ASKED_IN_LOG: usize = 2048;
 
 /// One placeholder span of a media item as the realistic engine's cache keys
 /// it: where the item's tokens sit in the prompt, and the item's identity, a
@@ -595,7 +602,7 @@ fn overrides_at_start(cfg: &Config, port: u16) -> Arc<WorkerOverrides> {
     overrides
 }
 
-/// The identity of a media item for [`GenerateInput::ask`]: what the request
+/// The identity of a media item for [`GenerateInput::asked`]: what the request
 /// states for it (a content hash), else the fold of its payload. A reference
 /// is handed in as a payload, so its URL is folded whatever its length; a
 /// statement past 200 bytes is folded too.
@@ -607,13 +614,13 @@ pub(crate) fn media_id(stated: &str, payload: &[u8]) -> String {
     }
 }
 
-/// A request's constraint for [`GenerateInput::ask`], as `{"kind", "value"}`.
+/// A request's constraint for [`GenerateInput::asked`], as `{"kind", "value"}`.
 pub(crate) fn constraint(kind: &str, value: impl Into<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "kind": kind, "value": value.into() })
 }
 
 /// The fields of a request that shape its answer and that most requests
-/// leave alone, as every wire carries them, for [`GenerateInput::ask`].
+/// leave alone, as every wire carries them, for [`GenerateInput::asked`].
 pub(crate) struct Shaping<'a> {
     pub(crate) min_p: f32,
     pub(crate) frequency_penalty: f32,
@@ -1124,13 +1131,14 @@ impl MockScheduler {
         // choice the request samples; the rendered prompt the gateway sends
         // beside the ids serves the answers filed under a text (read without
         // a tokenizer).
+        let ask = input.asked.as_ref().map(script::ask_fold);
         let scripted = script::take_ids_per_choice(
             &self.cfg,
             &self.name,
             &input.prompt_ids,
             &input.rendered,
             input.choices,
-            input.ask,
+            ask,
         )
         .map_err(Status::failed_precondition)?;
         if let Some(answers) = scripted {
@@ -1140,6 +1148,13 @@ impl MockScheduler {
                 .into_iter()
                 .map(|answer| answer.cut_to(input.max_new).counted_on(self.cfg.grpc_wire))
                 .collect();
+            // The answers' stall, ahead of all the call sends: the head of
+            // the call waits with its first frame, and with the status of a
+            // call that fails with nothing sent.
+            let stall = Answer::stall_of(&answers);
+            if !stall.is_zero() {
+                tokio::time::sleep(stall).await;
+            }
             // A call the recorded engine failed. With nothing to send ahead
             // of the status (every choice left open, none with a chunk for
             // this request) the status answers the call, as the engine
@@ -1164,12 +1179,28 @@ impl MockScheduler {
         }
         // A recording is replayed whole: a request none of its lines answers
         // fails as a request an engine took and failed on, with the key it
-        // missed, and reads no answer of the worker's own engine.
-        if let Some(why) = input
-            .ask
-            .and_then(|ask| script::not_recorded(&input.prompt_ids, ask))
+        // missed, and reads no answer of the worker's own engine. Where the
+        // prompt is recorded asked otherwise, the log says what this request
+        // asked, to read beside `recorded.asked` of the prompt's lines; the
+        // status keeps to the key, as an ask has no size a header must hold.
+        if let Some((why, otherwise)) =
+            ask.and_then(|ask| script::not_recorded(&input.prompt_ids, ask))
         {
-            tracing::error!("{}: {why}", self.name);
+            match input.asked.filter(|_| otherwise) {
+                Some(asked) => {
+                    // The line holds the ask up to a bound of its own and,
+                    // behind a longer one, the count of the bytes it leaves
+                    // out.
+                    let asked = asked.to_string();
+                    let (shown, rest) = asked.split_at(asked.floor_char_boundary(ASKED_IN_LOG));
+                    let more = match rest.len() {
+                        0 => String::new(),
+                        bytes => format!(" (and {bytes} bytes more)"),
+                    };
+                    tracing::error!("{}: {why}; this request asked {shown}{more}", self.name);
+                }
+                None => tracing::error!("{}: {why}", self.name),
+            }
             return Err(Status::internal(why));
         }
 
@@ -4865,7 +4896,7 @@ mod tests {
                         pin: None,
                         rendezvous: Rendezvous::None,
                         media: Box::new(Vec::new),
-                        ask: None,
+                        asked: None,
                     })
                     .await
                     .expect("accepted");
@@ -4918,7 +4949,7 @@ mod tests {
                     pin: None,
                     rendezvous: Rendezvous::None,
                     media: Box::new(Vec::new),
-                    ask: None,
+                    asked: None,
                 })
                 .await
                 .expect("accepted");
