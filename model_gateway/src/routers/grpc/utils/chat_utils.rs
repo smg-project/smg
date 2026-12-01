@@ -1274,11 +1274,18 @@ fn one_call_a_message(
             }
         };
         // The tool messages right behind the turn, each under the id it names.
+        // Under each id stand the places of its results, in their order, so
+        // that a call finds them without a walk of every result of the turn.
         let mut results = Vec::new();
+        let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
         while let Some(ChatMessage::Tool { tool_call_id, .. }) =
             messages.next_if(|next| matches!(next, ChatMessage::Tool { .. }))
         {
-            results.push((tool_call_id.as_str(), values.next()));
+            named
+                .entry(tool_call_id.as_str())
+                .or_default()
+                .push(results.len());
+            results.push(values.next());
         }
         let later = later.into_iter().map(|call| {
             json!({
@@ -1289,13 +1296,12 @@ fn one_call_a_message(
         });
         for (call, message) in calls.iter().zip(std::iter::once(turn).chain(later)) {
             split.push(message);
-            for (id, result) in &mut results {
-                if *id == call.id {
-                    split.extend(result.take());
-                }
+            // The first call of an id takes every result that names it.
+            for place in named.remove(call.id.as_str()).into_iter().flatten() {
+                split.extend(results.get_mut(place).and_then(Option::take));
             }
         }
-        split.extend(results.into_iter().filter_map(|(_, result)| result));
+        split.extend(results.into_iter().flatten());
     }
     split
 }

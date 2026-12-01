@@ -3672,6 +3672,80 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
     assert_eq!(asked.get(), 4);
 }
 
+/// A long turn of calls is split in one walk of its results: a call finds the
+/// results that name its id without a walk of every result of the turn, so
+/// the task that prepares the request is not held by the square of the turn.
+/// Results that name one id follow its first call in their order, and a later
+/// call of that id stands alone.
+#[test]
+fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
+    const CALLS: usize = 60_000;
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}});
+    let result =
+        |id: &str, content: &str| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let split = |turns: Vec<Value>| {
+        let messages =
+            serde_json::from_value::<Vec<ChatMessage>>(Value::Array(turns)).expect("chat messages");
+        let table = || CallTurns {
+            thought_key: None,
+            one_call_a_message: true,
+        };
+        process_content_format_keyed(
+            &messages,
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+        )
+        .expect("the messages as template values")
+    };
+
+    // One id named by two calls and by two results.
+    let handed = split(vec![
+        json!({"role": "assistant", "tool_calls": [call("a"), call("b"), call("a")]}),
+        result("a", "first"),
+        result("b", "second"),
+        result("a", "third"),
+    ]);
+    let read: Vec<String> = handed
+        .iter()
+        .map(|value| match value["tool_calls"][0]["id"].as_str() {
+            Some(id) => format!("call {id}"),
+            None => format!("result {}", value["content"].as_str().unwrap_or_default()),
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "call a",
+            "result first",
+            "result third",
+            "call b",
+            "result second",
+            "call a",
+        ]
+    );
+
+    // Many calls with their results in the reverse order: split inside a bound
+    // that a walk of every result for every call misses by far.
+    let id = |at: usize| format!("call_{at:05}");
+    let calls: Vec<Value> = (0..CALLS).map(|at| call(&id(at))).collect();
+    let mut turns = vec![json!({"role": "assistant", "tool_calls": calls})];
+    turns.extend((0..CALLS).rev().map(|at| result(&id(at), "done")));
+    let (done, waits) = mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(split(turns)).ok();
+    });
+    let handed = waits
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a long turn is split inside the bound");
+    assert_eq!(handed.len(), 2 * CALLS);
+    for (at, pair) in handed.chunks(2).enumerate() {
+        assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));
+        assert_eq!(pair[1]["tool_call_id"], id(at));
+    }
+}
+
 /// The arguments of an assistant turn's tool calls are parsed wherever the
 /// turn's fields stand, and nothing else is touched: a turn of another role
 /// that carries calls, a turn whose calls are no list and a value that is no
