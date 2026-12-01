@@ -163,7 +163,9 @@ no thought, from the first token whatever the engine's start. A table whose answ
 own state has no such region: no prompt opens it and it has no such grammar. A call the request
 owes on such a prompt takes `Format::opened_call_grammar`, since the tag of `Format::grammar_for`
 starts where the turn starts and the model stands inside the answer: the tag leads with the way
-from the answer to the calls (the one way into a block of calls; else the answer's close and the
+from the answer to the calls (XTML's block of calls: its way in from the answer for one call, and
+for several the answer's close once and then the ways in that close nothing; another table whose
+calls sit in a block has no such tag; else the answer's close and the
 rows back to the turn's own state, or the turn's text where the close lands there, as a template
 writes it between two messages), with no thought and no free text. A caller that also
 asks whether the prompt leaves the model inside its thought (`Format::reasoning_open`) asks

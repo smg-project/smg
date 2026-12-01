@@ -855,12 +855,14 @@ impl Format {
     /// ([`Self::answer_opened`]), the mirror of [`Self::opened_answer_grammar`]: the model stands
     /// inside the answer and is past its thought, so the tag leads with the way from the answer
     /// to the calls and holds no thought and no free text, from the first token whatever the
-    /// engine. A table whose calls sit in a block takes the block's one way in from the answer.
+    /// engine. A table of the XTML syntax, whose calls sit in a block, takes the block's way in
+    /// from the answer: for one call that way in alone; for several calls the answer's close
+    /// once and then the ways in that close nothing, so a later block is held as the first.
     /// A table whose calls start in the turn's own state takes the answer's close, then the rows
     /// back to that state or, where the close lands there and no row is left to write, the
     /// turn's text, which a template writes between two messages. `None` for a table whose
-    /// answer is no region of its own, which no prompt opens, and wherever
-    /// [`Self::grammar_for`] derives no tag.
+    /// answer is no region of its own, which no prompt opens, for every other table whose calls
+    /// sit in a block, and wherever [`Self::grammar_for`] derives no tag.
     pub fn opened_call_grammar(&self, tools: &[Tool], one_call: bool) -> Option<Grammar> {
         let answer = self.answer_state().filter(|&state| state != 0)?;
         self.calls_from(
@@ -927,7 +929,20 @@ impl Format {
                 let markers = markers?;
                 let block = markers.block.as_ref()?.state;
                 let ways_in = match opened {
-                    Some(answer) => vec![self.way_in(answer, block)?],
+                    // One call ends the turn behind its block: the answer's way in is the tag.
+                    Some(answer) if count.one => vec![self.way_in(answer, block)?],
+                    // Several calls: a block's close leaves the model in no answer, so a later
+                    // block opens by a way in that closes nothing. Those ways stay, and the
+                    // answer's close stands once ahead of them (below).
+                    Some(answer) => {
+                        let from_answer = self.way_in(answer, block)?;
+                        let mut ways_in = self.ways_into(block);
+                        ways_in.retain(|way| way.close.is_none() && way.rows == from_answer.rows);
+                        if ways_in.is_empty() {
+                            return None;
+                        }
+                        ways_in
+                    }
                     None => self.ways_into(block),
                 };
                 (xtml::calls(markers, &ways_in, tags, &named, count)?, false)
@@ -1021,7 +1036,17 @@ impl Format {
         if let Some(answer) = opened {
             let block = markers.is_some_and(|markers| markers.block.is_some());
             let tag = match self.call_syntax()? {
-                CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => calls,
+                CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => {
+                    if options.one_call {
+                        calls
+                    } else {
+                        // The answer's close once: every block then opens by a way in that
+                        // closes nothing, the first as each later one.
+                        let state = markers?.block.as_ref()?.state;
+                        let close = self.way_in(answer, state)?.close?;
+                        Grammar::Sequence(vec![Grammar::ConstString(close.to_string()), calls])
+                    }
+                }
                 _ if !block => {
                     let (close, landing) = self.close_of(answer)?;
                     let mut lead = close.to_string();
@@ -5274,6 +5299,63 @@ mod tests {
         );
         assert!(format.stopped(content));
         assert!(!format.stopped(1));
+    }
+
+    /// Several calls owed on a prompt that opened the answer, in a table whose calls sit in a
+    /// block: the block's close leaves the model in no answer, so the answer's close stands once
+    /// ahead and the opener of a block is the tag's one trigger, which holds a later block as
+    /// the first. With the answer's close as the one trigger, a later block was free text to
+    /// the tag and calls to the table. One call ends the turn behind its block: its tag keeps
+    /// the answer's close as its trigger.
+    #[test]
+    fn a_later_block_of_calls_owed_from_inside_the_answer_is_held_by_the_tag() {
+        use crate::formats::registry::Table;
+        fn triggered(node: &Value) -> Option<&Value> {
+            match node {
+                Value::Object(map) if map.get("type") == Some(&Value::from("triggered_tags")) => {
+                    Some(node)
+                }
+                Value::Object(map) => map.values().find_map(triggered),
+                Value::Array(nodes) => nodes.iter().find_map(triggered),
+                _ => None,
+            }
+        }
+        let tools = weather_tools();
+        let mut reached = Vec::new();
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let markers = format.call_markers();
+            let block = markers.as_ref().and_then(|markers| markers.block.as_ref());
+            let answer = format.answer_state().filter(|&state| state != 0);
+            let (Some(answer), Some(block)) = (answer, block) else {
+                continue;
+            };
+            let Some(way) = format.way_in(answer, block.state) else {
+                continue;
+            };
+            if format.opened_call_grammar(&tools, false).is_none() {
+                continue;
+            }
+            let (close, opener) = (way.close.expect("the answer's close"), way.rows[0]);
+            for (one_call, trigger) in [(true, close), (false, opener)] {
+                let tag = format
+                    .opened_call_grammar(&tools, one_call)
+                    .unwrap_or_else(|| panic!("{name}: no opened tag"));
+                assert!(tag.check().is_ok(), "{name}");
+                let payload = tag.payload();
+                let node = triggered(&payload["format"])
+                    .unwrap_or_else(|| panic!("{name}: no triggered tag"));
+                assert_eq!(
+                    node["triggers"],
+                    Value::from(vec![trigger]),
+                    "{name}: {one_call}"
+                );
+                let begin = node["tags"][0]["begin"].as_str().unwrap_or_default();
+                assert!(begin.starts_with(trigger), "{name}: {one_call}: {begin:?}");
+            }
+            reached.push(name);
+        }
+        assert_eq!(reached, ["kimi_k3"]);
     }
 
     /// A call the request owes on a prompt that opened the answer, over the whole registry. A
