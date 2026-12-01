@@ -1108,7 +1108,7 @@ impl PrefixRecord {
     /// block that leaves next at the record's bound. A repeat gives that
     /// up. `held` says the naming found the picked worker among those
     /// sent the request's deepest block.
-    fn repeats(&self, read: RecordRead, held: bool) -> bool {
+    fn repeats(&self, read: &RecordRead, held: bool) -> bool {
         if !(read.whole && read.fresh && held) {
             return false;
         }
@@ -1827,7 +1827,10 @@ impl Table {
     /// half once, ahead of them ([`Self::read_record`]).
     #[inline(always)]
     fn every_worker(kind: HashKind, reader: Reader) -> bool {
-        kind == HashKind::Text || reader.hears_every_worker()
+        match kind {
+            HashKind::Text => true,
+            HashKind::Token => reader.hears_every_worker(),
+        }
     }
 
     /// The half of the rule ([`Self::recorded`]) that asks the index's
@@ -3019,9 +3022,9 @@ fn shared(one: &[u64], other: &[u64]) -> usize {
 /// that meets the lock held is kept, with whatever waits behind it. A stale
 /// one is not: it ends there, and what waits behind it is written on.
 ///
-/// `read` goes by reference, here and through the two writers that call
-/// this one: by value a caller built its 32 bytes again on the stack at
-/// every call, 18 instructions a side of a pair, counted with Callgrind.
+/// `read` goes by reference: here, through the two writers that call this
+/// one, and to the record's test of a repeat ([`PrefixRecord::repeats`]).
+/// By value a caller built its 32 bytes again on the stack at every call.
 fn write_behind<S: Stamp>(
     record: &Arc<PrefixRecord>,
     buffers: &mut Buffers,
@@ -3064,7 +3067,7 @@ fn write_picked<S: Stamp>(
     target: WorkerId,
     stamp: S,
 ) {
-    if record.repeats(*read, held) {
+    if record.repeats(read, held) {
         buffers.waiting.write_on(read.tick);
     } else {
         write_behind(record, buffers, read, held, target, stamp);
@@ -3990,7 +3993,7 @@ fn write_by_column<S: Stamp>(
     id: WorkerId,
     stamp: S,
 ) {
-    if record.repeats(*read, held) {
+    if record.repeats(read, held) {
         return with_buffers(|buffers| buffers.waiting.write_on(read.tick));
     }
     with_buffers(|buffers| {
