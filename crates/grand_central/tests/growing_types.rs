@@ -692,9 +692,9 @@ mod a_controllers_start {
     }
 }
 
-/// What a gateway starts its worker follower with.
-#[cfg(feature = "client")]
-mod a_followers_start {
+/// What a gateway starts its link keeper with.
+#[cfg(feature = "follower")]
+mod a_keepers_start {
     use smg_grand_central::service::worker_follower::{
         ClientIdentity, PemFile, Tls, WorkerFollowerSettings,
     };
@@ -725,10 +725,10 @@ mod a_followers_start {
         );
     }
 
-    /// The TLS of a follower's dial is made by its call, which takes the
+    /// The TLS of a keeper's dial is made by its call, which takes the
     /// root and the identity, and read by a pattern that ends open.
     #[test]
-    fn a_followers_tls_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
+    fn a_keepers_tls_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         let root = PemFile::of("--controller-ca", "an authority".to_owned());
         let own = ClientIdentity::of(
             PemFile::of("--controller-cert", "a chain".to_owned()),
@@ -742,10 +742,10 @@ mod a_followers_start {
         assert_eq!(sent.as_deref(), Some("a chain"));
     }
 
-    /// A follower's settings are made by their call, which takes all three
+    /// A keeper's settings are made by their call, which takes all three
     /// fields, and read by a pattern that ends open.
     #[test]
-    fn a_followers_settings_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
+    fn a_keepers_settings_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let WorkerFollowerSettings {
             address,
             tls,

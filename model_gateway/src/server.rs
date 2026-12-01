@@ -1710,7 +1710,7 @@ pub fn build_apps(
         .grand_central_address
         .is_some();
     let own_request_id = own_request_id_layer(policies.engine(), pushed);
-    let pushed_request_id = pushed_request_id_layer(policies, pushed);
+    let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let finish = |app: Router<Arc<AppState>>| {
         attach_edge_layers(
             app.layer_if_some(own_request_id.clone())
@@ -1774,31 +1774,27 @@ fn own_request_id_layer(
 /// while the policy spec in force keeps a sample of its decisions. While
 /// that spec keeps none the layer hands the request on untouched: a
 /// client's own value under the private name stays as it came, as on a
-/// gateway that installs no layer. `None` with no controller.
+/// gateway that installs no layer. `None` with no controller, and where no
+/// engine stands.
 ///
 /// A controller's pushed spec can start a sample and end one, so the answer
 /// [`own_request_id_layer`] takes once is read here at each request's
-/// crossing. It is the answer the registry stores behind every spec put in
-/// force (`PolicyRegistry::sample_word`): one load, and no request writes a
-/// word that requests share. A request that crossed ahead of a push is
-/// decided under the pushed spec, with what stood under the name at its
-/// crossing.
+/// crossing. It is `engine`'s own word of its spec in force
+/// (`InProcess::keeps_sample`), which turns where a spec is put in force:
+/// one load, and no request writes a word that requests share. A request
+/// that crossed ahead of a push is decided under the pushed spec, with what
+/// stood under the name at its crossing.
 fn pushed_request_id_layer(
-    policies: &crate::policies::PolicyRegistry,
+    engine: Option<&'static smg_grand_central::engine::InProcess>,
     pushed: bool,
 ) -> Option<tower::util::MapRequestLayer<impl Fn(Request) -> Request + Clone + Send + Sync + 'static>>
 {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let word = pushed.then(|| policies.sample_word())?;
-    // The layer's function is cloned with its service for each request. So
-    // it borrows the stored answer for the life of the process, through one
-    // counted reference given up here, once for the applications a start
-    // builds: the clone of a borrow counts nothing.
-    let keeps_sample: &'static Arc<AtomicBool> = Box::leak(Box::new(word));
+    // The layer's function is cloned with its service for each request: it
+    // borrows the engine, which stands for the life of the process.
+    let engine = engine.filter(|_| pushed)?;
     Some(tower::util::MapRequestLayer::new(
         move |request: Request| {
-            if keeps_sample.load(Ordering::Acquire) {
+            if engine.keeps_sample() {
                 middleware::request_id::restate(request)
             } else {
                 request
@@ -4571,13 +4567,13 @@ mod tests {
         let policies = Arc::new(PolicyRegistry::for_engine(PolicyConfig::RoundRobin, keys));
         let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(pushed(1, 0).1)));
         policies.set_engine(engine);
-        let with_no_controller = pushed_request_id_layer(&policies, false);
+        let with_no_controller = pushed_request_id_layer(policies.engine(), false);
         assert!(with_no_controller.is_none());
 
         let app = attach_edge_layers(
             Router::new()
                 .route("/seen", get(seen))
-                .layer_if_some(pushed_request_id_layer(&policies, true)),
+                .layer_if_some(pushed_request_id_layer(policies.engine(), true)),
             1024,
             InFlightRequestTracker::new(),
             vec![],

@@ -261,6 +261,7 @@ fn said_behind(
         |_| true,
         counted,
         room,
+        false,
     );
     (decision, said)
 }
@@ -1102,6 +1103,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             |_| true,
             counted,
             room,
+            false,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");
         assert_ne!(shadow.kind, ShadowKind::Skipped, "the shadow ran");

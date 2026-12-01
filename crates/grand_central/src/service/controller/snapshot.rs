@@ -34,8 +34,11 @@
 //! ([`load_row`]): the report's ranks summed, aged at the take. A worker
 //! the load monitor holds no report of has none. A row whose object left
 //! since the rows were read is in neither slice: a worker row with no
-//! health row means that, and never a cut. A health row's `probe_failures`
-//! and `since_ms` are not told: both read zero.
+//! health row means that, and never a cut.
+//!
+//! A health row's `probe_failures` is the worker object's own count of
+//! failed probes in a row. Its `since_ms` is how long the worker's status
+//! has stood at this replica, at least ([`health_row`]).
 //!
 //! **One page's bytes bound a worker's parts together** ([`rows`]): its
 //! worker row, its health row and its sample are measured as one row, so
@@ -164,7 +167,9 @@ use std::{
 
 use prost::encoding::message;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{
+    identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerStatus as ObjectStatus,
+};
 use tonic::Status;
 
 use super::{
@@ -178,7 +183,7 @@ use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
     engine::{
         records,
-        view::{SignalSource, WorkerId},
+        view::{Health, SignalSource, WorkerId},
     },
     load::load_row,
     plugins::grpc::view,
@@ -673,9 +678,12 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
     let (page, truncated) = snapshot::worker_rows_page_with(&asked.rows, read, now, |row| {
         let worker = asked.workers.then(|| wire::snapshot_row(&row, now));
         let parts = (asked.health || asked.loads).then(|| {
-            held.objects.read_object(row.id, |object| {
+            held.objects.read_object(row.id, |object, dated| {
                 let health = vetoing.as_ref().map(|vetoing| {
-                    health_row(row.id, object, vetoing.get(&row.id).copied().unwrap_or(0))
+                    let vetoing = vetoing.get(&row.id).copied().unwrap_or(0);
+                    let stood =
+                        dated.map(|(status, since)| (status, now.saturating_duration_since(since)));
+                    health_row(row.id, object, vetoing, stood)
                 });
                 let load = asked
                     .loads
@@ -708,16 +716,74 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
 /// The row of the health slice for the worker `id`. It holds what a
 /// decision reads of its `object` now ([`records::object_stated`]) in the
 /// contract's bits, and how many gateways hold a veto on the worker
-/// (`vetoing`). `probe_failures` and `since_ms` are not told: both read
+/// (`vetoing`).
+///
+/// `probe_failures` is the object's own count of failed probes in a row,
+/// the one its health loop keeps: no second count is kept here. A failed
+/// probe steps it. A passed probe sets it to zero, and so do a connect
+/// signal and a verdict. A replica that never probed the worker reads
 /// zero.
-fn health_row(id: WorkerId, object: &dyn Worker, vetoing: u32) -> proto::HealthRow {
+///
+/// The loop judges a ready worker and a not ready one by this count, so a
+/// ready worker reads under its failure threshold. It judges a pending
+/// worker by the count of all its probes, not by this run. A failed
+/// worker's count grows until a probe passes.
+///
+/// `since_ms` is how long the worker's status has stood at this replica,
+/// at least. `stood` is the status the holder read off the object, and
+/// the time since it dated that status ([`Objects::read_object`]). It is
+/// the status's age alone. A stall, an open breaker and an overload
+/// verdict move no status, and the bits tell them with no time. The
+/// holder dates a status behind its move, so the time is never longer
+/// than the status stood.
+///
+/// The bits are read behind the holder's read of the status, and the
+/// object can move between the two. The row tells the time only where
+/// that status stands behind the bits too, and the bits are the ones it
+/// states ([`stands`]). So it never tells one status's bits with the time
+/// another stood. A row whose status is being moved, or moved under these
+/// reads, reads zero.
+///
+/// A replica counts from its own write, or from its own lay of the
+/// leader's word. So a new leader's time trails the old leader's write by
+/// the log's lag. A replica restored from a snapshot counts every row
+/// from the restore. The field's largest value stands for a longer time.
+fn health_row(
+    id: WorkerId,
+    object: &dyn Worker,
+    vetoing: u32,
+    stood: Option<(ObjectStatus, Duration)>,
+) -> proto::HealthRow {
     let (health, _) = records::object_stated(object);
+    let stood = stood.and_then(|(status, stood)| stands(object, status, health).then_some(stood));
+    let failed = object
+        .runtime_state()
+        .map_or(0, |state| state.consecutive_failures());
     proto::HealthRow {
         worker_id: id.0,
         health: view::health_bits(health),
+        probe_failures: u32::try_from(failed).unwrap_or(u32::MAX),
         vetoing_gateways: vetoing,
+        since_ms: stood.map_or(0, wire::millis),
         ..proto::HealthRow::default()
     }
+}
+
+/// Whether the time `status` has stood is a row's to tell beside `health`,
+/// the bits read off `object` behind the holder's read of that status.
+///
+/// The object's status is read once more here, behind the bits, and it
+/// must be `status` still. A move between the reads tells no time,
+/// whatever bits the two statuses state.
+///
+/// The bits must be the ones `status` states: ready in the ready status
+/// alone, and being drained in the draining one alone. They are another
+/// status's where a move went there and back around their read, as a move
+/// that is taken back does. The other bits move with no status.
+fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
+    object.status() == status
+        && health.healthy == (status == ObjectStatus::Ready)
+        && health.draining == (status == ObjectStatus::Draining)
 }
 
 /// The sample of the loads slice for the worker `id`. It is the report of

@@ -227,7 +227,8 @@ A named request reads what its profile reads. So for such a binding the engine's
 `needs_for_phase` and `needs_rows` hold every profile's needs.
 Under a document a binding of which states a fact of the request, the binding a name stands in
 is the one that takes the request. The call asks the model first. Where no one binding answers
-for the model, it makes the request once and finds the binding by the request's facts. It looks
+for the model, it finds the binding by what a match reads of the request: the prompt's size, the
+tenant, the priority band and the headers the view shows. It makes no request for that. It looks
 only under a document a binding of which says the word: under any other the name is ignored, and
 the call decides as it does for a request that names none. The
 decision finds the same binding again under the held document: the two documents differ in that
@@ -1074,9 +1075,10 @@ cluster run did not.
 
 **The engine as designed [partly].** It follows classic's rule above: one request reads one
 record. For B and C the engine keeps no tree of its own. The host lends its own trees, through
-the trait it already answers for cache events (`CacheIndexes`). The engine decides inside the
-lent tree's one walk, as classic does, and the walk stores the request once, for the worker the
-request goes to.
+the trait it already answers for cache events (`CacheIndexes`). A host can keep them in the
+crate's owner of lent trees (`LentTrees`), which the host makes and holds. The engine decides
+inside the lent tree's one walk, as classic does, and the walk stores the request once, for the
+worker the request goes to.
 
 - **[built]** A single request that hands token ids, for a model with no index of cache events,
   under a profile that reads sent prefixes and names the holders' rows, as the `cache_aware`
@@ -1532,8 +1534,11 @@ shadow each names, its rule's placing assignment, and the encode side's profile 
 request that side lays its pass for. Of the crate's own stages, the pickers `random`,
 `round-robin` and `passthrough` read none, and `manual` reads none under a rule that assigns at
 random. The hash ring with no load bound reads none on a pair's side under the `best` picker.
-The ring bounded by load reads one. So does a ring's profile on an encode side: the encode pass
-holds a key to the encoders of a prepared input under a load bound of its own. A scorer on a
+Neither does `bucket` there: it leads a prefill by its own book of the tokens it booked, and of
+a record it reads the worker's id and its place. The ring bounded by load reads one. So does a
+ring's profile on an encode side: the encode pass holds a key to the encoders of a prepared
+input under a load bound of its own. A `bucket` profile on an encode side is held to a read
+with it. A scorer on a
 side the decision does not run, or under another binding, costs it no read. A stage that reads
 a count of a session's requests holds every binding of its document. The first decision behind
 a change of any published state asks each worker of its lists once, and a host's admission
@@ -1742,9 +1747,9 @@ pub struct Trace {
     pub survivors: Survivors,              // how many workers passed the filters, or none behind a draw
     pub top: [(WorkerId, f32); TRACE_TOP], // the best workers and their scores
     pub top_len: u8,                       // how many of `top` are set; a decision `place` keeps
-                                           // for a single request sets none where no stage takes
-                                           // its issue and the document keeps no sample: no scan
-                                           // of the scores runs for them
+                                           // for a single request or a pair sets none where no
+                                           // stage takes its issue and the document keeps no
+                                           // sample: no scan of the scores runs for them
     pub seed: u64,
     pub generation: u64,                   // which generation of the document
     pub lifted: LiftedVeto,                // a soft veto that was lifted for this pick
@@ -1855,6 +1860,14 @@ and no canary.
 The pick is the `random` picker's draws (the table below): they come from the calling thread's
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
+
+A profile that one pick decides under no rule is decided by one pick under a sessions rule too,
+for a request that states no key of the rule, where its binding names no shadow and no canary.
+The rule places no such request: it pins a key and counts a key's requests,
+and the full path runs the profile for a request with no key as under no rule. The pick is the
+profile's own picker's (the table's first four rows). Under round robin such a request and a new
+key's first request take the turns of one rotation, the list's own. A request that states a key
+takes the full path, where the rule places it.
 
 A profile whose one scorer is the hash ring keyed by a key's own text, under the picker `best`,
 is decided by one pick as well, for a request that states no key the ring places by: no routing
@@ -2705,6 +2718,8 @@ The stage's own ring keys a request by its block hashes. A request that states a
 ring is keyed by none, so the one call hashes no block of it: a single request, under a document
 where no other stage reads the hashes or what the workers hold of a request, and no binding names
 a shadow.
+A pair under such a document carries no block either, where each of its sides states a place. A
+side that states none is keyed by its blocks on its stage's own ring, so that pair is hashed.
 The items of an encode request are placed on that one ring too, each by its own text, where the
 encode profile's ring stage reads it.
 
@@ -3633,7 +3648,7 @@ Every classic route ends in one of four functions:
 | Function | Used by |
 |---|---|
 | `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route |
-| `placement::select_single_of` | the gRPC regular stage; transcription |
+| `placement::select_single_of` | the gRPC regular stage; transcription, behind the same read of who decides it |
 | `placement::select_pair` | the HTTP and gRPC prefill-decode routes |
 | the encode stage's own selection | the gRPC encode-prefill-decode stage |
 
@@ -4007,7 +4022,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 |---|---|---|
 | `Decide` (stream) | a gateway asks for one placement | served; the gateway's regular HTTP router asks it for a single request |
 | `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A gateway's replay of its leases and pins is refused. A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask |
-| `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places |
+| `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places. A standby that is no longer synced ends its open watches as it refuses a new one |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | served where the controller keeps a folder; under a watched file an apply answers read-only, and a controller with standbys must use a file |
 | `GetSnapshot`, `Explain` | operators | served by the leader; `Explain` only for decisions that were sampled |
@@ -4054,8 +4069,8 @@ A decode asked again names its lease
 and states no items. A frame of the encode phase that does not state `DecideRequest.encode`, and a
 decode request that names no lease under a pair plan, are answered `Busy`. By the contract the
 gateway decides such a request locally
-(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks a
-controller yet.
+(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks for a
+pair or an encode request yet.
 
 The crate's own client states the items. A handle asked over a link takes an encode request at the
 prefill phase, as the engine's entry takes it in process, with its items
@@ -4258,7 +4273,7 @@ tells the data once more:
 |---|---|---|
 | the worker record | the store's table of records (`store/memory.rs`) | the code that keeps the objects, among its reads: a record's status where a leader's log tells it, and a first copy, for the status the log told of each record; and the store itself, for its published copy and the membership log's event |
 | the worker object | the worker-crate registry | the health checker, the follower of cache events, a decision, and a watcher's, a standby's and an operator's first copy |
-| the remainder: 17 of the 24 facts and one bit of an eighteenth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
+| the remainder: 18 of the 24 facts and one bit of a nineteenth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
 | the published copy: of a record its id alone, in a controller's list of the members and in a gateway's vetoes; with them the generation and the clock | the store | a decision, for its gateway's vetoes and to test its pick against the list of members; every other loader reads the generation; no row of a record stands in it and no request is decided over it. A pick's booking reads no copy: the lease's file asks the code that keeps the objects for the worker's count, and keeps the handle it is answered |
 | the membership log's event | `service/replication/log.rs` | a watcher behind its first copy; a standby |
 
@@ -4293,8 +4308,10 @@ reading of a worker's spec lays the pairing protocol and the KV connector the sp
 among those labels. The controller's registration calls decide a write over a
 whole record read back (step 1 below). Of the 24 facts a worker's record holds:
 
-- Six stand on the object whole, and the remainder holds none of them: the address, the role,
-  the models, the labels, the cache block size and the bootstrap port. So does the status.
+- Six stand on the object whole: the address, the role, the models, the labels, the cache
+  block size and the bootstrap port. So does the status. The remainder holds one of the six
+  too, the models as the record stated them. A gateway's refresh of a worker's cards sets the
+  object's and writes no record, and a write decides by the models the record stated.
 - Eight stand twice, in a narrower form on the object and as stated in the remainder; of the
   engine's address the remainder holds one bit, whether a registration named one. The rank
   and the width share a line:
@@ -4345,27 +4362,30 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    body, ahead of the table's write, and the event of such a write tells no record read from
    the table. The revision an event tells is the keeper's, of the write that made the record.
 
-   The record a leader's write takes out is handed too: a removal's record, and the old life
-   that a key's next life replaces, are told as the keeper read them back, in the status the
-   log last told of the record. A standby's applier hands its own log the record its applied
-   change takes out the same way, read back from the object.
+   The record before a write is handed too: the record a change in place is laid over, a
+   removal's record, and the old life that a key's next life replaces. The store reads the
+   handed record in its own record's place, and holds it to the record's key and revision. A
+   record a write takes out is told as the keeper read it back, in the status the log last
+   told of the record. A standby's applier hands the record before its applied change the
+   same way, read back from the object.
 
-   The table still gives an event five things until step 4:
+   The table still gives an event three things until step 4:
 
    - The first is the status the log last told of a record. A handed record is told in it,
      and a status event names it as the status its record left. It is the log's own word,
      which the table holds for the log.
-   - The second is the instant a record changed in place was admitted at. The one body lays
-     the table's over every writer's record. A keeper and a standby's applier hand that same
-     instant where the record has its object.
-   - The third is for a change that a host hands the store itself through
-     `MemoryStore::follow`: the record it takes out, and the models of a status. No product
-     code calls it. A keeper's status that hands none is told the table's: a keeper hands
-     them wherever a log is told.
-   - The fourth is the record a standby's applied change takes out, and the models of a
-     status it applies, where that record has no object.
-   - The fifth is the kind of a change in place. The one body tells a resize where the width
-     of the table's record differs from the handed record's, whatever kind its writer handed.
+   - The second is for a change that a host hands the store itself through
+     `MemoryStore::follow`: the record before it, and the models of a status. No product
+     code calls it. A host that keeps its records hands that record with the change
+     (`MemoryStore::follow_handed`), and the table gives such a write its status alone. A
+     keeper's status that hands no models is told the table's: a keeper hands them wherever
+     a log is told.
+   - The third is the record before a standby's applied change, and the models of a status
+     it applies, where that record has no object.
+
+   The instant a record changed in place was admitted at, and the kind of a change in place,
+   are read off the record before: a resize is told where its width differs from the laid
+   record's, whatever kind the writer handed.
 
    A status event holds no record. It names the models its writer handed, or the table's
    record's where it handed none. They are the one fact a reader of a status reads, for a
@@ -4384,9 +4404,10 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    A second writer is the other way to such a difference: of an object's facts, as said below,
    or of the table around the keeper.
 
-   Two more reads of the table in that body reach no event, and they end with the table too:
-   the test whether a key's next life is the same worker, for its session pins, and the models
-   a registration takes its worker off, which the stages are told.
+   Two more reads in that body reach no event: the test whether a key's next life is the same
+   worker, for its session pins, and the models a registration takes its worker off, which the
+   stages are told. Both read the record before, by the models that record stated. The
+   remainder keeps those beside the object, since a gateway's refresh sets the object's own.
 
    In a controller the
    code that keeps the objects alone writes a worker object's own facts, so the record a change
@@ -4668,17 +4689,19 @@ document. Under the option a gateway follows the controller's list into its own 
 runs no discovery, no health checker and no load monitor. The option needs `--grand-central on`,
 and is refused beside worker URLs, a discovery provider or a mesh.
 
-The regular HTTP router asks the controller for a single request's worker, for a typed request
-and for one it streams through. The gateway waits 5 ms for the answer: one constant, and no
+The regular HTTP router asks the controller for a single request's worker: for a typed request,
+for one it streams through and for a multipart transcription. The gateway waits 5 ms for the
+answer: one constant, and no
 option. It takes the first of the answer's targets it can send to, and the request's dispatch and
 its end then go to the controller on `Session`, as the reports of the answer's lease. Where no
 session stands, where no answer comes in time, or where none of the targets holds, the gateway's
 own engine decides the request over the followed list, under the document in force on that
 engine (the last one its controller pushed, else its start's). Decided so under a session that
 stands, the request tells the controller its end as above, and no dispatch. With no session it
-tells nothing. No other request is asked yet: a pair, an encode request, every request on the
-gRPC routes, a multipart transcription and the pair router's token count are decided by the
-gateway's own engine.
+tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
+transcription's route reads that list itself, and judges its refusal from the same read. No
+other request is asked yet: a pair, an encode request, every request on the gRPC routes and the
+pair router's token count are decided by the gateway's own engine.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
@@ -4781,7 +4804,10 @@ request with items is not asked. The gateway's own engine declines it, as with n
 answer to one whose lists turned so across the wait is given up, whatever it says. No frame of an
 encode request states the number a request names its worker by: the gateway's own engine decides
 such a request. The gateway reads why no answer came, ahead of the second half
-(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. A request
+(`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. Why an
+answer that picked was given up is said beside the second half's answer, to a host that asks
+(`Asked::place_saying`): its deadline passed, or no target of it held. The gateway calls the
+second half without the word. A request
 the gateway's own engine decides behind the call tells the controller each side's end, as above.
 That is a completion and no dispatch. It waits for nothing, and a controller records it as above.
 
@@ -5006,7 +5032,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where every binding of the document is of the `single` plan and states no sessions rule, routing key or shadow, no profile reads a hash ring, and one profile at the most reads who holds a prompt; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway, which says neither, refuses each by its path |
 | Bindings by labels; a session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets one is refused as not in this build (an empty `labels` list and `issue_session_id: false` set none) |
-| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the request's seed; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, a pair's plan, a served controller, and a canary profile that would be named affinity rows or a ring place of its own |
+| `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the request's seed; refused by the field's own path: `tenants` over a catalog that does not say so, as the gateway's, a pair's plan, and a canary profile that would be named affinity rows or a ring place of its own |
 | An `admission` switched on | **[planned]** | in the schema; a document that writes one is refused, and the error names the field |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under every plan, and beside a binding that matches on a fact of the request, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept; an SMG gateway and the stock controller hand none yet, and each refuses the document as before |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |

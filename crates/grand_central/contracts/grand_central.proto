@@ -1312,13 +1312,22 @@ message HealthRow {
   // HealthFlag bits, the plugin view's layout, as a decision reads the
   // worker at the snapshot.
   uint32 health = 2;
-  // Zero: the controller tells no count of a worker's failed probes.
+  // The worker's failed probes in a row at this replica. A passed probe
+  // sets the count to 0, and so does a health verdict: a ready worker
+  // reads under its failure threshold. The verdict on a ready worker and
+  // on a not ready one stands on this count. A pending worker's verdict
+  // counts all of its probes, not this run. A failed worker's count grows
+  // until a probe passes. A replica that never probed the worker reads 0.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;
   // Zero: the controller keeps no count of a gateway's Completed reports.
   uint32 reporting_ok = 5;
-  // Zero: the controller keeps no instant at which a worker's health began.
+  // How long the worker's status has stood at this replica, at least: the
+  // time since the replica wrote that status or laid its leader's word of
+  // it. It is the status's age alone: the other bits of `health` carry no
+  // time. 0 while the status moves. The field's largest value for a longer
+  // time.
   uint32 since_ms = 6;
 }
 

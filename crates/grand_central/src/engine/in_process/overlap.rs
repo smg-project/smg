@@ -439,11 +439,14 @@ pub trait CacheIndexes: Send + Sync {
     /// whose host names its entry ([`TokenKey`]) is decided inside this
     /// tree's match, which writes the request for the worker picked. The
     /// engine calls the match alone: the host bounds the tree and takes a
-    /// worker that left out of it. A host never makes a tree for the engine
-    /// alone where it has one. It is asked for under a tree index alone:
-    /// where the model has no index that holds a block, and beside one for
-    /// a profile that reads its holders in a tree alone ([`Self::index`]).
-    /// A list's table asks at its read, at a side's phase too.
+    /// worker that left out of it. A host with no policy that keeps such a
+    /// tree can take the crate's owner for both
+    /// ([`LentTrees`](crate::engine::LentTrees)). A host never makes a tree
+    /// for the engine alone where it has one. It is asked for under a tree
+    /// index alone: where the model has no index that holds a block, and
+    /// beside one for a profile that reads its holders in a tree alone
+    /// ([`Self::index`]). A list's table asks at its read, at a side's
+    /// phase too.
     ///
     /// A PAIR'S SIDES, A TREE A SIDE. The tree lent for the prefill phase
     /// is of the prompts sent to the model's prefills, and the one for the
@@ -510,7 +513,9 @@ pub trait CacheIndexes: Send + Sync {
     /// an entry whose marker is neither two ids nor none, is named nobody
     /// and writes nothing: a host that lends the map names the entry. The
     /// engine reads and writes the map alone: the host makes it, sweeps it
-    /// and takes a worker that left out of it.
+    /// and takes a worker that left out of it. The crate's owner of lent
+    /// trees does the three for a host that takes it
+    /// ([`LentTrees`](crate::engine::LentTrees)).
     ///
     /// The engine asks for the map once a table of the place, where the
     /// place's profile reads who a prompt was sent to and is named rows

@@ -695,8 +695,8 @@ fn mark_probe(mut response: Response) -> Response {
 
 /// Spawn the readiness maintainer: recomputes the snapshot on every
 /// `WorkerRegistry` event (bursts coalesced into one recompute) and on a
-/// checkpoint interval that catches what no event carries: tokenizer
-/// registrations and removals (a lagged broadcast recomputes in the event
+/// checkpoint interval that catches what no event carries, which the doc of
+/// `CHECKPOINT_INTERVAL` lists (a lagged broadcast recomputes in the event
 /// arm itself). The loop runs on the caller's runtime — if that runtime is
 /// starved the snapshot goes stale but probes still answer in O(1), which
 /// is the failure mode we want (stale-but-served, never timed out).

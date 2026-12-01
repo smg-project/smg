@@ -479,7 +479,7 @@ async fn an_ask_out_of_the_items_ranges_sends_nothing_and_the_link_stands() {
     let wrong = [
         (
             "encode.keys",
-            with_items(FramePhase::Encode, wire::MAX_ITEMS + 1),
+            with_items(FramePhase::Encode, frame_ranges::MAX_ITEMS + 1),
         ),
         ("encode", with_items(FramePhase::Prefill, 1)),
         ("encode", with_items(FramePhase::Unspecified, 0)),
@@ -508,7 +508,7 @@ async fn an_ask_out_of_the_items_ranges_sends_nothing_and_the_link_stands() {
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: a frame at the bound is sent.
-    let whole = with_items(FramePhase::Encode, wire::MAX_ITEMS);
+    let whole = with_items(FramePhase::Encode, frame_ranges::MAX_ITEMS);
     let mut asked = Box::pin(peer.link.ask(whole.clone(), WAIT));
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(whole));
@@ -542,7 +542,7 @@ fn demanding(phase: FramePhase, demands: Demands) -> DecideRequest {
 /// over any.
 #[tokio::test]
 async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_link_stands() {
-    use crate::service::controller::PROTOCOL_VERSION;
+    use crate::service::protocol::PROTOCOL_VERSION;
 
     let runtime = Demands {
         runtime: 7,

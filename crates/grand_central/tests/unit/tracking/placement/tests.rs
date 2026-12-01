@@ -1,7 +1,7 @@
 use super::{Named, Placement};
 
 /// The room behind a placement's one pointer keeps the allocation class
-/// it had: an encode request's encoders, and under the feature `client`
+/// it had: an encode request's encoders, and under the feature `follower`
 /// the tell of a placement its controller did not place, in 32 bytes.
 #[test]
 fn the_room_behind_a_placements_one_pointer_keeps_its_class() {

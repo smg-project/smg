@@ -69,6 +69,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 - `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
+- A host whose policies keep no such tree takes `engine::LentTrees` for them, over six answers of its own (`engine::TreeHost`). It hands the engine `engine::EngineCaches`, which lends a single request's two trees and its placement map.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
@@ -105,6 +106,8 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - `InProcess::spec` answers a `SpecHandle`: a counted reference that reads as the spec, and keeps showing the spec it was asked under.
 - Ask `place_for` and `not_alone` of the handle. Hand it to `InProcess::pick` and `InProcess::pick_among` with the profile it answered.
 - A host that reads one word of the spec at each request asks `DecisionEngine::with_spec`, which borrows the spec for the call.
+- Two words have a door of their own, read by one load: `InProcess::pairing` is the spec's `plans.pd-pair.pairing`, and `InProcess::keeps_sample` says whether its `explain.sample` is not zero.
+- Both turn where a spec is put in force, behind the spec and its number. So a decision that began ahead of an apply can read the next word beside the spec before.
 
 **A lease of an earlier spec.**
 
@@ -148,8 +151,10 @@ The crate defaults to `wasm`. Use `default-features = false` for the library wit
 | `in-process` | `InProcess`, the engine over a host's worker objects. | |
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
 | `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. | |
-| `controller` | The service, its protocol, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process` |
-| `client` | The reference client and the watcher. | `controller` |
+| `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
+| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
+| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
+| `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
 | `test-util` | Support for the crate's tests and benches. | |
@@ -346,6 +351,7 @@ The lists below take the rows in that order.
 - An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
 - That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
+- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then reads no row of its own table for that write. A host that writes a row this way writes every later change of that row this way too.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.

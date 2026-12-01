@@ -833,6 +833,15 @@ const CELLS: &[Cell] = &[
         document: || preset("random"),
         ..Cell::PLAIN
     },
+    // `random` under the rule a gateway's routing settings write for the
+    // sticky override, with a request that states no key: the rule places
+    // no such request. Counted against `random`, the same request under
+    // no rule.
+    Cell {
+        name: "random_sessions_no_key",
+        document: || sessions_over("random", RulePlaced::Untold),
+        ..Cell::PLAIN
+    },
     Cell {
         name: "resident_work",
         document: resident_work,
@@ -849,6 +858,27 @@ const CELLS: &[Cell] = &[
         document: || preset("round_robin"),
         behind: states_runtimes,
         request: on_runtime,
+        ..Cell::PLAIN
+    },
+    // Round robin under the sticky override's rule, with a request of a
+    // session that comes back: the rule follows its key's pin. Through
+    // the one call with the key under its header (`--entry place_keyed`)
+    // the engine derives the key itself. What a keyed request pays for a
+    // word asked of its maker ahead of its making is that count on a
+    // change that asks it less the count on one that does not.
+    Cell {
+        name: "round_robin_sessions",
+        document: || sessions_over("round_robin", RulePlaced::Untold),
+        behind: sessions,
+        request: session,
+        ..Cell::PLAIN
+    },
+    // The same document with a request that states no key: the rule
+    // places no such request. Counted against `round_robin`, the same
+    // request under no rule.
+    Cell {
+        name: "round_robin_sessions_no_key",
+        document: || sessions_over("round_robin", RulePlaced::Untold),
         ..Cell::PLAIN
     },
     Cell {
@@ -1061,6 +1091,20 @@ fn session(seed: u64) -> Request<'static> {
     request.facts.session_counted = true;
     prompt.write_to(&mut request.facts);
     request
+}
+
+/// Whether the run's cell made its sessions ([`sessions`]): a cell under
+/// a sessions rule does, behind its engine.
+fn keeps_sessions() -> bool {
+    SESSIONS.get().is_some()
+}
+
+/// The routing key of the session [`session`] makes a request of for
+/// `seed`: what a caller of the one call states under the key's header
+/// (`--entry place_keyed`).
+fn session_key(seed: u64) -> &'static str {
+    let sessions = SESSIONS.get().expect("the cell's sessions");
+    &sessions[(seed % sessions.len() as u64) as usize].0
 }
 
 /// A plain single request of 1,024 prompt tokens: it asks only a worker.
@@ -1658,6 +1702,13 @@ fn main() {
             measure(&run, &host, upkeep, publish, converted, |_| {
                 ask(beside);
                 place::one::<true>(&host, rule, ring)
+            });
+            return;
+        }
+        if run.entry == place::KEYED {
+            measure(&run, &host, upkeep, publish, converted, |seed| {
+                ask(beside);
+                place::keyed(&host, session_key(seed))
             });
             return;
         }

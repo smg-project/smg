@@ -541,10 +541,6 @@ struct BindingContext<'a> {
     /// The profiles whose built picker leaves the placement to a sessions
     /// rule ([`Picker::by_assignment`](crate::engine::Picker::by_assignment)), by name.
     by_assignment: &'a [&'a str],
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand ([`StageRegistry::makes_lifecycle_calls`]). One that does
-    /// not tells a lease's words off a file of leases.
-    lifecycle: bool,
     /// What the host states of each request ([`Stated::by`]).
     stated: Stated,
     /// Whether a binding of the document matches by a fact of the request
@@ -972,12 +968,12 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
     "under 100 beside a shadow: the canary would decide every request and the shadow none";
 
 /// What this build lacks for the canary of the binding `b`, by the path
-/// that asks it: `None` for the canary of a binding of one profile, in a
-/// host that makes the lifecycle's calls. A canary by tenants is taken
-/// under a host that states each request's tenant
-/// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
-/// The engine takes that canary where its profile decides over what the
-/// binding's own is handed ([`Engine::decides_a_share`]).
+/// that asks it: `None` for the canary of a binding of one profile, in
+/// any host. A canary by tenants is taken under a host that states each
+/// request's tenant ([`StageRegistry::stating_tenants`]), as a binding's
+/// `match.tenant` is. The engine takes that canary where its profile
+/// decides over what the binding's own is handed
+/// ([`Engine::decides_a_share`]).
 fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -987,14 +983,10 @@ fn canary_lacks(
     if !canary.tenants.is_empty() && !cx.stated.tenants {
         return Some((at.field("tenants"), "a canary by tenants"));
     }
-    let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
-        "a canary under a pair plan"
-    } else if !cx.lifecycle {
-        "a canary through a served controller"
-    } else {
-        return None;
-    };
-    Some((at.0.clone(), lacks))
+    if b.plan.unwrap_or_default() != PlanName::Single {
+        return Some((at.0.clone(), "a canary under a pair plan"));
+    }
+    None
 }
 
 /// The first stage that needs to open a decision scope, in stage order.
@@ -1012,11 +1004,18 @@ fn scoped_stage(profile: &Profile) -> Option<&'static str> {
         .or_else(|| profile.picker.scope().map(|_| profile.picker.name()))
 }
 
+/// What a pair's side shadow that holds a plugin stage is refused as. A
+/// single's shadow profile may hold one.
+const SIDE_SHADOW_WITH_A_PLUGIN: &str = "a pair's shadow profile that holds a plugin stage";
+
+/// The position of the shadow profile `name`, written at `at`: a
+/// single's, or under `side` that of a side of a pair.
 fn resolve_shadow_profile(
     name: &str,
     at: At,
     cx: &BindingContext<'_>,
     deferred: &mut Deferred,
+    side: bool,
 ) -> Result<u16, SpecError> {
     let Some(&position) = cx.profiles.get(name) else {
         return Err(SpecError::UnknownProfileAt {
@@ -1033,8 +1032,10 @@ fn resolve_shadow_profile(
             reason: "a profile unused by live decisions",
         });
     }
-    if let Some(&stage) = cx.scoped_stages.get(name) {
-        deferred.note(at.0, stage);
+    // A side of a pair is shadowed by a profile that shows its rows to no
+    // plugin: the engine opens no scope for a side's shadow yet.
+    if side && cx.scoped_stages.contains_key(name) {
+        deferred.note(at.0, SIDE_SHADOW_WITH_A_PLUGIN);
     }
     Ok(position)
 }
@@ -1053,7 +1054,7 @@ fn check_shadow(
     let shadow_at = at.sub("shadow");
     match shadow {
         ShadowSpec::Profile(name) if plan == PlanName::Single => {
-            let single = resolve_shadow_profile(name, shadow_at, cx, deferred)?;
+            let single = resolve_shadow_profile(name, shadow_at, cx, deferred, false)?;
             Ok([Some(single), None])
         }
         ShadowSpec::Profile(name) => {
@@ -1081,7 +1082,8 @@ fn check_shadow(
                         return Err(shadow_at.bad(side, name, sides));
                     }
                 };
-                let profile = resolve_shadow_profile(name, shadow_at.sub(side), cx, deferred)?;
+                let side_at = shadow_at.sub(side);
+                let profile = resolve_shadow_profile(name, side_at, cx, deferred, true)?;
                 by_side[place] = Some(profile);
             }
             Ok(by_side)
@@ -1587,7 +1589,6 @@ impl PolicySpec {
                 live_profiles: &live_profiles,
                 scoped_stages: &scoped_stages,
                 by_assignment: &by_assignment,
-                lifecycle: catalog.makes_lifecycle_calls(),
                 stated,
                 matches_requests,
                 names_profiles: catalog.names_profiles(),

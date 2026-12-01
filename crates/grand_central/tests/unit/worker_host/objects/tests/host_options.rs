@@ -88,6 +88,35 @@ fn an_object_states_its_rows_thresholds_where_the_host_judges_overload() {
     }
 }
 
+/// A gateway's refresh grows a worker's cards, and the host's overload
+/// switch then lays the worker's object again. That lay writes no row.
+/// So a read of the row states the cards the object serves, the row
+/// before a write states the models the row stated, and the removal
+/// behind it hands the store the row its table holds: a debug build's
+/// hold of the handed row stands.
+#[test]
+fn a_row_laid_again_behind_a_refresh_keeps_the_models_its_row_stated() {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    let objects = Objects::new(Arc::clone(&registry)).with_overload_thresholds(defaults);
+    replica.objects = Arc::new(objects);
+    let id = replica.write(facts(A, 1));
+    let card = openai_protocol::model_card::ModelCard::new;
+    let refreshed = vec![card("m"), card("late")];
+    assert!(registry.refresh_models(&replica.at(A), refreshed));
+    assert_eq!(switch(&replica, false), 1, "the object is laid again");
+    let read = replica.objects.row(id).expect("the row");
+    assert_eq!(read.facts.models, ["m", "late"], "as the object serves");
+    let before = replica.objects.row_before(id).expect("the row before");
+    assert_eq!(before.facts.models, ["m"], "as the row stated");
+    replica.remove(A);
+    assert!(registry.is_empty(), "the removal landed");
+}
+
 /// The overload switch stated on `replica`'s holder, as a replica that
 /// leads states it: how many objects were laid again.
 fn switch(replica: &Replica, on: bool) -> usize {

@@ -13,7 +13,11 @@ use smg_worker::{
 use super::*;
 use crate::{
     engine::view::Role,
-    store::{identity, Journal, LeadWord, Position, WorkerStatus},
+    store::{
+        identity,
+        tests::pins::{pin_of, pinned},
+        Journal, LeadWord, Position, WorkerStatus,
+    },
     worker_host::Members,
 };
 
@@ -359,7 +363,7 @@ pub(crate) fn facts(incarnation: u64, tier: &str) -> WorkerFacts {
 pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
     let _turn = objects.turn.lock();
     let (_, rows) = store.all_rows();
-    objects.reconcile(&rows);
+    objects.reconcile(&rows, objects.dropped_by(&rows));
 }
 
 /// The cases' road to a store's table writes what the holder's write
@@ -557,7 +561,8 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
         ..row
     });
     let relabelled = MembershipChange::Relabelled { id };
-    assert!(store.follow_objects(relabelled, stale, Some(1), None, None));
+    let mut before = store.by_key(A);
+    assert!(store.follow_objects(relabelled, stale, Some(1), before.as_mut(), None));
     let status = |url: &str| store.by_key(url).map(|row| row.status);
     assert_eq!(status(A), Some(WorkerStatus::Ready));
     // The next life, decided over that same reading.
@@ -583,7 +588,8 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
 /// The row a holder's write takes out is told as the holder handed it:
 /// the journal is told that very row, with the status the table held
 /// laid over it. So a removal reads as draining only where the log
-/// told a drain.
+/// told a drain. Behind the journal's word the store takes the facts out
+/// of the handed row, for the key it files as gone.
 #[test]
 fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
     let replica = Replica::new();
@@ -595,66 +601,182 @@ fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
         status: WorkerStatus::Draining,
         ..row
     });
+    let stood = store.by_key(A);
     let handed = read.as_ref().map(|row| std::ptr::from_ref(row).addr());
     let removed = MembershipChange::Removed { id };
     assert!(store.follow_objects(removed, None, Some(1), read.as_mut(), None));
     assert_eq!(replica.took_at(), handed, "the handed row itself");
     let (_, _, left) = replica.last();
-    assert_eq!(left, read, "as the store left the handed row");
+    assert_eq!(left, stood, "the handed row, in the table's status");
     let told = left.map(|row| row.status);
     assert_eq!(told, Some(WorkerStatus::Ready), "the table's status");
+    let kept = read.map(|row| row.facts);
+    assert_eq!(kept, Some(WorkerFacts::default()), "its facts were taken");
 }
 
-/// While the table stands, a debug build holds the row a holder hands
-/// to the row the table held, where an entry is told. Nothing in a
-/// controller sets a fact of an object behind its build. Here another
-/// writer does, as a gateway's refresh of a worker's models: the row
-/// read back states models the table's row does not, and the removal
-/// that hands it stops.
-#[cfg(debug_assertions)]
+/// Two readers of one row. Another writer of the registry sets the
+/// object's models behind its build, as a gateway's refresh does. A
+/// read of the row states the models the object serves now. The row
+/// before a write states the models the row stated, and differs from
+/// the read in nothing else: the removal and the key's next life behind
+/// the refresh hand the store the row its table holds. The journal is
+/// told that row, and a debug build's hold of the handed row to the
+/// table's stands.
 #[test]
-#[should_panic(expected = "a row its holder read back is the row the table held")]
-fn a_removal_that_hands_a_row_the_table_does_not_hold_stops_a_debug_build() {
-    let replica = Replica::new();
-    let (store, objects) = (&replica.store, &replica.objects);
-    let id = replica.upsert(facts(1, "gold")).expect("registered").id();
-    refresh(&replica);
-    objects.remove(store, id, 1);
+fn a_write_behind_a_refresh_hands_the_row_its_table_holds() {
+    for next_life in [false, true] {
+        let replica = Replica::new();
+        let (store, objects) = (&replica.store, &replica.objects);
+        let id = replica.upsert(facts(1, "gold")).expect("registered").id();
+        refresh(&replica);
+        let read = objects.row(id).expect("the row");
+        assert_eq!(read.facts.models, ["m", "late"], "as the object serves");
+        let before = objects.row_before(id).expect("the row before");
+        assert_eq!(before.facts, facts(1, "gold"), "as the row stated");
+        let stated = WorkerFacts {
+            models: before.facts.models.clone(),
+            ..read.facts.clone()
+        };
+        let apart = WorkerRow {
+            facts: stated,
+            ..read
+        };
+        assert_eq!(apart, before, "the models alone tell the two apart");
+        let stood = store.by_key(A);
+        if next_life {
+            replica.upsert(facts(2, "gold")).expect("the next life");
+        } else {
+            objects.remove(store, id, 1).expect("removed");
+        }
+        let (_, _, left) = replica.last();
+        assert_eq!(left, stood, "the journal is told the table's row");
+    }
 }
 
-/// The same for a key's next life, which hands the old life's row.
-#[cfg(debug_assertions)]
+/// A gateway's refresh grows a worker's cards, and the worker's key then
+/// registers again with the facts it first stated. The next life is the
+/// worker it was, by the models its row stated: its session pins follow
+/// to the new id.
 #[test]
-#[should_panic(expected = "a row its holder read back is the row the table held")]
-fn a_next_life_that_hands_a_row_the_table_does_not_hold_stops_a_debug_build() {
-    let replica = Replica::new();
-    replica.upsert(facts(1, "gold")).expect("registered");
-    refresh(&replica);
-    replica.upsert(facts(2, "gold"));
-}
-
-/// A writer hands a row as taken out only with a write that takes one
-/// out, a removal or a key's next life: one handed with a change in
-/// place stops a debug build.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "a row is handed as taken out by a write that takes one out")]
-fn a_row_handed_with_a_change_in_place_stops_a_debug_build() {
-    let replica = Replica::new();
+fn a_keys_next_life_behind_a_refresh_is_the_worker_it_was() {
+    let replica = Replica::untold();
     let store = &replica.store;
-    let id = replica.upsert(facts(1, "gold")).expect("registered").id();
-    let mut standing = store.by_key(A);
-    let next = standing.clone().map(|row| WorkerRow { revision: 2, ..row });
-    let relabelled = MembershipChange::Relabelled { id };
-    assert!(store.follow_objects(relabelled, next, Some(1), standing.as_mut(), None));
+    let first = replica.upsert(facts(1, "gold")).expect("registered").id();
+    pinned(store, 11, first);
+    refresh(&replica);
+    replica.upsert(facts(2, "gold")).expect("the next life");
+    assert_eq!(pin_of(store, 11), Some(identity(A, 2)), "the pin followed");
 }
 
-/// A host with no journal tells no entry, so the row its holder hands
-/// is held to nothing there. A gateway's refresh of a worker's models
-/// sets a fact of its object behind the build: the key's next life and
-/// the removal behind it are taken, in a debug build too.
+/// A worker with refreshed cards is removed and its key registers again
+/// inside the absence. The key was filed as gone under the facts its row
+/// stated, so the registration is the worker it was and takes its pins.
 #[test]
-fn a_host_that_tells_no_entry_takes_a_handed_row_its_table_does_not_hold() {
+fn a_key_that_left_behind_a_refresh_returns_as_the_worker_it_was() {
+    let replica = Replica::untold();
+    let (store, objects) = (&replica.store, &replica.objects);
+    let first = replica.upsert(facts(1, "gold")).expect("registered").id();
+    pinned(store, 11, first);
+    refresh(&replica);
+    objects.remove(store, first, 1).expect("removed");
+    assert_eq!(pin_of(store, 11), Some(first), "the pin stands on file");
+    replica.upsert(facts(2, "gold")).expect("registered again");
+    assert_eq!(pin_of(store, 11), Some(identity(A, 2)), "and follows");
+}
+
+/// A watch's snapshot drops a worker with refreshed cards, and the key
+/// registers again inside the absence. The holder handed the store the
+/// dropped row with the models its row stated, so the key was filed as
+/// gone under them: the registration is the worker it was and takes its
+/// pins.
+#[test]
+fn a_key_a_cut_dropped_behind_a_refresh_returns_as_the_worker_it_was() {
+    let replica = Replica::untold();
+    let (store, objects) = (&replica.store, &replica.objects);
+    let first = replica.upsert(facts(1, "gold")).expect("registered").id();
+    pinned(store, 11, first);
+    refresh(&replica);
+    let mut cut = store.checkpoint();
+    cut.rows.clear();
+    assert!(objects.watch_from(store, cut), "the cut is laid");
+    assert_eq!(pin_of(store, 11), Some(first), "the pin stands on file");
+    replica.upsert(facts(2, "gold")).expect("registered again");
+    assert_eq!(pin_of(store, 11), Some(identity(A, 2)), "and follows");
+}
+
+/// A gateway's refresh takes a model off a worker's cards and writes no
+/// row. The patch behind it writes the row that states the cards, and
+/// the stages are told the model its worker left: the write reads the
+/// models the row before stated.
+#[test]
+fn a_patch_behind_a_refresh_tells_the_stages_the_model_its_worker_left() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            view::{Candidate, RequestFacts},
+            Scorer, TieBand,
+        },
+        stages::{Lifecycle, StageRegistry},
+        tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct Heard(Arc<Mutex<Vec<String>>>);
+
+    impl Lifecycle for Heard {
+        fn on_membership(&self, change: &Membership<'_>) {
+            if let Membership::Left { models, .. } = change {
+                self.0.lock().extend(models.iter().cloned());
+            }
+        }
+    }
+
+    impl Scorer for Heard {
+        fn name(&self) -> &'static str {
+            "heard"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let replica = Replica::untold();
+    let (store, objects) = (&replica.store, &replica.objects);
+    let left = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin();
+    let heard = Arc::clone(&left);
+    catalog
+        .scorer("heard", move || Box::new(Heard(Arc::clone(&heard))))
+        .expect("a free name");
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["heard"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profiles":{"single":"p"}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy document");
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a generation");
+    store.apply(spec).expect("above the unbound start");
+    let id = replica.upsert(facts(1, "gold")).expect("registered").id();
+    refresh(&replica);
+    let patch = WorkerPatch {
+        priority: Some(7),
+        ..WorkerPatch::default()
+    };
+    objects.patch(store, id, patch, 1).expect("patched");
+    assert_eq!(*left.lock(), ["n"], "the model the refresh took off");
+}
+
+/// A host with no journal tells no entry, and the row its holder hands
+/// is held to the table's there too. A gateway's refresh of a worker's
+/// models sets a fact of its object behind the build, and the row before
+/// states the models its row stated: the key's next life and the removal
+/// behind a refresh are taken, in a debug build too.
+#[test]
+fn a_host_that_tells_no_entry_takes_a_write_behind_a_refresh() {
     let replica = Replica::untold();
     let (store, objects) = (&replica.store, &replica.objects);
     let first = replica.upsert(facts(1, "gold")).expect("registered").id();
@@ -763,6 +885,38 @@ fn a_host_that_tells_no_entry_takes_a_status_behind_a_refresh() {
     objects.connect_row(store, id, 1);
     let status = store.by_key(A).map(|row| row.status);
     assert_eq!(status, Some(WorkerStatus::Ready));
+}
+
+/// A health loop reads a worker's KV engine id again and sets it on the
+/// object ahead of the row's write. Inside that window the row a holder
+/// reads back states the new id among its labels, and the table's row
+/// the old one. A removal, a key's next life and a cut that drops the
+/// row are taken there, in a debug build too: its holds of a handed row
+/// leave the labels out.
+#[test]
+fn a_write_behind_a_moved_engine_id_is_taken() {
+    for write in ["a removal", "a next life", "a cut"] {
+        let replica = Replica::untold();
+        let (store, objects) = (&replica.store, &replica.objects);
+        let id = replica.upsert(facts(1, "gold")).expect("registered").id();
+        let object = replica.object(A).expect("the object stands");
+        let worker = objects.registry().get(&object).expect("the worker");
+        assert!(worker.refresh_kv_engine_id(Some("engine-2".to_string())));
+        let before = objects.row_before(id).expect("the row before");
+        let table = store.by_key(A).expect("the table's row");
+        assert_ne!(before.facts.labels, table.facts.labels, "{write}");
+        match write {
+            "a removal" => assert!(objects.remove(store, id, 1).is_some(), "{write}"),
+            "a next life" => assert!(replica.upsert(facts(2, "gold")).is_some(), "{write}"),
+            _ => {
+                let mut cut = store.checkpoint();
+                cut.rows.clear();
+                assert!(objects.restore_from(store, cut), "{write}");
+            }
+        }
+        let stands = store.by_key(A).is_some_and(|row| row.id == id);
+        assert!(!stands, "{write}: the row left");
+    }
 }
 
 /// Another writer of the registry sets the models of the object under

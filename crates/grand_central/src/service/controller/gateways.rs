@@ -71,7 +71,7 @@ use tracing::{info, warn};
 
 use crate::{
     engine::view::WorkerId,
-    service::{elector::Fence, proto::gateway_veto::Kind},
+    service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
 };
 
@@ -100,11 +100,6 @@ fn hold_of(ends: &[(i32, Instant)]) -> Option<Instant> {
 /// is kept by its number, so without a ceiling the kinds a worker holds
 /// would be a peer's to choose. The contract names two.
 pub(crate) const KINDS_MAX: usize = 8;
-
-/// How many vetoes one gateway holds at most, over all its workers: what a
-/// `Hello` lists whole. A frame is held to it, so every state a session
-/// reaches is one its next `Hello` can carry.
-pub(crate) const VETOES_MAX: usize = 4_096;
 
 /// How many bytes of a gateway's reason the table keeps of an answer that
 /// refused a pushed policy spec: a peer's text takes no more of the

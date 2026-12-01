@@ -415,6 +415,7 @@ A binding with no block says the defaults.
 - With `enabled: false` a gateway builds its workers with no default threshold, whatever its two threshold options say.
 - A gateway whose two thresholds are both set to none has no default threshold. Its start refuses a spec whose block is on, which would switch nothing on, and takes one whose bindings switch the block off.
 - A controller refuses bindings that differ at its start, at an apply, a dry run and a rollback, and where a standby is told a spec by its leader.
+- A host that reads one shed word asks the spec. `PolicySpec::shed_word` answers the word the bindings say together, or the place and the word of the first binding that says another word than the first.
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
 - A standalone controller's decision reads the verdict its load monitor writes on the worker. Its overload series count that monitor's verdicts.
 
@@ -641,7 +642,16 @@ A `single` binding can name a second profile, as in `shadow: next`.
 - A served controller asks the shadow of a single request's binding behind its live decision.
 - A pair's sides are shadowed where a host's own process decides the pair over its two lists. A pair a controller serves shadows no side.
 - A request placed with an encode side shadows no side at its first decision. One that names a worker and is answered as a pair is shadowed as a pair.
-- Use native stages, and a profile that no binding uses live.
+- Name a profile that no binding uses live.
+- A `single` binding's shadow profile can hold a [plugin](#plugins) stage. A side of a pair cannot: the validator refuses that spec at the side's path.
+
+**A plugin stage in a shadow.**
+
+- Each request that asks such a shadow asks each plugin stage of the shadow profile once more. It waits for each answer on the caller's thread, as it waits for a live profile's plugin stage.
+- A plugin named in a live profile and in a shadow is one plugin with one breaker. It is not told which of the two asks it. So a shadow's failures count on that breaker, and an open breaker bypasses the live profile's stage too.
+- Under `closed`, a plugin that fails sheds the shadow's decision under the plugin's name. That decision is counted, as `other-outcome` beside a live pick, and the live answer stands.
+- The plugin hears the live leases, as every stage does, and none of a shadow's pick.
+- A standing veto its host states is written into the rows such a shadow reads. The binding's own profile decides the same over them.
 
 **What the engine counts.** The engine counts what each shadow said, by the binding's position in its spec and one of four kinds:
 
@@ -654,6 +664,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 
 - The count is a position's: a binding past the sixteenth counts with the sixteenth.
 - A gateway that runs the spec in its own process shows the counts on its metrics endpoint, as `smg_policy_shadow_decisions_total`.
+- A served controller counts its shadows and shows no count yet.
 - Each scrape reads the engine once, and no request does.
 - A binding that names a shadow has its series from the first scrape: the four kinds, for each side it is counted by.
 - A single request's decision whose lease fails to issue counts no shadow.
@@ -684,7 +695,14 @@ A pair's side has rules of its own:
 
 - The engine over worker lists skips the shadow of a request whose stated budget is under 1 ms. The request keeps the budget for its answer.
 - In a host's own process, a request that states no budget skips no shadow on that account.
-- `Engine::shadow`, which a host calls itself, has no such floor.
+- `Engine::shadow`, which a host calls itself, has no such floor for a shadow of native stages.
+- A shadow that holds a plugin stage is asked only of a request that has more left: that millisecond, and one frame for each plugin stage of the shadow profile. A request with less skips the shadow, counted as `skipped`.
+- The engine over worker lists reads what is left behind the live decision. So a live decision that waited for a plugin of its own leaves its shadow the rest.
+- The shadow's plugins are handed what is left less the millisecond. So no ask of a shadow's outlasts its request's budget.
+- The request waits behind the shadow's close too. A WebAssembly plugin's instance that a shadow's call dropped is made again there only where what is left holds the whole `init` frame. Otherwise the thread's next decision that asks the plugin makes it, under its own budget.
+- The drop of a plugin's decision resource keeps a small frame of its own at a shadow's close, as at any close.
+- `Engine::shadow` holds that rule itself, by the budget its caller states. It declines such a request under the name `shadow-frames`, and a host counts that decline as skipped.
+- `shadow-frames` is one of [the engine's own refusal names](extending.md#the-engines-own-refusal-names). The count's label stays `skipped`: no series is new.
 - The engine over worker lists catches a shadow that panics. The live decision stands as made, and the engine's fault count rises by one.
 - A shadowed request waits for one more decision for each shadow asked. A spec that names no shadow decides as before.
 
@@ -711,7 +729,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
-- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway states none yet, and refuses the field by its path. The standalone service states it, and refuses a canary whole, at `canary`.
+- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway states none yet, and refuses the field by its path. The standalone service states it.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
@@ -738,12 +756,21 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - The column's count of sent prefixes is filled by the binding's profile's `source`. So a canary profile that reads sent prefixes there is refused unless both profiles read them by one `source`.
 - In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a request is named its holders by its binding's own profile. So a canary profile that reads who holds a prompt is refused there behind a profile that reads none.
 
+**Through the stock controller.** The standalone service decides a canary as a host's own process does:
+
+- A share is drawn by the session key or the seed that the asking gateway's frame carries. So a key falls on one side at every replica, and behind a change of leader.
+- A header is read off the frame by its place in `view.headers`, as `match.header` is. A gateway states the places of the spec it runs. Until it runs the controller's spec, the canary reads whatever header stands at that place in the gateway's list, or none.
+- A tenant is the one the frame states, read as `match.tenant` reads it. A frame that states none is decided by the binding's own profile.
+- The canary's lease is filed as any lease is, and its words reach every stage that takes them.
+- Where either profile of the binding holds a stage that may refuse by a late report, the controller applies its gateways' late reports ahead of every decision of the binding.
+- A canary beside a match on the request decides the frames of its own binding. A stage that may refuse by a late report may stand in any profile of the model's bindings, own or canary. The controller then applies late reports ahead of every decision of that model.
+
 **Not built yet.** The validator refuses each of these by its own path:
 
 | Path | What is refused |
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
-| `canary` | A canary under `pd-pair` or `epd`, or through the stock controller. |
+| `canary` | A canary under `pd-pair` or `epd`. |
 | `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own. |
 
 **Limits.**
