@@ -180,7 +180,7 @@ controller = [
 ]
 
 # The gateway's side of the controller's protocol: the reference client, the
-# link a host's requests share, the watcher and the worker follower, over
+# link a host's requests share, the watcher and the link keeper, over
 # `protocol`. It builds no part of the controller: no listener, no server
 # and no binary. A host that follows a controller and starts none names
 # this alone. The watcher writes the host's worker objects (`worker-host`),
@@ -281,7 +281,7 @@ criterion = "0.8"
 # the same stand-in served over HTTP.
 axum = { workspace = true }
 http = { workspace = true }
-# The worker follower's tests answer as a controller would: a body of frames
+# The link keeper's tests answer as a controller would: a body of frames
 # that ends with trailers, or never ends.
 http-body = "1.0"
 http-body-util = { workspace = true }

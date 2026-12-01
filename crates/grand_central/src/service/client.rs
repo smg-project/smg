@@ -691,6 +691,20 @@ impl Decide {
     }
 }
 
+/// A plain endpoint of `uri`, such as `http://127.0.0.1:30100`.
+pub(crate) fn plain(uri: String) -> Result<Endpoint, Error> {
+    Endpoint::from_shared(uri).map_err(|error| Error::Address(error.to_string()))
+}
+
+/// `endpoint` under the client's keepalive: a ping every [`KEEPALIVE`],
+/// idle or not, and [`ANSWER_WAIT`] for its answer.
+fn kept_alive(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_timeout(ANSWER_WAIT)
+        .keep_alive_while_idle(true)
+}
+
 /// A decide stream's clean end, as the status an ask is told.
 fn clean_end() -> Error {
     Status::ok("the decide stream ended").into()
@@ -792,11 +806,7 @@ impl Client {
     /// clear, as the gateway `gateway_id`: [`Client::connect_with`] over a
     /// plain endpoint.
     pub async fn connect(address: &str, gateway_id: &str) -> Result<Self, Error> {
-        let endpoint = Endpoint::from_shared(address.to_owned())
-            .map_err(|error| Error::Address(error.to_string()))?
-            .http2_keep_alive_interval(KEEPALIVE)
-            .keep_alive_timeout(ANSWER_WAIT)
-            .keep_alive_while_idle(true);
+        let endpoint = kept_alive(plain(address.to_owned())?);
         Self::connect_with(endpoint, gateway_id).await
     }
 

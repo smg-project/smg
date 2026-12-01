@@ -19,8 +19,8 @@ use tokio_stream::{
 use tonic::{transport::Endpoint, Status};
 
 use super::{
-    dial_leader, fit, hello, numbered, reads_demands, Answer, Decide, Error, Session, Stub,
-    VetoRefused, Watch, ANSWER_WAIT, KEEPALIVE,
+    dial_leader, fit, hello, kept_alive, numbered, reads_demands, Answer, Decide, Error, Session,
+    Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
     engine::view::{Phase, WorkerId},
@@ -123,10 +123,10 @@ impl Link {
     /// stream, and starts their readers on the calling runtime.
     ///
     /// The link sets its own keepalive on the endpoint, over any the caller
-    /// set: a ping every [`KEEPALIVE`], idle or not, and [`ANSWER_WAIT`]
-    /// for its answer. The link's readers wait with no bound of their own,
-    /// as a watch does, so the keepalive is what ends a session whose
-    /// controller went silent.
+    /// set: a ping every [`KEEPALIVE`](super::KEEPALIVE), idle or not, and
+    /// [`ANSWER_WAIT`] for its answer. The link's readers wait with no
+    /// bound of their own, as a watch does, so the keepalive is what ends
+    /// a session whose controller went silent.
     pub async fn connect(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
         let link = Self::idle();
         link.redial(endpoint, gateway_id).await?;
@@ -175,10 +175,7 @@ impl Link {
         // one's welcome, so the controller and the link keep the same
         // session.
         let _turn = shared.dialing.lock().await;
-        let endpoint = endpoint
-            .http2_keep_alive_interval(KEEPALIVE)
-            .keep_alive_timeout(ANSWER_WAIT)
-            .keep_alive_while_idle(true);
+        let endpoint = kept_alive(endpoint);
         let (mut stub, floor) = dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
