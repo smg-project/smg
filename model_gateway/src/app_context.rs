@@ -2771,15 +2771,15 @@ mod tests {
         assert!(matches!(step(&supplied), Ok(Some(_))));
         assert!(!logs.contain(LINE), "a step of the start said it");
         // A setting the check refuses: the settings translate, and the start
-        // ends by the refusal alone. A hash index keys by the boundaries,
-        // and this one is given none.
+        // ends by the refusal alone. The uncached credit beside a hash index
+        // is not in this build.
         let mut refused = hashed.clone();
-        refused.cache_boundaries.clear();
         if let PolicyConfig::CacheAware {
-            cache_boundaries, ..
+            balance_uncached_credit,
+            ..
         } = &mut refused.policy
         {
-            cache_boundaries.clear();
+            *balance_uncached_credit = true;
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2787,7 +2787,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses a hash index with no boundary"
+            "the check refuses the uncached credit beside a hash index"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 
