@@ -4662,11 +4662,10 @@ session stands, where no answer comes in time, or where none of the targets hold
 own engine decides the request over the followed list, under the document in force on that
 engine (the last one its controller pushed, else its start's). Decided so under a session that
 stands, the request tells the controller its end as above, and no dispatch. With no session it
-tells nothing. A transcription is asked and placed over one read of the model's list, taken
-ahead of the wait, which judges its refusals too. Every other answer is placed over the list as
-it stands behind the wait. No other request is asked yet: a pair, an encode request, every
-request on the gRPC routes and the pair router's token count are decided by the gateway's own
-engine.
+tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
+transcription's route reads that list itself, and judges its refusal from the same read. No
+other request is asked yet: a pair, an encode request, every request on the gRPC routes and the
+pair router's token count are decided by the gateway's own engine.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,

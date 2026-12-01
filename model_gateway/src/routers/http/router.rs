@@ -1599,36 +1599,44 @@ impl Router {
 
     /// The worker of a transcription's attempt of a gateway under a
     /// controller, or the refusal this router answers. The controller is
-    /// asked over the model's HTTP pool as one read of its snapshot gives
-    /// it, its answer is waited for, and the request is placed by it over
-    /// the same read, which serves the refusals too
+    /// asked over the model's HTTP pool as a read of its snapshot gives it,
+    /// and an empty pool is refused there, unasked. Behind the wait the
+    /// route reads the snapshot anew, as a typed request's placement does
+    /// ([`placement::AskedSingle::place`]): the answer is placed over that
+    /// read, which judges the refusal too
     /// ([`Self::select_transcription_worker`]).
     ///
     /// The placement stands in two halves around the wait, each over the
     /// attempt's inputs as [`Self::with_transcription_inputs`] lends them:
-    /// the route waits with the attempt's locks let go.
+    /// the route waits with the attempt's locks let go and no list held.
     async fn ask_transcription_worker(
         &self,
         attempt: &TranscriptionAttempt<'_>,
         asking: &placement::Asking,
     ) -> Result<placement::Placed, Response> {
         let model_id = attempt.model_id;
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
-        let all_workers = snapshot.pool(RoutingPool::HttpRegular);
-        if all_workers.is_empty() {
-            return Err(self.no_transcription_pool(model_id));
-        }
         let pool = RoutingPool::HttpRegular;
-        let ask = Self::with_transcription_inputs(attempt, |inputs| {
-            let stated = placement::Stated::nothing();
-            asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
-        });
+        let ask = {
+            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            if snapshot.pool(pool).is_empty() {
+                return Err(self.no_transcription_pool(model_id));
+            }
+            Self::with_transcription_inputs(attempt, |inputs| {
+                let stated = placement::Stated::nothing();
+                asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
+            })
+        };
         let asked = ask.await;
+        // The list as it stands now: the answer names the registry's objects
+        // of now, and a list read ahead of the wait may still hold the
+        // object of a worker the registry has since laid again, under the
+        // address it left.
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let policies = &self.policy_registry;
         let placed = Self::with_transcription_inputs(attempt, |inputs| {
             asked.place_of(policies, model_id, &snapshot, inputs)
         });
-        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
+        placed.map_err(|miss| self.transcription_refusal(model_id, snapshot.pool(pool), miss))
     }
 
     /// One attempt's inputs for the placement of a transcription, lent to
@@ -1702,8 +1710,11 @@ impl Router {
                 unavailable(),
                 placement::shed_under(name, None),
             ),
-            PlacementFailure::NoCandidates
-            | PlacementFailure::Unavailable
+            // A pool nobody is in keeps the answer of the empty pool read
+            // ahead of a placement: under a controller it may empty inside
+            // the wait.
+            PlacementFailure::NoCandidates => error::model_not_found(model_id),
+            PlacementFailure::Unavailable
             | PlacementFailure::PolicyDeclined(_)
             | PlacementFailure::NoCompatiblePair { .. }
             | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(unavailable()),

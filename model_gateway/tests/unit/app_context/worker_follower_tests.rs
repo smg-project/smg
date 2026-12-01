@@ -1621,11 +1621,12 @@ async fn the_controllers_worker_leads(kind: Sent) {
 
         let (told_url, told) = counting_worker().await;
         tell(&store, &holder, &told_url, Role::Single, MODEL);
-        // No body is kept for a retry, so a request with a length streams.
-        let settings = RouterConfig {
-            max_buffered_request_bytes: 0,
-            ..RouterConfig::default()
-        };
+        let mut settings = RouterConfig::default();
+        if !matches!(kind, Sent::HeldTranscription) {
+            // No body is kept for a retry, so a request with a length
+            // streams, and a transcription is sent in its one attempt.
+            settings.max_buffered_request_bytes = 0;
+        }
         let app = gateway_of(settings, address, &told_url).await;
         until("the controller's spec in force", || {
             in_force(&app).0 == own_number + 1
@@ -1676,10 +1677,14 @@ enum Sent {
     /// A request the router streams through: its body is not read here, so
     /// the route knows no model of it.
     Streamed,
-    /// A multipart transcription of [`MODEL`]. Its route asks over the
-    /// snapshot it reads its refusals from, and places the answer over the
-    /// same one.
+    /// A multipart transcription of [`MODEL`] whose audio is outside the
+    /// gateway's buffer bound: its route sends it in one attempt, which
+    /// asks.
     Transcription,
+    /// A multipart transcription of [`MODEL`] whose audio the gateway
+    /// holds, under the default bound: its attempts run under the retry
+    /// layer, and each asks.
+    HeldTranscription,
 }
 
 impl Sent {
@@ -1689,7 +1694,7 @@ impl Sent {
     async fn through(self, router: &Router) -> StatusCode {
         match self {
             Self::Named => generate(router).await,
-            Self::Transcription => transcribe(router).await,
+            Self::Transcription | Self::HeldTranscription => transcribe(router).await,
             Self::Unnamed => {
                 let request: GenerateRequest =
                     serde_json::from_value(serde_json::json!({ "text": "hello" }))
@@ -1734,6 +1739,11 @@ async fn a_request_the_router_streams_through_goes_where_the_controller_decides(
 #[tokio::test]
 async fn a_transcription_goes_where_the_controller_decides() {
     Box::pin(the_controllers_worker_leads(Sent::Transcription)).await;
+}
+
+#[tokio::test]
+async fn a_transcription_whose_audio_is_held_goes_where_the_controller_decides() {
+    Box::pin(the_controllers_worker_leads(Sent::HeldTranscription)).await;
 }
 
 /// A controller's shed is the request's answer. The controller holds a
@@ -1924,6 +1934,12 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
 /// goes out over a session that stands, no answer comes, and at the wait's
 /// end the gateway's own engine decides. The controller is served on a
 /// thread of its own, which the case holds still while it asks.
+///
+/// A transcription waits the same wait, and is placed over the model's
+/// list as it stands behind it. Inside the wait the model's one worker
+/// leaves the gateway's registry: the request is answered as one of a
+/// model nobody serves, and the worker is sent nothing. A list read ahead
+/// of the wait would still hold the worker.
 #[tokio::test]
 async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_here() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -1994,6 +2010,19 @@ async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_her
     // tells the controller its end.
     assert!(decided.tells_end);
     assert_eq!(generate(&router).await, StatusCode::OK);
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+    // Held still yet: a transcription asks and waits. One poll takes its
+    // route to the wait, and the worker leaves the registry inside it. The
+    // time shows the order: a pool that is empty ahead of the ask is
+    // refused unasked, at once.
+    let began = Instant::now();
+    let mut transcription = Box::pin(transcribe(&router));
+    assert!(futures::poll!(transcription.as_mut()).is_pending());
+    let left = app.worker_registry.remove_by_url(&url);
+    assert!(left.is_some(), "the worker stood in the registry");
+    assert_eq!(transcription.await, StatusCode::NOT_FOUND);
+    assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
 
     let_go.send(()).expect("the controller's thread waits");

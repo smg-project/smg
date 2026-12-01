@@ -1166,7 +1166,8 @@ impl Asking {
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
     /// else from too ([`select_single_of`]). The route places the answer
-    /// over the same one ([`AskedSingle::place_of`]).
+    /// over the snapshot it reads behind the wait
+    /// ([`AskedSingle::place_of`]).
     pub(crate) fn ask_of(
         &self,
         model_id: &str,
@@ -1277,8 +1278,8 @@ impl AskedSingle<'_> {
         self.place_of(policies, model_id, &snapshot, inputs)
     }
 
-    /// [`Self::place`] over `snapshot`, the one the first half read its
-    /// list from.
+    /// [`Self::place`] over `snapshot`, the model's snapshot as its caller
+    /// read it: [`Self::place`] reads it anew behind the wait.
     ///
     /// The first of the controller's targets that holds is taken: the
     /// gateway's own object of that worker stands in the list, is ready and
