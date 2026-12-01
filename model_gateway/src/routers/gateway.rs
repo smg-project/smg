@@ -47,7 +47,7 @@ use openai_protocol::{
     responses::ResponsesRequest,
     systemone::SystemOneRequest,
     transcription::{AudioFile, TranscriptionRequest},
-    worker::ProviderType,
+    worker::{MmProcessingMode, ProviderType},
     UNKNOWN_MODEL_ID,
 };
 use serde_json::{Map, Value};
@@ -77,11 +77,11 @@ use crate::{
         grpc::{
             common::stages::{
                 cache_partition::{unforwarded_partition, CachePartitionDemand},
-                decode_takes_vision, encode_handoff_carries, encodes_for, engine_binds_encode_plan,
-                uses_overloaded_encoders,
+                decode_takes_vision, encode_handoff_carries, encode_handoff_takes_refs,
+                encodes_for, engine_binds_encode_plan, uses_overloaded_encoders,
             },
             multimodal::{
-                media_plan_chat, media_plan_messages, model_media_carries_mrope_grids,
+                media_plan_chat, media_plan_messages, mm_settings, model_media_carries_mrope_grids,
                 worker_language_model_only, MediaPlan, MultimodalConfigRegistry, PixelMedia,
             },
             regular::stages::{
@@ -330,6 +330,9 @@ pub struct Gateway {
     /// take. Without it, the EPD router refuses a request with media on
     /// such a worker ([`encode_handoff_carries`]).
     prepared_input: bool,
+    /// Whether the gRPC routers forward a request's media to the workers as
+    /// references (`--mm-processing worker`).
+    forwards_media_refs: bool,
 }
 
 /// The registries the gRPC pipeline finds a model's media spec in: its
@@ -488,6 +491,7 @@ impl Gateway {
             policies: None,
             media_specs: None,
             prepared_input: false,
+            forwards_media_refs: false,
         }
     }
 
@@ -569,6 +573,7 @@ impl Gateway {
         gateway.enable_igw = config.router_config.enable_igw;
         // The gRPC routers read the flag from the same config.
         gateway.prepared_input = app_context.router_config.is_sglang_epd();
+        gateway.forwards_media_refs = mm_settings().processing.value == MmProcessingMode::Worker;
         let gateway = Arc::new(gateway);
 
         if config.router_config.enable_igw {
@@ -722,11 +727,17 @@ impl Gateway {
     /// request, the registered weights decide, so a router of the model
     /// gives the refusal, not the default router.
     ///
+    /// For a request with images or videos, a gRPC regular worker and the
+    /// prefill worker of a gRPC PD pair must have a vision encoder. Their
+    /// routers select no other worker for it.
+    ///
     /// For a request with media, each worker of that pair also needs an
     /// encode worker that the EPD router can use: one that is available
     /// ([`Worker::is_available`]), has a vision encoder if the request needs
     /// vision, can encode for it ([`encodes_for`]), and has a handoff that
-    /// carries the request ([`encode_handoff_carries`]). A push handoff
+    /// carries the request ([`encode_handoff_carries`]). If the router
+    /// forwards the media as references, the encode worker must take them
+    /// ([`encode_handoff_takes_refs`]). A push handoff
     /// carries one sample. A prepared-input handoff needs the prepared-input
     /// adapter, which IGW mode does not turn on. The EPD router does
     /// not use a stalled encode worker. It uses an overloaded one only if
@@ -825,14 +836,20 @@ impl Gateway {
         // not take them.
         let grids = OnceCell::new();
         let media_grids = || *grids.get_or_init(|| self.media_grids(canonical_model_id(), pixels));
+        let media = matches!(epd, EpdDemand::PairAndEncoder { .. });
+        // Whether the EPD router forwards the request's media to the encode
+        // worker as references. It does so under the prepared-input adapter
+        // and under `--mm-processing worker`.
+        let refs = media && (self.prepared_input || self.forwards_media_refs);
         // Whether the EPD router uses an overloaded encode worker when it
         // has no other. Only a request with media asks.
-        let overloaded = matches!(epd, EpdDemand::PairAndEncoder { .. })
+        let overloaded = media
             && uses_overloaded_encoders(
                 &self.worker_registry,
                 self.policies.as_deref(),
-                snapshot.pool(RoutingPool::GrpcEncode),
+                snapshot,
                 vision,
+                refs,
             );
         // Whether `pool` holds an encode worker that the EPD router can use
         // for `worker`. The EPD router has no fallback to a stalled encode
@@ -848,6 +865,7 @@ impl Gateway {
                         samples,
                     )
                     && (!vision || !worker_language_model_only(encoder.as_ref()))
+                    && (!refs || encode_handoff_takes_refs(encoder.as_ref()))
                     && encodes_for(encoder.as_ref(), worker)
             })
         };
@@ -855,16 +873,29 @@ impl Gateway {
         // `carries_grids` tells if the request's images or videos carry mRoPE
         // grids.
         let weights_of = |can_serve: fn(&dyn Worker) -> bool, carries_grids: &dyn Fn() -> bool| {
-            let serves = |pool: RoutingPool, worker: &Arc<dyn Worker>| {
-                takes(pool, worker.as_ref()) && can_serve(worker.as_ref())
-            };
+            // Whether `worker` of `pool` can serve, in a family whose encode
+            // pool for the request is `encode`. A gRPC regular worker and the
+            // prefill worker of a gRPC PD pair run the request's images and
+            // videos themselves, so their routers select only a worker with a
+            // vision encoder. An encode worker runs them in an EPD family.
+            let serves =
+                |pool: RoutingPool, encode: Option<RoutingPool>, worker: &Arc<dyn Worker>| {
+                    let runs_vision = match pool {
+                        RoutingPool::GrpcPipelineRegular => true,
+                        RoutingPool::GrpcPrefill => encode.is_none(),
+                        _ => false,
+                    };
+                    takes(pool, worker.as_ref())
+                        && can_serve(worker.as_ref())
+                        && (!vision || !runs_vision || !worker_language_model_only(worker.as_ref()))
+                };
             // A pair serves if both of its workers can serve and, when
             // `encode` is given, each has an encode worker in that pool. With
             // `encode` and vision, the decode worker must also take mRoPE
             // grids if the request's images or videos carry them.
             let pair_serves = |wire: PdWire, encode: Option<RoutingPool>| {
                 let side_serves = |pool: RoutingPool, worker: &Arc<dyn Worker>| {
-                    serves(pool, worker)
+                    serves(pool, encode, worker)
                         && encode.is_none_or(|encode| has_encoder(encode, worker.as_ref()))
                 };
                 let pairs = snapshot.pd_pairs(wire, mode);
@@ -898,7 +929,9 @@ impl Gateway {
                     .iter()
                     .map(|pool| {
                         let workers = snapshot.pool(*pool).iter();
-                        workers.filter(|worker| serves(*pool, worker)).count()
+                        workers
+                            .filter(|worker| serves(*pool, encode, worker))
+                            .count()
                     })
                     .sum();
             }
@@ -1943,8 +1976,13 @@ mod tests {
         config::types::{PolicyConfig, RoutingKeyOverrideConfig},
         middleware::{RouteRequestMeta, TenantKey},
         routers::{
-            common::snapshot::WorkerRegistry, factory::router_ids,
-            grpc::backend_client::BasicWorkerBuilder, tests::error_shape,
+            common::snapshot::WorkerRegistry,
+            factory::router_ids,
+            grpc::{
+                backend_client::BasicWorkerBuilder,
+                multimodal::{GATEWAY_PIPELINE_PROCESSOR, MM_PROCESSOR_LABEL},
+            },
+            tests::error_shape,
         },
     };
 
@@ -3943,6 +3981,17 @@ mod tests {
     /// [`register_vllm_epd`] whose workers of the `giving` roles list
     /// `cache_salt` in their cache partition fields label.
     fn register_vllm_epd_giving(gateway: &Gateway, decode_vision: &str, giving: &[WorkerType]) {
+        register_vllm_epd_labelled(gateway, decode_vision, giving, &[]);
+    }
+
+    /// [`register_vllm_epd_giving`] whose encode worker also carries the
+    /// `encoder` labels.
+    fn register_vllm_epd_labelled(
+        gateway: &Gateway,
+        decode_vision: &str,
+        giving: &[WorkerType],
+        encoder: &[(&str, &str)],
+    ) {
         use smg_worker::labels::SUPPORTS_VISION_LABEL;
         for (url, role, labels) in [
             (
@@ -3974,6 +4023,11 @@ mod tests {
             }
             if giving.contains(&role) {
                 worker = worker.label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt");
+            }
+            if role == WorkerType::Encode {
+                for (key, value) in encoder {
+                    worker = worker.label(*key, *value);
+                }
             }
             gateway
                 .worker_registry
@@ -4436,14 +4490,30 @@ mod tests {
         let registered = [("grpc_epd", 0.75), ("http", 0.25)];
         assert_drawn(&gateway, EpdDemand::Pair, overloaded, &registered);
         assert_drawn(&gateway, image, overloaded, &registered);
-        // An available vLLM encode worker serves no TokenSpeed pair, and
-        // the engine steers no item past it to the overloaded one.
-        let open = BasicWorkerBuilder::new("grpc://vllm-encode:8000")
-            .connection_mode(GRPC)
-            .worker_type(Encode)
-            .runtime_type(RuntimeType::Vllm)
-            .model(ModelCard::new("m"))
-            .status(WorkerStatus::Ready)
+        // The engine reads only an encode worker that states an end of the
+        // handoff. A vLLM encode worker with no EC connector states none, so
+        // it keeps no veto, and the image keeps the EPD family's share. That
+        // worker adds 1 to it: 4 to 1.
+        let vllm_encoder = |url: &str| {
+            BasicWorkerBuilder::new(url)
+                .connection_mode(GRPC)
+                .worker_type(Encode)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("m"))
+                .status(WorkerStatus::Ready)
+        };
+        let no_end = vllm_encoder("grpc://vllm-no-end:8000").build();
+        gateway.worker_registry.register(Arc::new(no_end)).unwrap();
+        let beside_no_end = ("TokenSpeed beside a vLLM encode worker with no end", fleet);
+        let four_to_one = [("grpc_epd", 0.8), ("http", 0.2)];
+        assert_drawn(&gateway, image, beside_no_end, &four_to_one);
+        // An available vLLM encode worker that states an end serves no
+        // TokenSpeed pair, and the engine steers no item past it to the
+        // overloaded one.
+        let open = vllm_encoder("grpc://vllm-encode:8000")
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "ECCPUConnector")
             .build();
         gateway.worker_registry.register(Arc::new(open)).unwrap();
         let beside_open = ("TokenSpeed beside an available vLLM encode worker", fleet);
@@ -4452,8 +4522,15 @@ mod tests {
 
     /// Registers a ready SGLang EPD fleet of model `m` with vision encoders,
     /// whose encode, prefill and decode workers state compatible prepared
-    /// contracts.
+    /// contracts. The encode worker runs the gateway's media pipeline, so it
+    /// processes a request's media references itself.
     fn register_sglang_epd(gateway: &Gateway) {
+        register_sglang_epd_processing(gateway, GATEWAY_PIPELINE_PROCESSOR);
+    }
+
+    /// [`register_sglang_epd`] whose encode worker states `processor` as
+    /// its media processor.
+    fn register_sglang_epd_processing(gateway: &Gateway, processor: &str) {
         use smg_worker::{
             labels::SUPPORTS_VISION_LABEL,
             pd::prepared_input::{CAPABILITY_LABEL, PAIRING_KEY_LABEL},
@@ -4468,7 +4545,7 @@ mod tests {
         ] {
             let capability =
                 serde_json::to_string(&test_capability(role, 2)).expect("a capability serializes");
-            let worker = BasicWorkerBuilder::new(url)
+            let mut worker = BasicWorkerBuilder::new(url)
                 .connection_mode(GRPC)
                 .worker_type(role)
                 .runtime_type(RuntimeType::Sglang)
@@ -4476,9 +4553,14 @@ mod tests {
                 .label(PAIRING_KEY_LABEL, "same-pd-contract")
                 .label(SUPPORTS_VISION_LABEL, "true")
                 .model(ModelCard::new("m"))
-                .status(WorkerStatus::Ready)
-                .build();
-            gateway.worker_registry.register(Arc::new(worker)).unwrap();
+                .status(WorkerStatus::Ready);
+            if role == WorkerType::Encode {
+                worker = worker.label(MM_PROCESSOR_LABEL, processor);
+            }
+            gateway
+                .worker_registry
+                .register(Arc::new(worker.build()))
+                .unwrap();
         }
     }
 
@@ -4486,9 +4568,10 @@ mod tests {
     /// the prepared-input adapter on, which IGW mode does not turn on.
     /// Without it, the router refuses the request with
     /// `400 sglang_epd_not_enabled`, so an image goes to the stalled HTTP
-    /// worker. A vLLM encode worker's push handoff carries one sample, so
-    /// an image request with two samples goes to the HTTP worker too. Text
-    /// goes to the EPD family.
+    /// worker. With it, the router forwards the media as references, so the
+    /// encode worker must process them. A vLLM encode worker's push handoff
+    /// carries one sample, so an image request with two samples goes to the
+    /// HTTP worker too. Text goes to the EPD family.
     #[test]
     fn an_epd_family_takes_media_only_if_its_encode_handoff_carries_the_request() {
         use Serving::Stalled;
@@ -4507,12 +4590,139 @@ mod tests {
             assert_drawn(&gateway, image(1), sglang, &[(media, 1.0)]);
             assert_drawn(&gateway, EpdDemand::Pair, sglang, &[("grpc_epd", 1.0)]);
         }
+        let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
+        gateway.prepared_input = true;
+        let gateway = named_families_over(gateway, &stalled_http);
+        register_sglang_epd_processing(&gateway, "");
+        let no_processor = "SGLang EPD with no media processor, stalled HTTP, prepared input";
+        assert_drawn(&gateway, image(1), no_processor, &[("http", 1.0)]);
+        assert_drawn(
+            &gateway,
+            EpdDemand::Pair,
+            no_processor,
+            &[("grpc_epd", 1.0)],
+        );
         let gateway = named_family_gateway(&stalled_http);
         register_vllm_epd(&gateway, "true");
         let vllm = "vLLM EPD, stalled HTTP";
         assert_drawn(&gateway, image(1), vllm, &[("grpc_epd", 1.0)]);
         assert_drawn(&gateway, image(2), vllm, &[("http", 1.0)]);
         assert_drawn(&gateway, EpdDemand::Pair, vllm, &[("grpc_epd", 1.0)]);
+    }
+
+    /// Under `--mm-processing worker`, the EPD router forwards a request's
+    /// media as references, so it uses only an encode worker that processes
+    /// them ([`encode_handoff_takes_refs`]). A vLLM encode worker without a
+    /// media processor gives the EPD family no weight for media. Under
+    /// Grand Central, an overloaded one gives none either. Text still goes
+    /// to the EPD family. Without references, the encode worker needs no
+    /// processor.
+    #[test]
+    fn an_epd_family_takes_forwarded_media_only_if_an_encode_worker_processes_it() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+        use WorkerType::Regular;
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let image = media_demand(true);
+        let processor = [(MM_PROCESSOR_LABEL, "inprocess")];
+        let stalled_http = [(HTTP, Regular, Serving::Stalled)];
+        for (forwards_media_refs, encoder, media) in [
+            (true, &[][..], "http"),
+            (true, &processor[..], "grpc_epd"),
+            (false, &[][..], "grpc_epd"),
+        ] {
+            let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
+            gateway.forwards_media_refs = forwards_media_refs;
+            let gateway = named_families_over(gateway, &stalled_http);
+            register_vllm_epd_labelled(&gateway, "true", &[], encoder);
+            let fleet = ("vLLM EPD, stalled HTTP", forwards_media_refs, encoder);
+            assert_drawn(&gateway, image, fleet, &[(media, 1.0)]);
+            assert_drawn(&gateway, EpdDemand::Pair, fleet, &[("grpc_epd", 1.0)]);
+        }
+        let under_grand_central = || {
+            let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
+                .expect("the EPD presets");
+            let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            engine_on(
+                &policies,
+                AppliedSpec::validate(&document).expect("a valid document"),
+            );
+            let mut gateway =
+                Gateway::new(Arc::new(WorkerRegistry::new())).with_policies(Arc::new(policies));
+            gateway.forwards_media_refs = true;
+            gateway
+        };
+        for (encoder, expected) in [
+            (&[][..], &[("http", 1.0)][..]),
+            (&processor[..], &[("grpc_epd", 0.75), ("http", 0.25)]),
+        ] {
+            let gateway =
+                named_families_over(under_grand_central(), &[(HTTP, Regular, Serving::Yes)]);
+            register_vllm_epd_labelled(&gateway, "true", &[], encoder);
+            let encode = gateway
+                .worker_registry
+                .get_by_url("grpc://e:8000")
+                .expect("registered");
+            gateway.worker_registry.set_worker_overloaded(&encode, true);
+            assert!(!gateway.worker_registry.overload_shed_enabled());
+            let fleet = (
+                "Grand Central, overloaded vLLM encode worker, ready HTTP",
+                encoder,
+            );
+            assert_drawn(&gateway, image, fleet, expected);
+        }
+    }
+
+    /// A gRPC regular worker and the prefill worker of a gRPC PD pair run
+    /// a request's images and videos themselves, so their routers select
+    /// only a worker with a vision encoder. The PD router refuses an image
+    /// with `400` if no prefill worker has one. So the draw counts no other
+    /// worker for an image. With a cache salt, it counts only those that
+    /// also give the salt. Text counts every worker.
+    #[test]
+    fn a_grpc_regular_or_pd_family_weighs_only_workers_with_vision_for_an_image() {
+        use smg_worker::labels::SUPPORTS_VISION_LABEL;
+        use WorkerType::{Decode, Prefill, Regular};
+        let gateway = named_family_gateway(&[]);
+        let register = |url: &str, role: WorkerType, vision: &str, fields: &str| {
+            let worker = BasicWorkerBuilder::new(url)
+                .connection_mode(GRPC)
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .label(SUPPORTS_VISION_LABEL, vision)
+                .label(CACHE_PARTITION_FIELDS_LABEL, fields)
+                .model(ModelCard::new("m"))
+                .status(WorkerStatus::Ready)
+                .build();
+            gateway.worker_registry.register(Arc::new(worker)).unwrap();
+        };
+        register("grpc://r1:8000", Regular, "true", "cache_salt");
+        register("grpc://r2:8000", Regular, "true", "");
+        register("grpc://r3:8000", Regular, "false", "cache_salt");
+        register("grpc://p1:8000", Prefill, "false", "cache_salt");
+        register("grpc://d:8000", Decode, "true", "cache_salt");
+        let image = media_demand(true);
+        let salt = partition(Some("s"), None);
+        let none = partition(None, None);
+        let fleet = "3 SGLang regular workers, 2 with vision; a pair whose prefill has none";
+        for (epd, partition, expected) in [
+            (image, none, &[("grpc", 1.0)][..]),
+            (image, salt, &[("grpc", 1.0)]),
+            (EpdDemand::Pair, none, &[("grpc", 0.6), ("grpc_pd", 0.4)]),
+            (EpdDemand::Pair, salt, &[("grpc", 0.5), ("grpc_pd", 0.5)]),
+        ] {
+            assert_drawn_with(&gateway, "m", epd, partition, fleet, expected);
+        }
+        register("grpc://p2:8000", Prefill, "true", "cache_salt");
+        let fleet = "and a second prefill worker, with vision";
+        let third = 1.0 / 3.0;
+        for (partition, expected) in [
+            (none, &[("grpc", 0.5), ("grpc_pd", 0.5)][..]),
+            (salt, &[("grpc", third), ("grpc_pd", 2.0 * third)]),
+        ] {
+            assert_drawn_with(&gateway, "m", image, partition, fleet, expected);
+        }
     }
 
     /// The chat, generate and Messages routes tell the draw if the request
