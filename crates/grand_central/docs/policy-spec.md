@@ -344,7 +344,10 @@ A binding can take requests by their tenant or by their priority band. Both fiel
 
 - `match.tenant` is one tenant id, compared byte for byte. A request with no tenant matches no such binding.
 - `match.priority` is a range of priority bands. Both bounds are inclusive, and a bound left out is open. A request that states no band is in band 0.
-- The SMG gateway and the standalone service state neither fact yet. Each refuses a spec that sets one of the two fields, and the refusal names the field's path.
+- The SMG gateway states neither fact yet. It refuses a spec that sets one of the two fields, and the refusal names the field's path.
+- The standalone service states both facts, as each client's frame gives them. It checks no caller: a frame's tenant is what its client's own check resolved.
+- A client of that service that states no tenant is of no tenant, and one that states no band is in band 0. A band is the number its client states. The contract names four: 200, 100, 0 and -100.
+- So a spec that matches by a tenant loads there under clients that state none, and takes none of their requests. Each goes to the next binding that takes it.
 - A host that embeds the engine says what it states on its stage catalog. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
 
 ### What a match on the request changes
@@ -703,7 +706,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
-- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway and the standalone service state none yet, and each refuses the field by its path.
+- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway states none yet, and refuses the field by its path. The standalone service states it, and refuses a canary whole, at `canary`.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
