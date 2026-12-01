@@ -44,30 +44,6 @@ impl BaseReasoningParser {
 }
 
 impl ReasoningParser for BaseReasoningParser {
-    fn reasoning_in_prefill(&self, prompt: &str, continuation: Option<&str>) -> Option<bool> {
-        if self.config.always_in_reasoning {
-            return None;
-        }
-        let prompt = prompt.trim_end();
-        let opener = &self.config.think_start_token;
-        if prompt.ends_with(opener) {
-            return Some(true);
-        }
-        let Some(continuation) = continuation else {
-            return Some(false);
-        };
-        let continuation = continuation.trim();
-        // Scope the search to the continued turn. The rest of the
-        // conversation may include unrelated copies of either delimiter.
-        let header = prompt.strip_suffix(continuation)?;
-        Some(
-            match continuation.rsplit_once(&self.config.think_end_token) {
-                Some((_, tail)) => tail.contains(opener),
-                None => continuation.contains(opener) || header.trim_end().ends_with(opener),
-            },
-        )
-    }
-
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ParserResult, ParseError> {
         // Check input size against buffer limit
         if text.len() > self.config.max_buffer_size {

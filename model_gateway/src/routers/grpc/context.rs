@@ -290,11 +290,11 @@ pub(crate) struct ProcessingState {
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
-    /// The Symphony table's replay from preparation. Constraints and response
-    /// parsing use this same replay. `None` if preparation did not read a prompt.
+    /// The table's replay of the rendered prompt, as preparation read it for the forced call's
+    /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
+    /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
+    /// endpoint's preparation reads no prompt; a decision then replays itself.
     pub prompt_thought: Option<PromptReplay>,
-    /// A legacy parser's observation of the reasoning state in a Python prompt.
-    pub python_reasoning_open: Option<bool>,
     /// The table decision for the request's model under its parser (`regular::symphony::reading`:
     /// the table that reads the response, or why the legacy parsers do), as the chat and Messages
     /// preparations made it once for the replay, the constraint and the decoder's special tokens

@@ -240,7 +240,6 @@ pub(crate) async fn prepare_chat_like(
             keeps_special_tokens: preserve_reasoning_special_tokens,
             names: parser_names,
             prompt_thought,
-            python_reasoning_open,
             reading,
         } = reading::prepare(
             ctx,
@@ -264,7 +263,6 @@ pub(crate) async fn prepare_chat_like(
         )?;
         ctx.state.parser_names = Some(parser_names);
         ctx.state.prompt_thought = Some(prompt_thought);
-        ctx.state.python_reasoning_open = python_reasoning_open;
         ctx.state.reading = reading;
 
         let skip_special_tokens = skips_special_tokens(

@@ -146,11 +146,8 @@ A request has 30 seconds to queue and receive its render reply. Once the
 request reaches the subprocess, the exchange has its own 30-second budget.
 SMG drains the reply even after the caller times out. An exchange timeout
 or pipe failure stops the child. The next render starts a replacement from
-the same checkpoint after a one-second backoff. Legacy parsers based on
-`BaseReasoningParser` with explicit delimiters, such as Qwen3, GLM45, and
-Kimi, recognize their configured opener at the end of the rendered
-assistant prefix or an open reasoning block in a continued assistant turn.
-A later tokenizer registration retries a failed Python startup.
+the same checkpoint after a one-second backoff. A later tokenizer
+registration retries a failed Python startup.
 
 This release covers text tokenizers that return one prompt string and have a
 vocabulary SMG can load. Worker-only bundles lack the Python modules. Support

@@ -587,7 +587,8 @@ pub(crate) fn reasoning_open_for(read: &Reading, prompt: &str) -> Option<PromptT
     }
 }
 
-/// The reasoning state as read from the rendered prompt.
+/// The thought's state in the rendered prompt as the table that reads the response sees it
+/// ([`reasoning_open`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PromptThought {
     /// The prompt leaves the model inside its thought.
@@ -603,8 +604,9 @@ pub(crate) struct PromptThought {
     pub alone: bool,
 }
 
-/// The thought's state when a table or a parser can read it from the prompt.
-/// Preparation keeps it for request building (`ProcessingState::prompt_thought`).
+/// A table's replay of a rendered prompt ([`reasoning_open`]'s answer): the thought's state where
+/// a table reads the response, `None` where none does. Preparation keeps its replay for request
+/// building (`ProcessingState::prompt_thought`), which decides over the same prompt.
 pub(crate) type PromptReplay = Option<PromptThought>;
 
 impl PromptThought {

@@ -37,10 +37,6 @@ impl Default for Glm45Parser {
 }
 
 impl ReasoningParser for Glm45Parser {
-    fn reasoning_in_prefill(&self, prompt: &str, continuation: Option<&str>) -> Option<bool> {
-        self.base.reasoning_in_prefill(prompt, continuation)
-    }
-
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ParserResult, ParseError> {
         self.base.detect_and_parse_reasoning(text)
     }

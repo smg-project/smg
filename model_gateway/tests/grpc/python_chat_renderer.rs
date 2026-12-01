@@ -83,6 +83,9 @@ fn gateway_config(source: Option<&Path>) -> RouterConfigBuilder {
     grpc_router_config()
         .regular_mode(vec![])
         .round_robin_policy()
+        .parser(ParserChoice::Symphony)
+        .maybe_tool_call_parser(Some("qwen3_tagged"))
+        .debug_headers(true)
         .trust_remote_code(source.is_some())
         .maybe_tokenizer_path(source.map(|path| path.to_string_lossy().into_owned()))
 }
@@ -130,6 +133,13 @@ async fn call(app: &Router, method: &str, path: &str, body: Value) -> (StatusCod
         .unwrap()
         .unwrap();
     let status = response.status();
+    if path == CHAT && status.is_success() {
+        let parser = response
+            .headers()
+            .get("x-smg-parser")
+            .expect("response parser");
+        assert_eq!(parser, "symphony");
+    }
     let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
@@ -534,7 +544,7 @@ async fn trusted_checkpoint_warns_when_jinja_cannot_be_selected() {
 
 #[tokio::test]
 #[ignore = "requires python3 with Transformers installed"]
-async fn legacy_parsers_read_reasoning_started_by_python() {
+async fn symphony_reads_reasoning_started_by_python() {
     let dir = checkpoint(true);
     let tokenizer_file = dir.path().join("tokenizer.json");
     let mut tokenizer: Value = serde_json::from_slice(&fs::read(&tokenizer_file).unwrap()).unwrap();
@@ -549,62 +559,57 @@ async fn legacy_parsers_read_reasoning_started_by_python() {
     let _ = vocab.insert("<think>".to_string(), json!(103));
     fs::write(tokenizer_file, tokenizer.to_string()).unwrap();
 
-    for parser in ["qwen3", "glm45"] {
-        let config = gateway_config(Some(dir.path()))
-            .parser(ParserChoice::Legacy)
-            .maybe_reasoning_parser(Some(parser));
-        let (app, requests) = gateway_with_config(config, 3).await;
-        let state = register(&app, dir.path(), None).await;
-        assert_eq!(state["status"], "completed", "{parser}: {state}");
+    let config = gateway_config(Some(dir.path()));
+    let (app, requests) = gateway_with_config(config, 3).await;
+    let state = register(&app, dir.path(), None).await;
+    assert_eq!(state["status"], "completed", "{state}");
 
-        for (continuation, starts_in_reasoning) in [
-            (None, true),
-            (Some("<think>partial thought"), true),
-            (Some("<think>done</think>partial answer"), false),
-        ] {
-            for stream in [false, true] {
-                let mut request = user_prompt();
-                if let Some(content) = continuation {
-                    request["messages"] = json!([
-                        {"role":"user", "content":"hello"},
-                        {"role":"assistant", "content":content},
-                    ]);
-                    request["continue_final_message"] = json!(true);
-                } else {
-                    request["chat_template_kwargs"] = json!({"marker":"reasoning"});
-                }
-                request["stream"] = json!(stream);
-                let (status, body) = call(&app, "POST", CHAT, request).await;
-                assert_eq!(status, StatusCode::OK, "{parser}: {body}");
-                let (mut thought, mut answer) = (String::new(), String::new());
-                if stream {
-                    for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
-                        if data == "[DONE]" {
-                            continue;
-                        }
-                        let chunk: Value = serde_json::from_str(data).unwrap();
-                        let delta = &chunk["choices"][0]["delta"];
-                        thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
-                        answer.push_str(delta["content"].as_str().unwrap_or_default());
+    for (continuation, starts_in_reasoning) in [
+        (None, true),
+        (Some("<think>partial thought"), true),
+        (Some("<think>done</think>partial answer"), false),
+    ] {
+        for stream in [false, true] {
+            let mut request = user_prompt();
+            request["chat_template_kwargs"] = json!({"marker":"reasoning"});
+            if let Some(content) = continuation {
+                request["messages"] = json!([
+                    {"role":"user", "content":"hello"},
+                    {"role":"assistant", "content":content},
+                ]);
+                request["continue_final_message"] = json!(true);
+            }
+            request["stream"] = json!(stream);
+            let (status, body) = call(&app, "POST", CHAT, request).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (mut thought, mut answer) = (String::new(), String::new());
+            if stream {
+                for data in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                    if data == "[DONE]" {
+                        continue;
                     }
-                } else {
-                    let response: Value = serde_json::from_str(&body).unwrap();
-                    let message = &response["choices"][0]["message"];
-                    thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
-                    answer.push_str(message["content"].as_str().unwrap_or_default());
+                    let chunk: Value = serde_json::from_str(data).unwrap();
+                    let delta = &chunk["choices"][0]["delta"];
+                    thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+                    answer.push_str(delta["content"].as_str().unwrap_or_default());
                 }
-                if starts_in_reasoning {
-                    assert_eq!(thought.trim(), "thought", "{parser}: {body}");
-                    assert_eq!(answer.trim(), "answer", "{parser}: {body}");
-                } else {
-                    assert!(thought.is_empty(), "{parser}: {body}");
-                    assert!(
-                        answer.contains("thought") && answer.contains("answer"),
-                        "{parser}: {body}"
-                    );
-                }
+            } else {
+                let response: Value = serde_json::from_str(&body).unwrap();
+                let message = &response["choices"][0]["message"];
+                thought.push_str(message["reasoning_content"].as_str().unwrap_or_default());
+                answer.push_str(message["content"].as_str().unwrap_or_default());
+            }
+            if starts_in_reasoning {
+                assert_eq!(thought.trim(), "thought", "{body}");
+                assert_eq!(answer.trim(), "answer", "{body}");
+            } else {
+                assert!(thought.is_empty(), "{body}");
+                assert!(
+                    answer.contains("thought") && answer.contains("answer"),
+                    "{body}"
+                );
             }
         }
-        assert_eq!(forwarded_ids(&requests).len(), 6);
     }
+    assert_eq!(forwarded_ids(&requests).len(), 6);
 }

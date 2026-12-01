@@ -994,25 +994,17 @@ pub(crate) fn create_reasoning_parser(
     }
 }
 
-/// Ask the same parser selection as the response. Gemma4 has always
-/// inspected the prompt. A Python renderer has no native template metadata,
-/// so a legacy parser that recognizes its assistant prefix can inspect it too.
+/// Native Gemma4 channels derive their initial state from the rendered prompt,
+/// using the same explicit, automatic or fallback parser selection as responses.
 pub(crate) fn rendered_prompt_reasoning_in_prefill(
     reasoning_parser_factory: &ReasoningParserFactory,
     configured_parser: Option<&str>,
     model: &str,
     prompt: &str,
-    python_rendered: bool,
-    continuation: Option<&str>,
 ) -> Option<bool> {
-    let parser = create_reasoning_parser(reasoning_parser_factory, configured_parser, model)?;
-    if parser.model_type() == "gemma4" {
-        Some(reasoning_parser::parsers::Gemma4Parser::prompt_ends_in_reasoning(prompt))
-    } else if python_rendered {
-        parser.reasoning_in_prefill(prompt, continuation)
-    } else {
-        None
-    }
+    create_reasoning_parser(reasoning_parser_factory, configured_parser, model)
+        .filter(|parser| parser.model_type() == "gemma4")
+        .map(|_| reasoning_parser::parsers::Gemma4Parser::prompt_ends_in_reasoning(prompt))
 }
 
 /// Whether the selected reasoning parser needs tokenizer special tokens to be
