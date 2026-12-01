@@ -1025,9 +1025,10 @@ impl PDRouter {
                     rid_key: rid_key.as_deref(),
                     // The attempt holds the key the route derived of the
                     // body's id and no copy of the id, so the id it states
-                    // is that key. A key that still ends in a turn or retry
-                    // suffix keys one level coarser than under the classic
-                    // override.
+                    // to the gateway's own engine is that key. A key that
+                    // still ends in a turn or retry suffix keys one level
+                    // coarser than under the classic override. An ask to a
+                    // controller states the body's own id, read below.
                     rid: rid_key.as_deref(),
                     cache_namespace,
                     candidate_filter,
@@ -1043,6 +1044,9 @@ impl PDRouter {
                         placement::Stated::of_limit(view.request.max_output_tokens())
                     })
                 },
+                // The body's own id, read for an ask to a controller and
+                // for nothing else: one request has one id on the link.
+                move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
             )
             .await;
         let ((prefill, decode), guards) = match selected {
@@ -2783,19 +2787,56 @@ impl PDRouter {
     /// ([`placement::Stated`]): the pair placement makes that call where
     /// the engine decides and nowhere else. The call rides with the
     /// selection while it waits, for a pair the classic policies pick too:
-    /// that is what a classic pair selection pays for it.
+    /// that is what a classic pair selection pays for it. `own_id` reads
+    /// the body's own id. It is called for an ask to a controller and for
+    /// no other pair.
     async fn select_pd_pair_with_admission(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         sticky_key: Option<&str>,
         stated: impl Fn() -> placement::Stated + Send + Sync,
+        own_id: impl FnOnce() -> Option<String> + Send,
     ) -> Result<(PdPair, PdLoadGuards), Box<PdSelectionFailure>> {
+        // Who decides the pair. A gateway under a controller asks it for
+        // the pair here, ahead of the admission, and waits for the answer:
+        // the admission selects under its lock and waits for nobody. The
+        // route keeps its controller's side here until the answer is
+        // placed.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let decider = own.decider(&self.policy_registry);
+        let ask = match &decider {
+            placement::Decider::Controller(asking) => {
+                // The frame's id is the request's own, as the regular
+                // router's ask states it. The inputs hold the key the
+                // route derived of that id, which every request of one
+                // session shares: the link takes one ask an id at a time,
+                // and reads a second ask under an id as the first sent
+                // again. The selection keys by the inputs, as before.
+                let id = own_id();
+                let asked = PlacementInputs {
+                    rid: id.as_deref(),
+                    ..inputs
+                };
+                self.ask_pd_pair(asking, model_id, asked, stated())
+            }
+            placement::Decider::Here(_) => None,
+        };
+        let mut asked = match ask {
+            Some(ask) => Some(ask.await),
+            None => None,
+        };
         let ((prefill, decode), prefill_ahead) = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _): &(Placed, Placed)| prefill,
-            |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated),
+            // The controller's answer is placed once, by the selection's
+            // first call, which takes it out of its slot: the admission
+            // makes that call as the pair arrives, so a controller's
+            // refusal is the pair's answer there, ahead of any queue. A
+            // selection asked again behind a wait for a slot finds the
+            // slot empty and is the gateway's own.
+            |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
             // The prefill's worker goes on behind its load, and what its
             // answer owes its send goes with that load.
             |(prefill, decode)| {
@@ -2873,12 +2914,49 @@ impl PDRouter {
         }
     }
 
+    /// Asks the controller this gateway is under for the pair: the first
+    /// half of the pair's placement ([`placement::Asking::ask_pair`]), over
+    /// this router's registries and the pair index as it stands now, with
+    /// no wire pinned. The route reads who decides the pair first
+    /// ([`placement::OwnPlacer::decider`]): a classic gateway reads one
+    /// cell there, and an engine under no controller two. Neither reads a
+    /// pair index or states its request here. Out of line and cold: a
+    /// gateway under no controller holds none of it. `asking` is the
+    /// gateway's side of its controller, which the route keeps: the ask
+    /// borrows it.
+    #[cold]
+    #[inline(never)]
+    fn ask_pd_pair<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> Option<placement::AskPair<'k>> {
+        let pairs = self.pd_pairs(model_id);
+        asking.ask_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            None,
+            inputs,
+            stated,
+        )
+    }
+
+    /// Selects the pair over the pair index as it stands now, with no wire
+    /// pinned ([`placement::select_pair`]). `answer` is the controller's
+    /// answer where this call holds one: the admission's first selection of
+    /// a pair its controller was asked for. Every other call hands `None`,
+    /// and the gateway decides the pair by itself.
     fn select_pd_pair(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> placement::Stated,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<(Placed, Placed), Box<PairFailure>> {
         debug!("Selecting PD pair: model_id={:?}", model_id);
         let pairs = self.pd_pairs(model_id);
@@ -2891,6 +2969,7 @@ impl PDRouter {
             prefill_capacity,
             inputs,
             stated,
+            answer,
         )?;
 
         Ok((pair.prefill, pair.decode))
@@ -3517,6 +3596,7 @@ impl RouterTrait for PDRouter {
             PlacementInputs::default(),
             None,
             placement::Stated::nothing,
+            None,
         ) {
             Ok(pair) => pair,
             // A deep probe that generates gets the same answer routing does:
@@ -5148,6 +5228,7 @@ mod tests {
             PlacementInputs::default(),
             None,
             placement::Stated::nothing,
+            None,
         );
 
         assert!(result.is_ok());
@@ -5178,6 +5259,7 @@ mod tests {
                 PlacementInputs::default(),
                 None,
                 placement::Stated::nothing,
+                None,
             )
             .expect("alias should select a PD pair");
         assert_eq!(prefill.url(), "http://prefill");
@@ -5189,6 +5271,7 @@ mod tests {
                 PlacementInputs::default(),
                 None,
                 placement::Stated::nothing,
+                None,
             )
             .is_err());
     }
@@ -5202,6 +5285,7 @@ mod tests {
             PlacementInputs::default(),
             None,
             placement::Stated::nothing,
+            None,
         );
 
         assert!(result.is_err());
@@ -8840,6 +8924,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -8869,6 +8954,7 @@ mod tests {
                     PlacementInputs::default(),
                     None,
                     placement::Stated::nothing,
+                    || None,
                 );
                 tokio::pin!(next);
                 tokio::select! {
@@ -8934,6 +9020,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -9021,6 +9108,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -12862,3 +12950,9 @@ mod tests {
 
     mod grand_central;
 }
+
+// A gateway under a controller. Its cases stand on the two targets that
+// build the controller's client.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/under_controller.rs"]
+mod under_controller;

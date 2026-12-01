@@ -232,6 +232,7 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         );
         let pair = pair.expect("the engine places the pair");
         assert_eq!(scraped(), [[None; 4], agreed(1), agreed(1), agreed(0)]);

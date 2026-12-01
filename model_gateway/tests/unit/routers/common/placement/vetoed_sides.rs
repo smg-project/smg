@@ -94,7 +94,7 @@ fn own_selection(
     let pairs = pairs_of(registry, &policies);
     let stated = Stated::nothing;
     let placed = select_pair(
-        registry, &policies, MODEL, &pairs, wire, None, inputs, stated,
+        registry, &policies, MODEL, &pairs, wire, None, inputs, stated, None,
     );
     placed
         .err()
@@ -463,7 +463,7 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
     let inputs = PlacementInputs::default();
     let stated = Stated::nothing;
     let placed = select_pair(
-        &registry, &policies, MODEL, &kept, None, None, inputs, stated,
+        &registry, &policies, MODEL, &kept, None, None, inputs, stated, None,
     );
     let own = placed
         .err()
@@ -527,7 +527,7 @@ fn a_prefill_side_its_stage_empties_is_the_role_beside_a_decode_side_vetoed_whol
         let pairs = pairs_of(&registry, &policies);
         let stated = Stated::nothing;
         let placed = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let failure = placed.err().expect("no prefill passes its filter");
         let read = (failure.role, kind(&failure.verdict));

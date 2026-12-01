@@ -2355,6 +2355,12 @@ pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
 /// ([`Stated`]): the call is handed on unmade to the engine's arm, which
 /// makes it. The answer of the pair's decode keeps what it stated, and the
 /// decode asked again states it again ([`decode_again`]).
+///
+/// `answer` is the controller's answer where the route holds one for the
+/// pair ([`AskedPair`]): the engine's arm places the pair by it. A caller
+/// that asked no controller hands `None`. No answer stands under no engine
+/// but by a fault: the classic arm reads none, and its drop gives the
+/// lease up.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -2369,19 +2375,38 @@ pub(crate) fn select_pair(
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
-        return pair_by_engine(
-            engine,
-            registry,
-            policies,
-            model_id,
-            pairs,
-            wire,
-            prefill_capacity,
-            inputs,
-            stated,
-        );
+        // Two callers of the pair's one body, each out of line. A pair no
+        // answer is held for runs the engine's own, the code it was: an
+        // argument handed there costs every such pair.
+        return match answer {
+            None => pair_by_engine(
+                engine,
+                registry,
+                policies,
+                model_id,
+                pairs,
+                wire,
+                prefill_capacity,
+                inputs,
+                stated,
+                || None,
+            ),
+            Some(asked) => pair_by_engine(
+                engine,
+                registry,
+                policies,
+                model_id,
+                pairs,
+                wire,
+                prefill_capacity,
+                inputs,
+                stated,
+                || Some(asked),
+            ),
+        };
     }
     classic_pair(
         registry,
@@ -2393,6 +2418,152 @@ pub(crate) fn select_pair(
         inputs,
     )
     .map(PlacedPair::from)
+}
+
+/// The wait for a controller's answer to one pair ([`Asking::ask_pair`]).
+/// It holds the ask's frame and nothing of the request, as a single
+/// request's does ([`Ask`]), and borrows the gateway's side of its
+/// controller from the route as that one does.
+pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send + 'k>>;
+
+/// A controller's answer for one pair, waited for and not placed yet. It
+/// holds nothing of the request: the route hands it to its own selection
+/// ([`select_pair`]), which states the request again whole and places the
+/// pair by it in the pair's one body ([`pair_and_encoders_by_engine`]).
+/// The answer stands in a box: the route's slot and each selection hand
+/// one word, empty for a pair no controller answered.
+///
+/// The first of the controller's targets both of whose workers hold is
+/// taken: the gateway's own objects of the two stand in the pair's lists,
+/// are ready, pass the route's own rule, pair by the index's classes, and
+/// have the prefill's capacity and the decode's room. Each side's dispatch
+/// and end then ride the placement to the controller over the link. Where
+/// the controller gave no answer in time, or no target holds, the
+/// gateway's own engine decides over the same lists
+/// ([`smg_grand_central::engine::Asked::place`]): no second fallback
+/// stands here. A controller's pair is counted under the profile
+/// `controller` on both sides.
+///
+/// No decode of a controller's pair is asked of the controller again.
+/// Under a document that picks the decode with its prefill, the decode
+/// does not stand chosen, and the route's ask behind the prefill
+/// ([`decode_again`]) asks nothing. Under one that picks it after the
+/// prefill, the ask stated the later decode: the answer came under the
+/// prefill's lease alone, and the decode stands chosen. The route's ask
+/// then states the request again, and the engine's own call refuses a
+/// placement a controller's answer made, by name. So the decode the
+/// answer named stands, and its send books it.
+///
+/// A controller's shed or its queue is the pair's answer, whatever the
+/// admission reads. A pick holds only where the admission says its prefill
+/// has capacity. An admission hides its capacity from a pair that arrives
+/// while another waits: no target holds then, the answer's lease is given
+/// up as a commit that failed, and the pair is the gateway's own from
+/// there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AskedPair<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct AskedPair<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
+
+impl AskedPair<'_> {
+    /// The request placed by the controller's answer, and by the gateway's
+    /// own engine behind an answer that places nobody: the crate's call on
+    /// the answer held. The pair's body calls it where its route holds an
+    /// answer, and the engine's own call where it holds none.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn placed<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        self.0.place(request)
+    }
+
+    /// Never called: there is no answer to place.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn placed<'a>(self, _: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        match self.0 {}
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Asking {
+    /// The first half of a pair's placement for a route under a controller:
+    /// the controller is asked for both workers at once, over `pairs` as
+    /// the index stands now, and the wait that is answered holds nothing of
+    /// the request ([`InProcess::place_asked`]). The route waits,
+    /// [`CONTROLLER_WAIT`] at most, and hands the answer to its own
+    /// selection ([`select_pair`]).
+    ///
+    /// It answers `None`, and nothing of the request is stated, for a pair
+    /// the index cannot pair at all: the route's own placement refuses it
+    /// by name ([`select_pair`]). A route reads who decides its pair first
+    /// ([`OwnPlacer::decider`]) and calls this in the asked arm alone. So a
+    /// pair that no controller is asked for reads the registry's engine
+    /// once there, and the controller's cell under an engine alone.
+    ///
+    /// Unlike a single request's ask ([`Self::ask`]), this one's answer is
+    /// not placed where it is awaited. A pair route selects under its
+    /// admission's lock, which no wait may stand in: so the ask goes out
+    /// ahead of the admission, with no admission read and no claim, and
+    /// the admission's first selection places the answer, as the pair
+    /// arrives there. The host's lists, its vetoes, its pair classes and
+    /// its admission cross in no frame: each is read where the answer is
+    /// placed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair placement's own arguments, behind the gateway's side of its controller"
+    )]
+    pub(crate) fn ask_pair(
+        &self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pairs: &PdPairIndex,
+        wire: Option<WireConstraint>,
+        inputs: PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Option<AskPair<'_>> {
+        if !pairs.can_pair() {
+            return None;
+        }
+        let (engine, under) = (self.engine, &*self.under);
+        let ask = with_pair_request(
+            engine,
+            registry,
+            policies,
+            model_id,
+            pairs,
+            wire,
+            None,
+            None,
+            inputs,
+            stated,
+            None::<NoEncode>,
+            |request| engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT),
+        );
+        Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Asking {
+    /// Never called: no controller is asked.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the twin of the ask a target with a client builds"
+    )]
+    pub(crate) fn ask_pair(
+        &self,
+        _: &WorkerRegistry,
+        _: &PolicyRegistry,
+        _: &str,
+        _: &PdPairIndex,
+        _: Option<WireConstraint>,
+        _: PlacementInputs<'_>,
+        _: Stated,
+    ) -> Option<AskPair<'_>> {
+        match self.0 {}
+    }
 }
 
 /// Pick a prefill/decode pair for `model_id`, one worker per role, each under
@@ -2835,7 +3006,7 @@ fn with_pair_request<'e, R>(
     clippy::too_many_arguments,
     reason = "the pair placement's own arguments, and the engine it asks"
 )]
-fn pair_by_engine(
+fn pair_by_engine<'k>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -2845,6 +3016,7 @@ fn pair_by_engine(
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
+    answer: impl FnOnce() -> Option<AskedPair<'k>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
@@ -2858,6 +3030,7 @@ fn pair_by_engine(
         stated,
         None::<NoEncode>,
         |_| {},
+        answer(),
     )
 }
 
@@ -2867,6 +3040,11 @@ fn pair_by_engine(
 /// ([`EncodeAsk`]). For a pair's own, `encode` is `None` of the type with
 /// no value ([`NoEncode`]): its placement is compiled with no line of the
 /// encode side's and answers the pair alone.
+///
+/// `answer` is the controller's answer where the route holds one
+/// ([`AskedPair`]): the request is then placed by it, and by the gateway's
+/// own engine where the route holds none. An arm that asks no controller
+/// hands `None`.
 ///
 /// An encode request is placed by one call over its three lists: its pair
 /// as the engine places a pair's own, and each item's encoder. `read` reads
@@ -2906,6 +3084,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     stated: impl FnOnce() -> Stated,
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
+    answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     let fail =
         |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
@@ -2936,7 +3115,14 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         stated,
         encode,
         |request| {
-            engine.place(request).map(|placement| {
+            // Who answers: the controller's answer where the route holds
+            // one, on the gateway's own objects of its workers, and the
+            // gateway's own engine where it holds none.
+            let answered = match answer {
+                Some(asked) => asked.placed(request),
+                None => engine.place(request),
+            };
+            answered.map(|placement| {
                 let labels = (
                     placement.profile,
                     placement.decode_profile.unwrap_or(placement.profile),
@@ -3722,6 +3908,7 @@ pub(crate) mod tests {
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         )
     }
 
@@ -3752,6 +3939,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             )
             .expect("a pair is open");
             *hits.entry(pair.prefill.url().to_string()).or_insert(0) += 1;
@@ -3969,6 +4157,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             )
             .map(|_| ())
         };
@@ -4129,6 +4318,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .expect("the targeted pair is open");
             assert_eq!(pair.decode.url(), expected, "target {index}");
@@ -4155,6 +4345,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             Stated::nothing,
+            None,
         )
         .expect("a pair is open");
         (
@@ -4299,6 +4490,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .expect("a pair is open");
             pair.decode.url().to_string()
@@ -4358,6 +4550,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .expect("the targeted pair is open");
             (pair.prefill.into_worker(), pair.decode.into_worker())
@@ -4417,6 +4610,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             )
             .expect("a pair is open");
             registry.get_routing_snapshot(MODEL).hash_ring_is_filled()
@@ -4481,6 +4675,7 @@ pub(crate) mod tests {
                         ..Default::default()
                     },
                     Stated::nothing,
+                    None,
                 )
                 .expect("a pair is open");
                 assert_eq!(
@@ -4676,6 +4871,7 @@ pub(crate) mod tests {
                     None,
                     PlacementInputs::default(),
                     Stated::nothing,
+                    None,
                 )
                 .expect("a pair is open");
                 assert_eq!(
@@ -4905,6 +5101,7 @@ pub(crate) mod tests {
                     None,
                     PlacementInputs::default(),
                     Stated::nothing,
+                    None,
                 )
                 .map(|pair| pair.prefill.url().to_string())
                 .unwrap_or_default()
@@ -5248,6 +5445,7 @@ pub(crate) mod tests {
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         )
         .is_ok());
 
@@ -5267,6 +5465,7 @@ pub(crate) mod tests {
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         )
         .err()
         .expect("the retained transport has no decode worker");
@@ -5303,6 +5502,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
 
@@ -5356,6 +5556,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
 
@@ -5414,6 +5615,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             Stated::nothing,
+            None,
         )
         .err()
         .expect("no worker on the wire: the pair fails");
@@ -5704,6 +5906,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             );
             if placed.is_err() {
                 refused.push(vetoed);
@@ -5754,6 +5957,7 @@ pub(crate) mod tests {
                     None,
                     PlacementInputs::default(),
                     Stated::nothing,
+                    None,
                 ) {
                     Err(failure)
                         if matches!(failure.verdict, PlacementFailure::AllOverloaded(_)) => {}
@@ -6809,6 +7013,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             Stated::nothing,
+            None,
         )
         .expect("a pair")
     }
@@ -8082,7 +8287,9 @@ pub(crate) mod tests {
         let pairs = one_pair();
         let index = pairs_of(&pairs, &classic);
         let unread = || -> Stated { panic!("a classic pair is handed nothing of it") };
-        assert!(select_pair(&pairs, &classic, MODEL, &index, None, None, inputs, unread).is_ok());
+        assert!(
+            select_pair(&pairs, &classic, MODEL, &index, None, None, inputs, unread, None).is_ok()
+        );
     }
 
     /// Under a document whose `has-room` names the request's output limit,
@@ -8937,6 +9144,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 )
             };
             assert!(place(None).is_ok(), "unpinned, the pair stands");
@@ -8974,6 +9182,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .err()
             .expect("no worker on the wire: the pair fails");
@@ -9091,6 +9300,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .err()
             .expect("the number reaches nobody on a side");
@@ -9175,7 +9385,9 @@ pub(crate) mod tests {
         inputs: PlacementInputs<'_>,
     ) -> (WorkerRole, &'static str) {
         let stated = Stated::nothing;
-        let placed = select_pair(registry, policies, MODEL, pairs, wire, None, inputs, stated);
+        let placed = select_pair(
+            registry, policies, MODEL, pairs, wire, None, inputs, stated, None,
+        );
         let failure = placed.err().expect("the fleet takes no pair");
         let kind = match failure.verdict {
             PlacementFailure::NoCandidates => "no candidates",
@@ -10186,6 +10398,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let pair = pair.expect("a pair is open");
             (pair.prefill.url().to_owned(), pair.decode.url().to_owned())
@@ -10366,6 +10579,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let placed = placed.expect("a pair is open");
                 (
@@ -10622,6 +10836,7 @@ pub(crate) mod tests {
                 None,
                 with_headers(&headers),
                 Stated::nothing,
+                None,
             );
             assert!(pair.is_ok(), "a pair is open");
             assert_eq!(policies.classic_made_or_asked(), 0);
@@ -10854,6 +11069,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let pair = pair.expect("the engine places the pair");
                 pair.prefill.url().to_owned()
@@ -11390,7 +11606,7 @@ pub(crate) mod tests {
                 let pairs = pairs_of(&registry, &policies);
                 let stated = Stated::nothing;
                 let placed = select_pair(
-                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
                 );
                 placed.err().expect("the engine places no pair").role
             };
@@ -11444,7 +11660,7 @@ pub(crate) mod tests {
                 let pairs = pairs_of(&registry, &policies);
                 let stated = Stated::nothing;
                 let placed = select_pair(
-                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
                 );
                 let failure = placed.err().expect("the number reaches nobody on a side");
                 (failure, traced_rows())
@@ -11674,7 +11890,7 @@ pub(crate) mod tests {
         let pairs = pairs_of(&registry, &policies);
         let inputs = PlacementInputs::default();
         let stated = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, limit,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, limit, None,
         );
         let stated = stated.expect("the engine places the pair");
         assert!(!stated.prefill.owed_behind_prefill(), "asked nothing again");
@@ -11825,6 +12041,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let pair = pair.expect("a pair the request may use");
                 seen.insert((pair.prefill.url().to_owned(), pair.decode.url().to_owned()));
@@ -11900,6 +12117,7 @@ pub(crate) mod tests {
                 limit,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
         let placed = pick(None).ok().map(|pair| pair.decode.url().to_owned());
@@ -11990,6 +12208,7 @@ pub(crate) mod tests {
                 limit,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
         let steered = pick(&policies, "grpc://d:2", None).ok();
@@ -12074,6 +12293,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let pair = pair.expect("the pair the rule takes on the wire");
                 seen.insert((pair.prefill.url().to_owned(), pair.decode.url().to_owned()));
@@ -12333,7 +12553,7 @@ pub(crate) mod tests {
         let heard = hearing_pairs_on(&policies, false);
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         drop(pair.expect("the engine places the pair"));
         assert_eq!(
@@ -12353,7 +12573,7 @@ pub(crate) mod tests {
         let said = || heard.lock().expect("the stage heard").clone();
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let pair = pair.expect("the engine places the pair");
         drop(pair.prefill.guard(None));
@@ -12387,7 +12607,7 @@ pub(crate) mod tests {
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let pair = pair.expect("a classic pair");
         assert_eq!(pair.prefill.stated(), Stated::nothing());
@@ -12399,7 +12619,7 @@ pub(crate) mod tests {
         let _heard = hearing_pairs_on(&policies, true);
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let pair = pair.expect("the engine places the pair");
         assert_eq!(pair.prefill.stated(), Stated::nothing());
