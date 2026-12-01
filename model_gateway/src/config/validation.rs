@@ -2065,6 +2065,54 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// The warning for the settings stated beside a controller's address
+    /// (`--grand-central-address`) that reach no followed worker, each by
+    /// its name in the configuration; `None` with no address, and where
+    /// each of them is as a configuration that states nothing has it. The
+    /// controller probes and polls the workers it tells, so this gateway's
+    /// health, load and overload settings act on none of them, nor do its
+    /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
+    /// listed: the stages of a prefill and decode pair read it at each
+    /// request. A followed worker's breaker runs on the worker crate's own
+    /// settings. It is dialed with no client certificate of this gateway
+    /// and is sent no key of it: both still serve the gateway itself, so
+    /// the warning says that they reach no followed worker and never that
+    /// they do nothing. A setting that starts to reach a followed worker
+    /// leaves this list. Pure over the configuration so the rule is
+    /// testable; start-up logs it with the configuration's other warnings.
+    pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
+        // The name of each listed field that `$said` holds otherwise than
+        // `$stock` does, in the order of the list.
+        macro_rules! stated {
+            ($said:ident, $stock:ident: $($($field:ident).+)*) => {
+                [$(($said.$($field).+ != $stock.$($field).+).then_some(stringify!($($field).+))),*]
+            };
+        }
+        config.grand_central_address.as_ref()?;
+        let stock = RouterConfig::default();
+        let stated = stated!(config, stock:
+            health_check.failure_threshold health_check.success_threshold health_check.timeout_secs
+            health_check.check_interval_secs health_check.endpoint health_check.disable_health_check
+            health_check.remove_unhealthy_workers health_check.drain_settle_secs
+            load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
+            engine_metrics worker_stall_secs worker_stale_secs
+            worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
+            worker_overload_shed circuit_breaker.failure_threshold circuit_breaker.success_threshold
+            circuit_breaker.timeout_duration_secs circuit_breaker.window_duration_secs
+            disable_circuit_breaker client_identity api_key
+        );
+        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        (!stated.is_empty()).then(|| {
+            format!(
+                "under grand_central_address (--grand-central-address) these settings reach no \
+                 followed worker: {}. The controller probes and polls its workers; a followed \
+                 worker's breaker keeps the worker crate's settings, and it is dialed with no \
+                 client certificate and no key of this gateway",
+                stated.join(", ")
+            )
+        })
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
         Self::validate_grand_central_address(config)?;

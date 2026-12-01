@@ -87,7 +87,8 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, ConfigError, ParserChoice, RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
+        RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -2631,10 +2632,13 @@ pub async fn startup_with(
     }
     // Two settings the operator's configuration still carries and that
     // choose nothing where an engine's ranks are registered as workers: the
-    // configuration runs, with the word that the setting does nothing.
+    // configuration runs, with the word that the setting does nothing. And
+    // the settings stated beside a controller's address that reach no
+    // followed worker.
     for warning in [
         dp_aware_deprecation_warning(config.router_config.dp_aware),
         dp_minimum_tokens_scheduler_scope_warning(config.router_config.dp_minimum_tokens_scheduler),
+        ConfigValidator::grand_central_address_scope_warning(&config.router_config),
     ]
     .into_iter()
     .flatten()
