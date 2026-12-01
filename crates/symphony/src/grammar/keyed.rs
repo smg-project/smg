@@ -356,6 +356,10 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
+        // Its layout says the text between two calls, so a required turn takes the blocks alone,
+        // back to back: the tag has no trigger, and no words stand after a block.
+        assert_eq!(payload["format"]["type"], "tags_with_separator");
+        assert_eq!(payload["format"]["separator"], "");
         let block = &payload["format"]["tags"][0];
         assert_eq!(block["begin"], "<ifm|tool_calls>");
         assert_eq!(block["end"], "</ifm|tool_calls>");
@@ -383,8 +387,13 @@ mod tests {
         assert_eq!(ping[0]["value"], "<ifm|tool_call>ping\n");
         assert_eq!(ping[1]["type"], "star");
         assert_eq!(ping[2]["value"], "</ifm|tool_call>");
-        // With the thought open, the same block follows a prefix that excludes the call tags and,
-        // the call being owed, the thought's close, which stands behind it once or not at all.
+    }
+
+    #[test]
+    fn k2_horizon_with_the_reasoning_open_takes_the_prefix_and_its_blocks_alone() {
+        // With the thought open, the block of a required turn follows a prefix that excludes the
+        // call tags and, the call being owed, the thought's close, which stands behind it once or
+        // not at all.
         let with_prefix = formats::k2_horizon()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
@@ -416,6 +425,10 @@ mod tests {
                 "value": "</ifm|think>",
             }})
         );
+        // The layout says the text between two calls, so behind the close too the blocks stand
+        // back to back, with no trigger and no free text between them.
+        assert_eq!(parts[2]["type"], "tags_with_separator");
+        assert_eq!(parts[2]["separator"], "");
         assert_eq!(parts[2]["tags"][0]["begin"], "<ifm|tool_calls>");
     }
 
