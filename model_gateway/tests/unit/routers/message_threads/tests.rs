@@ -1414,7 +1414,8 @@ thread_local! {
 /// A frame of many events is moved once: the record reads the events of a
 /// frame in place and drops them together, instead of moving all that
 /// follows an event once per event. No byte is moved twice, in one frame
-/// and in frames that end inside an event alike.
+/// and in frames that end inside an event alike, and the stored answer
+/// holds every delta once.
 #[tokio::test]
 async fn a_frame_of_many_events_is_moved_once() {
     let mut events = text_events("msg_moved", "x");
@@ -1440,12 +1441,17 @@ async fn a_frame_of_many_events_is_moved_once() {
             bytes.len(),
             cuts.len() + 1
         );
-        let stored = threads
-            .store
-            .get_response(&ResponseId::from("msg_moved"))
+        let (_, turns) = threads
+            .turns("msg_moved", None)
             .await
-            .expect("the store");
-        assert!(stored.is_some(), "the turn is stored");
+            .ok()
+            .expect("the thread");
+        assert_eq!(
+            turns[0].raw_response["content"][0]["text"],
+            "x".repeat(500),
+            "every delta is folded once, in {} frames",
+            cuts.len() + 1
+        );
     }
 }
 
