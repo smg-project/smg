@@ -338,8 +338,8 @@ const GROWN_SHARE_PART: usize = 4;
 /// pool behind few callers is no reason to share (measured where the
 /// pool's threads counted: four callers whose long texts a pool encoded, a
 /// fifth of the text new, 3.8 % fewer tokens a second). So two kinds of
-/// thread encode and are not counted. A caller whose every text is long
-/// enough to be cut for the pool (`PARALLEL_MIN_BYTES`) takes no piece
+/// thread encode and are not counted. A caller whose every text the pool
+/// takes (two takers' bytes and more, `NativeEncoder::takers`) takes no piece
 /// cache of its own: the pool's threads take theirs. And a thread of any
 /// pool is left out, so the workers of a batch encode, each of which
 /// encodes whole inputs, are not counted. An encoder that only such
@@ -424,10 +424,10 @@ const LONG_PIECE_BYTES_TOTAL: usize = 128 << 20;
 /// What an entry of the long tier takes beyond its piece and ids.
 const LONG_PIECE_ENTRY_BYTES: usize = size_of::<(Box<[u8]>, Box<[u32]>)>();
 
-/// Inputs at least this long are encoded unit by unit on the thread pool (a
-/// text between added tokens, or a chunk of one cut at a stable boundary)
-/// when the pool has more than one thread (see `worth_the_pool`); shorter
-/// inputs would spend more on the hand-offs than they save.
+/// Inputs shorter than this never go to the thread pool: they would spend
+/// more on the hand-offs than they save (see `worth_the_pool`). The plain
+/// encoder hands the pool a text of two takers' bytes and more, unit by unit
+/// (`NativeEncoder::takers`); a prefix cache miss, its segments from here on.
 const PARALLEL_MIN_BYTES: usize = 64 << 10;
 /// A thread's first text at least this long has the merge table read before
 /// it (`NativeEncoder::piece_cache_for_text`): the read is half the time of
@@ -3155,8 +3155,8 @@ impl NativeEncoder {
     /// declines, found after the pieces before it were tokenized, so that
     /// the error surfaces from the `tokenizers` encode. A long input is
     /// encoded on the thread pool, unit by unit (see [`Self::units`]), with
-    /// the same code per unit, when the pool has more than one thread (see
-    /// [`Self::worth_the_pool`]). `model` is the model behind the vocabulary,
+    /// the same code per unit, by as many threads as its size pays (see
+    /// `Self::takers`). `model` is the model behind the vocabulary,
     /// read for the whole-piece lookup of `ignore_merges` and for the
     /// pieces of a model whose merge table declined; `None` for a
     /// vocabulary read from ranks ([`Self::from_ranks`]), whose table is

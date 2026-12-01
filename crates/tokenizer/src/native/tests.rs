@@ -3094,6 +3094,69 @@ fn a_text_has_the_takers_of_its_size() {
     }
 }
 
+/// A text has no more takers than it has runs or units to take: a taker
+/// with none would be woken for nothing. A long text of added tokens alone
+/// holds no byte of text, so it is one run for one taker (an even share of
+/// no bytes is still one byte, never a division by none); a long stretch
+/// with no place to cut it, behind one added token, is two units for two
+/// takers. The ids are those of one thread.
+#[test]
+fn a_text_has_no_more_takers_than_runs_or_units() {
+    let mut state = 0x0BAD_CAFE_F00D_0003u64;
+    let (shape, tokenizer, native) = shapes()
+        .into_iter()
+        .map(|shape| {
+            let tokenizer = tokenizer_of(&shape, &mut state);
+            let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+            (shape, tokenizer, native)
+        })
+        .find(|(shape, _, native)| {
+            !native.end_anchored && native.mapped_from.is_none() && !shape.special.is_empty()
+        })
+        .expect("a shape with added tokens whose long text is cut");
+    let model = Some(tokenizer.get_model());
+    let added = shape.special[0];
+    // The takers of `text` on a pool of eight and the bytes of its runs,
+    // read on the thread that encoded it; the ids are those of one thread.
+    let takers_and_runs = |text: &str| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .expect("pool");
+        let (ids, takers, runs) = pool.install(|| {
+            RUN_BYTES_OF_LAST_TEXT.with(|last| last.borrow_mut().clear());
+            let ids = native.encode(model, text, false).expect("pooled");
+            (
+                ids,
+                TAKERS_OF_LAST_TEXT.with(std::cell::Cell::get),
+                RUN_BYTES_OF_LAST_TEXT.with(|last| last.borrow().clone()),
+            )
+        });
+        let alone = native
+            .encode_with(model, text, false, false)
+            .expect("serial");
+        assert_eq!(ids, alone, "the takers changed the ids");
+        (takers, runs)
+    };
+    let tokens_alone = added.repeat((2 * TAKER_MIN_BYTES).div_ceil(added.len()));
+    assert!(native.units(&tokens_alone, true, true).as_slice().len() > MAX_TAKERS);
+    assert_eq!(
+        takers_and_runs(&tokens_alone),
+        (1, vec![0]),
+        "added tokens alone: one run of no bytes, one taker"
+    );
+    let stretch = format!(
+        "{added}{}",
+        "ab12,.cd34;:".repeat((2 * TAKER_MIN_BYTES).div_ceil(12))
+    );
+    assert_eq!(native.units(&stretch, true, true).as_slice().len(), 2);
+    assert_eq!(
+        takers_and_runs(&stretch),
+        (2, Vec::new()),
+        "two units: two takers, no runs"
+    );
+}
+
 /// A text of many small units is cut into runs of neighbours by their bytes,
 /// not by their count, `RUNS_A_TAKER` for each taker: with one long message
 /// among short turns, a few long units side by side, no run holds more than
@@ -5220,11 +5283,11 @@ fn the_threads_of_a_pool_do_not_count_as_callers() {
         .all(|share| *share == quarter));
 }
 
-/// Nor is a caller counted whose every text is long enough to be cut for
-/// the pool: the pool's threads take the piece caches and the caller takes
-/// none. Eight such callers at one time leave the encoder as it was: no
-/// caller is counted, no learned table is made, and each of them gets the
-/// ids one thread gets.
+/// Nor is a caller counted whose every text the pool takes (here by the
+/// tests' door, which asks the pool for a text of any size): the pool's
+/// threads take the piece caches and the caller takes none. Eight such
+/// callers at one time leave the encoder as it was: no caller is counted,
+/// no learned table is made, and each of them gets the ids one thread gets.
 #[test]
 fn callers_of_long_texts_alone_are_not_counted() {
     let (tokenizer, native) = waiting_fixture();
@@ -5250,6 +5313,50 @@ fn callers_of_long_texts_alone_are_not_counted() {
     assert!(native.threads.load(Ordering::Relaxed) > 0);
     assert_eq!(native.callers.load(Ordering::Relaxed), 0);
     assert!(native.learned.get().is_none(), "no table is made");
+}
+
+/// A caller is counted where it encodes its text itself: a text long enough
+/// for the pool (`PARALLEL_MIN_BYTES`) and shorter than two takers' bytes
+/// (`TAKER_MIN_BYTES`) is encoded by the calling thread alone through
+/// [`NativeEncoder::encode`], so that thread takes its piece cache and is
+/// one of the threads that call. Eight such callers at one time are all
+/// counted, no thread of the pool takes a piece cache, and each caller gets
+/// the ids one thread gets.
+#[test]
+fn callers_of_texts_they_encode_themselves_are_counted() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let mut state = 0x5EED_0000_0000_0008u64;
+    let text = long_text(&mut state, &[], 2 * PARALLEL_MIN_BYTES);
+    assert!(
+        (PARALLEL_MIN_BYTES..2 * TAKER_MIN_BYTES).contains(&text.len()),
+        "the text is not one the calling thread encodes alone"
+    );
+    let together = std::sync::Barrier::new(LEARNED_FROM_THREADS);
+    let ids_of_callers: Vec<Vec<u32>> = std::thread::scope(|scope| {
+        let callers: Vec<_> = (0..LEARNED_FROM_THREADS)
+            .map(|_| {
+                scope.spawn(|| {
+                    together.wait();
+                    native.encode(Some(model), &text, false).expect("ids")
+                })
+            })
+            .collect();
+        callers
+            .into_iter()
+            .map(|caller| caller.join().expect("a caller"))
+            .collect()
+    });
+    // Each caller encoded its text itself and took its piece cache.
+    assert_eq!(native.callers.load(Ordering::Relaxed), LEARNED_FROM_THREADS);
+    assert_eq!(native.threads.load(Ordering::Relaxed), LEARNED_FROM_THREADS);
+    let one = native
+        .encode_with(Some(model), &text, false, false)
+        .expect("ids");
+    assert!(
+        ids_of_callers.iter().all(|ids| *ids == one),
+        "a caller's ids are not those of one thread"
+    );
 }
 
 /// A waiting piece is merged under its own flag, not the flag of the unit

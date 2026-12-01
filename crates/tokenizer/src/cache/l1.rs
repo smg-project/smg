@@ -713,8 +713,8 @@ impl L1Cache {
                 }
             };
         // Each segment is encoded by itself, so the order they are encoded in
-        // changes no id: where the plain encoder would take the pool for the
-        // text (its rule: the size, and a pool of more than one thread) the
+        // changes no id: where the text is long enough for the pool
+        // (`worth_the_pool`: the size, and a pool of more than one thread) the
         // segments are encoded on the pool and joined in order. One after
         // the other a miss encodes a long conversation on one thread,
         // whatever the pool.
