@@ -142,6 +142,14 @@ override, chat reports the missing renderer while the tokenizer remains
 available for plain text encoding. On a trusted registration, SMG logs a
 warning if the checkpoint advertises Jinja that SMG cannot select.
 
+Symphony uses the selected format table to read the initial reasoning state
+from the Python-rendered assistant prefix. The prefix must use framing and
+reasoning markers the table recognizes, such as `<|im_start|>assistant`
+followed by `<think>` for `qwen3_tagged`. When legacy parsing handles the
+response, including when Symphony falls back because no table matches,
+reasoning opened by the Python prompt can appear in `content` with its closing
+marker.
+
 A request has 30 seconds to queue and receive its render reply. Once the
 request reaches the subprocess, the exchange has its own 30-second budget.
 SMG drains the reply even after the caller times out. An exchange timeout
