@@ -193,7 +193,7 @@ type Change = fn(&mut RouterConfig);
 /// Each setting the address's warning watches, under the name the warning
 /// gives it, with a change that takes it off its default. The name is the
 /// field's own path, so one line states both.
-fn watched() -> [(&'static str, Change); 25] {
+fn watched() -> [(&'static str, Change); 24] {
     macro_rules! changes {
         ($($($field:ident).+ = $value:expr;)*) => {
             [$((
@@ -227,7 +227,6 @@ fn watched() -> [(&'static str, Change); 25] {
         circuit_breaker.window_duration_secs = 1200;
         disable_circuit_breaker = true;
         client_identity = Some(b"a certificate and its key".to_vec());
-        api_key = Some("the-gateways-key".to_owned());
     )
 }
 
@@ -273,7 +272,7 @@ fn an_address_beside_no_watched_setting_is_warned_of_nothing() {
 
 /// Each watched setting, stated alone under an address, is named and no
 /// other is: so each change does move its setting off the default, and
-/// none of the twenty-five passes for nothing. All of them stated at once
+/// none of the twenty-four passes for nothing. All of them stated at once
 /// are all named.
 #[test]
 fn each_setting_stated_under_an_address_is_named_and_no_other() {
@@ -287,15 +286,18 @@ fn each_setting_stated_under_an_address_is_named_and_no_other() {
     assert_eq!(named(&all), watched().map(|(name, _)| name));
 }
 
-/// Two settings outside the list are named by no warning, stated alone or
-/// beside a listed one. The wedge bound reaches a followed worker: the
+/// Three settings outside the list are named by no warning, stated alone
+/// or beside a listed one. The wedge bound reaches a followed worker: the
 /// stages of a prefill and decode pair read it at each request.
-/// `upstream_http2` tunes the client that dials a worker.
+/// `upstream_http2` tunes the client that dials a worker. The key guards
+/// the gateway's own routes: a gateway that states it and no listed
+/// setting is warned of nothing.
 #[test]
 fn a_setting_outside_the_list_is_named_by_no_warning() {
     let mut config = under(ADDRESS);
     config.worker_wedge_secs = 30;
     config.upstream_http2 = true;
+    config.api_key = Some("the-gateways-key".to_owned());
     assert_eq!(
         ConfigValidator::grand_central_address_scope_warning(&config),
         None
@@ -311,8 +313,11 @@ fn a_setting_outside_the_list_is_named_by_no_warning() {
 
 /// The warning names a setting by its path in the configuration, in the
 /// order of its list. It says where the settings do not reach, and never
-/// that one does nothing: the client certificate and the key still serve
-/// the gateway itself. It prints no value.
+/// that one does nothing. Its last sentence says that a followed worker is
+/// dialed with no client certificate and no key of the gateway, each by
+/// its flag, and that the key still guards the gateway's own routes. The
+/// key stands in that sentence alone: it is no listed setting. The warning
+/// prints no value.
 #[test]
 fn the_warning_says_that_the_settings_reach_no_followed_worker() {
     let mut config = under(ADDRESS);
@@ -320,11 +325,17 @@ fn the_warning_says_that_the_settings_reach_no_followed_worker() {
     config.client_identity = Some(b"a certificate and its key".to_vec());
     config.health_check.endpoint = "/ready".to_owned();
     let warning = ConfigValidator::grand_central_address_scope_warning(&config)
-        .expect("three watched settings are stated");
+        .expect("two listed settings are stated");
     assert!(
         warning.contains(
-            "these settings reach no followed worker: health_check.endpoint, client_identity, \
-             api_key."
+            "these settings reach no followed worker: health_check.endpoint, client_identity."
+        ),
+        "{warning}"
+    );
+    assert!(
+        warning.ends_with(
+            "It is dialed with no client certificate (--client-cert-path) and no key (--api-key) \
+             of this gateway; the key still guards the gateway's own routes"
         ),
         "{warning}"
     );

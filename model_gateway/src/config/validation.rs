@@ -2075,11 +2075,15 @@ impl ConfigValidator {
     /// listed: the stages of a prefill and decode pair read it at each
     /// request. A followed worker's breaker runs on the worker crate's own
     /// settings. It is dialed with no client certificate of this gateway
-    /// and is sent no key of it: both still serve the gateway itself, so
-    /// the warning says that they reach no followed worker and never that
-    /// they do nothing. A setting that starts to reach a followed worker
-    /// leaves this list. Pure over the configuration so the rule is
-    /// testable; start-up logs it with the configuration's other warnings.
+    /// and is sent no key of it. The certificate is listed, and the warning
+    /// says that it reaches no followed worker, never that it does nothing.
+    /// The key (`api_key`) is not listed: it guards this gateway's own
+    /// routes too, so a gateway that keeps its routes behind a key would be
+    /// warned at every start. The warning's last sentence says both facts
+    /// wherever a listed setting is named. A setting that starts to reach a
+    /// followed worker leaves this list. Pure over the configuration so the
+    /// rule is testable; start-up logs it with the configuration's other
+    /// warnings.
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
         // The name of each listed field that `$said` holds otherwise than
         // `$stock` does, in the order of the list.
@@ -2099,15 +2103,16 @@ impl ConfigValidator {
             worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
             worker_overload_shed circuit_breaker.failure_threshold circuit_breaker.success_threshold
             circuit_breaker.timeout_duration_secs circuit_breaker.window_duration_secs
-            disable_circuit_breaker client_identity api_key
+            disable_circuit_breaker client_identity
         );
         let stated: Vec<&str> = stated.into_iter().flatten().collect();
         (!stated.is_empty()).then(|| {
             format!(
                 "under grand_central_address (--grand-central-address) these settings reach no \
                  followed worker: {}. The controller probes and polls its workers; a followed \
-                 worker's breaker keeps the worker crate's settings, and it is dialed with no \
-                 client certificate and no key of this gateway",
+                 worker's breaker keeps its built-in settings. It is dialed with no client \
+                 certificate (--client-cert-path) and no key (--api-key) of this gateway; the key \
+                 still guards the gateway's own routes",
                 stated.join(", ")
             )
         })
