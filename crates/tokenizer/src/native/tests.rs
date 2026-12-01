@@ -2986,13 +2986,30 @@ fn chunking_goes_on_past_a_stretch_without_candidates() {
     assert_eq!(pooled, reference, "against the reference");
 }
 
-/// A text has the takers of its size: one, the calling thread, under two
-/// takers' bytes; from there one for each `TAKER_MIN_BYTES`, never fewer
-/// than `POOL_MIN_TAKERS`, never more than `MAX_TAKERS` or than the threads
-/// of the pool; an encode asked onto the pool has two at the least. So for a
-/// text of a few large units, which the takers read as their own, and for
-/// one its added tokens cut into many small units, read a run of neighbours
-/// a taker. The ids are those of one thread.
+/// A call of a long text inside `native` until the guard is dropped: the
+/// place `NativeEncoder::takers` hands a call whose text the pool may take,
+/// so a call made meanwhile finds another inside. No clock and no second
+/// thread: the encoder reads its count, not who holds the place.
+fn a_call_inside(native: &NativeEncoder) -> Inside<'_> {
+    let text = "a".repeat(PARALLEL_MIN_BYTES);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("pool");
+    pool.install(|| native.takers(&text))
+        .1
+        .expect("a text the pool may take has a place")
+}
+
+/// A text whose call finds another call of a long text inside the encoder
+/// has the takers of its size: one, the calling thread, under two takers'
+/// bytes; from there one for each `TAKER_MIN_BYTES`, never fewer than
+/// `POOL_MIN_TAKERS`, never more than `MAX_TAKERS` or than the threads of
+/// the pool. So for a text of a few large units, which the takers read as
+/// their own, and for one its added tokens cut into many small units, read
+/// in runs of neighbours. The ids are those of one thread. What a call that
+/// stands alone has:
+/// `a_call_alone_has_the_pool_and_one_among_others_the_takers_of_its_size`.
 #[test]
 fn a_text_has_the_takers_of_its_size() {
     let mut state = 0x0BAD_CAFE_F00D_0002u64;
@@ -3008,10 +3025,10 @@ fn a_text_has_the_takers_of_its_size() {
         })
         .expect("a shape with added tokens whose long text is cut");
     let model = Some(tokenizer.get_model());
-    // The takers a text of `bytes` bytes has on a pool of `threads`, by the
-    // road `asked` names: the encode of a caller, or one asked onto the
-    // pool. With `added` tokens in it the text is one of many small units.
-    let mut takers_of = |threads: usize, bytes: usize, added: &[&str], asked: bool| {
+    // The takers a text of `bytes` bytes has on a pool of `threads` by the
+    // encode of a caller that finds another call inside. With `added`
+    // tokens in it the text is one of many small units.
+    let mut takers_of = |threads: usize, bytes: usize, added: &[&str]| {
         let text = long_text(&mut state, added, bytes);
         let units = native.units(&text, true, true).as_slice().len();
         assert_eq!(
@@ -3024,17 +3041,14 @@ fn a_text_has_the_takers_of_its_size() {
             .num_threads(threads)
             .build()
             .expect("pool");
+        let another = a_call_inside(&native);
         let (ids, takers) = pool.install(|| {
-            let ids = if asked {
-                native.encode_with(model, &text, true, false)
-            } else {
-                native.encode(model, &text, false)
-            };
             (
-                ids.expect("pooled"),
+                native.encode(model, &text, false).expect("pooled"),
                 TAKERS_OF_LAST_TEXT.with(std::cell::Cell::get),
             )
         });
+        drop(another);
         let alone = native
             .encode_with(model, &text, false, false)
             .expect("serial");
@@ -3042,54 +3056,141 @@ fn a_text_has_the_takers_of_its_size() {
         takers
     };
     let half = TAKER_MIN_BYTES / 2;
-    assert_eq!(
-        takers_of(8, PARALLEL_MIN_BYTES / 2, &[], false),
-        1,
-        "a short text"
-    );
+    assert_eq!(takers_of(8, PARALLEL_MIN_BYTES / 2, &[]), 1, "a short text");
     for added in [&[][..], shape.special] {
         let units = if added.is_empty() { "large" } else { "small" };
         assert_eq!(
-            takers_of(8, 3 * half, added, false),
+            takers_of(8, 3 * half, added),
             1,
             "{units} units: under two takers' bytes"
         );
         assert_eq!(
-            takers_of(8, 5 * half, added, false),
+            takers_of(8, 5 * half, added),
             POOL_MIN_TAKERS,
             "{units} units: two takers' bytes, never fewer"
         );
         assert_eq!(
-            takers_of(2, 5 * half, added, false),
+            takers_of(2, 5 * half, added),
             2,
             "{units} units: two takers' bytes on a pool of two"
         );
-        assert_eq!(takers_of(8, 7 * half, added, false), 3, "{units} units");
-        assert_eq!(takers_of(8, 9 * half, added, false), 4, "{units} units");
+        assert_eq!(takers_of(8, 7 * half, added), 3, "{units} units");
+        assert_eq!(takers_of(8, 9 * half, added), 4, "{units} units");
         assert_eq!(
-            takers_of(8, 18 * half, added, false),
+            takers_of(8, 18 * half, added),
             MAX_TAKERS,
             "{units} units: never more"
         );
         assert_eq!(
-            takers_of(2, 18 * half, added, false),
+            takers_of(2, 18 * half, added),
             2,
             "{units} units: the threads of the pool"
         );
         assert_eq!(
-            takers_of(1, 18 * half, added, false),
+            takers_of(1, 18 * half, added),
             1,
             "{units} units: a pool of one thread"
         );
+    }
+}
+
+/// A call of a long text that finds no other inside the encoder has the
+/// pool to itself, as every long text had: every thread of the pool, at
+/// most one a unit, for a text of a few large units and for one of many
+/// small units under two takers' bytes. One that finds another inside has
+/// the takers of its size (`a_text_has_the_takers_of_its_size`). A text of
+/// many small units of two takers' bytes and more has the jobs of its size
+/// either way. An encode asked onto the pool has it to itself whoever is
+/// inside. A call gives its place up when its ids are back: behind it the
+/// next call stands alone again. The ids are those of one thread on every
+/// road.
+#[test]
+fn a_call_alone_has_the_pool_and_one_among_others_the_takers_of_its_size() {
+    const THREADS: usize = 8;
+    let mut state = 0x0BAD_CAFE_F00D_0004u64;
+    let (shape, tokenizer, native) = shapes()
+        .into_iter()
+        .map(|shape| {
+            let tokenizer = tokenizer_of(&shape, &mut state);
+            let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+            (shape, tokenizer, native)
+        })
+        .find(|(shape, _, native)| {
+            !native.end_anchored && native.mapped_from.is_none() && !shape.special.is_empty()
+        })
+        .expect("a shape with added tokens whose long text is cut");
+    let model = Some(tokenizer.get_model());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(THREADS)
+        .build()
+        .expect("pool");
+    let inside = || native.standing.load(Ordering::Relaxed);
+    let half = TAKER_MIN_BYTES / 2;
+    // The bytes of a text, the added tokens in it (with them it is one of
+    // many small units), the takers of a call of it that stands alone
+    // (`None`: the threads of the pool, at most its units) and of one that
+    // finds another inside.
+    let rows: [(usize, &[&str], Option<usize>, usize); 4] = [
+        (3 * half, &[], None, 1),
+        (18 * half, &[], None, MAX_TAKERS),
+        (3 * half, shape.special, None, 1),
+        (18 * half, shape.special, Some(MAX_TAKERS), MAX_TAKERS),
+    ];
+    for (bytes, added, alone, among_others) in rows {
+        let text = long_text(&mut state, added, bytes);
+        let units = native.units(&text, true, true).as_slice().len();
         assert_eq!(
-            takers_of(8, 3 * half, added, true),
-            2,
-            "{units} units: asked onto the pool"
+            units * OWN_UNIT_MIN_BYTES > text.len(),
+            !added.is_empty(),
+            "{units} units for {} bytes",
+            text.len()
+        );
+        let alone = alone.unwrap_or_else(|| THREADS.min(units));
+        assert!(units >= 2, "{units} units: none for the pool");
+        let one = native
+            .encode_with(model, &text, false, false)
+            .expect("serial");
+        // The takers of the text by a caller's encode, or by one asked onto
+        // the pool, on the pool of eight; the ids are those of one thread.
+        let takers_of = |asked: bool| {
+            pool.install(|| {
+                let ids = if asked {
+                    native.encode_with(model, &text, true, false)
+                } else {
+                    native.encode(model, &text, false)
+                };
+                assert_eq!(ids.expect("pooled"), one, "the ids of {bytes} bytes");
+                TAKERS_OF_LAST_TEXT.with(std::cell::Cell::get)
+            })
+        };
+        assert_eq!(inside(), 0, "no call is inside");
+        assert_eq!(
+            takers_of(false),
+            alone,
+            "{bytes} bytes, {units} units: alone"
+        );
+        assert_eq!(inside(), 0, "the call gave its place up");
+        // The place of a first call, held: it stood alone, the next does not.
+        let (first, place) = pool.install(|| native.takers(&text));
+        assert_eq!(first, Takers::Pool, "the first call stands alone");
+        assert_eq!(inside(), 1, "the first call is inside");
+        assert_eq!(
+            takers_of(false),
+            among_others,
+            "{bytes} bytes, {units} units: another call inside"
         );
         assert_eq!(
-            takers_of(8, 18 * half, added, true),
-            MAX_TAKERS,
-            "{units} units: asked, never more"
+            takers_of(true),
+            alone,
+            "{bytes} bytes, {units} units: asked onto the pool, another call inside"
+        );
+        assert_eq!(inside(), 1, "the first call alone is inside");
+        drop(place);
+        assert_eq!(inside(), 0, "the first call gave its place up");
+        assert_eq!(
+            takers_of(false),
+            alone,
+            "{bytes} bytes, {units} units: alone again"
         );
     }
 }
@@ -3117,12 +3218,14 @@ fn a_text_has_no_more_takers_than_runs_or_units() {
     let model = Some(tokenizer.get_model());
     let added = shape.special[0];
     // The takers of `text` on a pool of eight and the bytes of its runs,
-    // read on the thread that encoded it; the ids are those of one thread.
-    let takers_and_runs = |text: &str| {
+    // read on the thread that encoded it, by a call that stands alone or
+    // by one that finds another inside; the ids are those of one thread.
+    let takers_and_runs = |text: &str, among_others: bool| {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(8)
             .build()
             .expect("pool");
+        let _another = among_others.then(|| a_call_inside(&native));
         let (ids, takers, runs) = pool.install(|| {
             RUN_BYTES_OF_LAST_TEXT.with(|last| last.borrow_mut().clear());
             let ids = native.encode(model, text, false).expect("pooled");
@@ -3140,21 +3243,23 @@ fn a_text_has_no_more_takers_than_runs_or_units() {
     };
     let tokens_alone = added.repeat((2 * TAKER_MIN_BYTES).div_ceil(added.len()));
     assert!(native.units(&tokens_alone, true, true).as_slice().len() > MAX_TAKERS);
-    assert_eq!(
-        takers_and_runs(&tokens_alone),
-        (1, vec![0]),
-        "added tokens alone: one run of no bytes, one taker"
-    );
     let stretch = format!(
         "{added}{}",
         "ab12,.cd34;:".repeat((2 * TAKER_MIN_BYTES).div_ceil(12))
     );
     assert_eq!(native.units(&stretch, true, true).as_slice().len(), 2);
-    assert_eq!(
-        takers_and_runs(&stretch),
-        (2, Vec::new()),
-        "two units: two takers, no runs"
-    );
+    for among_others in [false, true] {
+        assert_eq!(
+            takers_and_runs(&tokens_alone, among_others),
+            (1, vec![0]),
+            "added tokens alone: one run of no bytes, one taker (another call inside: {among_others})"
+        );
+        assert_eq!(
+            takers_and_runs(&stretch, among_others),
+            (2, Vec::new()),
+            "two units: two takers, no runs (another call inside: {among_others})"
+        );
+    }
 }
 
 /// A text of many small units is cut into runs of neighbours by their bytes,
@@ -3225,9 +3330,12 @@ fn the_runs_of_neighbours_hold_even_shares_of_the_bytes() {
 }
 
 /// A long text with a piece the model declines is declined on the pool as on
-/// one thread, wherever the piece stands, in both roads of the pool (many
-/// small units, a few large ones): a taker that stops at another's decline
-/// hands no text short of its units to the join.
+/// one thread, wherever the piece stands, on every road of the pool: many
+/// small units or a few large ones, under two takers' bytes and over, by a
+/// call that stands alone in the encoder and by one that finds another
+/// inside. A taker that stops at another's decline hands no text short of
+/// its units to the join, and a declined call gives up its place among the
+/// calls inside.
 #[test]
 fn a_piece_the_model_declines_declines_a_long_text_on_the_pool() {
     let mut state = 0x4444_3333_2222_0002u64;
@@ -3258,9 +3366,12 @@ fn a_piece_the_model_declines_declines_a_long_text_on_the_pool() {
         .expect("pool");
     // Text the model takes: ASCII words, and for the road of many small
     // units an added token behind every pair of them.
-    for token in ["", shape.special[0]] {
+    let rows = ["", shape.special[0]]
+        .into_iter()
+        .flat_map(|token| [3, 5].map(|halves| (token, halves * TAKER_MIN_BYTES / 2)));
+    for (token, bytes) in rows {
         let piece = format!("plain text {token}");
-        let text = piece.repeat(5 * TAKER_MIN_BYTES / 2 / piece.len() + 1);
+        let text = piece.repeat(bytes / piece.len() + 1);
         let units = native.units(&text, true, true).as_slice().len();
         assert_eq!(
             units * OWN_UNIT_MIN_BYTES > text.len(),
@@ -3268,19 +3379,30 @@ fn a_piece_the_model_declines_declines_a_long_text_on_the_pool() {
             "{units} units for {} bytes",
             text.len()
         );
-        let pooled = pool.install(|| native.encode(model, &text, false));
-        assert_eq!(pooled, native.encode_with(model, &text, false, false));
-        assert!(pooled.is_ok(), "{units} units: {pooled:?}");
-        for at in [0, text.len() / 2, text.len()] {
-            let at = (at..=text.len())
-                .find(|&at| text.is_char_boundary(at))
-                .expect("the end is a boundary");
-            let declined = format!("{}\u{7F}{}", &text[..at], &text[at..]);
-            assert_eq!(
-                pool.install(|| native.encode(model, &declined, false)),
-                Err(Fallback::PieceDeclined),
-                "{units} units, the piece at byte {at}"
-            );
+        let one = native.encode_with(model, &text, false, false);
+        assert!(one.is_ok(), "{units} units: {one:?}");
+        for among_others in [false, true] {
+            let another = among_others.then(|| a_call_inside(&native));
+            let inside = usize::from(among_others);
+            let pooled = pool.install(|| native.encode(model, &text, false));
+            assert_eq!(pooled, one, "{units} units of {bytes} bytes");
+            for at in [0, text.len() / 2, text.len()] {
+                let at = (at..=text.len())
+                    .find(|&at| text.is_char_boundary(at))
+                    .expect("the end is a boundary");
+                let declined = format!("{}\u{7F}{}", &text[..at], &text[at..]);
+                assert_eq!(
+                    pool.install(|| native.encode(model, &declined, false)),
+                    Err(Fallback::PieceDeclined),
+                    "{units} units of {bytes} bytes, the piece at byte {at}, another call inside: {among_others}"
+                );
+                assert_eq!(
+                    native.standing.load(Ordering::Relaxed),
+                    inside,
+                    "the declined call kept its place"
+                );
+            }
+            drop(another);
         }
     }
 }
@@ -5317,11 +5439,13 @@ fn callers_of_long_texts_alone_are_not_counted() {
 
 /// A caller is counted where it encodes its text itself: a text long enough
 /// for the pool (`PARALLEL_MIN_BYTES`) and shorter than two takers' bytes
-/// (`TAKER_MIN_BYTES`) is encoded by the calling thread alone through
+/// (`TAKER_MIN_BYTES`), whose call finds another call of a long text inside
+/// the encoder, is encoded by the calling thread alone through
 /// [`NativeEncoder::encode`], so that thread takes its piece cache and is
-/// one of the threads that call. Eight such callers at one time are all
-/// counted, no thread of the pool takes a piece cache, and each caller gets
-/// the ids one thread gets.
+/// one of the threads that call. Eight such callers at one time, behind a
+/// call that stands inside until all of them are back, are all counted, no
+/// thread of the pool takes a piece cache, and each caller gets the ids one
+/// thread gets.
 #[test]
 fn callers_of_texts_they_encode_themselves_are_counted() {
     let (tokenizer, native) = waiting_fixture();
@@ -5332,6 +5456,9 @@ fn callers_of_texts_they_encode_themselves_are_counted() {
         (PARALLEL_MIN_BYTES..2 * TAKER_MIN_BYTES).contains(&text.len()),
         "the text is not one the calling thread encodes alone"
     );
+    // Whichever caller comes first finds this call inside, so none of the
+    // eight has the pool to itself.
+    let another = a_call_inside(&native);
     let together = std::sync::Barrier::new(LEARNED_FROM_THREADS);
     // Each caller stays alive until all of them have encoded: a thread that
     // had ended could hand its place, and its piece cache, to the next.
@@ -5352,6 +5479,12 @@ fn callers_of_texts_they_encode_themselves_are_counted() {
             .map(|caller| caller.join().expect("a caller"))
             .collect()
     });
+    drop(another);
+    assert_eq!(
+        native.standing.load(Ordering::Relaxed),
+        0,
+        "a call kept its place"
+    );
     // Each caller encoded its text itself and took its piece cache.
     assert_eq!(native.callers.load(Ordering::Relaxed), LEARNED_FROM_THREADS);
     assert_eq!(native.threads.load(Ordering::Relaxed), LEARNED_FROM_THREADS);
