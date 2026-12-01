@@ -1105,6 +1105,7 @@ fn a_table_that_bounds_the_answers_whitespace_hands_the_tag_for_the_schema_alone
                     "m",
                     &schema,
                     reasoning_open,
+                    false,
                     start,
                     TagVocabulary::Current,
                     false,
@@ -1275,6 +1276,7 @@ fn a_closed_prompt_turns_the_json_answer_of_the_table_that_leaves_the_thought_to
                         None,
                         false,
                         thought_closed,
+                        false,
                         start,
                         TagVocabulary::Current,
                     )
@@ -3354,6 +3356,7 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
                 asks,
                 callable,
                 None,
+                false,
                 false,
                 false,
                 symphony::GrammarStart::Unknown,

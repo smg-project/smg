@@ -1096,18 +1096,7 @@ impl Format {
             }
             None => begin.push_str(before),
         }
-        // An answer the stop ends, as the layout writes it or where a stop token may close it,
-        // ends at the model's stop, which writes nothing.
-        let stops = self
-            .layout()
-            .and_then(|layout| layout.answer.as_ref())
-            .map_or_else(|| self.stopped(content), |message| message.stops);
-        let mut end = match self.close_of(content) {
-            Some((close, _)) if !stops => close.to_string(),
-            _ => String::new(),
-        };
-        end.push_str(after);
-        end.push_str(self.turn_end());
+        let end = self.answer_end(content, after);
         // A thought that is a message of its own before an answer that is another, the prompt
         // opening no thought: an engine that starts the grammar after its reasoning parser hands
         // over at the answer's opener, since the thought's close ends every message alike, and so
@@ -1181,6 +1170,59 @@ impl Format {
             "",
         )
         .map(|grammar| self.bounded(grammar))
+    }
+
+    /// What ends an answer written in the region `content` is, `after` being what the layout
+    /// writes after an answer: the region's close, `after` and the end of the turn. An answer the
+    /// stop ends, as the layout writes it or where a stop token may close it, ends at the model's
+    /// stop, which writes nothing: no close then.
+    fn answer_end(&self, content: usize, after: &str) -> String {
+        let stops = self
+            .layout()
+            .and_then(|layout| layout.answer.as_ref())
+            .map_or_else(|| self.stopped(content), |message| message.stops);
+        let mut end = match self.close_of(content) {
+            Some((close, _)) if !stops => close.to_string(),
+            _ => String::new(),
+        };
+        end.push_str(after);
+        end.push_str(self.turn_end());
+        end
+    }
+
+    /// Whether `prompt` opened the answer itself and leaves the model inside it: the table writes
+    /// the answer in a region of its own (not the turn's own state), and the prompt's replay ends
+    /// there, as where a template writes the region's opener for a request with thinking off
+    /// (Kimi K3's response). The model then writes neither a thought nor the way in, so a JSON
+    /// answer takes [`Self::opened_answer_grammar`] in the place of [`Self::answer_grammar`], from
+    /// the first token whatever the engine. `false` for every prompt of a table whose answer is
+    /// written in the turn's own state or that has no answer state.
+    pub fn answer_opened(&self, prompt: &str) -> bool {
+        self.answer_state()
+            .is_some_and(|answer| answer != 0 && self.prompt_state(prompt) == answer)
+    }
+
+    /// The grammar of a JSON answer following `schema` on a prompt that opened the answer itself
+    /// ([`Self::answer_opened`]): the schema, then the answer's close and the end of the turn as
+    /// [`Self::answer_grammar`] ends it, with no way in, which the prompt wrote, and no thought,
+    /// which the model is past; the schema alone where the answer ends at the model's stop and
+    /// the layout writes nothing after it. `None` for a table whose answer is no region of its
+    /// own, which no prompt opens.
+    pub fn opened_answer_grammar(&self, schema: &Arc<Value>) -> Option<Grammar> {
+        let content = self.answer_state().filter(|&state| state != 0)?;
+        let answer = Grammar::JsonSchema {
+            schema: Arc::clone(schema),
+            style: None,
+            excludes: Vec::new(),
+            whitespace: self.answer_whitespace(),
+        };
+        let after = self.around(|layout| layout.answer.as_ref()).1;
+        let end = self.answer_end(content, after);
+        Some(self.bounded(if end.is_empty() {
+            answer
+        } else {
+            Grammar::Sequence(vec![answer, Grammar::ConstString(end)])
+        }))
     }
 
     /// `body` after what the model writes before it. With the prompt's thought open, the prefix
@@ -5131,6 +5173,89 @@ mod tests {
         );
         assert!(format.stopped(content));
         assert!(!format.stopped(1));
+    }
+
+    /// The reach of a prompt that opened the answer, over the whole registry. The tables that
+    /// write the answer in a region of its own are named here as a gate on purpose: a table
+    /// registered with such a region changes the JSON answer of a prompt that ends inside it,
+    /// and whoever adds it names it here. Each knows a turn that replays into the answer with
+    /// the way in behind it. For each, the opened grammar is the schema first and then what
+    /// ends the answer, where the grammar of a prompt that opened no answer writes the way in
+    /// again whatever the engine's start. The other side: the turn alone is not inside the
+    /// answer, and a table with no such region says no of its turns and has no opened grammar.
+    #[test]
+    fn a_prompt_that_opened_the_answer_owes_the_schema_and_its_end_alone() {
+        use crate::formats::registry::Table;
+        let schema = shared_schema();
+        let (mut regions, mut alone) = (Vec::new(), Vec::new());
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let turns = match format.turn_texts() {
+                turns if turns.is_empty() => vec![""],
+                turns => turns,
+            };
+            for turn in &turns {
+                assert!(!format.answer_opened(turn), "{name}: the turn alone");
+            }
+            let Some(content) = format.answer_state().filter(|&state| state != 0) else {
+                assert!(format.opened_answer_grammar(&schema).is_none(), "{name}");
+                continue;
+            };
+            regions.push(name);
+            // The way in as the grammar of a prompt that opened no answer begins.
+            let way = format.way_in(0, content).expect("a way into the answer");
+            let (opener, rows) = way.rows.split_last().expect("an opener");
+            let before = format.around(|layout| layout.answer.as_ref()).0;
+            let way = format!("{}{before}{opener}", rows.concat());
+            assert!(
+                turns
+                    .iter()
+                    .any(|turn| format.answer_opened(&format!("{turn}{way}"))),
+                "{name}: no turn the table knows replays into the answer with the way in"
+            );
+            for start in [
+                GrammarStart::FirstToken,
+                GrammarStart::AfterReasoning,
+                GrammarStart::Unknown,
+                GrammarStart::Either,
+            ] {
+                let unopened = format
+                    .answer_grammar_for(&schema, false, start)
+                    .expect("a grammar");
+                assert!(unopened.payload_text().contains(&way), "{name} {start:?}");
+            }
+            let grammar = format
+                .opened_answer_grammar(&schema)
+                .expect("an opened grammar");
+            assert!(!grammar.payload_text().contains(&way), "{name}");
+            match &grammar {
+                Grammar::JsonSchema { .. } => alone.push(name),
+                Grammar::Sequence(parts) => assert!(
+                    matches!(
+                        parts.as_slice(),
+                        [Grammar::JsonSchema { .. }, Grammar::ConstString(_)]
+                    ),
+                    "{name}: {}",
+                    grammar.payload_text()
+                ),
+                other => panic!("{name}: {}", other.payload_text()),
+            }
+        }
+        assert_eq!(
+            regions,
+            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+        );
+        // An answer that ends at the model's stop with nothing after it: the schema alone.
+        assert_eq!(alone, ["muse_spark"]);
+        let kimi = formats::kimi_k3().opened_answer_grammar(&schema);
+        assert_eq!(
+            kimi.map(|grammar| grammar.payload()),
+            Some(value!({"format": {"type": "sequence", "elements": [
+                {"type": "json_schema", "json_schema": *schema},
+                {"type": "const_string",
+                 "value": "<|close|>response<|sep|><|close|>message<|sep|>"},
+            ]}}))
+        );
     }
 
     /// A thought that closes into framing of its own, a second marker `<n>` that leads on into
