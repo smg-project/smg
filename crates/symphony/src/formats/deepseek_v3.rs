@@ -611,15 +611,19 @@ mod tests {
             )
             .expect("a tag")
             .payload();
-        assert_eq!(more["format"]["type"], "tags_with_separator");
-        assert_eq!(more["format"]["separator"], "");
+        // The thought's close may stand once, before the first block; a later block opens by
+        // the block's opener alone.
         assert_eq!(
-            more["format"]["tags"][1]["begin"],
-            "</think><｜tool▁calls▁begin｜>"
+            more["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        assert_eq!(more["format"]["tags"][2], value!(null));
+        let more = &more["format"]["elements"][1];
+        assert_eq!(more["type"], "tags_with_separator");
+        assert_eq!(more["separator"], "");
+        assert_eq!(more["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+        assert_eq!(more["tags"][1], value!(null));
         assert_eq!(
-            more["format"]["tags"][0]["content"],
+            more["tags"][0]["content"],
             value!({"type": "sequence", "elements": [
                 one_call,
                 {"type": "star", "content": {"type": "sequence", "elements": [
