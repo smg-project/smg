@@ -13,7 +13,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    common::{intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
     RadixTree,
 };
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
@@ -700,14 +700,8 @@ impl Tree {
         let tenant_id = intern_tenant(tenant);
 
         // Ensure tenant exists at root (don't update timestamp - root is never evicted)
-        self.root
-            .tenant_last_access_time
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
-
-        self.tenant_char_count
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
 
         // Descend from the root inserting the whole text.
         self.insert_from(text, None, tenant_id, naming);
@@ -1177,23 +1171,9 @@ impl Tree {
         let tenant_id = intern_tenant(tenant);
 
         // ---- Phase 2: INSERT for `tenant_id` without re-walking the prefix ----
-        // Root bookkeeping (mirrors insert_text): ensure-present, so read first
-        // and take the write-locked entry only when it is missing.
-        if !self
-            .root
-            .tenant_last_access_time
-            .contains_key(tenant_id.as_ref())
-        {
-            self.root
-                .tenant_last_access_time
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
-        if !self.tenant_char_count.contains_key(tenant_id.as_ref()) {
-            self.tenant_char_count
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
+        // The root bookkeeping of insert_text: ensure-present, read first.
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
 
         // Re-attach the inserting tenant to every full-match ancestor node, the
         // epoch-0 intermediate attach `insert_text` performs while descending.
