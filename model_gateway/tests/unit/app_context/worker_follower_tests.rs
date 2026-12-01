@@ -422,6 +422,10 @@ fn in_force(app: &AppContext) -> (u64, impl PartialEq + std::fmt::Debug) {
 /// [`MODEL`] is declined under it.
 const BINDS_ANOTHER_MODEL: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {model: another-model}\n  profile: default\n";
 
+/// A spec that binds the requests of [`MODEL`] alone, by a rotation: a
+/// request stated under the wildcard is declined under it.
+const BINDS_THE_MODEL: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: sample-model}\n  profile: default\n";
+
 /// A spec whose view reads the header a gateway keeps to itself, its tenant
 /// header: a controller takes it, and a gateway's own check refuses it.
 const READS_THE_TENANT_HEADER: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-tenant-id]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
@@ -1640,13 +1644,16 @@ fn hold_here(app: &AppContext, url: &str) {
 /// wait. Once the controller is gone the gateway's own engine decides, and
 /// four requests reach two workers twice each.
 ///
-/// `kind` is the request the case sends. One that names no model, and one
-/// the router streams through, state the worker crate's wildcard to the
-/// placement: the controller reads it as the gateway's own registry does,
-/// every worker it knows.
-async fn the_controllers_worker_leads(kind: Sent) {
+/// `kind` is the request the case sends. One that names no model states the
+/// worker crate's wildcard to the placement: the controller reads it as the
+/// gateway's own registry does, every worker it knows. One the router
+/// streams through states the one model the gateway's workers name.
+///
+/// `pushed` is the spec the controller's file holds: one whose rotation
+/// takes the gateway's own turns.
+async fn the_controllers_worker_leads(kind: Sent, pushed: &str) {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
-    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    std::fs::write(file.path(), pushed).expect("the spec is written");
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
@@ -1736,8 +1743,8 @@ enum Sent {
     Named,
     /// A typed request that names no model.
     Unnamed,
-    /// A request the router streams through: its body is not read here, so
-    /// the route knows no model of it.
+    /// A request the router streams through: its body is not read here, and
+    /// the route states the one model its workers name.
     Streamed,
     /// A multipart transcription of [`MODEL`] whose audio is outside the
     /// gateway's buffer bound: its route sends it in one attempt, which
@@ -1785,27 +1792,44 @@ impl Sent {
 
 #[tokio::test]
 async fn the_router_sends_its_requests_where_the_controller_decides() {
-    Box::pin(the_controllers_worker_leads(Sent::Named)).await;
+    Box::pin(the_controllers_worker_leads(Sent::Named, PUSHED[1])).await;
 }
 
 #[tokio::test]
 async fn a_request_that_names_no_model_goes_where_the_controller_decides() {
-    Box::pin(the_controllers_worker_leads(Sent::Unnamed)).await;
+    Box::pin(the_controllers_worker_leads(Sent::Unnamed, PUSHED[1])).await;
 }
 
 #[tokio::test]
 async fn a_request_the_router_streams_through_goes_where_the_controller_decides() {
-    Box::pin(the_controllers_worker_leads(Sent::Streamed)).await;
+    Box::pin(the_controllers_worker_leads(Sent::Streamed, PUSHED[1])).await;
+}
+
+/// A request the router streams through is asked under the one model the
+/// gateway's workers name. The spec binds that model alone. Stated under
+/// the wildcard, the request would find no binding at the controller, nor
+/// at the gateway's own engine, and the router would hand it back.
+#[tokio::test]
+async fn a_streamed_request_is_asked_under_the_one_model_its_fleet_serves() {
+    Box::pin(the_controllers_worker_leads(
+        Sent::Streamed,
+        BINDS_THE_MODEL,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn a_transcription_goes_where_the_controller_decides() {
-    Box::pin(the_controllers_worker_leads(Sent::Transcription)).await;
+    Box::pin(the_controllers_worker_leads(Sent::Transcription, PUSHED[1])).await;
 }
 
 #[tokio::test]
 async fn a_transcription_whose_audio_is_held_goes_where_the_controller_decides() {
-    Box::pin(the_controllers_worker_leads(Sent::HeldTranscription)).await;
+    Box::pin(the_controllers_worker_leads(
+        Sent::HeldTranscription,
+        PUSHED[1],
+    ))
+    .await;
 }
 
 /// A controller's shed is the request's answer. The controller holds a

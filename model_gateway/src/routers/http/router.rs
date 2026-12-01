@@ -2889,6 +2889,23 @@ impl Router {
         })
     }
 
+    /// The worker whose model a streamed request is placed under where an
+    /// engine decides: the first HTTP worker of the fleet. A body streams
+    /// where the fleet serves one model alone ([`Self::request_body_path`]),
+    /// so every worker names that model, and the request goes to its
+    /// workers whatever the unread body names. Stated to the engine, that
+    /// model finds the binding that names it, as for a typed request. The
+    /// classic road asks the model-less id's policy and reads no worker
+    /// for a name.
+    ///
+    /// A fleet of untagged workers names the model-less id itself, and one
+    /// with no HTTP worker names nobody: the request is placed under that
+    /// id, as before. A fleet of several models streams no body.
+    fn names_the_served_model(&self) -> Option<Arc<dyn Worker>> {
+        let fleet = self.worker_registry.global_generation();
+        fleet.pool(RoutingPool::HttpRegular).first().cloned()
+    }
+
     /// Streamed pass-through: select a worker from headers alone and
     /// forward the raw body verbatim (JSON validation and normalization
     /// defer to the worker). `Err` hands the request back untouched —
@@ -2925,6 +2942,10 @@ impl Router {
                 return Ok(refused);
             }
         }
+        // The body is not read, so the route knows no model of the request:
+        // it counts and relays under the model-less id. Where an engine
+        // decides, the placement alone is asked under the model the fleet
+        // serves (below).
         let model_id = UNKNOWN_MODEL_ID;
         // Buffered-path parity: a valid tokens hint is exactly what selection
         // would have received there (text is never extracted alongside it).
@@ -2946,16 +2967,22 @@ impl Router {
         let selected = if own.0.is_none() {
             self.select_worker_for_model(own, model_id, inputs, stated)
         } else {
+            // The engine finds a request's binding by its model. The route
+            // states the one this fleet serves, as a typed request names it.
+            let named_by = self.names_the_served_model();
+            let served = named_by
+                .as_deref()
+                .map_or(model_id, |worker| worker.model_id());
             match own.decider(&self.policy_registry) {
                 placement::Decider::Here(own) => {
-                    self.select_worker_for_model(own, model_id, inputs, stated)
+                    self.select_worker_for_model(own, served, inputs, stated)
                 }
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
                 placement::Decider::Controller(asking) => {
                     let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-                    let ask = self.ask_worker(&asking, model_id, &inputs, stated());
-                    ask.await.place(workers, policies, model_id, inputs)
+                    let ask = self.ask_worker(&asking, served, &inputs, stated());
+                    ask.await.place(workers, policies, served, inputs)
                 }
             }
         };
@@ -9784,6 +9811,126 @@ mod tests {
             assert_eq!(received(), expected, "{id}: the worker of the id");
         }
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+    }
+
+    /// Two workers that count the generate requests they answer, with their
+    /// counts: workers of `model`, or untagged ones.
+    async fn two_counting_workers(
+        model: Option<&str>,
+    ) -> (Vec<BasicWorker>, Vec<Arc<AtomicUsize>>) {
+        let mut workers = Vec::new();
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            let (url, count) = fixed_status_upstream(&["/generate"], StatusCode::OK).await;
+            let worker = BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check());
+            let worker = match model {
+                Some(model) => worker.models(vec![ModelCard::new(model)]),
+                None => worker,
+            };
+            workers.push(worker.build());
+            counts.push(count);
+        }
+        (workers, counts)
+    }
+
+    /// The requests each of `counts`' workers answered.
+    fn answered_by(counts: &[Arc<AtomicUsize>]) -> Vec<usize> {
+        let answered = |count: &Arc<AtomicUsize>| count.load(AtomicOrdering::SeqCst);
+        counts.iter().map(answered).collect()
+    }
+
+    /// Where an engine decides, a streamed body is asked under the one model
+    /// its fleet serves. The route reads no body, so it states the model its
+    /// workers name, and the binding that names the model takes the request
+    /// as it takes a typed one: the two take the turns of one rotation. The
+    /// spec here binds that model alone. A request stated under the
+    /// model-less id finds no binding there and is handed back for the
+    /// buffered route, as the request of an untagged fleet still is.
+    #[tokio::test]
+    async fn a_streamed_body_is_asked_under_the_one_model_its_fleet_serves() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        const BINDS_THE_MODEL: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"model-a"},"profile":"p"}]}"#;
+        let under_the_spec = |workers: Vec<BasicWorker>| {
+            let policies = PolicyRegistry::for_engine(
+                PolicyConfig::RoundRobin,
+                RoutingKeyOverrideConfig::default(),
+            );
+            let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+            let document: PolicySpec =
+                serde_json::from_str(BINDS_THE_MODEL).expect("a policy document");
+            let spec = AppliedSpec::validate(&document).expect("a valid document");
+            engine_on(&router.policy_registry, spec);
+            router
+        };
+
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = under_the_spec(workers);
+        let typed: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        let response = router
+            .route_typed_request(None, None, typed, "/generate", "model-a")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let streamed = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await;
+        let Ok(response) = streamed else {
+            panic!("the binding of the fleet's one model did not take the streamed body");
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            answered_by(&counts),
+            [1, 1],
+            "the streamed body took the turn behind the typed request's"
+        );
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+
+        let (workers, counts) = two_counting_workers(None).await;
+        let router = under_the_spec(workers);
+        let streamed = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await;
+        assert!(
+            streamed.is_err(),
+            "an untagged fleet names the model-less id, which no binding takes"
+        );
+        assert_eq!(answered_by(&counts), [0, 0]);
+    }
+
+    /// With no engine a streamed body is placed as it was: the policy of the
+    /// model-less id decides it, also where the fleet's one model has a
+    /// policy of its own. That policy would send every request to the idle
+    /// worker. The default rotation takes its turns over the two.
+    #[tokio::test]
+    async fn a_classic_streamed_body_is_placed_by_the_model_less_policy() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let policies = &router.policy_registry;
+        let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
+        assert_eq!(of_the_model.name(), "power_of_two");
+        assert_eq!(
+            policies.get_policy_or_default(UNKNOWN_MODEL_ID).name(),
+            "round_robin"
+        );
+        let busy = router.worker_registry.get_all().swap_remove(0);
+        for _ in 0..8 {
+            busy.increment_load();
+        }
+
+        for _ in 0..4 {
+            let streamed = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await;
+            let Ok(response) = streamed else {
+                panic!("a classic fleet of one model streams its body");
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [2, 2]);
     }
 
     /// The plain path ends a cut stream with its error event too, so a sized
