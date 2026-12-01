@@ -2985,7 +2985,7 @@ impl HuggingFaceTokenizer {
                     let mut seen = 0;
                     ids.retain(|&id| {
                         seen += 1;
-                        seen <= emitted || self.byte_fallback_value(id).is_some()
+                        seen <= emitted || !self.skipped_in_window(id, skip_special_tokens)
                     });
                     ids.drain(..*prefix_index + valid_up_to);
                     ids.truncate(error_len + 1);

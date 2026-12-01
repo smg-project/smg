@@ -985,6 +985,57 @@ fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
 }
 
 #[test]
+fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
+    // A file with a bare ByteFallback decoder that marks one byte token
+    // (`<0x81>`) special: with special tokens skipped the stream drops that
+    // id from the pending bytes, so the window of a lost run drops it too.
+    // Kept there it stood where a byte of the run belongs, and the stream
+    // gave more replacement characters than the full decode.
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("[UNK]".into(), serde_json::json!(0));
+    vocab.insert("x".into(), serde_json::json!(1));
+    for byte in 0u32..=255 {
+        vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 2));
+    }
+    let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": [{
+            "id": marked, "content": "<0x81>", "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false
+        }],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
+        "decoder": {"type": "ByteFallback"}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let heads = [
+        vec![word, stray, marked, stray, stray, stray],
+        vec![word, stray, stray, marked, stray, stray],
+        vec![word, stray, stray, stray, stray],
+    ];
+    let tails = [
+        vec![word],
+        vec![stray, word],
+        vec![0xC3 + 2, 0xA9 + 2, word],
+        vec![word, stray, word],
+    ];
+    let mut differing = Vec::new();
+    for head in &heads {
+        for tail in &tails {
+            let ids = [head.as_slice(), tail.as_slice()].concat();
+            let (text, ..) = client_stream_skipping_specials(&tokenizer, &ids);
+            let full = tokenizer.decode(&ids, true).unwrap();
+            if text != full {
+                differing.push(format!("ids={ids:?}: stream {text:?}, full {full:?}"));
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}
+
+#[test]
 fn raw_decode_step_recovers_but_does_not_count() {
     // <0xC3> <0xA9> <0xF2> " suffix" through the raw steps (what the gateway
     // replays for token accounting): the rewritten prefix is recovered, and
