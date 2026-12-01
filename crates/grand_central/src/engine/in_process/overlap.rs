@@ -1817,13 +1817,31 @@ impl Table {
     /// reported stands in the record alone. The time itself is the read's
     /// to ask ([`Self::read_record`]).
     fn recorded(&self, kind: HashKind, reader: Reader, row: Option<u32>) -> bool {
-        match (kind, row) {
-            (HashKind::Text, _) => true,
-            (HashKind::Token, _) if reader.hears_every_worker() => true,
-            (HashKind::Token, _) if self.index_alone() => false,
-            (HashKind::Token, Some(row)) => !is_set(&self.heard, row as usize),
-            (HashKind::Token, None) => self.unheard_any,
-        }
+        Self::every_worker(kind, reader) || self.past_index(row)
+    }
+
+    /// The half of the rule ([`Self::recorded`]) that asks no worker:
+    /// whether the record speaks for every worker of the list, on a
+    /// request hashed by windows of its text, and to a reader that hears
+    /// every worker. A read that asks the rule of many workers asks this
+    /// half once, ahead of them ([`Self::read_record`]).
+    #[inline(always)]
+    fn every_worker(kind: HashKind, reader: Reader) -> bool {
+        kind == HashKind::Text || reader.hears_every_worker()
+    }
+
+    /// The half of the rule ([`Self::recorded`]) that asks the index's
+    /// word, where the first half says no ([`Self::every_worker`]): the
+    /// record speaks where the index does not decide the request alone,
+    /// for the worker at `row` the index holds no block for, and with
+    /// `None` where it holds none for some worker of the list.
+    #[inline(always)]
+    fn past_index(&self, row: Option<u32>) -> bool {
+        !self.index_alone()
+            && match row {
+                Some(row) => !is_set(&self.heard, row as usize),
+                None => self.unheard_any,
+            }
     }
 
     /// [`Self::recorded`], with the word of an accounting time: the record
@@ -2295,7 +2313,13 @@ impl Table {
             };
             return (0, read);
         }
-        let usable = |id: WorkerId| self.spoken_row(id, facts.hash_kind, reader).is_some();
+        // The rule's word of every worker is the call's: asked once, ahead
+        // of the holders the walk asks of.
+        let every = Self::every_worker(facts.hash_kind, reader);
+        let usable = |id: WorkerId| {
+            self.row_by_id(id)
+                .is_some_and(|row| every || self.past_index(Some(row)))
+        };
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
         deepest.extend(found.holders());
@@ -2342,19 +2366,20 @@ impl Table {
         waiting: &Waiting,
     ) -> (u32, RecordRead) {
         let (_, mut read) = self.read_record(record, facts, reader, keys, deepest);
+        // The time's word is the call's: asked once, ahead of the writes.
+        let timed = Self::timed(facts.hash_kind, reader);
         for write in &waiting.writes {
             // A leave told since stops the write, so it names nobody.
             let stands = std::ptr::eq(&*write.record, record) && write.left == read.left;
+            if !stands {
+                continue;
+            }
             // A kept write speaks as the record will hold it: under an
             // accounting time by its own stamp, the instant of its pick.
-            let behind = Self::timed(facts.hash_kind, reader)
-                && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
+            let behind = timed && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
             let word = if behind { Reader::EVENTS } else { reader };
-            if !stands
-                || self
-                    .spoken_row(write.target, facts.hash_kind, word)
-                    .is_none()
-            {
+            let spoken = self.spoken_row(write.target, facts.hash_kind, word);
+            if spoken.is_none() {
                 continue;
             }
             let blocks = shared(&write.keys, keys) as u32;
@@ -2993,10 +3018,14 @@ fn shared(one: &[u64], other: &[u64]) -> usize {
 /// the target among the workers sent the request's deepest block. A request
 /// that meets the lock held is kept, with whatever waits behind it. A stale
 /// one is not: it ends there, and what waits behind it is written on.
+///
+/// `read` goes by reference, here and through the two writers that call
+/// this one: by value a caller built its 32 bytes again on the stack at
+/// every call, 18 instructions a side of a pair, counted with Callgrind.
 fn write_behind<S: Stamp>(
     record: &Arc<PrefixRecord>,
     buffers: &mut Buffers,
-    read: RecordRead,
+    read: &RecordRead,
     held: bool,
     target: WorkerId,
     stamp: S,
@@ -3016,7 +3045,7 @@ fn write_behind<S: Stamp>(
     // A request the target holds whole has its last use to move and no
     // block to add: left undone, it leaves nothing out.
     if let Some(done) = done.filter(|&done| done < keys.len()) {
-        waiting.keep(record, keys, done, target, read, stamp.stated());
+        waiting.keep(record, keys, done, target, *read, stamp.stated());
     } else {
         waiting.write_on(read.tick);
     }
@@ -3030,12 +3059,12 @@ fn write_behind<S: Stamp>(
 fn write_picked<S: Stamp>(
     record: &Arc<PrefixRecord>,
     buffers: &mut Buffers,
-    read: RecordRead,
+    read: &RecordRead,
     held: bool,
     target: WorkerId,
     stamp: S,
 ) {
-    if record.repeats(read, held) {
+    if record.repeats(*read, held) {
         buffers.waiting.write_on(read.tick);
     } else {
         write_behind(record, buffers, read, held, target, stamp);
@@ -3938,10 +3967,10 @@ fn record_by_column(
     };
     match table.speaks(facts.hash_kind, read.read.reader, Some(row)) {
         Speaks::No => {}
-        Speaks::Plain => write_by_column(table, record, facts, read.read, held(), id, ()),
+        Speaks::Plain => write_by_column(table, record, facts, &read.read, held(), id, ()),
         Speaks::Timed => {
             let stamp = stamp_of(facts.now_micros);
-            write_by_column(table, record, facts, read.read, held(), id, stamp);
+            write_by_column(table, record, facts, &read.read, held(), id, stamp);
         }
     }
 }
@@ -3956,12 +3985,12 @@ fn write_by_column<S: Stamp>(
     table: &Table,
     record: &Arc<PrefixRecord>,
     facts: &RequestFacts<'_>,
-    read: RecordRead,
+    read: &RecordRead,
     held: bool,
     id: WorkerId,
     stamp: S,
 ) {
-    if record.repeats(read, held) {
+    if record.repeats(*read, held) {
         return with_buffers(|buffers| buffers.waiting.write_on(read.tick));
     }
     with_buffers(|buffers| {
@@ -4257,12 +4286,12 @@ impl Table {
             Speaks::No => {}
             Speaks::Plain => {
                 let held = buffers.deepest.contains(&target.id);
-                write_picked(record, buffers, read, held, target.id, ());
+                write_picked(record, buffers, &read, held, target.id, ());
             }
             Speaks::Timed => {
                 let held = buffers.deepest.contains(&target.id);
                 let stamp = stamp_of(facts.now_micros);
-                write_picked(record, buffers, read, held, target.id, stamp);
+                write_picked(record, buffers, &read, held, target.id, stamp);
             }
         }
         decision
@@ -4559,11 +4588,11 @@ impl Table {
             Speaks::No => {}
             Speaks::Plain => {
                 let held = held(buffers);
-                write_picked(record, buffers, read.read, held, target.id, ());
+                write_picked(record, buffers, &read.read, held, target.id, ());
             }
             Speaks::Timed => {
                 let (held, stamp) = (held(buffers), stamp_of(facts.now_micros));
-                write_picked(record, buffers, read.read, held, target.id, stamp);
+                write_picked(record, buffers, &read.read, held, target.id, stamp);
             }
         }
         decision
