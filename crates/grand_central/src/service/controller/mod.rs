@@ -428,7 +428,9 @@ impl Controller {
     /// carries the key or the seed its share is drawn by, and the tenant
     /// a canary by tenants asks. One a binding of which lists labels is
     /// served too: each of that binding's requests is held to the workers
-    /// that carry them.
+    /// that carry them. One whose sessions rule stands beside a match on a
+    /// fact of the request is served too: a decision pins by the key its
+    /// client's frame states, and the controller derives none.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
