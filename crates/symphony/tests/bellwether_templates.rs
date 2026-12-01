@@ -1834,6 +1834,80 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Each block table, by the acceptor above, on a prompt that left the thought open and for an
+/// engine that runs the grammar from the first token: the lead of the tag takes the thought and
+/// its close (`</think>`), and the block a request owes opens behind it at once. The close stands
+/// once: the tag of such a turn takes it no second time before the block, whether the turn may
+/// hold several calls or one.
+#[test]
+fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    let mut led = Vec::new();
+    for &(name, _, [open, call, close]) in ONE_BLOCK_OF {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let one = format!("{open}{call}{close}");
+        for one_call in [false, true] {
+            let tag = format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        one_call,
+                        reasoning_open: true,
+                        start: GrammarStart::FirstToken,
+                        ..Options::default()
+                    },
+                )
+                .unwrap_or_else(|| panic!("{name}: no tag"));
+            // The texts here spell the close as `</think>`: a table whose lead does not take it
+            // (hy4 closes its thought by its own marker) is left out.
+            if !accepts(&tag, &format!("I think.</think>{one}")) {
+                continue;
+            }
+            led.push(name);
+            for (text, taken, what) in [
+                (format!("</think>{one}"), true, "an empty thought's close"),
+                (
+                    format!("I think.</think></think>{one}"),
+                    false,
+                    "the close twice",
+                ),
+                (
+                    format!("</think></think>{one}"),
+                    false,
+                    "an empty thought's close twice",
+                ),
+            ] {
+                if accepts(&tag, &text) != taken {
+                    let read = if taken { "refused" } else { "taken" };
+                    wrong.push(format!("{name} (one call: {one_call}): {what}: {read}"));
+                }
+            }
+        }
+    }
+    // A table the skip above drops fails here by its name: each table whose lead takes that
+    // close stands twice, for several calls and for one.
+    let twice = ["deepseek_v3.1", "deepseek_v3", "hy_v3"].map(|name| [name, name]);
+    assert_eq!(led, twice.concat(), "the tables whose lead takes </think>");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn every_layout_here_fits_its_table() {
     let Some((word, space)) = classes() else {

@@ -1776,13 +1776,17 @@ impl Format {
 
     /// The closes of the thought the lead of the calls' tag writes itself, behind its text:
     /// those of a call the request owes on a prompt that left the thought open, where the
-    /// engine does not say where it starts the grammar ([`Self::after_the_thought`]). None on
-    /// any other request, nor for a table without a thought or one whose thought closes only
-    /// into the block.
+    /// engine runs the grammar from the first token ([`Self::after_the_closed_thought`]) or does
+    /// not say where it starts it ([`Self::after_the_thought`]). None on any other request (a
+    /// turn that owes no call keeps the close among the triggers of its tags), nor for a table
+    /// without a thought or one whose thought closes only into the block.
     fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
         let led = options.at_least_one
             && options.reasoning_open
-            && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either);
+            && matches!(
+                options.start,
+                GrammarStart::FirstToken | GrammarStart::Unknown | GrammarStart::Either
+            );
         if !led {
             return Vec::new();
         }
