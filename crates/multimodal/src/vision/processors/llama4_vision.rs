@@ -88,8 +88,9 @@ pub struct Llama4VisionProcessor {
     mean: [f64; 3],
     /// Normalization std.
     std: [f64; 3],
-    /// The config key `max_patches` was read from, for `validate` to name.
-    max_patches_key: &'static str,
+    /// What `validate` says of a `max_patches` of zero: the config key it
+    /// was read from and, where the value there is no count, that value.
+    max_patches_refusal: Cow<'static, str>,
 }
 
 impl Default for Llama4VisionProcessor {
@@ -108,7 +109,7 @@ impl Llama4VisionProcessor {
             tokens_per_tile: DEFAULT_TOKENS_PER_TILE,
             mean: LLAMA4_MEAN,
             std: LLAMA4_STD,
-            max_patches_key: "max_image_tiles",
+            max_patches_refusal: "max_image_tiles must be positive".into(),
         }
     }
 
@@ -139,7 +140,7 @@ impl Llama4VisionProcessor {
                 .as_ref()
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(LLAMA4_STD),
-            max_patches_key: "max_image_tiles",
+            max_patches_refusal: "max_image_tiles must be positive".into(),
         }
     }
 
@@ -154,30 +155,37 @@ impl Llama4VisionProcessor {
     /// Refuse a tile size of zero, which the canvas divides by, and a tile
     /// count of zero, which leaves no canvas to pick.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
-        let zero = if self.tile_size == 0 {
-            "size.height"
+        let refusal = if self.tile_size == 0 {
+            "size.height must be positive"
         } else if self.max_patches == 0 {
-            self.max_patches_key
+            self.max_patches_refusal.as_ref()
         } else {
             return Ok(());
         };
-        Err(TransformError::ShapeError(format!(
-            "Llama 4 {zero} must be positive"
-        )))
+        Err(TransformError::ShapeError(format!("Llama 4 {refusal}")))
     }
 
     /// Read the canvas keys of the model's processor where the config sets
     /// them: `max_patches`, ahead of `max_image_tiles`, and
-    /// `resize_to_max_canvas`. A `max_patches` that is no count is kept as
-    /// zero for [`validate`](Self::validate) to refuse by name: a silent
-    /// default would lay out another canvas than the model's processor.
+    /// `resize_to_max_canvas`, which that processor tests for truth whatever
+    /// type the config holds there. A `max_patches` that is no count is kept
+    /// as zero for [`validate`](Self::validate) to refuse by key and value: a
+    /// silent default would lay out another canvas than the model's processor.
     fn with_canvas_keys(mut self, config: &PreProcessorConfig) -> Self {
-        if let Some(max_patches) = config.extra_usize("max_patches").transpose() {
-            self.max_patches = max_patches.unwrap_or(0);
-            self.max_patches_key = "max_patches";
+        match config.extra_usize("max_patches") {
+            Ok(None) => {}
+            Ok(Some(max_patches)) => {
+                self.max_patches = max_patches;
+                self.max_patches_refusal = "max_patches must be positive".into();
+            }
+            Err(value) => {
+                self.max_patches = 0;
+                self.max_patches_refusal =
+                    format!("max_patches must be a positive integer, got {value}").into();
+            }
         }
-        if let Some(fill) = config.get_extra("resize_to_max_canvas") {
-            self.resize_to_max_canvas = fill;
+        if let Some(fill) = config.extra.get("resize_to_max_canvas") {
+            self.resize_to_max_canvas = python_truth(fill);
         }
         self
     }
@@ -537,6 +545,22 @@ fn tile_blocks(
         }
     }
     buffer_pool::recycle(bytes);
+}
+
+/// Whether Python reads a JSON value as true: null, `false`, zero and an
+/// empty string, list or map are not, every other value is. The model's
+/// processor tests `resize_to_max_canvas` so, and a string or a number there
+/// fills the canvas as `true` does.
+fn python_truth(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
 }
 
 /// The request's error for a patch output that cannot be reserved.
@@ -1437,19 +1461,58 @@ mod tests {
         assert_eq!(resized(json!({"resize_to_max_canvas": true})), (1344, 1344));
     }
 
-    /// A `max_patches` that is no count, or zero, is refused under its own
-    /// name, and the key read before it keeps its words.
+    /// `resize_to_max_canvas` is read by its truth, as the model's processor
+    /// tests it (canvases from a run of that processor over each value): a
+    /// string, `"false"` too, a non-zero number and a non-empty list fill
+    /// the canvas; null, zero and an empty string, list or map do not.
+    #[test]
+    fn resize_to_max_canvas_is_read_by_its_truth() {
+        use serde_json::json;
+        let fills = [
+            json!(true),
+            json!("true"),
+            json!("false"),
+            json!(1),
+            json!([0]),
+        ];
+        let keeps = [
+            json!(false),
+            json!(null),
+            json!(0),
+            json!(0.0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ];
+        let rows = fills
+            .into_iter()
+            .map(|value| (value, (4, 4), 17))
+            .chain(keeps.into_iter().map(|value| (value, (1, 1), 1)));
+        for (value, grid, tiles) in rows {
+            let processor = processor_of(json!({"resize_to_max_canvas": value.clone()}));
+            processor.validate().unwrap();
+            let plan = processor.plan((64, 64));
+            assert_eq!((plan.grid, plan.tiles()), (grid, tiles), "{value}");
+        }
+    }
+
+    /// A `max_patches` that is no count, null among them, is refused by key
+    /// and value, a zero under its own name, and the key read before it
+    /// keeps its words.
     #[test]
     fn a_max_patches_that_is_no_count_is_refused_by_name() {
         use serde_json::json;
         let refusal = |config| processor_of(config).validate().unwrap_err().to_string();
-        for value in [json!("4"), json!(-1), json!(4.5), json!(0)] {
+        for value in [json!("4"), json!(-1), json!(4.5), json!(null)] {
             let message = refusal(json!({"max_patches": value.clone(), "max_image_tiles": 4}));
-            assert!(
-                message.contains("Llama 4 max_patches must be positive"),
-                "{value}: {message}"
-            );
+            let named = format!("Llama 4 max_patches must be a positive integer, got {value}");
+            assert!(message.contains(&named), "{value}: {message}");
         }
+        let message = refusal(json!({"max_patches": 0, "max_image_tiles": 4}));
+        assert!(
+            message.contains("Llama 4 max_patches must be positive"),
+            "{message}"
+        );
         let message = refusal(json!({"max_image_tiles": 0}));
         assert!(
             message.contains("Llama 4 max_image_tiles must be positive"),

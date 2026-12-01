@@ -948,6 +948,7 @@ async fn a_llama4_model_dir_lays_out_the_canvas_its_config_sets() {
         (r#"{"max_patches": 4}"#, (673, 337), [2, 2]),
         ("{}", (64, 64), [1, 1]),
         (r#"{"resize_to_max_canvas": true}"#, (64, 64), [4, 4]),
+        (r#"{"resize_to_max_canvas": 1}"#, (64, 64), [4, 4]),
     ];
     let mock = MockTokenizer::new();
     let tokenizer = super::super::RegistryTokenizer(&mock);
