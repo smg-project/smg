@@ -1155,4 +1155,11 @@ async fn test_preemption_takes_its_victim_out_of_the_ahead_count() {
         0,
         "a preempted request leaves the count at the preemption, ahead of its release"
     );
+
+    drop(victim);
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        0,
+        "the release of a preempted request does not drop the count again"
+    );
 }

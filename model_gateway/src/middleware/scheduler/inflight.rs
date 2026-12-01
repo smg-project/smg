@@ -131,6 +131,13 @@ impl InflightHandle {
     /// avoids colliding with the "unset" state (`0`), which would let a
     /// subsequent `try_mark_preempted` succeed even though TTFT has
     /// already happened.
+    ///
+    /// The scheduler takes a request out of its count of requests ahead
+    /// of their first byte in
+    /// [`super::SchedulerPermit::try_mark_first_byte`], not here: a mark
+    /// made on the handle alone leaves the request counted until its
+    /// release, so the victim search keeps walking the registry, where
+    /// it still never picks this request.
     pub fn try_mark_first_byte(&self, now_ms: u64) -> bool {
         let value = now_ms.clamp(1, Self::PREEMPTED_SENTINEL - 1);
         self.first_byte_at
