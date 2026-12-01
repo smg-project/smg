@@ -276,8 +276,8 @@ impl LlavaProcessor {
                     (width, height)
                 };
                 if transforms.do_center_crop {
-                    let crop = transforms.crop_size.map_or(target, |(h, _w)| h);
-                    (width.min(crop), height.min(crop))
+                    let (crop_h, crop_w) = transforms.crop_size.unwrap_or((target, target));
+                    (width.min(crop_w), height.min(crop_h))
                 } else {
                     (width, height)
                 }
@@ -303,8 +303,8 @@ impl LlavaProcessor {
 
         let target_size = self.target_side();
 
-        // Get crop size (may be different from target_size)
-        let crop_size = transforms.crop_size.map(|(h, _w)| h).unwrap_or(target_size);
+        // The crop's height and width (each may differ from target_size)
+        let (crop_h, crop_w) = transforms.crop_size.unwrap_or((target_size, target_size));
 
         let processed = match self.aspect_ratio {
             ImageAspectRatio::Pad => {
@@ -342,19 +342,19 @@ impl LlavaProcessor {
             ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
                 // Square mode: Standard CLIP processing
                 // 1. Resize so shortest edge = target_size (preserving aspect ratio)
-                // 2. Center crop to crop_size x crop_size
+                // 2. Center crop to the crop's height and width
                 let resized = if transforms.do_resize {
                     let (new_w, new_h) = shortest_edge_size(image.dimensions(), target_size);
                     if transforms.do_center_crop
                         && filter == FilterType::CatmullRom
-                        && (new_w > crop_size || new_h > crop_size)
+                        && (new_w > crop_w || new_h > crop_h)
                     {
                         // The crop's pixels alone on x86-64 (the columns a
                         // center crop discards are never resampled, and of the
                         // rows only the ones its height taps read are); the
                         // whole and a crop elsewhere. The same bytes as the
                         // resize followed by `center_crop`.
-                        let crop = (crop_size.min(new_w), crop_size.min(new_h));
+                        let crop = (crop_w.min(new_w), crop_h.min(new_h));
                         let origin = ((new_w - crop.0) / 2, (new_h - crop.1) / 2);
                         let cropped =
                             resize_bicubic_torch_aa_cropped(image, new_w, new_h, origin, crop);
@@ -368,10 +368,10 @@ impl LlavaProcessor {
                 // Center crop to crop_size (skip if image already fits)
                 if transforms.do_center_crop {
                     let (rw, rh) = resized.dimensions();
-                    if crop_size >= rw && crop_size >= rh {
+                    if crop_w >= rw && crop_h >= rh {
                         resized
                     } else {
-                        Cow::Owned(center_crop(&resized, crop_size, crop_size))
+                        Cow::Owned(center_crop(&resized, crop_w, crop_h))
                     }
                 } else {
                     resized
@@ -1635,6 +1635,82 @@ mod tests {
             assert_eq!(result.encoder_input.shape(), &[1, 3, 336, 336]);
             assert_pinned(&result.encoder_input.write_as(EncoderDtype::Float32), case);
         }
+    }
+
+    /// A `crop_size` whose height and width differ cuts the image to that
+    /// height and that width, and the count is the grid of that tensor: the
+    /// reference's 336 x 224 and 384 image tokens, where the height served
+    /// both sides (336 x 336 and 576 tokens). Each digest is the SHA-256 of
+    /// the reference processor's f32 tensor on the same bytes: bicubic (on
+    /// x86-64 the crop's pixels alone) and no resize (the cut alone). The
+    /// bilinear rows (the resize, then the cut) hold the shape and the
+    /// counts. The 45x22 and the 22x45 image are cut at a half pixel; the
+    /// 60x60 one is a square behind the resize, which the cut alone narrows.
+    #[test]
+    fn a_crop_of_two_different_sides_gives_a_tensor_of_those_sides() {
+        use sha2::{Digest, Sha256};
+
+        // (width, height, seed)
+        let images = [
+            (47, 22, 17),
+            (22, 47, 19),
+            (45, 22, 23),
+            (22, 45, 29),
+            (1000, 700, 31),
+            (700, 1000, 37),
+            (100, 60, 41),
+            (60, 60, 43),
+        ];
+        let mut bilinear = crop_config(336, 224);
+        bilinear.resampling = Some(2);
+        let mut unresized = crop_config(336, 224);
+        unresized.do_resize = Some(false);
+
+        let mut wrong = Vec::new();
+        let mut read = |road: &str, config: &PreProcessorConfig, images: &[_], digests: &[&str]| {
+            let processor = LlavaProcessor::new().with_preprocessor_config(config);
+            for (index, &(width, height, seed)) in images.iter().enumerate() {
+                let image = lcg_rgb_image(width, height, seed);
+                let result = processor.preprocess(&[&image]).unwrap();
+                let made = (
+                    result.encoder_input.shape().to_vec(),
+                    result.feature_token_counts.clone(),
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                );
+                let bytes = result.encoder_input.write_as(EncoderDtype::Float32);
+                let digest = hex(&Sha256::digest(&bytes));
+                let pinned = digests.get(index).copied().unwrap_or(digest.as_str());
+                if made != (vec![1, 3, 336, 224], vec![384], 384) || pinned != digest {
+                    wrong.push(format!("{road} {width}x{height}: {made:?} {digest}"));
+                }
+            }
+        };
+        read(
+            "bicubic",
+            &crop_config(336, 224),
+            &images,
+            &[
+                "90c674556a07a6849998e66effc80b13ac0a624f402c6394799a121f5b89a46a",
+                "6e35e53d42ecabc5988f68dd24e9c5e9b27cdf12d9a8441aae4d43c19c2a0370",
+                "8550ce6f265285fd7a999d1c4efd771ff93e814f81c1e0a65ad80373b0a653a8",
+                "d581e7f593aa6166ab794948ff64b1b257fb80a711bdcd9b377c0e64a42e901c",
+                "47bc98720135025dfa1af973fb052a5716b26d961a11a2989e93341933fd325a",
+                "e4e864164a3ec0140a260cc8e667950974ccdcb6c3f592d3cb8a5d30384822d9",
+                "429780e671e6262a92161bfe95ce6352531c6ae4c407361837528d7c2df95c56",
+                "56bd71e2459bfb21f2332dc54026226c5c736a8899eb3c8aebe15c60b0bcf3ef",
+            ],
+        );
+        read("bilinear", &bilinear, &images, &[]);
+        read(
+            "no resize",
+            &unresized,
+            &images[4..6],
+            &[
+                "5dad50de1d30f02ce74208c658824d970941a5349b5e144a1f5990c0cde6201f",
+                "af2233f7b7c43aab32fd19cb4917985996529099e4762d76ca2021697f403a25",
+            ],
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Two seeded images through the anyres pipeline (the base image plus the
