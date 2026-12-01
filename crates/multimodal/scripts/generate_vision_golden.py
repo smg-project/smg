@@ -474,7 +474,9 @@ def generate_golden_llama4_vision(image_path: str, output_dir: str) -> dict:
     - pixel_values: [1, num_tiles, 3, 336, 336]
     - aspect_ratios: [1, 2] with [h_tiles, w_tiles]
 
-    Token count: num_tiles * (336 / 14)² = num_tiles * 576
+    Token count: num_tiles * 144. A tile holds (336 / 14)² = 576 patches and the
+    pixel shuffle (ratio 0.5) folds every 4 of them into one embedding position,
+    the unit Llama4Processor writes its placeholder tokens in.
     """
     from transformers.models.llama4 import Llama4ImageProcessorFast
 
@@ -506,7 +508,8 @@ def generate_golden_llama4_vision(image_path: str, output_dir: str) -> dict:
         num_tiles = h_tiles * w_tiles
         # Add 1 for global tile if num_tiles > 1
         total_tiles = num_tiles + 1 if num_tiles > 1 else num_tiles
-        tokens_per_tile = (336 // 14) ** 2  # 576
+        # 576 patches a tile, folded 4 to 1 by the pixel shuffle (ratio 0.5).
+        tokens_per_tile = (336 // 14) ** 2 // 4  # 144
         num_tokens = total_tiles * tokens_per_tile
         result["num_tokens"] = num_tokens
 

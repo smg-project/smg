@@ -196,6 +196,11 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.needs()
     }
 
+    // The limit reads the decision's instant, and no fact of the request.
+    fn reads_request(&self) -> bool {
+        self.stage.reads_request()
+    }
+
     fn balances_load_against_affinity(&self) -> bool {
         self.stage.balances_load_against_affinity()
     }
@@ -1144,6 +1149,35 @@ fn with_costs(work: impl FnOnce(&mut Vec<RowCost>) -> TieBand) -> TieBand {
     costs.clear();
     COSTS.set(costs);
     band
+}
+
+/// Writes scores from finite costs with a finite span, lower cost better
+/// (a cost that is not finite would rank wrongly, and fails a debug
+/// assertion). Costs within `margin` of the least cost score `1.0`. The
+/// returned band is zero, since the tie is already in the scores. Calls
+/// `cost` once for each position of `out`, in order.
+///
+/// The crate calls none of it: it is for a scorer a host registers
+/// ([`StageRegistry::scorer`](crate::stages::StageRegistry::scorer)) and
+/// prices itself, so that its rows tie and rank as the built-in
+/// `least-cost` stage's do.
+pub fn score_costs(
+    out: &mut [f32],
+    margin: CostMargin,
+    mut cost: impl FnMut(usize) -> f64,
+) -> TieBand {
+    with_costs(|costs| {
+        costs.extend((0..out.len()).map(|i| {
+            let cost = cost(i);
+            debug_assert!(cost.is_finite(), "a cost to score is finite: {cost} at {i}");
+            RowCost::Sum(cost)
+        }));
+        let mut bounds = CostBounds::EMPTY;
+        for &cost in costs.iter() {
+            bounds.include(cost.value());
+        }
+        write_cost_scores(out, margin, costs, bounds)
+    })
 }
 
 fn write_cost_scores(

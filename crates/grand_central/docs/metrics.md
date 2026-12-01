@@ -33,7 +33,7 @@ Set `explain: { sample: N }` to keep a sample of picks and sheds. Zero turns it 
 ### What a record names
 
 - A record's names are the plan, the profile, and that profile's picker, filters and scorers in their declared order. `DecisionRecord::names` reads them from the engine it is given.
-- Under a binding's [canary](policy-spec.md#a-canary-profile) the profile is the one that decided: the canary's for a request its draw took.
+- Under a binding's [canary](policy-spec.md#a-canary-profile) the profile is the one that decided: the canary's for a request it took.
 - A shed made ahead of every profile names the plan alone. A subset hint of zero on a pool with members is one example.
 - In process, `Trace::made_under()` gives the profile's position, or `None` for such a shed.
 - On the wire, read `trace.no_profile` first. When it is true, the decision was made ahead of every profile and `trace.profile` is 0.

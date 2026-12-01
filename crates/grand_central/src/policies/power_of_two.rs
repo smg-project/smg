@@ -237,6 +237,12 @@ impl Picker for PowerOfTwo {
         false
     }
 
+    // It draws by the request's seed and reads the rows: no other fact of
+    // the request.
+    fn reads_request(&self) -> bool {
+        false
+    }
+
     fn draws_first(&self) -> bool {
         true
     }

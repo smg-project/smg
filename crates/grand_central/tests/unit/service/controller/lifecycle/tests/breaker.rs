@@ -502,3 +502,34 @@ fn a_frame_under_an_own_id_that_reads_wrong_is_refused_by_its_fields_name() {
     refused(released(&store, &hand, &frame), &none("Released.side"));
     assert!(!handed(&hand), "a refused frame is handed nowhere");
 }
+
+/// The two halves meet. What a host's link writes of a request the host
+/// placed itself is what this door counts: five failed ends of one worker,
+/// each the frame the link's writer makes of an outcome, open that
+/// worker's breaker, and no other's.
+#[cfg(feature = "follower")]
+#[test]
+fn the_ends_a_hosts_link_writes_open_the_served_workers_breaker() {
+    use crate::{
+        service::client::wire,
+        tracking::lease::{Outcome, Said, Side, TransportClass},
+    };
+
+    let (store, objects, [a, b]) = bed();
+    let hand = Hand::new(A);
+    for count in 0..5 {
+        assert!(passes(&objects, a), "{count} failed ends in a row");
+        let outcome = Outcome {
+            side: Side::Single,
+            served: a,
+            ..Outcome::reported(503, TransportClass::ServerError)
+        };
+        let said = wire::frame(LeaseId(own(count)), Side::Single, Said::Completed(outcome));
+        let proto::gateway_frame::Frame::Completed(frame) = said else {
+            panic!("a completion");
+        };
+        completed_here(&store, &hand, &objects, &frame).expect("the frame reads");
+    }
+    assert!(!passes(&objects, a), "the fifth failed end in a row");
+    assert!(passes(&objects, b), "a worker the host named in none");
+}

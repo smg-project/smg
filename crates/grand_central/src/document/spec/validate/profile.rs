@@ -249,7 +249,12 @@ fn depth_edge(
 /// A consistent-hash stage's prefix depths against the view. A key ends
 /// with the last whole block at or under its depth, so `prefix_tokens` and
 /// each of the view's boundaries hold at least one block and no more blocks
-/// than a request carries.
+/// than a request carries. Under a host that lends its ring a profile the
+/// lent ring places is held to neither bound: that ring keys a prompt by
+/// its heads, cut in tokens
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
+/// Every other profile of such a host is held to both
+/// ([`check_own_rings`]).
 fn check_prefix_depth(
     stage: &ScoreStage,
     gates: Gates,
@@ -285,6 +290,29 @@ fn check_prefix_depth(
                 value: boundary.to_string(),
                 reason,
             });
+        }
+    }
+    Ok(())
+}
+
+/// [`check_prefix_depth`] for each `consistent-hash` stage of a profile
+/// that keys by its own blocks under a host that lends its ring. The
+/// document's check asks the built engine which profiles the lent ring
+/// places
+/// ([`Engine::placed_by_a_lent_ring`](crate::engine::Engine::placed_by_a_lent_ring)),
+/// and holds every other one here to what [`check_profile`] holds a
+/// profile to over any other catalog. A depth is written with its stage's
+/// parameters, and a stage named bare sets none.
+pub(super) fn check_own_rings(
+    name: &str,
+    p: &ProfileSpec,
+    view: &ViewSpec,
+) -> Result<(), SpecError> {
+    let gates = gates_of(p, view);
+    for (i, entry) in p.score.iter().enumerate() {
+        if let ScoreSpec::Params(stage) = entry {
+            let at = At::new(format!("profiles.{name}.score[{i}]")).sub(stage.name());
+            check_prefix_depth(stage, gates, view, &at)?;
         }
     }
     Ok(())
@@ -340,9 +368,6 @@ fn scorer_of(
         ScoreStage::LeastRequests(_) => built_scorer(LeastRequests),
         ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
         ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
-        ScoreStage::PrefixAffinity(p) if p.accounting_ttl_ms.is_some_and(|ttl| ttl > 0) => {
-            Resolved::NotInBuild("the prefix-affinity accounting")
-        }
         ScoreStage::PrefixAffinity(p)
             if p.spill
                 .as_ref()
@@ -362,10 +387,13 @@ fn scorer_of(
             };
             // A decay or a temperature above zero builds the stage's
             // second type: it ranks its holders by their decayed matches
-            // and draws among them. Without either the stage is the one
-            // it was: its passes hold nothing of them.
+            // and draws among them. So does an accounting time the stage
+            // reads: under it the stage reads every holder too. Without
+            // the three the stage is the one it was: its passes hold
+            // nothing of them.
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
-            Resolved::Built(if above(p.decay) || above(p.temperature) {
+            let timed = p.accounting_time() != 0;
+            Resolved::Built(if above(p.decay) || above(p.temperature) || timed {
                 with_load_report_age_limit(PrefixAffinity::tempered(p, gates), max_age)
             } else {
                 with_load_report_age_limit(PrefixAffinity::new(p, gates), max_age)
@@ -1014,6 +1042,24 @@ fn check_added_weight(value: &serde_json::Value, at: &At) -> Result<f32, SpecErr
     Ok(weight)
 }
 
+/// A profile's accounting time, in milliseconds: the longest any
+/// `prefix-affinity` stage of it reads
+/// ([`PrefixAffinityParams::accounting_time`]), and `0` where none reads
+/// one. The engine over worker lists reads its record of sent prefixes
+/// under it ([`Engine::accounting_for`]), and holds a time past its own
+/// longest to that.
+///
+/// [`Engine::accounting_for`]: crate::engine::framework::Engine::accounting_for
+/// [`PrefixAffinityParams::accounting_time`]: crate::document::spec::stages::PrefixAffinityParams::accounting_time
+pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
+    let read = profile.score.iter().filter_map(|stage| match stage {
+        ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) => Some(prefix.accounting_time()),
+        _ => None,
+    });
+    let longest = read.max().unwrap_or(0);
+    u32::try_from(longest).unwrap_or(u32::MAX)
+}
+
 /// A profile as [`check_profile`] built it: the profile, whether it keeps a
 /// session key on its worker, and the count of sends its stages read, where
 /// one of them asked for it.
@@ -1135,7 +1181,12 @@ pub(super) fn check_profile(
                 spill_at.bad("rel", own.rel, reason)
             });
         }
-        check_prefix_depth(&stage, gates, view, &stage_at)?;
+        // A lent ring reads no block. Under a host that lends its ring a
+        // depth is held to the view's blocks behind the engine's build, in
+        // a profile the lent ring does not place (`check_own_rings`).
+        if !from.catalog.lends_rings() {
+            check_prefix_depth(&stage, gates, view, &stage_at)?;
+        }
         let count = || profile_sent(&mut sent, settings);
         match scorer_of(&stage, gates, &view.boundaries, from, count, &stage_at)? {
             Resolved::Built(scorer) => {

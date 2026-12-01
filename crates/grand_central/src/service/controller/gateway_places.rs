@@ -58,6 +58,7 @@ use crate::{
         decision::{SUBSET_HINT, WIRES},
         view::{WireModes, WorkerId},
     },
+    service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
         GatewayId, Reachability,
@@ -200,8 +201,10 @@ impl GatewayPlaces {
     /// [`Self::taken`] under the asking gateway's `vetoes` as the
     /// decision's world lends them, over `list`: the vetoes that stand at
     /// `now` on the list's workers. A gateway that holds no veto pays one
-    /// test here. Any other is read through the thread's join of its run
-    /// to the list ([`Self::remembered`]).
+    /// test here. Under one that holds a veto, a list whose ids are empty
+    /// reads no table ([`Self::taken_with_no_ids`]), and any other is read
+    /// through the thread's join of its run to the list
+    /// ([`Self::remembered`]).
     #[inline]
     pub(crate) fn taken_under<'a>(
         &'a mut self,
@@ -215,7 +218,25 @@ impl GatewayPlaces {
         if vetoes.is_none() {
             return self.taken(reach, asking, std::iter::empty());
         }
+        if list.ids.is_empty() {
+            return self.taken_with_no_ids(reach, asking);
+        }
         self.remembered(joins, reach, asking, vetoes, list, now)
+    }
+
+    /// [`Self::taken`] over a list whose ids are empty, for a gateway that
+    /// holds a veto: a list that holds no worker, or one where two rows
+    /// carry one id
+    /// ([`PoolRecords::by_id`](crate::engine::records::PoolRecords::by_id)).
+    /// No veto finds a place in it. Every empty list's ids read one
+    /// address, which names no join: two of them would share one name
+    /// under a gateway, and each ask would make its join again. Out of line
+    /// and cold, so the test stays behind the test of no veto: a gateway
+    /// that holds none pays nothing for it.
+    #[cold]
+    #[inline(never)]
+    fn taken_with_no_ids<'a>(&'a mut self, reach: &ListReach, asking: Asking) -> Taken<'a> {
+        self.taken(reach, asking, std::iter::empty())
     }
 
     /// [`Self::taken_under`] for a gateway that holds a veto: through the
@@ -275,12 +296,12 @@ const JOINS: usize = 4_096;
 /// The most vetoes one thread's table holds, in the runs it holds and in
 /// its joins: the runs of 4,096 gateways that hold 64 vetoes each, or of
 /// 64 gateways at their ceiling
-/// ([`VETOES_MAX`](super::gateways::VETOES_MAX)).
+/// ([`VETOES_MAX`]).
 const VETOES: usize = 1 << 18;
 
 /// A gateway's run and a join that keeps every veto of it fit the bound
 /// alone: no join is past it for good.
-const _: () = assert!(2 * super::gateways::VETOES_MAX <= VETOES);
+const _: () = assert!(2 * VETOES_MAX <= VETOES);
 
 /// What names a join in a thread's table: its gateway, and the address of
 /// its list's ids ([`Listed::ids`]).

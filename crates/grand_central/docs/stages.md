@@ -119,7 +119,7 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 - A predicted hit must exceed `threshold`.
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
-- The validator refuses a positive `accounting_ttl_ms` and `spill.uncached_credit: true`.
+- The validator refuses `spill.uncached_credit: true`.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
@@ -141,7 +141,20 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
 - The draw weighs every holder, as the classic policy reads each one under a temperature. Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders. One that more hold reads the whole pool.
 - Under a `decay`, `held` is the decayed match.
 
-The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. The gateway's settings write both flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
+Under an `accounting_ttl_ms` above zero a request the profile sent names its worker before the engine reports its blocks:
+
+- The engine's record of sent prefixes names the worker a prefix was sent to, for that many milliseconds after its last send. Each send arms the time again.
+- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block, on a request hashed by token blocks.
+- Under a `hash` index, for a model with no such block, and on a request hashed by its text, the record names as with no time.
+- On a pair plan each side reads under its own profile's time.
+- A stage whose `source` is `merged` reads the time. Under another source the stage is the one with no time.
+- For a stage that reads a time, a depth the record states counts at any share of the request, as a hit of the index does. Past the index's own depth it takes no decay, and its worker sets no floor.
+- Such a stage is handed every holder. Its profile keeps its sample, and a request is named each worker the index or the record names. Under its accounting time the classic policy reads a sample of 16 beside the holders, over more than 32 workers with cache events.
+- One time names a block's whole group. A worker sent the block long before is named beside the one sent it now.
+- Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
+- The record keys every block. The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
+
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events. The gateway's settings write the three flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
@@ -149,6 +162,7 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 | `decay` | 0: no decay | Finite, 0 or above. |
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
+| `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
@@ -201,7 +215,7 @@ A load bound can pass the owner over. Both parameters are unset by default.
 
 | Parameter | Default | Bound |
 |---|---|---|
-| `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. |
+| `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. A host that lends its ring holds neither bound in a profile its ring places. |
 | `bounded_load.factor` | 1.25, with the `bounded_load` block present | Finite, 1 or above. |
 | `bounded_load.abs_margin` | 10, with the block present | 0 to 4,294,967,295. |
 

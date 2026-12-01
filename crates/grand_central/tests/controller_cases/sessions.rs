@@ -307,7 +307,7 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
 /// pushed behind it. The file's next document is pushed while the session
 /// stands. The link's answers end nothing, and the spec read call lists the
 /// last one.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_next_document() {
     use smg_grand_central::service::{
@@ -415,7 +415,7 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
 /// its generation by another road than its file. The welcome states that
 /// generation and no push follows it. When the file shows that document,
 /// the door keeps its bytes and the session that stands is pushed them.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_file_shows_them() {
     use smg_grand_central::{
@@ -478,5 +478,165 @@ async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_fi
         let _ = stop.send(());
     };
     let (served, ()) = tokio::join!(serve, probe);
+    served.expect("the serve returns");
+}
+
+/// A host under the bound controller comes to run each spec the controller
+/// runs. The crate's keeper holds the host's one link, and the crate's
+/// reader of the pushes runs beside it over the host's own engine. The
+/// file's spec is pushed behind the welcome and goes in force under that
+/// engine's next number, and so does the file's next spec while the
+/// session stands. The spec read call lists the host's answer to each. A
+/// spec whose view reads a header the host denies is taken by the
+/// controller and refused by the host in its check's own words: the read
+/// call lists the refusal, and the host's engine keeps the spec before.
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
+    use std::{future::Future, sync::Arc};
+
+    use smg_grand_central::{
+        document::{operator::Format, AppliedSpec, PolicySpec},
+        engine::InProcess,
+        service::{
+            client::apply_pushes,
+            proto::{GatewayAckRow, GetPolicySpecRequest},
+            worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        },
+        stages::StageRegistry,
+        store::MemoryStore,
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::registry::WorkerRegistry;
+
+    const HOST: &str = "gateway-a";
+    /// A header this host denies a spec's view. The controller denies it
+    /// to none.
+    const DENIED: &str = "x-tenant-id";
+    const REFUSAL: &str = "view.headers[0]: header \"x-tenant-id\" is on the deny-list";
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// Waits until `reached` answers true, a case's patience at most.
+    async fn until<F: Future<Output = bool>>(what: &str, mut reached: impl FnMut() -> F) {
+        let waited = timeout(PATIENCE, async {
+            while !reached().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        waited
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    let document = |view: &str, pick: &str| {
+        format!("apiVersion: smg.policy/v1\n{view}profiles:\n  work:\n    pick: {pick}\n")
+    };
+    let (first, second) = (document("", "random"), document("", "round-robin"));
+    let reads_denied = document("view:\n  headers: [x-tenant-id]\n", "random");
+    // A document's digest, as an engine that runs it states it.
+    let digest = |text: &str| {
+        let read = Format::Yaml
+            .read(text.as_bytes())
+            .expect("the document reads");
+        AppliedSpec::validate(&read)
+            .expect("the document validates")
+            .digest()
+    };
+    let file = tempfile::NamedTempFile::new().expect("a policy file");
+    std::fs::write(file.path(), &first).expect("the first document is written");
+
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the document validates");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let host = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let at = |scope| addresses.of(scope).expect("every scope is mounted");
+
+        // The host's own engine, under a spec of its own until a push.
+        let own = PolicySpec::preset("least_load").expect("a preset of this build");
+        let own = AppliedSpec::validate(&own).expect("the preset validates");
+        let engine = InProcess::new(own);
+        let started = engine.spec().generation();
+        let runs = || {
+            let spec = engine.spec();
+            (spec.generation(), spec.digest())
+        };
+
+        // The keeper dials the host's one link, and the reader of its
+        // pushes puts each spec in force on the engine.
+        let address = at(Scope::Gateway).to_string();
+        let settings = WorkerFollowerSettings::of(address, None, HOST.to_owned());
+        let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+        let store = Arc::new(MemoryStore::new());
+        let keeper = LinkKeeper::start(settings, store, Arc::new(objects), || {});
+        let stages = StageRegistry::builtin();
+        let reading = apply_pushes(keeper.link(), &engine, &stages, &[DENIED], |_, spec| {
+            engine.apply(spec)
+        });
+
+        let control = GrandCentralClient::connect(format!("http://{}", at(Scope::Control)))
+            .await
+            .expect("the listener accepts");
+        // Whether the read call lists `answer` as this host's last one.
+        let answered = |answer: GatewayAckRow| {
+            let mut control = control.clone();
+            async move {
+                let read = stating(Some("operator-a"), GetPolicySpecRequest::default());
+                let listed = control.get_policy_spec(read).await.expect("the document");
+                listed.into_inner().acks == [answer]
+            }
+        };
+        let taken = |generation| GatewayAckRow {
+            gateway_id: HOST.to_owned(),
+            generation,
+            accepted: true,
+            error: String::new(),
+        };
+
+        let steps = async {
+            // The file's spec, pushed behind the welcome.
+            let pushed = (started + 1, digest(&first));
+            until("the first spec in force", || async { runs() == pushed }).await;
+            until("the first answer", || answered(taken(1))).await;
+
+            // The file's next spec, pushed while the session stands.
+            std::fs::write(file.path(), &second).expect("the second document is written");
+            let pushed = (started + 2, digest(&second));
+            until("the next spec in force", || async { runs() == pushed }).await;
+            until("the next answer", || answered(taken(2))).await;
+
+            // A spec the controller takes and this host refuses.
+            std::fs::write(file.path(), &reads_denied).expect("the third document is written");
+            let refused = GatewayAckRow {
+                gateway_id: HOST.to_owned(),
+                generation: 3,
+                accepted: false,
+                error: REFUSAL.to_owned(),
+            };
+            until("the refusal", || answered(refused.clone())).await;
+            assert_eq!(runs(), pushed, "the spec before stands");
+        };
+        tokio::select! {
+            () = reading => unreachable!("the reader of the pushes ended"),
+            () = steps => {}
+        }
+        keeper.stop().await;
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, host);
     served.expect("the serve returns");
 }

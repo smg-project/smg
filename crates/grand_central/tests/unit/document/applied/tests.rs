@@ -15,7 +15,7 @@ use crate::tracking::dispatch_credit::DispatchCredit;
 use crate::{
     document::spec::{
         tests::{doc, spec_with_score, spec_with_view},
-        AffinitySource, ScoreSpec, ScoreStage, ViewListPositions, PRESETS,
+        AffinitySource, OverloadSpec, ScoreSpec, ScoreStage, ViewListPositions, PRESETS,
     },
     engine::{Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand},
     stages::Lifecycle,
@@ -519,6 +519,37 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
     assert_eq!(keeps(&hosted, &table), none);
 }
 
+/// A host's judge takes no number ([`StageRegistry::judged_by`]): it
+/// builds no stage. A table of the stock stages that holds a judge keeps
+/// as the stock table does, behind itself and behind the stock table.
+/// One table of a host's own keeps behind itself with a judge handed
+/// between its two validations.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_judge_leaves_a_table_under_the_number_it_had() {
+    let over = |stages: &StageRegistry| {
+        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
+        spec.expect("a valid document")
+    };
+    let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
+        let mut next = over(stages);
+        next.keep_from(standing);
+        kept(&next, standing)
+    };
+    let all = ([true; 3], true);
+    let judged = StageRegistry::builtin().judged_by(|_| Ok(()));
+    let standing = over(&judged);
+    assert_eq!(keeps(&standing, &judged), all);
+    assert_eq!(keeps(&standing, &StageRegistry::builtin()), all);
+
+    let mut own = StageRegistry::builtin();
+    let added = own.filter("guest", || Box::new(ReadsHashes("guest")));
+    added.expect("a free name");
+    let hosted = over(&own);
+    let own = own.judged_by(|_| Ok(()));
+    assert_eq!(keeps(&hosted, &own), all);
+}
+
 /// Each of a table's six adders puts the table under a number of its
 /// own. So a table that took a stage by any of them keeps nothing
 /// behind the stock table, behind another table under the same names,
@@ -857,6 +888,86 @@ fn a_profile_whose_picker_says_another_word_of_its_turns_is_built_new() {
     let mut next = validated();
     next.keep_from(&standing);
     assert!(!same(&next, &standing), "another word of its turns: anew");
+    let mut third = validated();
+    third.keep_from(&next);
+    assert!(same(&third, &next), "the same word again: kept");
+}
+
+/// A profile is built new where a stage of it says another word of what
+/// it reads of a request than the standing one said
+/// ([`Scorer::reads_request`]). The engine answers a place from the word
+/// its build read of the stages, so a stage kept from the engine before
+/// is one that said the same: the table says the stage in force. The
+/// same word again is kept.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_scorer_says_another_word_of_what_it_reads_is_built_new() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use crate::engine::framework::AloneAsks;
+
+    /// A scorer that says of what it reads of a request what its factory
+    /// read at its build, and scores row by row under a picker that draws.
+    #[derive(Debug)]
+    struct Reads(bool);
+    impl Lifecycle for Reads {}
+    impl Scorer for Reads {
+        fn name(&self) -> &'static str {
+            "reads"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+
+        fn reads_request(&self) -> bool {
+            self.0
+        }
+    }
+
+    let says = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&says);
+    let mut own = StageRegistry::builtin();
+    let added = own.scorer("reads", move || Box::new(Reads(read.load(Relaxed))));
+    added.expect("a free name");
+    // The stock two draws over the guest's scores, bound to every model.
+    let mut document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+    let profile = document.profiles.get_mut("power_of_two");
+    profile.expect("the preset's profile").score = vec!["reads".into()];
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]).expect("a valid document");
+    let same = |next: &AppliedSpec, standing: &AppliedSpec| {
+        let (new, old) = (next.engine(), standing.engine());
+        Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
+    };
+    // What the short path is answered of the place: the table's word.
+    let word = |spec: &AppliedSpec| {
+        let place = spec.engine().alone_for("m", Phase::Single);
+        place.map(|(_, asks)| asks)
+    };
+    let standing = validated();
+    assert_eq!(word(&standing), Some(AloneAsks::Bare), "no stage reads");
+    let mut again = validated();
+    again.keep_from(&standing);
+    assert!(same(&again, &standing), "the same word: kept");
+    says.store(true, Relaxed);
+    let mut next = validated();
+    next.keep_from(&standing);
+    assert!(
+        !same(&next, &standing),
+        "another word of what it reads: anew"
+    );
+    assert_eq!(word(&next), None, "the table says the stage in force");
     let mut third = validated();
     third.keep_from(&next);
     assert!(same(&third, &next), "the same word again: kept");
@@ -1209,6 +1320,57 @@ fn the_first_binding_that_differs_on_the_overload_switch_is_handed_by_its_place(
         assert_eq!(differ, place.is_some(), "{words:?}");
     }
     assert_eq!(OverloadSwitch::differs(&[]), None, "no binding");
+}
+
+/// The shed word a document's bindings say, taken together, is the
+/// document's own answer: the one word where they say one, and else the
+/// first binding that says another word than the first one does, by its
+/// place and its word. A binding with no block says the block's default,
+/// as a block that names no shed word does, and so does a document with
+/// no binding. The switch is not the shed word.
+#[test]
+fn a_document_says_its_bindings_shed_word_or_the_first_binding_that_differs() {
+    let heads = [
+        r#"{"match":{"model":"chat/*"},"profile":"p""#,
+        r#"{"match":{"model":"code/*"},"profile":"p""#,
+        r#"{"profile":"p""#,
+    ];
+    let document = |blocks: [&str; 3]| {
+        let bindings = heads.iter().zip(blocks).map(|(head, block)| {
+            let block = match block {
+                "" => String::new(),
+                written => format!(r#","overload":{{{written}}}"#),
+            };
+            format!("{head}{block}}}")
+        });
+        let bindings: Vec<_> = bindings.collect();
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[{}]}}"#,
+            bindings.join(",")
+        ))
+    };
+    let (sheds, steers) = (
+        r#""shed_when_all_vetoed":true"#,
+        r#""shed_when_all_vetoed":false"#,
+    );
+    let off = r#""enabled":false"#;
+    let cases = [
+        (["", "", ""], Ok(false)),
+        ([steers, "", off], Ok(false)),
+        ([sheds, sheds, sheds], Ok(true)),
+        (["", sheds, sheds], Err((1, true))),
+        ([sheds, sheds, ""], Err((2, false))),
+        ([sheds, off, ""], Err((1, false))),
+        ([steers, "", sheds], Err((2, true))),
+    ];
+    for (blocks, said) in cases {
+        let word = document(blocks).shed_word();
+        let word = word.map_err(|differs| (differs.at, differs.word));
+        assert_eq!(word, said, "{blocks:?}");
+    }
+    let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
+    let stock = OverloadSpec::default().shed_when_all_vetoed;
+    assert_eq!(unbound.shed_word(), Ok(stock), "no binding");
 }
 
 /// A validated generation carries its document's digest; the unbound

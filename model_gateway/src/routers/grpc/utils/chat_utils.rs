@@ -1,7 +1,7 @@
 //! Chat message processing, tool constraints, and shared utilities for gRPC routers.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -402,18 +402,27 @@ where
 
 /// Tokenize `text` through the offload policy of [`offload`]: a prompt below
 /// the threshold ([`offloads`]) encodes in place, from the caller's own text;
-/// one at or above it is copied once, for the blocking task, which outlives
-/// the borrow.
+/// one at or above it is lent to the blocking task, which outlives a borrow:
+/// the text moves into the task and comes back with its encoding, so the task
+/// reads the caller's own bytes and the prompt is not copied. A failed encode
+/// hands the text back as well; a pool that fails itself (a task that
+/// panicked) leaves `text` empty.
 pub(crate) async fn encode_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     add_special_tokens: bool,
 ) -> anyhow::Result<Encoding> {
     if !offloads(text.len()) {
         return tokenizer.encode(text, add_special_tokens);
     }
-    let text = text.to_string();
-    pool(move || tokenizer.encode(&text, add_special_tokens)).await
+    let lent = std::mem::take(text);
+    let (encoding, lent) = pool(move || {
+        let encoding = tokenizer.encode(&lent, add_special_tokens);
+        Ok((encoding, lent))
+    })
+    .await?;
+    *text = lent;
+    encoding
 }
 
 /// What one call has encoded or decoded on the runtime thread since it last
@@ -592,11 +601,11 @@ where
 }
 
 /// Tokenize a rendered chat prompt the way its renderer said to: a deferred
-/// encode runs as the job the renderer prepared, anything else encodes `text`.
-/// Both take the same offload policy as [`encode_blocking`].
+/// encode runs as the job the renderer prepared, anything else encodes `text`,
+/// lent as [`encode_blocking`] takes it. Both take the same offload policy.
 pub(crate) async fn encode_prompt_blocking(
     tokenizer: Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     encoding: PromptEncoding,
 ) -> anyhow::Result<Encoding> {
     match encoding {
@@ -849,6 +858,11 @@ fn validate_chat_parts(
     template_request: Option<&ChatCompletionRequest>,
     media: MediaListing,
 ) -> Result<(), String> {
+    let mut declared = DeclaredFunctions::of(
+        template_request
+            .and_then(|request| request.tools.as_deref())
+            .unwrap_or_default(),
+    );
     for message in messages {
         let content = match message {
             ChatMessage::System { content, .. }
@@ -886,16 +900,13 @@ fn validate_chat_parts(
                             .get("type")
                             .and_then(Value::as_str)
                             .unwrap_or("<missing>");
-                        if let Some(request) = template_request.filter(|request| {
+                        if template_request.is_some_and(|request| {
                             type_name == "tool_reference"
                                 && matches!(message, ChatMessage::Tool { .. })
                                 && ProviderProfile::for_model(&request.model)
                                     .supports_chat_tool_references(&request.model)
                         }) {
-                            validate_tool_references(
-                                parts,
-                                request.tools.as_deref().unwrap_or_default(),
-                            )?;
+                            validate_tool_references(parts, &mut declared)?;
                             break;
                         }
                         return Err(format!(
@@ -936,10 +947,81 @@ fn media_part_type(part: &ContentPart) -> Option<&'static str> {
     }
 }
 
+/// The tool references of a request that scan its declarations: an ordinary
+/// request holds a handful, and a scan for each costs less than gathering
+/// every declared name.
+const SCANNED_TOOL_REFERENCES: usize = 8;
+
+/// Whether the function tools of a request declare a name, asked once for
+/// each tool reference of the request.
+///
+/// The first [`SCANNED_TOOL_REFERENCES`] questions scan the declarations;
+/// from the next on the names are gathered once into a set. A request so
+/// reads its declarations at most `SCANNED_TOOL_REFERENCES + 1` times over,
+/// whatever the count of its references and of the messages that hold them.
+struct DeclaredFunctions<'a> {
+    tools: &'a [Tool],
+    asked: usize,
+    names: Option<HashSet<&'a str>>,
+}
+
+impl<'a> DeclaredFunctions<'a> {
+    fn of(tools: &'a [Tool]) -> Self {
+        Self {
+            tools,
+            asked: 0,
+            names: None,
+        }
+    }
+
+    fn holds(&mut self, name: &str) -> bool {
+        let tools = self.tools;
+        if self.asked < SCANNED_TOOL_REFERENCES {
+            self.asked += 1;
+            return function_names(tools).any(|declared| declared == name);
+        }
+        self.names
+            .get_or_insert_with(|| function_names(tools).collect())
+            .contains(name)
+    }
+}
+
+/// The names of the function tools among `tools`, in their order.
+fn function_names(tools: &[Tool]) -> impl Iterator<Item = &str> {
+    tools.iter().filter_map(|tool| {
+        #[cfg(test)]
+        count_declaration_read();
+        (tool.tool_type == "function").then_some(tool.function.name.as_str())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tool declarations this thread read to answer tool references: the
+    /// work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static DECLARATIONS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one tool declaration read on this thread.
+#[cfg(test)]
+fn count_declaration_read() {
+    DECLARATIONS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The tool declarations this thread read to answer tool references so far.
+#[cfg(test)]
+fn declarations_read() -> u64 {
+    DECLARATIONS_READ.with(std::cell::Cell::get)
+}
+
 /// The template selects the reference path by the first block and emits only
 /// matching tools. Refuse mixed lists and unknown names before they can lose
 /// content in that rendering.
-fn validate_tool_references(parts: &[ContentPart], tools: &[Tool]) -> Result<(), String> {
+fn validate_tool_references(
+    parts: &[ContentPart],
+    declared: &mut DeclaredFunctions<'_>,
+) -> Result<(), String> {
     for part in parts {
         let fields = match part {
             ContentPart::Unknown(fields)
@@ -950,11 +1032,7 @@ fn validate_tool_references(parts: &[ContentPart], tools: &[Tool]) -> Result<(),
             _ => return Err("tool_reference content must contain only tool references".into()),
         };
         let name = fields.get("name").and_then(Value::as_str);
-        if !name.is_some_and(|name| {
-            tools
-                .iter()
-                .any(|tool| tool.tool_type == "function" && tool.function.name == name)
-        }) {
+        if !name.is_some_and(|name| declared.holds(name)) {
             return Err(
                 "tool_reference.name must name a function available to the template".into(),
             );

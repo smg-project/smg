@@ -66,6 +66,8 @@ enum FetchSettings {
         sample_fps_bits: u64,
         max_long_side_pixel: Option<u32>,
         sampling: FrameSampling,
+        /// The loader rate's bits, compared as the sampling rate's are.
+        loader_fps_bits: Option<u64>,
         sglang: bool,
     },
     Audio,
@@ -81,6 +83,7 @@ impl FetchSettings {
             sample_fps,
             max_long_side_pixel,
             sampling,
+            loader_fps,
         } = *cfg;
         Self::Video {
             min_frames,
@@ -88,6 +91,7 @@ impl FetchSettings {
             sample_fps_bits: sample_fps.to_bits(),
             max_long_side_pixel,
             sampling,
+            loader_fps_bits: loader_fps.map(f64::to_bits),
             sglang,
         }
     }
@@ -314,7 +318,10 @@ impl AsyncMultiModalTracker {
 
     /// Sample videos that name no `fps` at this rate (the caller's default for
     /// its clips: a rate the request or the server's start states, else the
-    /// model's reference default) instead of the connector default.
+    /// model's reference default) instead of the connector default. Under
+    /// [`FrameSampling::UpTo`] it is also the rate stated for the engine's
+    /// loader: a clip gives at most `floor(duration x rate)` frames, one at
+    /// least.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
@@ -694,7 +701,10 @@ fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
 /// valid), else the caller's default for its clips
 /// ([`AsyncMultiModalTracker::with_default_video_sample_fps`]), else the
 /// connector default; plus the
-/// long-side cap when given and the model's frame placement.
+/// long-side cap when given and the model's frame placement. Under
+/// [`FrameSampling::UpTo`] the caller's default is also the rate stated for
+/// the engine's loader ([`VideoFetchConfig::loader_fps`]), which reads the
+/// rate of a request and never a part's own.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -712,6 +722,9 @@ fn video_fetch_config(
                 cfg.sample_fps = validate_sample_fps(default)?;
             }
         }
+    }
+    if matches!(sampling, FrameSampling::UpTo { .. }) {
+        cfg.loader_fps = default_sample_fps.filter(|rate| sample_fps_in_range(*rate));
     }
     if let Some(cap) = max_long_side_pixel {
         validate_video_long_side_cap(cap)?;
@@ -799,6 +812,32 @@ mod video_param_tests {
                 "{bad_default}"
             );
         }
+    }
+
+    /// The engine's default loader reads the rate of a request and never a
+    /// part's own: under the budget sampler the caller's default is the
+    /// loader's rate, and no other placement carries one.
+    #[test]
+    fn the_callers_default_rate_is_the_loaders_under_the_budget_sampler() {
+        let budget = FrameSampling::UpTo { max_frames: 32 };
+        let stated = video_fetch_config(None, None, Some(1.0), budget).unwrap();
+        assert_eq!(stated.loader_fps, Some(1.0));
+
+        let beside_a_part_rate = video_fetch_config(Some(0.5), None, Some(1.0), budget).unwrap();
+        assert_eq!(beside_a_part_rate.sample_fps, 0.5);
+        assert_eq!(beside_a_part_rate.loader_fps, Some(1.0));
+
+        let part_rate_alone = video_fetch_config(Some(0.5), None, None, budget).unwrap();
+        assert_eq!(part_rate_alone.loader_fps, None);
+
+        // A default out of range beside a part's rate is answered as before:
+        // it states no loader rate and refuses nothing.
+        let out_of_range = video_fetch_config(Some(0.5), None, Some(100.0), budget).unwrap();
+        assert_eq!(out_of_range.loader_fps, None);
+
+        let other_placement =
+            video_fetch_config(None, None, Some(1.0), FrameSampling::Even).unwrap();
+        assert_eq!(other_placement.loader_fps, None);
     }
 
     /// The rate a request names, and the model's own default, reach the picks

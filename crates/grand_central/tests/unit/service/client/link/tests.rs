@@ -479,7 +479,7 @@ async fn an_ask_out_of_the_items_ranges_sends_nothing_and_the_link_stands() {
     let wrong = [
         (
             "encode.keys",
-            with_items(FramePhase::Encode, wire::MAX_ITEMS + 1),
+            with_items(FramePhase::Encode, frame_ranges::MAX_ITEMS + 1),
         ),
         ("encode", with_items(FramePhase::Prefill, 1)),
         ("encode", with_items(FramePhase::Unspecified, 0)),
@@ -508,7 +508,7 @@ async fn an_ask_out_of_the_items_ranges_sends_nothing_and_the_link_stands() {
     assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
     assert!(peer.link.stands() && peer.link.ended().is_none());
     // The window of one is whole: a frame at the bound is sent.
-    let whole = with_items(FramePhase::Encode, wire::MAX_ITEMS);
+    let whole = with_items(FramePhase::Encode, frame_ranges::MAX_ITEMS);
     let mut asked = Box::pin(peer.link.ask(whole.clone(), WAIT));
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(whole));
@@ -542,7 +542,7 @@ fn demanding(phase: FramePhase, demands: Demands) -> DecideRequest {
 /// over any.
 #[tokio::test]
 async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_link_stands() {
-    use crate::service::controller::PROTOCOL_VERSION;
+    use crate::service::protocol::PROTOCOL_VERSION;
 
     let runtime = Demands {
         runtime: 7,
@@ -1276,6 +1276,102 @@ async fn a_report_that_meets_a_full_queue_waits_for_the_next_session() {
     let first = within(peer.reports.next()).await.expect("a report");
     assert_eq!(first.frame, Some(gone(8)));
     assert_eq!(link.frames_dropped(), 0);
+}
+
+/// The tell of a request its host placed itself: a completion under an id
+/// of the host's own ([`Link::tell`]).
+fn told(id: u64) -> gateway_frame::Frame {
+    completed(id | (1 << 63))
+}
+
+/// The next `count` frames the session sends, in their order.
+async fn sent(peer: &mut Peer, count: usize) -> Vec<Option<gateway_frame::Frame>> {
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let next = within(peer.reports.next()).await.expect("a frame");
+        frames.push(next.frame);
+    }
+    frames
+}
+
+/// A tell with no session to take it is dropped: it waits in no line, so
+/// the next session's first report is the one a lease said.
+#[tokio::test]
+async fn a_tell_with_no_session_is_dropped() {
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    peer.end_session().await;
+    link.tell(told(1));
+    link.queue_frame(gone(7));
+
+    drop(peer.redial(1));
+    peer.read_hello().await;
+    assert_eq!(sent(&mut peer, 1).await, [Some(gone(7))]);
+    assert!(poll(pin!(peer.reports.next())).is_pending());
+    assert_eq!(
+        link.frames_dropped(),
+        0,
+        "a dropped tell is counted nowhere"
+    );
+}
+
+/// A tell takes no slot of the half of a session's queue the reports
+/// keep: one slot under half it is taken, at half it is dropped, and the
+/// report behind it is taken.
+#[tokio::test]
+async fn a_tell_gives_way_where_the_queue_holds_half_its_bound() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let under = FRAME_QUEUE / 2 - 1;
+    for _ in 0..under {
+        link.queue_frame(gone(7));
+    }
+    link.tell(told(1));
+    link.tell(told(2));
+    link.queue_frame(gone(9));
+
+    let reports = sent(&mut peer, under).await;
+    assert!(reports.iter().all(|report| *report == Some(gone(7))));
+    assert_eq!(sent(&mut peer, 2).await, [Some(told(1)), Some(gone(9))]);
+    assert!(poll(pin!(peer.reports.next())).is_pending());
+}
+
+/// A tell that meets a full queue ends no session and pushes no report
+/// out: every report the queue held leaves it.
+#[tokio::test]
+async fn a_tell_that_meets_a_full_queue_ends_no_session() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    for _ in 0..FRAME_QUEUE {
+        link.queue_frame(gone(7));
+    }
+    link.tell(told(1));
+    assert!(link.stands() && link.ended().is_none());
+
+    let reports = sent(&mut peer, FRAME_QUEUE).await;
+    assert!(reports.iter().all(|report| *report == Some(gone(7))));
+    assert!(poll(pin!(peer.reports.next())).is_pending());
+}
+
+/// A tell that meets a queue whose stream is gone is dropped too, where
+/// a report waits for the next session: the link has seen no end yet.
+#[tokio::test]
+async fn a_tell_that_meets_a_closed_queue_is_dropped() {
+    let peer = Peer::new(1);
+    let link = peer.link.clone();
+    drop(peer.reports);
+    link.tell(told(1));
+    link.queue_frame(gone(7));
+    assert!(link.stands(), "the reader has seen no end");
+
+    let patient = welcome(1, GRACE);
+    let mut next = Peer::session(link.clone(), Endpoint::from_static(NOWHERE), patient);
+    next.read_hello().await;
+    assert_eq!(sent(&mut next, 1).await, [Some(gone(7))]);
+    assert!(poll(pin!(next.reports.next())).is_pending());
 }
 
 /// A session whose open fails, or whose dial is dropped, takes no

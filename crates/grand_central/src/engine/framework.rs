@@ -38,8 +38,9 @@ use crate::{
         decision::{
             Decision, LiftedVeto, Overlap, PairSide, Pick, Shed, ShedReason, Survivors, Target,
             Targets, Trace, AFFINITY_COLUMN, BINDING, EC_COMPATIBLE, MAX_TARGETS, NO_STAGE,
-            PARTNERED, PARTNERS, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
+            PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
+        explain::shadow::SHADOW_FLOOR,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -85,6 +86,7 @@ mod vetoed;
 pub(crate) use alone::AloneAsks;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::{Canary, CanaryBy};
+use canary::{OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
@@ -543,6 +545,27 @@ pub trait Scorer: Lifecycle + Debug {
         Needs::default()
     }
 
+    /// Whether the scorer reads a fact of the request it scores for
+    /// beside the request's seed ([`RequestFacts::seed`]) and the
+    /// decision's instant ([`RequestFacts::now_micros`]): yes by default.
+    /// A scorer that reads the rows it is handed and nothing else of the
+    /// request answers no. [`RequestFacts::in_flight`] reads a row.
+    ///
+    /// Where every scorer and the picker of a profile answer no
+    /// ([`Picker::reads_request`]), the engine of a gateway's own process
+    /// decides a plain request of that profile's place with no request
+    /// made (`Engine::alone_for`). The stages are then handed facts that
+    /// state the request's model, its phase, its seed, the instant, its
+    /// budget and the sizes of its prompt, and every other fact at its
+    /// default: a stage that answers no and reads another fact reads that
+    /// default.
+    ///
+    /// Asked where an engine is built, as [`Self::needs`] is: no decision
+    /// asks.
+    fn reads_request(&self) -> bool {
+        true
+    }
+
     /// Whether the scorer weighs load against affinity by a gate of its
     /// own: it places a request by who holds its prefix, and its gate
     /// bounds where it sends the request by the workers' load. The default
@@ -894,6 +917,13 @@ pub trait Picker: Lifecycle + Debug {
         Needs::default()
     }
 
+    /// As [`Scorer::reads_request`], for a picker: whether it reads a fact
+    /// of the request it picks for beside the request's seed and the
+    /// decision's instant. Yes by default.
+    fn reads_request(&self) -> bool {
+        true
+    }
+
     /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
         None
@@ -1004,6 +1034,17 @@ pub trait Picker: Lifecycle + Debug {
     /// of them: a picker that keeps a rotation a set turns that set's own.
     /// Asked with one worker or more. The default takes the first.
     ///
+    /// `set` is a name and nothing else: one word for one set of workers,
+    /// call after call, and nothing of a worker is read out of it. Over a
+    /// list the engine keeps records of, which is every list its host
+    /// lends, it is made of the rows of the workers that passed: each
+    /// one's id and DP rank, in the list's order. The crate's own rotation
+    /// names the rows a whole decision kept the same way, so one set of
+    /// workers turns one rotation on both roads, and a worker registered
+    /// again at its address keeps its set's name. Over a caller's own
+    /// list the engine keeps no record, and the name is made of the
+    /// workers' handles: such a list keeps names of its own.
+    ///
     /// The pass is a pool's, behind a pick that left the pool open
     /// ([`Picker::pick_alone`]). For the crate's own rotation it is also
     /// the pass over the workers a request's rule takes, where the call
@@ -1065,6 +1106,17 @@ pub trait DecisionScope: Send + Sync + Debug {
     fn open(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], pool: &PoolFacts<'_>);
 
     fn close(&self);
+
+    /// The longest a decision waits for one answer behind this scope, in
+    /// microseconds: a plugin's own frame. `0`, the default, where it
+    /// waits for none. A shadow profile is asked only of a request that
+    /// has the frames of its scopes left, one a stage that holds one,
+    /// beside the floor of every shadow ([`Engine::shadow`]): a shadow's
+    /// answer is only counted, and the request keeps its budget for the
+    /// answer that serves it.
+    fn frame_micros(&self) -> u32 {
+        0
+    }
 }
 
 /// A scorer with its weight in the profile's combination.
@@ -1250,6 +1302,9 @@ impl Profile {
             sent: needs.affinity && needs.sent_prefixes,
             sent_alone: self.reads_sent_alone(),
             tree_alone: self.reads_tree_alone(),
+            // The validator says a profile's accounting time behind the
+            // build ([`Engine::accounts_within`]): no stage is asked it.
+            accounting: 0,
             held,
         }
     }
@@ -1309,6 +1364,47 @@ struct Opened<'a>(&'a Profile);
 impl Drop for Opened<'_> {
     fn drop(&mut self) {
         close_scopes(self.0);
+    }
+}
+
+thread_local! {
+    /// Whether the thread is inside a shadow profile's run that opened
+    /// scopes ([`ShadowRun`]).
+    static SHADOW_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread's mark, for as long as the value lives, that the run on it is
+/// a shadow profile's whose scopes the engine opened ([`Engine::shadow`]).
+/// The request waits behind that run and behind the close of its scopes,
+/// for an answer that is only counted. The budget a scope's open is handed
+/// bounds the scope's calls. A stage kind that does more at a close than
+/// forget the decision asks here, and keeps that inside what is left too.
+/// The mark is the thread's, as a decision is: one is opened and closed on
+/// one thread, and the mark stands from ahead of the opens until every
+/// scope is closed.
+pub(crate) struct ShadowRun {
+    /// The mark as this run found it: a run inside another leaves it set.
+    was: bool,
+}
+
+impl ShadowRun {
+    /// Marks the calling thread until the value drops.
+    fn enter() -> Self {
+        Self {
+            was: SHADOW_RUN.replace(true),
+        }
+    }
+
+    /// Whether the calling thread is inside such a run.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn on_this_thread() -> bool {
+        SHADOW_RUN.get()
+    }
+}
+
+impl Drop for ShadowRun {
+    fn drop(&mut self) {
+        SHADOW_RUN.set(self.was);
     }
 }
 
@@ -2055,13 +2151,11 @@ impl Scratch {
     /// ([`ShedOver`]). Each such decision takes the word back where it
     /// begins and writes it where it makes such a shed, so the word is
     /// that decision's alone: `None` behind its every other answer. An
-    /// encode decision that hands its pair's decision a part of a list
-    /// says none of the pair's two: that decision judged the part, or
-    /// asked no question behind it ([`PairPools::part`]). A caller reads
-    /// the word behind a decision's shed as saturated, behind an encode
-    /// decision's shed under the places' name, and behind nothing else:
-    /// a request that is answered ahead of both decisions leaves the
-    /// word of the one before.
+    /// encode decision's word of the pair's two lists is its pair's
+    /// decision's. A caller reads the word behind a decision's shed as
+    /// saturated, behind an encode decision's shed under the places'
+    /// name, and behind nothing else: a request that is answered ahead
+    /// of both decisions leaves the word of the one before.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(
@@ -4237,6 +4331,39 @@ const DRAWS_BY_ITS_TEST: [&str; 6] = [
 #[cfg(feature = "in-process")]
 const PICKS_BY_NO_COUNT: [&str; 3] = ["passthrough", "random", "round-robin"];
 
+/// The crate's own scorer, by name, that reads no count a worker object
+/// alone holds where it places a keyed request by itself
+/// ([`Scorer::owns`]): the hash ring with no load bound. It orders the rows
+/// by the ring's walk from the request's key and reads a row's id, and it
+/// ranks no row for a request with no key. The ring bounded by load reads
+/// every survivor's requests in flight, and says that it owns no pool. On
+/// an encode side the ring's profile reads a count whatever its scorer
+/// says: the encode pass holds a key to the encoders under a load bound of
+/// its own where an encoder takes a prepared input. A scorer of this name
+/// is the crate's, as a picker of [`PICKS_BY_NO_COUNT`] is.
+#[cfg(feature = "in-process")]
+const SCORES_BY_NO_COUNT: &str = "consistent-hash";
+
+/// The crate's own scorer, by name, that reads no count a worker object
+/// holds, whatever the request: `bucket`. It leads a prefill by the size
+/// of its prompt over its own book of the tokens it booked, and of a row
+/// it reads the id and the place. At every other phase it scores the rows
+/// alike. The scorer has no word to ask, as the ring has
+/// [`Scorer::owns`]: its own case scores rows that state counts as rows
+/// that state none. A scorer of this name is the crate's, as the ring's
+/// is.
+#[cfg(feature = "in-process")]
+const SCORES_BY_ITS_BOOK: &str = "bucket";
+
+/// The crate's own picker, by name, that takes the best score and draws
+/// among equal ones: it reads the scores it is handed and nothing of a
+/// row. A profile of the engine's own filters, the one scorer of
+/// [`SCORES_BY_NO_COUNT`] or of [`SCORES_BY_ITS_BOOK`] and this picker
+/// reads no count where no binding runs it as its encode side
+/// ([`Engine::rows_stand_under`]).
+#[cfg(feature = "in-process")]
+const PICKS_THE_BEST_SCORE: &str = "best";
+
 /// The crate's own pickers that draw two rows and compare them, by name.
 /// Such a picker's draw and its whole pass place a request by one rule at
 /// every pool size: two distinct uniform rows among the rows every filter
@@ -4985,6 +5112,12 @@ pub(crate) struct NamedBy {
     /// the holders from the index. Read under a tree index, where the
     /// index then names it nothing.
     tree_alone: bool,
+    /// Its accounting time in milliseconds, the longest any prefix stage
+    /// of it writes above zero: `0` where none does. Under it the record
+    /// of sent prefixes speaks for every worker of a list whose model's
+    /// index holds a block, while a placement is inside the time
+    /// ([`Engine::accounting_for`]).
+    accounting: u32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -5007,6 +5140,7 @@ impl NamedBy {
         (self.cap, self.rule) == (other.cap, other.rule)
             && (self.sent, self.sent_alone) == (other.sent, other.sent_alone)
             && self.tree_alone == other.tree_alone
+            && self.accounting == other.accounting
             && (!fills || self.held.same_test(other.held))
     }
 }
@@ -5083,9 +5217,50 @@ pub(crate) enum ShadowRows {
     /// a shadow is decided once more by it ([`Engine::shadow_side`]). A
     /// pair's sides read their pools' columns and are named no rows.
     Sides,
+    /// As [`Self::Same`], under a shadow profile that shows its rows to a
+    /// plugin. Its decision waits for the plugin's answer, so its host
+    /// states what the request has left behind the live decision
+    /// ([`Engine::shadow`]). The word is the build's, and the last of the
+    /// type: a decision under a shadow that shows no row reads no mark
+    /// for it.
+    SameShown,
+    /// As [`Self::Unnamed`], under a shadow profile that shows its rows
+    /// to a plugin ([`Self::SameShown`]).
+    UnnamedShown,
 }
 
 impl ShadowRows {
+    /// Whether the word is of a shadow profile that shows its rows to a
+    /// plugin ([`Self::SameShown`], [`Self::UnnamedShown`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn shown(self) -> bool {
+        matches!(self, Self::SameShown | Self::UnnamedShown)
+    }
+
+    /// The word of the same rows under a shadow profile that shows them to
+    /// no plugin: what a shadow that shows its rows is asked under
+    /// ([`Self::shown_where`] turned back).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn plain(self) -> Self {
+        match self {
+            Self::SameShown => Self::Same,
+            Self::UnnamedShown => Self::Unnamed,
+            word => word,
+        }
+    }
+
+    /// This word where the shadow profile shows its rows to a plugin, as
+    /// `shown` says: [`Self::SameShown`] and [`Self::UnnamedShown`] in the
+    /// place of the two words a shadow is asked under. Every other word
+    /// stands: that shadow is not asked.
+    const fn shown_where(self, shown: bool) -> Self {
+        match self {
+            Self::Same if shown => Self::SameShown,
+            Self::Unnamed if shown => Self::UnnamedShown,
+            word => word,
+        }
+    }
+
     /// How the shadow of `binding` reads its live decision's rows, by what
     /// each of the two profiles is named by and whether the shadow's reads
     /// the column at all. `beside` says whether a live profile reads the
@@ -5108,8 +5283,14 @@ impl ShadowRows {
         let column = needs.get(shadow).is_some_and(|needs| needs.affinity);
         match (live.cap, by.cap) {
             // A shadow that reads the record in the column it is handed
-            // whole: the pool of a live profile that reads none keeps none.
-            (0, 0) if by.sent && !live.sent => Self::Apart,
+            // whole reads it as the pool keeps it, for the live profile.
+            // The pool of a live profile that reads none keeps none. The
+            // column of one that reads the record by another source is
+            // filled by that source: the record's count stands for other
+            // rows there.
+            (0, 0) if by.sent && (live.sent, live.sent_alone) != (true, by.sent_alone) => {
+                Self::Apart
+            }
             // Neither is named a row: both read the view as it is handed.
             (0, 0) => Self::Same,
             // The live profile alone is named rows. A shadow that reads
@@ -5148,9 +5329,9 @@ impl ShadowRows {
 
 /// The shadow profile of each side of a pair's binding, the prefill's
 /// then the decode's, where the build finds it free to run beside the
-/// live one: no binding decides by it live and it shows its rows to no
-/// plugin, as a single's shadow ([`Engine::shadow_for`]). None for a
-/// binding of one profile.
+/// live one: no binding decides by it live, as a single's shadow
+/// ([`Engine::shadow_for`]), and it shows its rows to no plugin, since a
+/// side's shadow opens no scope. None for a binding of one profile.
 fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [Option<u16>; 2] {
     if !matches!(binding.plan, Plan::PdPair | Plan::Epd { .. }) {
         return [None; 2];
@@ -5368,6 +5549,23 @@ pub struct Engine {
     /// this question ([`Self::turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Whether a binding lets a request name its profile
+    /// ([`Self::allow_override`]). Under a document where none does, a
+    /// request that names a profile has no binding looked up for the name
+    /// ([`Self::names_any`]).
+    #[cfg(feature = "in-process")]
+    names_any: bool,
+    /// Per profile, whether no stage of it reads a fact of a request
+    /// beside its seed and the decision's instant: every scorer and the
+    /// picker say so ([`Scorer::reads_request`], [`Picker::reads_request`]),
+    /// the profile draws for every request, holds no scope and leaves no
+    /// placement to an assignment, and its needs are within the workers'
+    /// load reports. No run of the engine reads it: what decides a request
+    /// ahead of its making does, by its one lookup (`Engine::alone_for`).
+    /// It is a table beside the marks, whose sixteen are taken. A profile
+    /// kept from the engine before is one whose word there was the same
+    /// ([`Self::read_as`]).
+    reads_no_request: Box<[bool]>,
     /// Per profile, which of its leading stages are ranks ([`Order`]). A
     /// decision reads it where the profile's mark says so, and no other
     /// decision does.
@@ -6003,6 +6201,13 @@ impl Marks {
         self.0 & Self::TURNS != 0
     }
 
+    /// A profile that draws for every request, holds no scope and leaves no
+    /// placement to an assignment: the draw's mark alone of the four.
+    const fn draws_plainly(self) -> bool {
+        let asked = Self::DRAWS_FIRST | Self::JOINED | Self::SCOPED | Self::BY_ASSIGNMENT;
+        self.0 & asked == Self::DRAWS_FIRST
+    }
+
     /// A scorer that weighs load against affinity by a gate of its own.
     const fn weighs(self) -> bool {
         self.0 & Self::WEIGHS != 0
@@ -6024,9 +6229,34 @@ impl Marks {
         self.0 & (Self::SCOPED | Self::KEYED_SCOPE) != 0
     }
 
+    /// These marks, with a scope to open where `other` holds one: the word
+    /// of a place a second profile may decide for
+    /// ([`Engine::with_canary_reads`]).
+    const fn with_scope_of(self, other: Self) -> Self {
+        if other.scoped() {
+            Self(self.0 | Self::SCOPED)
+        } else {
+            self
+        }
+    }
+
+    /// A scope to open or an assignment that places: what a shadow's entry
+    /// asks ahead of its run, in the one compare that asked for the
+    /// assignment alone ([`Engine::shadow`]).
+    const fn opens_or_assigns(self) -> bool {
+        self.0 & (Self::SCOPED | Self::KEYED_SCOPE | Self::BY_ASSIGNMENT) != 0
+    }
+
     /// A stage that may refuse by a report of leases.
     const fn by_reports(self) -> bool {
         self.0 & Self::BY_REPORTS != 0
+    }
+
+    /// These marks with [`Self::by_reports`] of `second`, the marks of a
+    /// second profile that may decide in this one's place: a binding's
+    /// canary. No other mark of it is taken.
+    const fn with_reports_of(self, second: Self) -> Self {
+        Self(self.0 | (second.0 & Self::BY_REPORTS))
     }
 
     /// A scorer that places by the place stated for a key's own text.
@@ -6302,8 +6532,10 @@ enum ByBinding {
 
 /// Whether rows read by these profiles and placed by these assignments may
 /// be written with no read of a worker object: each profile's own word
-/// (`reads_no_count`, by position: the engine's own filters, no scorer and
-/// a picker that reads no count) and no assignment that places by one
+/// (`reads_no_count`, by position: the engine's own filters, and no scorer
+/// under a picker that reads no count, or one scorer that reads none, the
+/// hash ring with no load bound or `bucket`, under the picker of the best
+/// score on no encode side) and no assignment that places by one
 /// ([`placed_by`]). The one predicate of rest, asked in two scopes: of
 /// every profile and every binding's placing for the document's word, and
 /// of a binding's own profiles and its own placing for the binding's
@@ -6380,14 +6612,13 @@ struct Entry {
     /// decision asks. A document's check refuses a canary under a pair's
     /// plan: the day a pair's is built it joins this word. A request that
     /// names its own profile ([`Engine::allow_override`]) asks this word
-    /// of no binding.
-    /// The name is a single request's: a document's check refuses the
-    /// word under a pair's plan, and a request over a pair's lists or an
-    /// encode request's is decided with its name ignored. The day a
-    /// pair's plan takes the name, such a request is held to the
-    /// document's whole word ([`Engine::rows_stand`]) and is asked by no
-    /// draw of its binding ([`Engine::pair_drawn_for`]): the binding's
-    /// words say nothing of a profile it does not name.
+    /// of no binding of this engine: the binding's words say nothing of a
+    /// profile it does not name. Such a request, a pair's among them, is
+    /// decided under the document held for that name. That document's
+    /// binding names the profile, on both sides of a pair, and its own
+    /// engine holds that binding's words: this one
+    /// ([`Engine::rows_stand`]) and the word of a pair's draws
+    /// ([`Engine::pair_drawn_for`]).
     ///
     /// Written once when the engine is built. A binding of the single
     /// plan holds the word of its one profile and its shadow, which no
@@ -6741,6 +6972,24 @@ impl Engine {
             .zip(&orders)
             .map(|(profile, &order)| Marks::of(profile, order))
             .collect();
+        // The stages say it themselves: a name can be answered by a
+        // host's stage that reads a request. A filter is held by the test
+        // of a place's filters, where the table is read.
+        let fed = Needs {
+            loads: true,
+            ..Needs::default()
+        };
+        let unread = |((profile, marks), needs): ((&Profile, &Marks), &Needs)| {
+            let reads = |stage: &WeightedScorer| stage.scorer.reads_request();
+            let read = profile.picker.reads_request() || profile.scorers.iter().any(reads);
+            marks.draws_plainly() && !read && needs.within(fed)
+        };
+        let reads_no_request: Box<[bool]> = profiles
+            .iter()
+            .zip(&marks)
+            .zip(&profile_needs)
+            .map(unread)
+            .collect();
         // Per phase, the bindings that cover it in the spec's order; a
         // binding behind a catch-all model glob decides no request of the
         // phase and adds nothing (the gateway's own document binds every
@@ -6867,25 +7116,59 @@ impl Engine {
         // assignment that places its request reads ([`placed_by`]): no
         // count under a random one, the requests in flight under
         // `delegate` and under no rule. One such profile holds every
-        // binding of its document to that reading.
+        // binding of its document to that reading: a picker of any name
+        // that says it places by the assignment, a host's own too.
         #[cfg(feature = "in-process")]
         let by_rule = |profile: &Profile| {
             profile.picker.by_assignment() && profile.picker.name() == PLACES_BY_ITS_RULE
         };
         #[cfg(feature = "in-process")]
-        let ruled = profiles.iter().any(by_rule);
-        // Each profile's own word: the engine's filters, no scorer, and a
-        // picker that reads no count or leaves its placement to the rule.
-        // The document stands whole where every profile says yes. A
-        // binding answers for the profiles its own decision runs, below.
+        let ruled = profiles
+            .iter()
+            .any(|profile| profile.picker.by_assignment());
+        // Each profile's own word: the engine's filters, and no scorer
+        // under a picker that reads no count or leaves its placement to
+        // the rule, or one scorer that reads no count under the picker
+        // that takes the best score: the hash ring with no load bound, or
+        // `bucket`. The ring orders the rows by their ids. `bucket` leads
+        // a prefill by its own book of booked tokens and reads a row's id
+        // and place. That picker draws among equal scores. None reads a
+        // count. Not so where a binding runs the ring's profile as its
+        // encode side: an encode request's pass holds a key to the
+        // encoders under a load bound of its own where an encoder takes a
+        // prepared input, and that bound reads their requests in flight.
+        // The word says no for a `bucket` profile on an encode side too:
+        // a profile of one scorer rests on a pair's sides and under a
+        // single request alone. The document stands whole where every
+        // profile says yes. A binding answers for the profiles its own
+        // decision runs, below.
+        #[cfg(feature = "in-process")]
+        let encodes = |at: usize| {
+            bindings.iter().any(|binding| match binding.plan {
+                Plan::Epd { encode } => usize::from(encode) == at,
+                Plan::Single | Plan::PdPair => false,
+            })
+        };
         #[cfg(feature = "in-process")]
         let reads_no_count: Box<[bool]> = profiles
             .iter()
             .zip(&row_tests)
-            .map(|(profile, tests)| {
-                tests.is_some()
-                    && profile.scorers.is_empty()
-                    && (by_rule(profile) || PICKS_BY_NO_COUNT.contains(&profile.picker.name()))
+            .enumerate()
+            .map(|(at, (profile, tests))| {
+                let picker = profile.picker.name();
+                let by_no_count = match &*profile.scorers {
+                    [] => by_rule(profile) || PICKS_BY_NO_COUNT.contains(&picker),
+                    [one] => {
+                        let reads_none = match one.scorer.name() {
+                            SCORES_BY_NO_COUNT => one.scorer.owns(),
+                            SCORES_BY_ITS_BOOK => true,
+                            _ => false,
+                        };
+                        reads_none && picker == PICKS_THE_BEST_SCORE && !encodes(at)
+                    }
+                    _ => false,
+                };
+                tests.is_some() && by_no_count
             })
             .collect();
         #[cfg(feature = "in-process")]
@@ -6985,7 +7268,13 @@ impl Engine {
                     return ShadowRows::Sides;
                 }
                 let beside = || live_reader_beside(&bindings, at, &named_by);
-                ShadowRows::of(binding, &named_by, &profile_needs, beside)
+                let word = ShadowRows::of(binding, &named_by, &profile_needs, beside);
+                // A shadow profile that shows its rows to a plugin is
+                // asked under a word of its own: its host reads the word
+                // it reads for every shadow, and no mark beside it.
+                let shadow = binding.single_shadow().map(usize::from);
+                let shown = shadow.and_then(|shadow| marks.get(shadow));
+                word.shown_where(shown.is_some_and(|marks| marks.scoped()))
             });
             shadow_rows = rows.collect();
         }
@@ -7011,12 +7300,13 @@ impl Engine {
                     .map_or(Assignment::Delegate, |rule| rule.assignment);
                 if shadows {
                     // Bindings built in code must keep the same isolation
-                    // as bindings built from a document.
+                    // as bindings built from a document. A single's shadow
+                    // may show its rows to a plugin: its scope is opened
+                    // for its run ([`Self::shadow`]).
                     let placing = binding.single_shadow().and_then(|i| {
                         let i = usize::from(i);
                         let marks = marks.get(i)?;
-                        (!live[i] && !marks.scoped())
-                            .then(|| placed_by(declared, marks.by_assignment()))
+                        (!live[i]).then(|| placed_by(declared, marks.by_assignment()))
                     });
                     shadow_placing.push(placing);
                 }
@@ -7159,6 +7449,9 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            #[cfg(feature = "in-process")]
+            names_any: false,
+            reads_no_request,
             orders,
             #[cfg(feature = "in-process")]
             written_from,
@@ -7440,6 +7733,11 @@ impl Engine {
     /// pass turns its set is read of the picker's name, in an engine a
     /// document's build made, and no other engine keeps a profile. A table
     /// added to the making is added here.
+    ///
+    /// Whether a profile's stages read a request is such a table, compared
+    /// as the picker's turns are: a standing stage whose word of it
+    /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
+    /// than its twin's of the later build is not kept.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
@@ -7451,6 +7749,7 @@ impl Engine {
         };
         self.marks[at] == standing.marks[stood]
             && self.takes_turns[at] == standing.takes_turns[stood]
+            && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
             && self.row_tests[at] == standing.row_tests[stood]
@@ -7605,12 +7904,19 @@ impl Engine {
     /// ([`EncodeItems::lays_a_pass`]). No stage of a profile the decision
     /// runs, live or shadow, and no sessions rule reads a row's requests
     /// in flight or a count of its sessions. Each such profile holds the
-    /// engine's own filters alone, no scorer, and a picker that reads no
-    /// count ([`PICKS_BY_NO_COUNT`]); a plugin's stage and a host's own
-    /// are taken as reading one. The binding's rule places no new key on
-    /// the worker with the fewest requests or the fewest keys, and no rule
-    /// of the document caps a key's requests. A profile whose picker
-    /// leaves the placement to its binding's rule
+    /// engine's own filters alone, and either no scorer under a picker
+    /// that reads no count ([`PICKS_BY_NO_COUNT`]), or one scorer that
+    /// reads none under the picker that takes the best score
+    /// ([`PICKS_THE_BEST_SCORE`]): the hash ring with no load bound
+    /// ([`SCORES_BY_NO_COUNT`]) or `bucket` ([`SCORES_BY_ITS_BOOK`]). A
+    /// plugin's stage and a host's own are taken as reading a count, and
+    /// the ring bounded by load reads one. So does the ring's profile on
+    /// an encode side, by the encode pass's own load bound over the
+    /// encoders of a prepared input, and a `bucket` profile on an encode
+    /// side is held to a read with it. The binding's rule places no
+    /// new key on the worker with the fewest requests or the fewest keys,
+    /// and no rule of the document caps a key's requests. A profile whose
+    /// picker leaves the placement to its binding's rule
     /// ([`PLACES_BY_ITS_RULE`]) reads no count where that rule assigns at
     /// random: under `delegate` and under no rule its request is placed by
     /// the fewest requests in flight ([`placed_by`]). The engine's own
@@ -7683,7 +7989,7 @@ impl Engine {
     /// profile's needs: a request of the binding reads what the profile it
     /// names reads.
     pub fn needs_for(&self, model: &str, phase: Phase) -> Needs {
-        self.reads_for(model, phase).0
+        self.reads_as::<false>(model, phase).0
     }
 
     /// [`Self::needs_for`], and whether the profile that decision resolves
@@ -7695,7 +8001,10 @@ impl Engine {
     /// beside a side that shows its rows: for a decode decision of a model
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
-    /// pair. Written rows are the safe side.
+    /// pair. It carries the binding's canary profile too: a request of the
+    /// binding may be that profile's. And it carries the shadow profile of
+    /// a binding of one profile, which reads the rows its live decision
+    /// read. Written rows are the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -7703,21 +8012,37 @@ impl Engine {
     /// reports late applies them first for such a decision. It carries a
     /// pair's side as the second word does. A profile kept its
     /// word when the engine was built, so a decision under no such stage
-    /// reads nothing more for it.
+    /// reads nothing more for it. Under a binding that names a canary the
+    /// word is true where it is true of the binding's own profile or of
+    /// the canary's: a decision of the binding may be either's, so such a
+    /// host applies its reports first for every request of the binding.
     ///
     /// Under a binding that says `override: allowed` each word is true
     /// where it is true of any profile of the document.
     pub fn reads_for(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
+        self.reads_as::<true>(model, phase)
+    }
+
+    /// The body of [`Self::reads_for`]. `SHADOWED` says its second word
+    /// carries the shadow profile of a binding of one profile
+    /// ([`Self::with_shadow_scope`]). The word is a parameter of the type:
+    /// the needs alone are asked on a decision's own road
+    /// ([`Self::needs_for`]), and read no mark of a shadow there.
+    #[inline(always)]
+    fn reads_as<const SHADOWED: bool>(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
         let (own, marks) = self
             .resolve(model, phase)
             .map(|(entry, index, _)| {
                 let needs = self.profile_needs[usize::from(index)]
                     .or(self.shadow_needs(&entry.binding, phase))
                     .or(session_needs(&entry.binding, phase));
-                let reads = (
-                    self.with_canary_needs(entry.canary.as_ref(), needs),
-                    self.marks[usize::from(index)],
-                );
+                let marks = self.marks[usize::from(index)];
+                let marks = if SHADOWED {
+                    self.with_shadow_scope(&entry.binding, marks)
+                } else {
+                    marks
+                };
+                let reads = self.with_canary_reads(entry.canary.as_ref(), (needs, marks));
                 if entry.override_allowed {
                     self.with_every_profile(reads)
                 } else {
@@ -7976,6 +8301,37 @@ impl Engine {
         own.with(decode.and_then(|at| self.head_places.get(at)))
     }
 
+    /// Whether a ring a request's caller lends places every request the
+    /// profile at `at` decides: each scorer of the profile that reads a
+    /// ring places by a request's heads, cut by one rule
+    /// ([`HeadPlaces::Rule`]), and no binding runs the profile as a
+    /// shadow. A request under any other profile may be stated no place.
+    /// A profile of two rules is stated none, and so is one with a scorer
+    /// that reads the ring by another place than a head's
+    /// ([`Self::head_rule_of`]). A shadow is lent the ring by its live
+    /// profile's word, and none beside a live profile that reads the ring
+    /// by another place. A ring of the prefix form then keys the request
+    /// by its own block hashes. This word compares no two profiles: it
+    /// answers `false` for every shadow, one at its live profile's own
+    /// depth too.
+    ///
+    /// The document's check asks this word over a catalog that lends its
+    /// ring
+    /// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)):
+    /// it holds the prefix depths of every other profile to the view's
+    /// blocks.
+    pub(crate) fn placed_by_a_lent_ring(&self, at: usize) -> bool {
+        let by_one_rule = matches!(self.head_places.get(at), Some(HeadPlaces::Rule(..)));
+        let shadowed = |entry: &Entry| {
+            let shadows = [entry.binding.shadow, entry.binding.decode_shadow];
+            shadows
+                .into_iter()
+                .flatten()
+                .any(|shadow| usize::from(shadow) == at)
+        };
+        by_one_rule && !self.bindings.iter().any(shadowed)
+    }
+
     /// How what makes a request of `phase` for `model` cuts it into the
     /// heads whose places it states on a ring its caller lends: the rule
     /// of a scorer of the profile that decides the request
@@ -8003,12 +8359,23 @@ impl Engine {
     /// its shadow's, and the profile's marks. Nothing where the model has
     /// no pair binding, and for the encode side of a `pd-pair` binding,
     /// which names none. One lookup of the binding answers both.
+    ///
+    /// Under a pair binding that says `override: allowed` the decode side
+    /// holds every profile's needs and marks: a pair that names its
+    /// profile is decided by it on that side, whatever binding covers the
+    /// decode phase first. The encode side stays the binding's own.
     fn pair_side(&self, model: &str, side: Phase) -> (Needs, Marks) {
-        let held = self.pair_binding(model).and_then(|binding| {
+        let held = self.pair_entry(model).and_then(|entry| {
+            let binding = &entry.binding;
             let index = usize::from(profile_index(binding, side)?);
             let needs = self.profile_needs.get(index).copied().unwrap_or_default();
             let marks = self.marks.get(index).copied().unwrap_or_default();
-            Some((needs.or(self.shadow_needs(binding, side)), marks))
+            let reads = (needs.or(self.shadow_needs(binding, side)), marks);
+            if entry.override_allowed && side == Phase::Decode {
+                Some(self.with_every_profile(reads))
+            } else {
+                Some(reads)
+            }
         });
         held.unwrap_or_default()
     }
@@ -8017,6 +8384,7 @@ impl Engine {
     /// to, where that binding's plan pairs (`pd-pair` or `epd`). Both sides
     /// of a pair decision run under it ([`Self::decide_pair`]), whatever
     /// binding covers the decode phase first.
+    #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
     }
@@ -8112,6 +8480,16 @@ impl Engine {
             .and_then(|index| self.profile_needs.get(usize::from(index)))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// `marks` with a scope to open where the shadow profile a `single`
+    /// `binding` names holds one ([`Marks::with_scope_of`]): the shadow
+    /// reads the rows its live decision read, so a host writes them for
+    /// the two. A side's shadow of a pair shows its rows to no plugin.
+    fn with_shadow_scope(&self, binding: &Binding, marks: Marks) -> Marks {
+        let shadow = binding.single_shadow();
+        let shadow = shadow.and_then(|index| self.marks.get(usize::from(index)));
+        shadow.map_or(marks, |own| marks.with_scope_of(*own))
     }
 
     /// The first binding that matches, as the spec orders them, and as the
@@ -8249,10 +8627,12 @@ impl Engine {
     /// ([`Self::binding_position`]): that binding's shadow word
     /// ([`Self::shadow_at`]), and for a model whose requests are named
     /// their holders by the request ([`Self::names_by_request`]) the word
-    /// that says so ([`Self::BY_REQUEST`]). No one binding takes such a
-    /// model's every request, so the lookup of the model alone misses, and
-    /// the word is found on that miss: a model one binding takes whole
-    /// pays nothing for it.
+    /// that says so ([`Self::BY_REQUEST`]). A model one of whose bindings
+    /// names a canary beside a request field has a word of its own
+    /// ([`Self::SECOND_BY_REQUEST`]). No one binding takes such a model's
+    /// every request, so the lookup of the model alone misses, and the
+    /// word is found on that miss: a model one binding takes whole pays
+    /// nothing for it.
     #[cfg(feature = "in-process")]
     pub(crate) fn list_word_at(
         &self,
@@ -8488,6 +8868,52 @@ impl Engine {
         let shadow = self.bindings.get(at as usize)?.binding.shadow?;
         let by = self.named_by.get(usize::from(shadow))?;
         by.sent.then_some(by.sent_alone)
+    }
+
+    /// Says the accounting time of the profile at `at`, in the spec's
+    /// order: `within` milliseconds, the longest any `prefix-affinity`
+    /// stage of it writes above zero. The validator calls it behind the
+    /// build, as it sets a profile's marks: the time is the document's
+    /// word, and no stage is asked it. An engine built by hand says none.
+    /// The index is the validator's own: one the engine does not hold is
+    /// a bug, and a debug build refuses it.
+    pub(crate) fn accounts_within(&mut self, at: usize, within: u32) {
+        let named = self.named_by.get_mut(at);
+        debug_assert!(named.is_some(), "profile {at} is not built");
+        if let Some(named) = named {
+            named.accounting = within;
+        }
+    }
+
+    /// The accounting time, in milliseconds, of the profile a decision of
+    /// `phase` for `model` resolves to: `0` where it writes none, and
+    /// where no binding matches. Under a time the engine over worker
+    /// lists reads and writes its record of sent prefixes for every worker
+    /// of a list whose model's index holds a block, and reads a placement
+    /// while it is inside the time: what the router decided and the
+    /// engines have not yet reported. It is the classic policy's
+    /// `selection_accounting_ttl_ms`. The pool's table reads the word
+    /// once, beside the record's ([`Self::pool_record_for`]), and of the
+    /// same profile ([`Self::holders`]): where the model's first binding
+    /// asks a fact of the request, the one of its bindings whose profile
+    /// reads who holds a prompt. A binding's shadow reads under no time.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn accounting_for(&self, model: &str, phase: Phase) -> u32 {
+        self.holders(model, phase).map_or(0, |(_, index, _)| {
+            self.named_by[usize::from(index)].accounting
+        })
+    }
+
+    /// [`Self::accounting_for`] of the profile that decides `side` of
+    /// `model`'s pair, as [`Self::side_reads_sent_alone`] finds it: the
+    /// time a side's column is read under. `0` where the model has no
+    /// pair binding, and for a phase its plan has no side for.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_accounting(&self, model: &str, side: Phase) -> u32 {
+        self.pair_binding(model)
+            .and_then(|binding| profile_index(binding, side))
+            .and_then(|index| self.named_by.get(usize::from(index)))
+            .map_or(0, |by| by.accounting)
     }
 
     /// The cap of each list of rows a host names in the affinity column's
@@ -8731,7 +9157,7 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, false>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, OWN>(facts, pool, candidates, cx, scratch)
     }
 
     /// [`Self::decide`] for a request whose shadow will be asked
@@ -8755,7 +9181,7 @@ impl Engine {
         // No reading yet: one an earlier decision left is no word of this
         // request, which may answer before it reads its key.
         scratch.sessions_found.forget();
-        self.decide_as::<true, false>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<true, OWN>(facts, pool, candidates, cx, scratch)
     }
 
     /// Whether a draw over a pool of `rows` rows is asked only where its
@@ -8826,6 +9252,22 @@ impl Engine {
         pool: &PoolFacts<'_>,
         rows: usize,
     ) -> Option<Drawn> {
+        self.drawn_as::<false>(facts, pool, rows)
+    }
+
+    /// The body of [`Self::drawn_for`], and of [`Self::drawn_by_request`]
+    /// under `ASKED`: there the canary of the binding this lookup finds is
+    /// asked of the request, last, and a request it takes is no draw. The
+    /// form is a parameter of the type, so [`Self::drawn_for`] holds no
+    /// test of it.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn drawn_as<const ASKED: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<Drawn> {
         if rows < self.written_least || !facts.affinity.is_empty() {
             return None;
         }
@@ -8866,6 +9308,16 @@ impl Engine {
             && !(marks.turns()
                 && entry.placing == Assignment::Delegate
                 && self.row_tests[at].is_some())
+        {
+            return None;
+        }
+        // The draw is the binding's own profile's: a request its canary
+        // takes is decided by the canary's profile, over every record.
+        if ASKED
+            && entry
+                .canary
+                .as_ref()
+                .is_some_and(|canary| canary.takes(facts))
         {
             return None;
         }
@@ -9078,13 +9530,16 @@ impl Engine {
     }
 
     /// The body of the entries. `KEEPS` is the keeping entry's form.
-    /// `CANARY` is the form of the entry a binding's canary decides by
-    /// ([`Self::decide_by_canary`]): the decision runs under the canary's
-    /// profile and its placing, in the place of the binding's own. Each is
-    /// a parameter of the type, so no entry tests it. Always inlined: each
-    /// entry is this body.
+    /// `CANARY` says what the entry reads of its binding's canary. Under
+    /// [`OWN`] nothing: the binding's own profile decides. Under [`TAKEN`]
+    /// the decision runs under the canary's profile and its placing, in
+    /// the place of the binding's own ([`Self::decide_by_canary`]). Under
+    /// [`canary::ASKED`] it does so where the canary takes the request, asked here
+    /// of the binding this lookup found ([`Self::decide_by_request`]). Each
+    /// is a parameter of the type, so no entry tests it. Always inlined:
+    /// each entry is this body.
     #[inline(always)]
-    fn decide_as<const KEEPS: bool, const CANARY: bool>(
+    fn decide_as<const KEEPS: bool, const CANARY: u8>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -9130,7 +9585,22 @@ impl Engine {
         // A canary profile that reads no affinity column decides less the
         // rows named for the binding's own, which would turn its pick to a
         // draw.
-        let second = if CANARY { canary.as_ref() } else { None };
+        let second = match CANARY {
+            OWN => None,
+            TAKEN => canary.as_ref(),
+            _ => {
+                let taken = canary.as_ref().filter(|canary| canary.takes(facts));
+                // A canary's decision is named up to four targets. The
+                // word of a caller that reads the first alone was stated
+                // ahead of this ask, for the binding's own profile: it is
+                // taken back where the canary takes the request.
+                #[cfg(feature = "in-process")]
+                if taken.is_some() {
+                    scratch.first_alone(false);
+                }
+                taken
+            }
+        };
         let second = second.and_then(|canary| Some((canary, self.profiles.get(canary.at())?)));
         let unnamed;
         let (index, profile, placing, facts) = match second {
@@ -9321,10 +9791,42 @@ impl Engine {
     /// the request. The shadow would start from it, and a debug build
     /// stops there.
     ///
+    /// A shadow profile that shows its rows to a plugin has its scope
+    /// opened for its run. It declines over rows that carry a mask beside
+    /// them ([`Constraints::stalled`]), as [`Self::decide`] declines its
+    /// profile: a host writes the mask into the rows it hands the two
+    /// decisions ([`Self::reads_for`]). And it is asked only of a request
+    /// that has the plugins' frames left beside a millisecond
+    /// ([`DecisionScope::frame_micros`]), by the budget of `facts`: what
+    /// the request has left when this call is made, which a host that asks
+    /// behind a live decision's own plugin states again. A request with
+    /// less is declined under the stage word `shadow-frames`, and no
+    /// plugin is asked for it.
+    ///
     /// Returns `None` where the phase resolves to no shadow. When the live
     /// and shadow profiles need different sets of named affinity rows,
     /// supply the affinity column.
     pub fn shadow(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        self.shadow_as::<false>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::shadow`]. `OPEN` is the run of a shadow profile that shows
+    /// its rows to a plugin, under its open scope ([`Self::shadow_shown`]):
+    /// the same decision, with no scope left to open.
+    ///
+    /// In line in its two callers. A shadow profile that shows its rows to
+    /// no plugin runs the code it ran, and each answer is written where
+    /// its caller reads it: an answer handed back through one more
+    /// function is copied once more.
+    #[inline(always)]
+    fn shadow_as<const OPEN: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
@@ -9383,10 +9885,20 @@ impl Engine {
         let binding = &entry.binding;
         let keyed = !facts.session_key.is_none();
         let rule = binding.sessions.as_ref().filter(|_| keyed);
-        if marks.by_assignment() && rule.is_none() {
-            return Some(
-                self.assign::<true>(profile, index, placing, facts, pool, set, cx, scratch),
-            );
+        // One compare tells a scope to open or an assignment that places:
+        // a profile that holds neither pays what it paid for the one.
+        if marks.opens_or_assigns() {
+            // A profile that shows its rows to a plugin decides out of
+            // line, and comes back here under its open scope.
+            if !OPEN && marks.scoped() {
+                return self.shadow_shown(index, facts, pool, candidates, cx, scratch);
+            }
+            // Under no scope the compare told an assignment that places.
+            if (!OPEN || marks.by_assignment()) && rule.is_none() {
+                return Some(
+                    self.assign::<true>(profile, index, placing, facts, pool, set, cx, scratch),
+                );
+            }
         }
         if marks.keyed()
             && vetoed::keeps_its_key(binding, placing, entry.vetoed, facts)
@@ -9431,6 +9943,94 @@ impl Engine {
             }
         }
         Some(run_whole_for_caller(self, index, facts, pool, set, cx, buf))
+    }
+
+    /// [`Self::shadow`] under a shadow profile that shows its rows to a
+    /// plugin: the profile's scope is opened for its run, as a live
+    /// profile's is opened for its own, and closed on every path out.
+    ///
+    /// Two requests are declined ahead of the open, and the scope is not
+    /// asked. Rows that carry a mask beside them were not written for the
+    /// plugin ([`Constraints::stalled`]), as [`Self::decide`] declines its
+    /// profile over them. And a request that has not the plugins' frames
+    /// left is left to its live answer ([`Self::left_past_frames`]): a
+    /// host counts that shadow as one it did not ask
+    /// ([`ShadowKind::of`](crate::engine::decision::ShadowKind::of)).
+    ///
+    /// The scope opens under what the request has left less the floor of
+    /// every shadow ([`SHADOW_FLOOR`]), and the profile runs under it
+    /// ([`Self::shadow_as`]). A plugin's own budget is seeded at its open
+    /// and drawn by every call of the decision, so the shadow's last
+    /// answer comes inside the budget this call was handed.
+    ///
+    /// The request waits behind the scope's close too. So the run is
+    /// marked on its thread from ahead of the open until the scope is
+    /// closed ([`ShadowRun`]): a plugin kind that would make an instance
+    /// again at a close makes it there only inside what the budget still
+    /// holds.
+    ///
+    /// Cold and out of line: a shadow profile that shows its rows to no
+    /// plugin holds none of it.
+    #[cold]
+    #[inline(never)]
+    fn shadow_shown(
+        &self,
+        index: u16,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        let bare = Trace {
+            seed: facts.seed,
+            generation: pool.generation,
+            ..Trace::default()
+        };
+        if !cx.stalled.is_empty() {
+            return Some(rows_not_written(bare, index));
+        }
+        let Some(left) = self.left_past_frames(index, facts) else {
+            let trace = Trace {
+                profile: index,
+                ..bare
+            };
+            return Some(shed(ShedReason::PolicyDeclined, SHADOW_FRAMES, trace));
+        };
+        let facts = &RequestFacts {
+            budget_micros: left,
+            ..*facts
+        };
+        // The mark is made first, so it drops last: it stands while the
+        // scopes close, on an unwinding path too.
+        let _run = ShadowRun::enter();
+        let _opened = self.profiles[usize::from(index)].open(facts, candidates, pool);
+        self.shadow_as::<true>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// What the request of `facts` has left for the plugins of the shadow
+    /// profile at `shadow`: its budget less a millisecond, the floor of
+    /// every shadow ([`SHADOW_FLOOR`]). `None` where that does not hold one
+    /// frame for each scope the profile opens, one a plugin stage
+    /// ([`DecisionScope::frame_micros`]): a request waits for a shadow's
+    /// plugin as it waits for a live one's, and a shadow's answer is only
+    /// counted.
+    ///
+    /// The budget is read as a stage reads it, the time left
+    /// ([`RequestFacts::budget_micros`]): zero is none left, and a host
+    /// that states none shows the widest value, which holds every frame.
+    /// It is what the request has left when its shadow is asked. A live
+    /// decision that waited on a plugin of its own spent a part of the
+    /// budget its request came with, and a host that asks behind one
+    /// states the rest (`records::with_shadow`).
+    fn left_past_frames(&self, shadow: u16, facts: &RequestFacts<'_>) -> Option<u32> {
+        let profile = self.profiles.get(usize::from(shadow))?;
+        let frames = profile
+            .scopes()
+            .map(|scope| u64::from(scope.frame_micros()));
+        let floor = u32::try_from(SHADOW_FLOOR.as_micros()).unwrap_or(u32::MAX);
+        let left = facts.budget_micros.checked_sub(floor)?;
+        (u64::from(left) >= frames.sum::<u64>()).then_some(left)
     }
 
     /// `facts` with no ring lent and no place stated, a pair's decode

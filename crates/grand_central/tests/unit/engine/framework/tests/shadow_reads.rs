@@ -81,6 +81,71 @@ fn a_shadow_reads_its_live_rows_only_where_it_would_be_handed_them() {
     }
 }
 
+/// Two profiles that are named no row read the column whole, and a pool
+/// fills the column's count of sent prefixes for the live profile, by that
+/// profile's source. So a shadow that reads the record there is asked
+/// where the live profile reads it by the same source, and nowhere else.
+/// One that reads no record reads the live decision's column whatever the
+/// live profile reads: the index's count stands in every fill.
+///
+/// Each profile here holds two warm-up stages of different rulings, so it
+/// is named no row.
+#[test]
+fn a_shadow_that_reads_the_record_in_a_column_is_asked_under_its_live_profiles_source() {
+    use AffinitySource::{Index, Merged, Predictor};
+
+    use crate::document::spec::{
+        AffinitySource, PrefixAffinityParams, ScoreStage, WarmupSliceParams,
+    };
+    let whole = |source: AffinitySource| {
+        let preset = PolicySpec::preset("cache_aware").expect("a preset");
+        let profile = preset.profiles.into_values().next();
+        let mut profile = profile.expect("the preset's profile");
+        let slice = WarmupSliceParams {
+            weight: 8.0,
+            secs: Some(120),
+            ..WarmupSliceParams::default()
+        };
+        profile.score.push(ScoreStage::WarmupSlice(slice).into());
+        let prefix = PrefixAffinityParams {
+            weight: 4.0,
+            source: Some(source),
+            ..PrefixAffinityParams::default()
+        };
+        profile.score[1] = ScoreStage::PrefixAffinity(prefix).into();
+        profile
+    };
+    let rows = |live: AffinitySource, shadow: AffinitySource| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset");
+        document.profiles = [
+            ("cache_aware".to_owned(), whole(live)),
+            ("second".to_owned(), whole(shadow)),
+        ]
+        .into();
+        document.bindings[0].shadow = Some(spec::ShadowSpec::Profile("second".into()));
+        let engine = document.validate().expect("a binding with a shadow");
+        assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 0);
+        engine.shadow_for("m", Phase::Single).map(|(_, rows)| rows)
+    };
+    let cases = [
+        (Merged, Merged, ShadowRows::Same),
+        (Predictor, Predictor, ShadowRows::Same),
+        (Merged, Predictor, ShadowRows::Apart),
+        (Predictor, Merged, ShadowRows::Apart),
+        (Index, Merged, ShadowRows::Apart),
+        (Index, Predictor, ShadowRows::Apart),
+        (Merged, Index, ShadowRows::Same),
+        (Predictor, Index, ShadowRows::Same),
+    ];
+    for (live, shadow, wanted) in cases {
+        assert_eq!(
+            rows(live, shadow),
+            Some(wanted),
+            "{shadow:?} behind {live:?}"
+        );
+    }
+}
+
 /// A naming that fills its cap is held to its profile's own test of a
 /// row: a shadow of other filters than its live profile's would be
 /// named other rows where a full cap is refused whole. Under a sample
@@ -558,6 +623,7 @@ fn a_pairs_decode_side_is_a_reader_by_its_prefill_alone() {
         sent_alone: false,
         tree_alone: false,
         held: Held::Unasked,
+        accounting: 0,
     };
     // Profile 0 reads no record and profile 1 reads it.
     let named_by = [named(false), named(true)];

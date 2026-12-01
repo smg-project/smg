@@ -7,10 +7,10 @@
 //! **The path.** Under a document that names a canary, a single request
 //! of a binding that does comes to its whole decision, where the
 //! document's word of its binding is asked: no pick of a picker alone
-//! answers it. The request is drawn there, by its session key or its
-//! seed. One the draw leaves is decided by the binding's own profile, as
-//! under no canary. One the draw takes comes here for its whole decision
-//! ([`decide`]).
+//! answers it. The canary is asked of the request there, by a draw or by
+//! what the request states. One it leaves is decided by the binding's own
+//! profile, as under no canary. One it takes comes here for its whole
+//! decision ([`decide`]).
 //!
 //! **What the canary decides over.** The records, the counts and the
 //! session pins the binding's own profile would read, and the affinity

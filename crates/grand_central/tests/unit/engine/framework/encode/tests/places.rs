@@ -19,32 +19,33 @@ fn workers_of(decision: &Decision) -> (WorkerId, WorkerId) {
 }
 
 /// The places a side's host holds the request to number the rows of the
-/// pool it is handed with. Beside rows this side numbered anew they are
-/// read by where each row stood: a place whose row was left out opens none,
-/// and the pair is picked among the rows admitted that stand at a place. So
-/// a side answers as it does for a host that hands the rows admitted
-/// itself, with its places among them. Beside a whole pool the places are
-/// read as they are handed.
+/// pool it is handed with. The pass holds a side to the rows it admits
+/// among them: a place whose row is not admitted opens none, and the pair
+/// is picked among the rows admitted that stand at a place. Here the same
+/// workers answer as for a host that hands the rows admitted itself, with
+/// its places among them. With every row admitted the places are read as
+/// they are handed.
 #[test]
 fn a_sides_places_are_read_by_where_each_row_stood() {
     let engine = engine();
     let open = Constraints::default();
     // The first prefill's class has no encoder and the first decode takes
-    // no image: each side is cut to its other two rows, the last the
+    // no image: each side is narrowed to its other two rows, the last the
     // fuller.
-    let mut cut = Bed::new();
-    cut.prefills = (0..3)
+    let mut narrowed = Bed::new();
+    narrowed.prefills = (0..3)
         .map(|at| row(at, Role::Prefill, 1, 9 * (at / 2)))
         .collect();
-    cut.prefill_classes = vec![2, 1, 1];
-    cut.decodes = (0..3)
+    narrowed.prefill_classes = vec![2, 1, 1];
+    narrowed.decodes = (0..3)
         .map(|at| row(at, Role::Decode, 1, 9 * (at / 2)))
         .collect();
-    cut.decodes[0].vision = false;
-    cut.decode_images = true;
-    let (facts, _) = cut.asked();
-    let decide =
-        |sides: [&Constraints<'_>; 3]| decide_under(&cut, &engine, &facts, cut.pools(), sides).0;
+    narrowed.decodes[0].vision = false;
+    narrowed.decode_images = true;
+    let (facts, _) = narrowed.asked();
+    let decide = |sides: [&Constraints<'_>; 3]| {
+        decide_under(&narrowed, &engine, &facts, narrowed.pools(), sides).0
+    };
     let pair = |sides: [&Constraints<'_>; 3]| pair_of(&decide(sides));
     assert_eq!(pair([&open; 3]), (1, 1));
     // The fuller row alone stands at a place: the idle one is not the
@@ -52,8 +53,8 @@ fn a_sides_places_are_read_by_where_each_row_stood() {
     let last = holding(&[2]);
     assert_eq!(pair([&last, &open, &open]), (2, 1));
     assert_eq!(pair([&open, &last, &open]), (1, 2));
-    // A place whose row was left out opens none: no other row stands in
-    // its stead.
+    // A place whose row is not admitted opens none: no other row stands
+    // in its stead.
     let ends = holding(&[0, 2]);
     assert_eq!(pair([&ends, &open, &open]), (2, 1));
     assert_eq!(pair([&open, &ends, &open]), (1, 2));
@@ -61,8 +62,8 @@ fn a_sides_places_are_read_by_where_each_row_stood() {
     // Both rows admitted stand at a place: the idle one.
     let admitted = holding(&[1, 2]);
     assert_eq!(pair([&admitted, &admitted, &open]), (1, 1));
-    // A mask beside the places is numbered with them: the idle row at a
-    // place is masked, and the fuller one is the pair's.
+    // A mask beside the places is read as its host numbered it: the idle
+    // row at a place is masked, and the fuller one is the pair's.
     let masked = Constraints {
         stalled: &[1],
         ..holding(&[0, 1, 2])
@@ -73,9 +74,15 @@ fn a_sides_places_are_read_by_where_each_row_stood() {
     // them, and the same workers answer.
     let moved = |row: &Candidate, position: u32| Candidate { position, ..*row };
     let mut handed = Bed::new();
-    handed.prefills = vec![moved(&cut.prefills[1], 0), moved(&cut.prefills[2], 1)];
+    handed.prefills = vec![
+        moved(&narrowed.prefills[1], 0),
+        moved(&narrowed.prefills[2], 1),
+    ];
     handed.prefill_classes = vec![1, 1];
-    handed.decodes = vec![moved(&cut.decodes[1], 0), moved(&cut.decodes[2], 1)];
+    handed.decodes = vec![
+        moved(&narrowed.decodes[1], 0),
+        moved(&narrowed.decodes[2], 1),
+    ];
     handed.decode_images = true;
     let theirs = holding(&[1]);
     for (ours, theirs) in [
@@ -87,7 +94,7 @@ fn a_sides_places_are_read_by_where_each_row_stood() {
         assert_eq!(workers_of(&decide(ours)), workers_of(&answer));
     }
 
-    // No cut: beside a whole pool the places are read as they are handed.
+    // Every row admitted: the places are read as they are handed.
     let mut whole = Bed::new();
     whole.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 9)];
     whole.prefill_classes = vec![1, 1];
@@ -102,12 +109,12 @@ fn a_sides_places_are_read_by_where_each_row_stood() {
     }
 }
 
-/// Places numbered anew are the decision's own: the next decision of one
-/// scratch reads its own places and none of the last.
+/// The places the pass holds a side to are the decision's own: the next
+/// decision of one scratch reads its own places and none of the last.
 #[test]
-fn places_numbered_anew_are_forgotten_by_the_next_decision() {
+fn the_places_a_side_is_held_to_are_forgotten_by_the_next_decision() {
     let engine = engine();
-    // The first prefill's class has no encoder: the pool is cut to the
+    // The first prefill's class has no encoder: the side is held to the
     // other two, the last the fuller.
     let mut bed = Bed::new();
     bed.prefills = (0..3)
@@ -328,10 +335,10 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     assert_eq!(shed(&bed, [&first, &open, &open]), unheld);
 
     // The encoder at the place takes the request and is not ready: the
-    // shed is the encode side's, by state. Over its thresholds it reads
-    // the same under a binding that steers, and is a saturated fleet of
-    // one under a binding that sheds, whatever the encoder outside the
-    // place is.
+    // shed is the encode side's, by state. Over its thresholds it takes
+    // the item under a binding that steers, the veto lifted over the
+    // request's place alone, and is a saturated fleet of one under a
+    // binding that sheds, whatever the encoder outside the place is.
     let mut bed = Bed::new();
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
@@ -340,11 +347,14 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     bed.facts = vec![pushing(1), pushing(1)];
     assert_eq!(shed(&bed, [&open, &open, &first]), by_state);
     bed.encoders[0] = overloaded(row(0, Role::Encode, 0, 0));
-    assert_eq!(shed(&bed, [&open, &open, &first]), by_state);
+    let (facts, _) = bed.asked();
+    let (steered, placed) = decide_under(&bed, &stock, &facts, bed.pools(), [&open, &open, &first]);
+    assert!(matches!(steered, Decision::Pick(_)), "{steered:?}");
+    let rows = placed.encoders().iter().map(|target| target.position);
+    assert_eq!(rows.collect::<Vec<_>>(), [0]);
     let saturated = (ShedReason::Saturated, "not-overloaded");
     let mut shedding = engine();
     shedding.shed_when_all_vetoed(0);
-    let (facts, _) = bed.asked();
     let held = decide_under(&bed, &shedding, &facts, bed.pools(), [&open, &open, &first]);
     assert_eq!(shed_of(&held.0), saturated);
     // A hard filter behind the veto refuses the encoder outside the place.
@@ -419,9 +429,9 @@ fn a_gap_of_the_pairs_membership_stands_ahead_of_the_encoders_places() {
     assert_eq!(shed(&bed, [&open, &open, &first]).1, "places");
 }
 
-/// The encoders' places are numbered anew by each decision, as a side's
-/// are: the next decision of one scratch holds its item to its own places
-/// and to none of the last decision's.
+/// The encoders' places are read anew by each decision: the next decision
+/// of one scratch holds its item to its own places and to none of the
+/// last decision's.
 #[test]
 fn the_encoders_places_are_forgotten_by_the_next_decision() {
     let engine = engine();
@@ -468,9 +478,9 @@ fn the_encoders_places_are_forgotten_by_the_next_decision() {
 }
 
 /// A debug build refuses places that do not ascend where the encode pass
-/// numbers them beside a list it narrowed. Read by one walk beside rows
-/// that ascend, the places of the last two rows stated backwards would
-/// hold the request to the last row alone and say nothing.
+/// holds a side to the rows it admits among them. The pass reads them up
+/// to the first that names no row of the list, so places stated out of
+/// order can read as a shorter list and say nothing.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the places are ascending, each once")]
@@ -498,4 +508,19 @@ fn a_debug_build_refuses_the_encoders_places_out_of_order() {
     let open = Constraints::default();
     let sides = [&open, &open, &holding(&[1, 0])];
     let _ = decide_under(&bed, &engine(), &facts, bed.pools(), sides);
+}
+
+/// A list's last place can be the last `u32`, and the list then holds one
+/// row more than a `u32` counts. The walk of a side's rows reads each
+/// place and no count cut to a `u32`: here the first row of such a list is
+/// admitted and the one place its host states names another row, so the
+/// request is held off every row admitted. A count cut to nothing walked
+/// no row, and answered that nobody was left out.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_list_of_one_row_more_than_a_u32_counts_is_walked_by_its_places() {
+    let mut places = Vec::new();
+    let whole = 1_usize << 32;
+    let admitted = admitted_places(&mut places, whole, Some(&[5]), |at| at == 0);
+    assert_eq!(admitted, None, "held off the one row admitted");
 }

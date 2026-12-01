@@ -807,9 +807,9 @@ impl crate::engine::Scorer for Kept {
 }
 
 /// A dry run answers by the host's own catalog, as an apply does. In the
-/// build of a host whose leases are on file both refuse a canary, by its
-/// path. Both take a stage in need of the lifecycle's calls, under one
-/// number.
+/// build of a host that states no request's tenant both refuse a canary
+/// by tenants, by its path. Both take a stage in need of the lifecycle's
+/// calls, under one number.
 #[test]
 fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
@@ -817,15 +817,19 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
         .scorer("kept", || Box::new(Kept))
         .expect("a free name");
     let store = Arc::new(MemoryStore::new());
-    let on_file = Arc::new(stages.without_lifecycle());
+    let on_file = Arc::new(stages);
     let generations = DocumentManager::new(store, on_file, Vec::new());
-    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      percent: 5\n";
+    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      tenants: [acme]\n";
     let refused = generations
         .dry_run("", canary, Format::Yaml)
         .expect("no guard")
         .would_run
         .expect_err("refused");
-    assert_eq!(refused.field_path(), "bindings[0].canary", "{refused}");
+    assert_eq!(
+        refused.field_path(),
+        "bindings[0].canary.tenants",
+        "{refused}"
+    );
     assert_eq!(yaml(&generations, canary), Err(refused));
     let kept: &[u8] =
         b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";
@@ -840,6 +844,47 @@ fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
         yaml(&generations, kept),
         Ok(ApplyOutcome::Generation(number))
     );
+}
+
+/// A host's judge on the door's catalog ([`StageRegistry::judged_by`]) is
+/// asked ahead of the validator by an apply and by a dry run: each
+/// refuses a document the judge refuses, in the judge's words. The apply
+/// counts its refusal once, the dry run counts nothing, and the running
+/// generation stays. A document the judge takes runs.
+#[test]
+fn a_hosts_judge_refuses_at_an_apply_and_at_a_dry_run_in_its_words() {
+    fn refusal() -> SpecError {
+        SpecError::BadField {
+            path: "profiles.default.pick".to_owned(),
+            value: "random".to_owned(),
+            reason: "a picker this host runs",
+        }
+    }
+    // A host that runs no picker at random.
+    let judge = |document: &PolicySpec| {
+        let mut profiles = document.profiles.values();
+        if profiles.any(|profile| profile.pick == "random".into()) {
+            return Err(refusal());
+        }
+        Ok(())
+    };
+    let store = Arc::new(MemoryStore::new());
+    let judged = Arc::new(StageRegistry::builtin().judged_by(judge));
+    let generations = DocumentManager::new(Arc::clone(&store), judged, Vec::new());
+    assert_eq!(
+        yaml(&generations, LEAST_LOAD),
+        Ok(ApplyOutcome::Generation(1))
+    );
+    let running = standing(&store);
+
+    let refused = SpecRejected::Invalid(refusal());
+    assert_eq!(yaml(&generations, RANDOM), Err(refused));
+    assert_eq!(generations.apply_counts(), applied(1, 1));
+    let dry = generations.dry_run("", RANDOM.as_bytes(), Format::Yaml);
+    let refused = Some(SpecRejected::Invalid(refusal()));
+    assert_eq!(dry.expect("no guard").would_run.err(), refused);
+    assert_eq!(generations.apply_counts(), applied(1, 1));
+    assert_eq!(standing(&store), running);
 }
 
 /// A dry run refuses what an apply would, by the same name: a changed

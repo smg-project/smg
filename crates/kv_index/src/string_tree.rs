@@ -2143,12 +2143,16 @@ impl Tree {
         let edge_chars = snap_node.edge.chars().count();
         for (tenant_str, epoch) in &snap_node.tenants {
             let tenant_id = intern_tenant(tenant_str);
-            target
+            let listed_before = target
                 .tenant_last_access_time
-                .insert(Arc::clone(&tenant_id), *epoch);
+                .insert(Arc::clone(&tenant_id), *epoch)
+                .is_some();
 
-            // Track char counts
-            self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+            // Track char counts: once a membership, also where the snapshot
+            // lists a tenant twice on one node (the entry listed last stands).
+            if !listed_before {
+                self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+            }
         }
 
         // Restore children
@@ -2184,7 +2188,11 @@ impl Tree {
             });
 
             self.restore_node(&child_node, nodes, idx);
-            target.children.insert(first_char, child_node);
+            // A later child under the same first character replaces the
+            // earlier one: the replaced subtree gives its credit back.
+            if let Some(replaced) = target.children.insert(first_char, child_node) {
+                self.release_tenant_counts(&replaced);
+            }
         }
     }
 
@@ -2414,6 +2422,28 @@ impl Tree {
         }
         for child_entry in &node.children {
             self.accumulate_tenant_counts(child_entry.value());
+        }
+    }
+
+    /// Walk a subtree that a restore replaced and take its tenant char
+    /// counts back out of the tree-level `tenant_char_count` map: the
+    /// reverse of `accumulate_tenant_counts`. A count left at zero leaves
+    /// where the root does not list the tenant, as it does behind a removal.
+    fn release_tenant_counts(&self, node: &NodeRef) {
+        let edge_chars = node.text.read().char_count();
+        for entry in &node.tenant_last_access_time {
+            let tenant_id = entry.key();
+            self.sub_tenant_chars(tenant_id, edge_chars + NODE_WEIGHT);
+            if !self
+                .root
+                .tenant_last_access_time
+                .contains_key(tenant_id.as_ref())
+            {
+                self.drop_count_at_zero(tenant_id);
+            }
+        }
+        for child_entry in &node.children {
+            self.release_tenant_counts(child_entry.value());
         }
     }
 

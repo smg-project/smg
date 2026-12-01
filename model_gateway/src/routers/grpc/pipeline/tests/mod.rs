@@ -4311,6 +4311,55 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
     );
 }
 
+/// The task of a stopped test worker ends only once its port refuses a dial.
+/// A copy of the listening socket that outlives the worker's own descriptor
+/// (a child process holds one from its fork to its exec) still takes a dial
+/// and resets it: the case keeps such a copy for a moment, with no fork.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stopped_test_worker_ends_once_its_port_refuses() {
+    use std::os::fd::AsFd;
+
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::sync::oneshot;
+
+    use crate::routers::grpc::test_engine::serve_until;
+
+    let address = RefusedAddress::reserve_shared();
+    let listener = address.listen_shared();
+    let copy = listener
+        .as_fd()
+        .try_clone_to_owned()
+        .expect("a copy of the listening socket");
+    let router =
+        Server::builder().add_service(TokenSpeedSchedulerServer::new(GatedScheduler::default()));
+    let (stop, stopped) = oneshot::channel();
+    let server = serve_until(router, listener, stopped);
+    stop.send(())
+        .expect("the worker serves until it is stopped");
+
+    // The copy closes a moment behind the stop; the dial is made the instant
+    // the worker's task has ended.
+    let closes = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(copy);
+    };
+    let dials = async move {
+        tokio::time::timeout(CASE_CAP, server)
+            .await
+            .expect("the worker's task ends")
+            .expect("the worker's task");
+        tokio::net::TcpStream::connect(("127.0.0.1", address.port())).await
+    };
+    let (dial, ()) = tokio::join!(dials, closes);
+    let refused = dial.expect_err("the port took a dial behind the end of the worker's task");
+    assert_eq!(
+        refused.kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "the port refuses the dial: {refused}"
+    );
+}
+
 /// The request timeout under test and the cap a gateway without it fails at.
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(300);
 const CASE_CAP: Duration = Duration::from_secs(10);

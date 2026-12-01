@@ -1132,8 +1132,10 @@ fn structured_outputs_support_follows_the_launcher_facts() {
             StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Guidance),
             ConstraintKinds {
                 json_schema: true,
+                json_object: true,
                 regex: true,
                 ebnf: true,
+                choice: false,
                 structural_tag: false,
             },
         )

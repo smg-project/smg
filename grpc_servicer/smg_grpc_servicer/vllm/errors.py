@@ -21,6 +21,11 @@ except ImportError:  # vLLM < 0.29 has no admission-control rejections
         http_status = HTTPStatus.INTERNAL_SERVER_ERROR
 
 
+#: What the engine raises for a request it refuses as the caller's own: its
+#: client error class, and a plain ValueError.
+CLIENT_ERRORS = (VLLMClientError, ValueError)
+
+
 def grpc_code_for(exc: BaseException) -> grpc.StatusCode:
     """gRPC code for an engine failure: client-caused errors are INVALID_ARGUMENT."""
     if isinstance(exc, EngineGenerateError) and exc.__cause__ is not None:
@@ -29,6 +34,6 @@ def grpc_code_for(exc: BaseException) -> grpc.StatusCode:
         return grpc_code_for_http_status(exc.http_status)
     if isinstance(exc, VLLMNotFoundError):
         return grpc.StatusCode.NOT_FOUND
-    if isinstance(exc, (VLLMClientError, ValueError)):
+    if isinstance(exc, CLIENT_ERRORS):
         return grpc.StatusCode.INVALID_ARGUMENT
     return grpc.StatusCode.INTERNAL

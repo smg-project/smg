@@ -1054,8 +1054,12 @@ class RouterArgs:
                 "Put this gateway under a Grand Central controller: the address of the"
                 " controller's gateway listener. The controller supplies the workers. The"
                 " gateway follows its worker list, and registers, discovers and health-checks"
-                " no worker of its own and polls no load. Its own engine places each request"
-                f" over that list. Needs --{prefix}grand-central on and Linux or macOS, and is"
+                " no worker of its own and polls no load. The controller decides a request's"
+                " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
+                " them). The gateway's own engine places every other request over that list."
+                " On those routes it also decides a request when it has no session with the"
+                " controller, no answer in time or no target it can send to."
+                f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
             ),
         )

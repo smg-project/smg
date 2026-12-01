@@ -1019,10 +1019,43 @@ impl OverloadSwitch {
     /// one reading of the bindings' words: [`OverloadSwitch::Differ`] is
     /// the word of the bindings this names a place in.
     pub(crate) fn differs(bindings: &[BindingSpec]) -> Option<(usize, bool)> {
-        let first = Self::says(bindings.first()?);
-        let mut words = bindings.iter().map(Self::says).enumerate();
-        words.find(|&(_, says)| says != first)
+        first_that_differs(bindings, Self::says)
     }
+}
+
+/// The first binding of a document that says another shed word than the
+/// first one does ([`PolicySpec::shed_word`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShedWordDiffers {
+    /// Its place among the document's bindings, counted from zero.
+    pub at: usize,
+    /// The shed word it says, by its block or by the block's default.
+    pub word: bool,
+}
+
+/// The first of `bindings` whose word, as `says` reads it, is another than
+/// the first one's: its place and its word. None where they say one word,
+/// and under no binding. The one walk of the two words of an `overload`
+/// block that a host reads once for its process
+/// ([`OverloadSwitch::differs`], [`PolicySpec::shed_word`]).
+fn first_that_differs(
+    bindings: &[BindingSpec],
+    says: fn(&BindingSpec) -> bool,
+) -> Option<(usize, bool)> {
+    let first = says(bindings.first()?);
+    let mut words = bindings.iter().map(says).enumerate();
+    words.find(|&(_, word)| word != first)
+}
+
+/// The shed word `binding` says, by its block or by the block's default
+/// ([`OverloadSpec::shed_when_all_vetoed`]). No binding says the default.
+fn sheds(binding: Option<&BindingSpec>) -> bool {
+    let block = binding.and_then(|binding| binding.overload.as_ref());
+    block.map_or_else(
+        || OverloadSpec::default().shed_when_all_vetoed,
+        |block| block.shed_when_all_vetoed,
+    )
 }
 
 /// How a session key seen for the first time picks its worker. Under the
@@ -1309,8 +1342,8 @@ pub struct CanarySpec {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Override {
-    /// A request that names a profile of the document is decided by it.
-    /// Under the `single` plan alone.
+    /// A request that names a profile of the document is decided by it:
+    /// on both sides of a pair, whose encode side stays the binding's.
     Allowed,
     /// The binding's profile decides every request: a name is ignored.
     #[default]
@@ -1479,7 +1512,7 @@ pub struct BindingSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default
-    /// `locked`). `allowed` is the `single` plan's.
+    /// `locked`). One name speaks for both sides of a pair.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
     /// Fairness admission; reserved in v1.
@@ -2011,6 +2044,24 @@ impl PolicySpec {
     #[must_use]
     pub fn index_for(&self, model: &str) -> Option<(&str, &IndexSpec)> {
         index_matching(&self.index, model)
+    }
+
+    /// The shed word the bindings say, taken together
+    /// ([`OverloadSpec::shed_when_all_vetoed`]): for a host that reads one
+    /// shed word for its process, as a gateway's routes do. A binding with
+    /// no `overload` block says the block's default, and so does a
+    /// document with no binding.
+    ///
+    /// # Errors
+    ///
+    /// The first binding that says another word than the first one does
+    /// ([`ShedWordDiffers`]). What a host makes of such a document is the
+    /// host's rule.
+    pub fn shed_word(&self) -> Result<bool, ShedWordDiffers> {
+        match first_that_differs(&self.bindings, |binding| sheds(Some(binding))) {
+            Some((at, word)) => Err(ShedWordDiffers { at, word }),
+            None => Ok(sheds(self.bindings.first())),
+        }
     }
 
     /// Whether the document binds a plan for a family of requests, named

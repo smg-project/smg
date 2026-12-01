@@ -181,15 +181,15 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for its decisions.
+- An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. The pair router's token count is not asked either. Its regular HTTP router asks for a single request, typed or streamed through, and for a multipart transcription.
 - A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside seven things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed`, a canary or a `consistent-hash` scorer.
+- A match on a prompt size, a header, a tenant or a priority beside five things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
-- A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
+- A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` on a pair or in the standalone service. A `canary` by `tenants` in an SMG gateway too: the gateway states no request's tenant yet.
-- A `canary` in a spec that matches on a prompt size, a header, a tenant or a priority.
+- A `canary` on a pair. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
+- A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).
