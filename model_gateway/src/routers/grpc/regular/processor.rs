@@ -201,13 +201,17 @@ impl ResponseProcessor {
         // token are in the list like the content: a client reads the
         // model's margin at every position of the output, and the list's
         // length is the completion's token count on both sides.
-        let logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        let logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
         // Step 6: Build ChatChoice
         let choice = ChatChoice {
@@ -272,13 +276,17 @@ impl ResponseProcessor {
         choice.matched_stop = matched_stop_value(stop_decoder, complete);
         // The output's logprobs as the engine reports them, one entry per generated token, as
         // on the older path: a message without content keeps them like any other.
-        choice.logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        choice.logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
         Ok((choice, reasoning_tokens))
     }
 
@@ -1255,16 +1263,23 @@ impl ResponseProcessor {
                 } else {
                     0
                 };
-                let logprobs = completion_req.logprobs.and_then(|top_logprobs| {
-                    complete.output_logprobs().map(|proto_logprobs| {
-                        utils::convert_proto_to_completion_logprobs(
+                let scored = completion_req.logprobs.and_then(|top_logprobs| {
+                    complete
+                        .output_logprobs()
+                        .map(|proto_logprobs| (top_logprobs, proto_logprobs))
+                });
+                let logprobs = match scored {
+                    Some((top_logprobs, proto_logprobs)) => Some(
+                        utils::completion_logprobs_in_chunks(
                             proto_logprobs,
-                            tokenizer,
                             top_logprobs,
                             &mut text_offset,
+                            utils::token_decoder(tokenizer),
                         )
-                    })
-                });
+                        .await,
+                    ),
+                    None => None,
+                };
 
                 choices.push(CompletionChoice {
                     text,

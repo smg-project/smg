@@ -29,9 +29,9 @@ pub use chat_utils::{
 #[cfg(test)]
 pub(crate) use logprobs::convert_proto_logprobs;
 pub(crate) use logprobs::{
-    convert_generate_input_logprobs, convert_generate_output_logprobs,
-    convert_proto_to_completion_logprobs, convert_proto_to_openai_logprobs, has_entries,
-    requested_alternatives, token_decoder,
+    chat_logprobs_in_chunks, completion_logprobs_in_chunks, convert_generate_input_logprobs,
+    convert_generate_output_logprobs, convert_proto_to_completion_logprobs,
+    convert_proto_to_openai_logprobs, has_entries, requested_alternatives, token_decoder,
 };
 pub use message_utils::{process_messages_with_encoding, template_tools};
 pub(crate) use metrics::{
@@ -83,11 +83,22 @@ pub(crate) async fn decode_in_chunks<E>(
     token_ids: &[u32],
     mut read: impl FnMut(&[u32]) -> Result<bool, E>,
 ) -> Result<bool, E> {
-    for (nth, chunk) in token_ids.chunks(DECODE_CHUNK_TOKENS).enumerate() {
-        if nth > 0 {
+    in_chunks(token_ids.len(), |positions| read(&token_ids[positions])).await
+}
+
+/// [`decode_in_chunks`] by position, for what is built per token of a whole
+/// output: `read` gets the positions `0..count` a chunk of at most
+/// [`DECODE_CHUNK_TOKENS`] at a time, in order, with the same yield between
+/// two chunks and the same stop.
+pub(crate) async fn in_chunks<E>(
+    count: usize,
+    mut read: impl FnMut(std::ops::Range<usize>) -> Result<bool, E>,
+) -> Result<bool, E> {
+    for start in (0..count).step_by(DECODE_CHUNK_TOKENS) {
+        if start > 0 {
             tokio::task::yield_now().await;
         }
-        if read(chunk)? {
+        if read(start..count.min(start + DECODE_CHUNK_TOKENS))? {
             return Ok(true);
         }
     }
