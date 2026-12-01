@@ -70,6 +70,29 @@ impl Scheme {
         })
     }
 
+    /// Whether an explicit network URL adds only a transport to a legacy bare address.
+    pub fn qualifies_bare_url(url: &str, bare: &str) -> bool {
+        matches!(Self::split_from(url),
+            Some((Self::Http | Self::Https | Self::Grpc | Self::Grpcs, rest)) if rest == bare)
+    }
+
+    /// Legacy publications can omit a network scheme. Two explicit URLs
+    /// agree only on the same transport, and everything after the scheme
+    /// (including the port, credentials and path) keeps its spelling.
+    pub fn matching_worker_urls(left: &str, right: &str) -> bool {
+        left == right
+            || match (Self::split_from(left), Self::split_from(right)) {
+                (Some((a, rest)), Some((b, other))) => {
+                    matches!(a, Self::Http | Self::Https | Self::Grpc | Self::Grpcs)
+                        && a == b
+                        && rest == other
+                }
+                (Some(_), None) => Self::qualifies_bare_url(left, right),
+                (None, Some(_)) => Self::qualifies_bare_url(right, left),
+                (None, None) => false,
+            }
+    }
+
     /// Whether this scheme carries a socket path rather than a host and port.
     fn is_ipc(self) -> bool {
         matches!(self, Scheme::Ipc)
