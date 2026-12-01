@@ -4058,8 +4058,8 @@ A decode asked again names its lease
 and states no items. A frame of the encode phase that does not state `DecideRequest.encode`, and a
 decode request that names no lease under a pair plan, are answered `Busy`. By the contract the
 gateway decides such a request locally
-(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks a
-controller yet.
+(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks for a
+pair or an encode request yet.
 
 The crate's own client states the items. A handle asked over a link takes an encode request at the
 prefill phase, as the engine's entry takes it in process, with its items

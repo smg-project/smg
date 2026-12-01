@@ -1215,8 +1215,8 @@ impl AskedSingle<'_> {
         self.place_of(policies, model_id, &snapshot, inputs)
     }
 
-    /// [`Self::place`] over `snapshot`, the one the first half read its
-    /// list from.
+    /// [`Self::place`] over `snapshot`, the model's snapshot as its caller
+    /// read it: [`Self::place`] reads it anew behind the wait.
     ///
     /// The first of the controller's targets that holds is taken: the
     /// gateway's own object of that worker stands in the list, is ready and
