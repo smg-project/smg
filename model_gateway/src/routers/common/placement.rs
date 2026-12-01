@@ -772,11 +772,17 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 ///
 /// `answer` is what the gateway's controller answered for the request,
 /// where the route asked it ([`Asking::ask`]) and holds the answer. The
-/// request is then placed by that answer, over the request as it is stated
-/// here ([`AskedSingle::placed`]). A route that holds none hands none, and
-/// the engine places the request. No other place knows who answers. The
-/// answer is one pointer wide ([`AskedSingle`]): a selection is handed one
-/// word, and a request that holds none pays one test of it.
+/// request is then placed by that answer, over the request as it is
+/// stated here ([`AskedSingle::placed`]). No other place knows who
+/// answers. The answer is one pointer wide ([`AskedSingle`]): a selection
+/// that may hold one is handed one word, and pays one test of it where its
+/// two roads part ([`OwnPlacer::select_single_of`]).
+///
+/// A caller that asked nobody hands [`Unasked`], a type of no size, and
+/// the engine places the request. This body is built once for each of the
+/// two. A copy holds its own arm alone: no test of an answer, no drop of
+/// one, and no move of the placement on its way on. So the engine's own
+/// road is built as it stands with no controller in the code.
 ///
 /// Laid by force into the engine's arm over a snapshot, its one caller
 /// ([`single_of_by_engine`]): the arm is one function, with no call
@@ -786,7 +792,7 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn placed_by_engine<const COUNTED: bool>(
+fn placed_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -795,15 +801,17 @@ fn placed_by_engine<const COUNTED: bool>(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: Stated,
-    answer: Option<AskedSingle<'_>>,
+    answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
     with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
         let seen = cache_trace::observe(lent.workers);
-        let answer = match answer {
-            Some(asked) => asked.placed(request),
-            None => engine.place(request),
-        };
-        placed_of::<COUNTED>(policies, model_id, seen, answer)
+        let held: Option<AskedSingle<'k>> = answer.into();
+        // Each arm hands its placement straight on: a copy of this body
+        // built for one arm moves no answer between its two calls.
+        match held {
+            Some(asked) => placed_of::<COUNTED>(policies, model_id, seen, asked.placed(request)),
+            None => placed_of::<COUNTED>(policies, model_id, seen, engine.place(request)),
+        }
     })
 }
 
@@ -930,7 +938,7 @@ fn single_by_engine<const COUNTED: bool>(
 ) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
     single_of_by_engine::<COUNTED>(
-        engine, policies, model_id, &snapshot, pool, wire, inputs, stated, None,
+        engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
     )
 }
 
@@ -945,14 +953,14 @@ fn single_by_engine<const COUNTED: bool>(
 /// engine keeps a list's turn and its records with the list, so they are
 /// the pool's. The route's call that states the request ([`Stated`]) is
 /// made here. `COUNTED` is the answer's ([`placed_of`]). `answer` is the
-/// controller's answer the route holds for the request, or none
-/// ([`placed_by_engine`]).
+/// controller's answer the route holds for the request, or [`Unasked`]
+/// ([`placed_by_engine`]): the function is built once for each.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn single_of_by_engine<const COUNTED: bool>(
+fn single_of_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -961,7 +969,7 @@ fn single_of_by_engine<const COUNTED: bool>(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
-    answer: Option<AskedSingle<'_>>,
+    answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
     let stated = stated();
     let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
@@ -1105,7 +1113,10 @@ impl OwnPlacer {
     /// `answer` is the controller's answer the route holds for the request,
     /// where it asked ([`Asking::ask`]): the request is placed by it over
     /// the same list, under the same inputs ([`placed_by_engine`]). A route
-    /// that holds none hands a literal none.
+    /// that holds none hands a literal none. The answer is tested here,
+    /// once: with none the engine's arm is the copy built with no answer in
+    /// it ([`Unasked`]), and a literal none reaches that copy untested. An
+    /// answer goes to the copy built for one.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
@@ -1124,9 +1135,14 @@ impl OwnPlacer {
         answer: Option<AskedSingle<'_>>,
     ) -> Result<Placed, SingleMiss> {
         if let Some(engine) = self.0 {
-            return single_of_by_engine::<true>(
-                engine, policies, model_id, snapshot, pool, wire, inputs, stated, answer,
-            );
+            return match answer {
+                None => single_of_by_engine::<true>(
+                    engine, policies, model_id, snapshot, pool, wire, inputs, stated, Unasked,
+                ),
+                Some(asked) => single_of_by_engine::<true>(
+                    engine, policies, model_id, snapshot, pool, wire, inputs, stated, asked,
+                ),
+            };
         }
         // No answer stands under no engine but by a fault: only a gateway
         // that runs an engine asks. Its drop here gives the lease up.
@@ -1270,6 +1286,17 @@ impl Asking {
 /// request's borrows let go. It borrows the gateway's side of its
 /// controller from the route ([`Asking`]).
 pub(crate) type Ask<'k> = Pin<Box<dyn Future<Output = AskedSingle<'k>> + Send + 'k>>;
+
+/// No answer, as a type of no size: what a caller that asked nobody hands
+/// the engine's arm ([`placed_by_engine`]). The arm's copy for it is built
+/// with no answer in it.
+struct Unasked;
+
+impl From<Unasked> for Option<AskedSingle<'_>> {
+    fn from(_: Unasked) -> Self {
+        None
+    }
+}
 
 /// A controller's answer for one single request, waited for and not placed
 /// yet, with what the first half stated of the request beside its inputs:
