@@ -351,15 +351,21 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
                 // A pair's pick states what its prefill holds, and nothing
-                // of its decode: a count counts a decode's send whole.
-                let side = dispatch.side;
-                let stated = || match side {
-                    Side::Prefill => holding(held.decision, &lease),
-                    Side::Single | Side::Decode | Side::Encode => 0,
+                // of its decode: a count counts a decode's send whole. The
+                // lease told names its own side, so the read is two words
+                // and goes to the count by value. The side as a third word
+                // would put the three on the stack at every dispatch, ahead
+                // of the count's own test.
+                let (decision, told) = (held.decision, &lease);
+                // A pair's decode alone is told under a decode's lease.
+                debug_assert_eq!(told.side == Side::Decode, dispatch.side == Side::Decode);
+                let stated = move || match told.side {
+                    Side::Decode => 0,
+                    Side::Single | Side::Prefill | Side::Encode => holding(decision, told),
                 };
                 hearers
                     .sends
-                    .dispatched_held(&lease, &target, side, since, listed, stated);
+                    .dispatched_held(told, &target, dispatch.side, since, listed, stated);
             }
             let Some(engine) = hearers.issuing else {
                 return;
