@@ -2068,6 +2068,10 @@ pub fn sampled_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfi
     }
 }
 
+/// The source rate the reference processors of the temporal groups and of the
+/// rounded even spread assume for a clip whose container states none.
+const ASSUMED_FPS: f64 = 24.0;
+
 /// The Muse Spark family's reference video processor sampling at `sample_fps`:
 /// `trunc(total x rate / fps)` frames (the reference's `int(total * fps /
 /// video_fps)`, evaluated in that order), at most `max_frames` and the clip's
@@ -2082,7 +2086,6 @@ fn temporal_group_frame_indices(
     frame_factor: usize,
     max_frames: usize,
 ) -> Vec<usize> {
-    const ASSUMED_FPS: f64 = 24.0;
     let factor = frame_factor.max(1);
     let fps = if fps.is_finite() && fps > 0.0 {
         fps
@@ -2512,15 +2515,17 @@ fn spread_evenly(total_frames: usize, count: usize) -> Vec<usize> {
 
 /// The Qwen3-VL family's reference video processor sampling at `cfg.sample_fps`:
 /// `trunc(duration x rate)` frames, at least `min_frames`, at most `max_frames`
-/// and never more than the clip has; a clip whose rate is unknown gets
-/// `max_frames`. The reference then repeats its last pick up to a whole
-/// temporal group, which the processor's own temporal padding does here.
+/// and never more than the clip has; a clip whose rate is unknown is taken at
+/// 24 fps, as the reference assumes. The reference then repeats its last pick
+/// up to a whole temporal group, which the processor's own temporal padding
+/// does here.
 fn even_rounded_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> Vec<usize> {
-    let target_frames = if fps.is_finite() && fps > 0.0 {
-        (total_frames as f64 / fps * cfg.sample_fps).trunc() as usize
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
     } else {
-        cfg.max_frames
+        ASSUMED_FPS
     };
+    let target_frames = (total_frames as f64 / fps * cfg.sample_fps).trunc() as usize;
     let count = target_frames
         .max(cfg.min_frames)
         .min(cfg.max_frames)
@@ -2823,12 +2828,35 @@ async fn decode_video_with_ffmpeg(
         }
         None => None,
     };
-    let Some((mut probed, selection)) = metadata.and_then(|probed| {
+    let Some((probed, selection)) = metadata.and_then(|probed| {
         FrameSelection::from_metadata(probed, cfg).map(|selection| (probed, selection))
     }) else {
         return decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, metadata, None)
             .await;
     };
+    let rate_assumed = selection.rate_assumed;
+    match decode_selected_video(input_path, input_bytes, cfg, probed, selection).await {
+        // A budget that refuses the selection of a clip whose rate was assumed
+        // leaves the clip to the decode without one, which reads the stream
+        // as it comes. A refused reservation ends the decode by rule.
+        Err(error)
+            if rate_assumed && is_video_budget_error(&error) && !is_out_of_memory(&error) =>
+        {
+            decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, metadata, None).await
+        }
+        decoded => decoded,
+    }
+}
+
+/// The decode of the frames of `selection`: by seeks where that is a clear
+/// win, else in one sequential pass, with the recoveries after it.
+async fn decode_selected_video(
+    input_path: &Path,
+    input_bytes: usize,
+    cfg: VideoFetchConfig,
+    mut probed: VideoMetadata,
+    selection: FrameSelection,
+) -> Result<DecodedVideoFrames, MediaConnectorError> {
     // A long clip sampled sparsely is decoded by seeking to its picks where
     // that is a clear win over running the stream to the last pick. Each run
     // ends right after its last pick, so a seek that lands elsewhere costs
@@ -4389,6 +4417,11 @@ struct FrameSelection {
     /// picks ([`interval_walk_rate`]): the filter can then state the walk
     /// itself instead of listing them.
     interval_rate: Option<f64>,
+    /// `true` where the container states no rate and the rounded even spread
+    /// assumes one ([`ASSUMED_FPS`]): where a budget refuses the decode of
+    /// such a selection, the clip is decoded without one
+    /// ([`decode_video_with_ffmpeg`]).
+    rate_assumed: bool,
 }
 
 impl FrameSelection {
@@ -4401,9 +4434,16 @@ impl FrameSelection {
     /// beforehand ([`refused_by_the_familys_rule`]). The generic loader's
     /// budget rule ([`FrameSampling::UpTo`]) needs no rate either: it reads a
     /// clip that states none as that loader does, zero seconds long
-    /// ([`rate_bounded_budget`]).
+    /// ([`rate_bounded_budget`]). Nor does the rounded even spread
+    /// ([`FrameSampling::EvenRounded`]) where the container states a frame
+    /// count: its loader reads such a clip at 24 frames a second
+    /// ([`ASSUMED_FPS`]), for the picks and for the times of the prompt.
     fn from_metadata(metadata: VideoMetadata, cfg: VideoFetchConfig) -> Option<Self> {
-        let unknown_rate = matches!(cfg.sampling, FrameSampling::UpTo { .. }).then_some(0.0);
+        let unknown_rate = match cfg.sampling {
+            FrameSampling::UpTo { .. } => Some(0.0),
+            FrameSampling::EvenRounded if metadata.container_frames.is_some() => Some(ASSUMED_FPS),
+            _ => None,
+        };
         let source_fps = metadata.source_fps.or(unknown_rate)?;
         let claimed = metadata.container_frames.unwrap_or(0);
         let (total_frames, frame_indices) = if cfg.sampling.follows_the_loader() {
@@ -4421,6 +4461,8 @@ impl FrameSelection {
         }
         let mut selection = Self::new(source_fps, claimed, total_frames, frame_indices);
         selection.interval_rate = interval_walk_rate(source_fps, cfg);
+        selection.rate_assumed =
+            metadata.source_fps.is_none() && matches!(cfg.sampling, FrameSampling::EvenRounded);
         Some(selection)
     }
 
@@ -4438,6 +4480,7 @@ impl FrameSelection {
             frame_indices,
             unique_frames,
             interval_rate: None,
+            rate_assumed: false,
         }
     }
 
