@@ -209,10 +209,19 @@ fn stands(app: &AppContext) -> bool {
 /// tells the controller its end too. `None` for such a pair, and where no
 /// pair was placed.
 async fn controllers_pair(router: &PDRouter) -> Option<(Arc<dyn Worker>, PdLoadGuards)> {
-    let inputs = PlacementInputs::default();
+    controllers_pair_of(router, PlacementInputs::default(), || None).await
+}
+
+/// [`controllers_pair`] of a pair whose attempt states `inputs`, and whose
+/// body's own id `own_id` reads.
+async fn controllers_pair_of(
+    router: &PDRouter,
+    inputs: PlacementInputs<'_>,
+    own_id: impl FnOnce() -> Option<String> + Send,
+) -> Option<(Arc<dyn Worker>, PdLoadGuards)> {
     let stated = placement::Stated::nothing;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let selection = router.select_pd_pair_with_admission(MODEL, inputs, None, stated);
+    let selection = router.select_pd_pair_with_admission(MODEL, inputs, None, stated, own_id);
     let mut selection = std::pin::pin!(selection);
     // A selection counts where its future is polled: every poll runs under
     // the case's own recorder.
@@ -442,7 +451,8 @@ async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
             loop {
                 let inputs = PlacementInputs::default();
                 let stated = placement::Stated::nothing;
-                let selected = router.select_pd_pair_with_admission(MODEL, inputs, None, stated);
+                let selected =
+                    router.select_pd_pair_with_admission(MODEL, inputs, None, stated, || None);
                 match selected.await.map(drop).map_err(|failure| *failure) {
                     // The answer came behind the wait: the gateway's own
                     // selection met the full queue. A selection that asks
@@ -573,4 +583,60 @@ async fn a_gateway_under_no_controller_asks_nothing_for_a_pair() {
     assert!(app.policy_registry.engine().is_some(), "the engine runs");
     assert!(app.policy_registry.controller().is_none());
     assert!(!asks(&router), "an engine under no address");
+}
+
+/// Two pairs of one session at once. Under the routing-key override the
+/// route's attempt states for both the one key it derived of their ids, and
+/// each is asked under its body's own id. The link takes one ask an id at a
+/// time, so two asks under the shared key would meet there, and the second
+/// pair would be the gateway's own. Both are the controller's.
+#[tokio::test]
+async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let document = document.expect("the pair presets");
+    let (controller, [address, _], _file) = controller_holding(&document).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let (decode, _) = spawn_recording_stub("{}").await;
+        tell_worker(&holder, &store, &prefill, Role::Prefill);
+        tell_worker(&holder, &store, &decode, Role::Decode);
+        let (_app, router) = gateway_following(address).await;
+        // What the route's attempt states of both requests: the key it
+        // derived of their ids, which end in a turn's suffix.
+        let inputs = PlacementInputs {
+            rid_key: Some("session-7"),
+            rid: Some("session-7"),
+            ..PlacementInputs::default()
+        };
+        // One join polls the second selection while the first waits for
+        // its answer, so both asks are out before either answer is read. A
+        // pair whose answer came late is the gateway's own: two more are
+        // asked, under the next two turns, until both are the controller's.
+        let both = tokio::time::timeout(WITHIN, async {
+            let mut turn = 0;
+            loop {
+                let own = |turn: u32| move || Some(format!("session-7_t{turn}"));
+                let first = controllers_pair_of(&router, inputs, own(turn + 1));
+                let second = controllers_pair_of(&router, inputs, own(turn + 2));
+                if let (Some(_), Some(_)) = tokio::join!(first, second) {
+                    break;
+                }
+                turn += 2;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        both.await
+            .expect("each pair of the session is asked under its own id");
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
 }

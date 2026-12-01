@@ -1025,9 +1025,10 @@ impl PDRouter {
                     rid_key: rid_key.as_deref(),
                     // The attempt holds the key the route derived of the
                     // body's id and no copy of the id, so the id it states
-                    // is that key. A key that still ends in a turn or retry
-                    // suffix keys one level coarser than under the classic
-                    // override.
+                    // to the gateway's own engine is that key. A key that
+                    // still ends in a turn or retry suffix keys one level
+                    // coarser than under the classic override. An ask to a
+                    // controller states the body's own id, read below.
                     rid: rid_key.as_deref(),
                     cache_namespace,
                     candidate_filter,
@@ -1043,6 +1044,9 @@ impl PDRouter {
                         placement::Stated::of_limit(view.request.max_output_tokens())
                     })
                 },
+                // The body's own id, read for an ask to a controller and
+                // for nothing else: one request has one id on the link.
+                move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
             )
             .await;
         let ((prefill, decode), guards) = match selected {
@@ -2783,13 +2787,16 @@ impl PDRouter {
     /// ([`placement::Stated`]): the pair placement makes that call where
     /// the engine decides and nowhere else. The call rides with the
     /// selection while it waits, for a pair the classic policies pick too:
-    /// that is what a classic pair selection pays for it.
+    /// that is what a classic pair selection pays for it. `own_id` reads
+    /// the body's own id. It is called for an ask to a controller and for
+    /// no other pair.
     async fn select_pd_pair_with_admission(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         sticky_key: Option<&str>,
         stated: impl Fn() -> placement::Stated + Send + Sync,
+        own_id: impl FnOnce() -> Option<String> + Send,
     ) -> Result<(PdPair, PdLoadGuards), Box<PdSelectionFailure>> {
         // Who decides the pair. A gateway under a controller asks it for
         // the pair here, ahead of the admission, and waits for the answer:
@@ -2800,7 +2807,18 @@ impl PDRouter {
         let decider = own.decider(&self.policy_registry);
         let ask = match &decider {
             placement::Decider::Controller(asking) => {
-                self.ask_pd_pair(asking, model_id, inputs, stated())
+                // The frame's id is the request's own, as the regular
+                // router's ask states it. The inputs hold the key the
+                // route derived of that id, which every request of one
+                // session shares: the link takes one ask an id at a time,
+                // and reads a second ask under an id as the first sent
+                // again. The selection keys by the inputs, as before.
+                let id = own_id();
+                let asked = PlacementInputs {
+                    rid: id.as_deref(),
+                    ..inputs
+                };
+                self.ask_pd_pair(asking, model_id, asked, stated())
             }
             placement::Decider::Here(_) => None,
         };
@@ -8906,6 +8924,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -8935,6 +8954,7 @@ mod tests {
                     PlacementInputs::default(),
                     None,
                     placement::Stated::nothing,
+                    || None,
                 );
                 tokio::pin!(next);
                 tokio::select! {
@@ -9000,6 +9020,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -9087,6 +9108,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
