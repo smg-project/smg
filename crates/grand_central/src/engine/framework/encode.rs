@@ -1719,9 +1719,9 @@ impl Engine {
         // A host that fills its rows with no read of a worker object never
         // does so under such a profile. It holds a scorer, and the
         // engine's word of a profile that reads no count takes one scorer
-        // alone, the ring with no load bound, and that on no encode side
-        // ([`Engine::rows_stand_under`]). So the counts the bound reads
-        // are the objects' own.
+        // alone, the ring with no load bound or `bucket`, and either on
+        // no encode side ([`Engine::rows_stand_under`]). So the counts
+        // the bound reads are the objects' own.
         let bounded = prepared && self.key_place_of((Some(usize::from(index)), None));
         let limit = |at: usize| {
             let stated = encode.limit?;
