@@ -56,20 +56,37 @@ impl DecisionInput {
         match self {
             Self::Text(text) => text.clone(),
             Self::Messages(messages) => {
-                let mut text = String::new();
-                for message in messages {
-                    match &message.content {
-                        DecisionInputContent::Text(content) => append_text(&mut text, content),
-                        DecisionInputContent::Parts(parts) => {
-                            for part in parts {
-                                if let DecisionInputPart::InputText { text: content, .. } = part {
-                                    append_text(&mut text, content);
-                                }
-                            }
-                        }
+                // The joined length is known before a byte is copied: every
+                // text that is not empty, and one space ahead of each but the
+                // first. The buffer takes that size once.
+                let mut len = 0_usize;
+                for_each_text(messages, |content| {
+                    if !content.is_empty() {
+                        len += content.len() + usize::from(len != 0);
                     }
+                });
+                let mut text = String::with_capacity(len);
+                if len != 0 {
+                    for_each_text(messages, |content| append_text(&mut text, content));
                 }
                 text
+            }
+        }
+    }
+}
+
+/// Hands every text of `messages` to `visit` in evidence order, skipping
+/// image data.
+fn for_each_text<'a>(messages: &'a [DecisionInputMessage], mut visit: impl FnMut(&'a str)) {
+    for message in messages {
+        match &message.content {
+            DecisionInputContent::Text(content) => visit(content),
+            DecisionInputContent::Parts(parts) => {
+                for part in parts {
+                    if let DecisionInputPart::InputText { text: content, .. } = part {
+                        visit(content);
+                    }
+                }
             }
         }
     }
