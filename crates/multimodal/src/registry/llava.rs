@@ -655,10 +655,13 @@ mod tests {
 
     /// The Pixtral tower fits an image into the box its `size` names, a bound
     /// for each side: `longest_edge` bounds both, `height` and `width` each
-    /// their own, a bare number both. The rows are the tensors of the
-    /// reference image processor for a 1000 x 700 picture; the last spelling
-    /// it refuses, and it reads here as the bare number the config reader
-    /// hands on in that form.
+    /// their own, a bare number both. The first seven rows are the tensors of
+    /// the reference image processor for a 1000 x 700 picture; the eighth
+    /// spelling it refuses, and it reads here as the bare number the config
+    /// reader hands on in that form. The last four it refuses as well; they
+    /// hold the order of the spellings: `longest_edge` ahead of `height` with
+    /// `width`, those two ahead of a lone `shortest_edge`, and one of the two
+    /// alone names no box.
     #[test]
     fn the_pixtral_tower_fits_an_image_into_the_box_its_size_names() {
         use image::{DynamicImage, Rgb, RgbImage};
@@ -684,6 +687,18 @@ mod tests {
             (r#"{"height": 320, "width": 448}"#, 320, 448),
             (r#"{"height": 224, "width": 448}"#, 224, 320),
             (r#"{"shortest_edge": 448}"#, 320, 448),
+            (
+                r#"{"longest_edge": 448, "height": 224, "width": 224}"#,
+                320,
+                448,
+            ),
+            (
+                r#"{"height": 448, "width": 320, "shortest_edge": 224}"#,
+                224,
+                320,
+            ),
+            (r#"{"height": 448}"#, 704, 1008),
+            (r#"{"width": 448}"#, 704, 1008),
         ] {
             let preprocessor =
                 PreProcessorConfig::from_json(&format!(r#"{{"size": {size}}}"#)).unwrap();
