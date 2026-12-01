@@ -2155,72 +2155,119 @@ const MARKED_STOPS: [(&str, u32); 2] = [("<|call|>", 7_012), ("<|return|>", 7_00
 /// ride on the request both sides get. Each is sent as the id the model's
 /// tokenizer holds its text under; a tokenizer that holds the texts as no
 /// single token sends the ids the table names, those of the format's own
-/// encoding.
+/// encoding. Each stop falls back by itself: a tokenizer that holds one of
+/// the two texts sends its own id for that one and the table's id for the
+/// other.
 #[tokio::test]
 async fn a_chat_of_the_marked_model_asks_its_pair_with_the_tables_stops_in_the_epd_mode() {
-    let mode = Mode::EncodePrefillDecode;
     let no_stops: [(&str, u32); 0] = [];
     for (held, sent) in [
         (MARKED_STOPS.as_slice(), [7_012, 7_002]),
         (no_stops.as_slice(), [200_012, 200_002]),
+        (&MARKED_STOPS[..1], [7_012, 200_002]),
     ] {
-        let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
-        let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
-            llm_tokenizer::mock::MockTokenizer::new()
-                .with_chat_template(MARKED_CHAT_TEMPLATE)
-                .expect("chat template")
-                .with_deferred_chat_ids(vec![11, 12, 13])
-                .with_tokens(&[(MARKED_OUTPUT, MARKED_OUTPUT_ID)])
-                .with_tokens(held),
+        the_pair_is_asked_with_the_stops(MARKED_MODEL, None, held, &sent).await;
+    }
+}
+
+/// A model no card marks and the registry does not know, which the marked
+/// table reads where the gateway's `--tool-call-parser` names the table.
+const NAMED_MODEL: &str = "acme/plain-test";
+
+/// A chat of a model the marked table reads by the gateway's
+/// `--tool-call-parser` alone asks its pair with the ids the model's tokenizer
+/// holds the table's stop texts under and with no other: the ids the table
+/// names are those of the format's own encoding, some other token of this
+/// model's vocabulary, so a tokenizer that holds neither text sends no stop
+/// token id and one that holds one of the two sends that one.
+#[tokio::test]
+async fn a_chat_of_a_model_a_flag_names_the_table_for_asks_its_pair_with_its_own_ids_alone() {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, NAMED_MODEL),
+        None
+    );
+    assert_eq!(::symphony::formats::table_for(NAMED_MODEL), None);
+    let no_stops: [(&str, u32); 0] = [];
+    let none: &[u32] = &[];
+    for (held, sent) in [
+        (MARKED_STOPS.as_slice(), &[7_012, 7_002][..]),
+        (no_stops.as_slice(), none),
+        (&MARKED_STOPS[..1], &[7_012][..]),
+    ] {
+        the_pair_is_asked_with_the_stops(NAMED_MODEL, Some("gpt_oss"), held, sent).await;
+    }
+}
+
+/// A chat of `model` through the router in the encode/prefill/decode mode,
+/// the gateway started with `flag` as its `--tool-call-parser` and the model's
+/// tokenizer holding the texts of `held` as one token each: the marked table
+/// reads the answer, and the prefill and the decode worker are asked with the
+/// stop token ids `sent`.
+async fn the_pair_is_asked_with_the_stops(
+    model: &str,
+    flag: Option<&str>,
+    held: &[(&str, u32)],
+    sent: &[u32],
+) {
+    let mode = Mode::EncodePrefillDecode;
+    let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, flag).await;
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new()
+            .with_chat_template(MARKED_CHAT_TEMPLATE)
+            .expect("chat template")
+            .with_deferred_chat_ids(vec![11, 12, 13])
+            .with_tokens(&[(MARKED_OUTPUT, MARKED_OUTPUT_ID)])
+            .with_tokens(held),
+    );
+    ctx.tokenizer_registry
+        .load(model, model, "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register the tokenizer");
+    let mut asked = Vec::new();
+    for worker_type in roles(mode) {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let engine = ScriptedEngine {
+            output_ids: vec![MARKED_OUTPUT_ID],
+            seen: Some(seen.clone()),
+            fail: None,
+        };
+        let service = Server::builder().add_service(TokenSpeedSchedulerServer::new(engine));
+        let port = serve_on_loopback(service).await.0.port();
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            *worker_type,
+            ModelCard::new(model),
         );
-        ctx.tokenizer_registry
-            .load(MARKED_MODEL, MARKED_MODEL, "mock", || async move {
-                Ok(tokenizer)
-            })
-            .await
-            .expect("register the tokenizer");
-        let mut asked = Vec::new();
-        for worker_type in roles(mode) {
-            let seen = Arc::new(std::sync::Mutex::new(None));
-            let engine = ScriptedEngine {
-                output_ids: vec![MARKED_OUTPUT_ID],
-                seen: Some(seen.clone()),
-                fail: None,
-            };
-            let service = Server::builder().add_service(TokenSpeedSchedulerServer::new(engine));
-            let port = serve_on_loopback(service).await.0.port();
-            register_worker(
-                &ctx,
-                &format!("grpc://127.0.0.1:{port}"),
-                *worker_type,
-                ModelCard::new(MARKED_MODEL),
-            );
-            asked.push((*worker_type, seen));
+        asked.push((*worker_type, seen));
+    }
+    let router = GrpcRouter::new(&ctx, mode).expect("router");
+    let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{model} under {held:?}: {answer}");
+    assert_eq!(
+        parser.as_deref(),
+        Some("symphony"),
+        "{model} under {held:?}: {answer}"
+    );
+    assert_eq!(
+        answer["choices"][0]["finish_reason"], "tool_calls",
+        "{model} under {held:?}: {answer}"
+    );
+    for (worker_type, seen) in asked {
+        if matches!(worker_type, WorkerType::Encode) {
+            continue;
         }
-        let router = GrpcRouter::new(&ctx, mode).expect("router");
-        let (status, parser, answer) = chat(&router, MARKED_MODEL, &HeaderMap::new()).await;
-        assert_eq!(status, StatusCode::OK, "{held:?}: {answer}");
-        assert_eq!(parser.as_deref(), Some("symphony"), "{held:?}: {answer}");
+        let stops = seen
+            .lock()
+            .expect("the recorded request")
+            .take()
+            .and_then(|request| request.sampling_params)
+            .map(|params| params.stop_token_ids);
         assert_eq!(
-            answer["choices"][0]["finish_reason"], "tool_calls",
-            "{held:?}: {answer}"
+            stops.as_deref(),
+            Some(sent),
+            "{worker_type:?} of {model} under {held:?}: {answer}"
         );
-        for (worker_type, seen) in asked {
-            if matches!(worker_type, WorkerType::Encode) {
-                continue;
-            }
-            let stops = seen
-                .lock()
-                .expect("the recorded request")
-                .take()
-                .and_then(|request| request.sampling_params)
-                .map(|params| params.stop_token_ids);
-            assert_eq!(
-                stops.as_deref(),
-                Some(sent.as_slice()),
-                "{worker_type:?} under {held:?}: {answer}"
-            );
-        }
     }
 }
 

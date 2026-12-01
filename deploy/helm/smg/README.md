@@ -177,7 +177,8 @@ setting is ignored there.
 
 `router.parser` picks the parser that reads a chat completion's reasoning and
 tool calls: `symphony` (one table per model family, the gateway's default from
-the release after 1.13.0 on) or `legacy` (the older per-model parsers). Empty,
+the release after 1.13.0 on) or `legacy` (the older per-model parsers; a model
+whose cards mark a table is read by that table under either choice). Empty,
 the default, renders no `--parser`, so the image's own default applies and the
 value is safe on every image. A set value needs a gateway image of 1.13.0 or
 later: the flag arrived in 1.13.0 (with `legacy` as its default there), and an

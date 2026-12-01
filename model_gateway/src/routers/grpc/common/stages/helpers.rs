@@ -1062,13 +1062,19 @@ pub(crate) async fn assemble_prompt_media(
 
 /// The ids of the stop tokens a table sends the engine (`Format::engine_stops`
 /// of the Symphony crate), for the built request to carry ahead of its finalize
-/// step: for each, the id the tokenizer the worker serves holds its text under
-/// and, where that tokenizer holds the text as no single token, the id the
-/// table names, the one of the format's own encoding. Empty for a table that
-/// names none and under `ignore_eos`, which asks the engine to run past its end.
+/// step: for each, the id the tokenizer the worker serves holds its text under.
+/// Where that tokenizer holds the text as no single token, a model that itself
+/// marks the table (`marked_by_the_model`: by its cards or by its name in the
+/// registry, `regular::symphony::marked_by_the_model`) is sent the id the table
+/// names, the one of the format's own encoding; a model a parser name of the
+/// labels or the flags gives the table is sent no id for that stop, since the
+/// format's own id is some other token of its vocabulary. Empty for a table
+/// that names none and under `ignore_eos`, which asks the engine to run past
+/// its end.
 pub(crate) fn table_stop_ids(
     ctx: &RequestContext,
     stops: &[(String, u32)],
+    marked_by_the_model: bool,
     ignore_eos: bool,
 ) -> Vec<u32> {
     let mut ids = Vec::new();
@@ -1082,7 +1088,11 @@ pub(crate) fn table_stop_ids(
             &mut held,
             ctx.tokenizer_arc().as_ref(),
         );
-        let id = held.first().copied().unwrap_or(*own_id);
+        let id = match held.first() {
+            Some(id) => *id,
+            None if marked_by_the_model => *own_id,
+            None => continue,
+        };
         if !ids.contains(&id) {
             ids.push(id);
         }

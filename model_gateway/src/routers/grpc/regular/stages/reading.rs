@@ -514,6 +514,12 @@ pub(crate) struct Decided {
     /// Symphony's assignment, for the response spec; `None` where the legacy
     /// parsers read the response.
     pub assignment: Option<Assignment>,
+    /// Whether the model itself marks the table that reads the response, by
+    /// its cards or by its name in the registry
+    /// (`regular::symphony::marked_by_the_model`), read for a table that names
+    /// stop tokens for the engine (`helpers::table_stop_ids`); `false` for
+    /// every other table, which is not asked.
+    pub marked_by_the_model: bool,
 }
 
 /// What constrains the output, decided on the worker selected for the
@@ -613,6 +619,12 @@ pub(crate) fn decide(
     let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
         together(ctx, model, |labels| labels.grammar_start)
     });
+    // Who marks a table that names stop tokens for the engine, read while the
+    // names are in hand: request building asks nothing again.
+    let marked_by_the_model = assignment
+        .as_ref()
+        .is_some_and(|assignment| !assignment.format.engine_stops().is_empty())
+        && symphony::marked_by_the_model(&names, model);
     ctx.state.parser = Some(match assignment {
         Some(_) => ParserChoice::Symphony,
         None => ParserChoice::Legacy,
@@ -635,6 +647,7 @@ pub(crate) fn decide(
         whole_turn: decided.whole_turn,
         first_token: decided.first_token,
         assignment,
+        marked_by_the_model,
     })
 }
 

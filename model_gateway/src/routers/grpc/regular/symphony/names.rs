@@ -186,13 +186,8 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
     if let Some(table) = names.labels.table {
         return Decision::Table(format_of(table, model));
     }
-    if let Some(decided) = decided_by(&names.labels, model) {
+    if let Some(decided) = named(names, model) {
         return decided;
-    }
-    if flags_read_first(names.flags) {
-        if let Some(decided) = decided_by(names.flags, model) {
-            return decided;
-        }
     }
     match for_model_shared(model) {
         Some(format) => Decision::Table(format),
@@ -226,6 +221,30 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
             },
         },
     }
+}
+
+/// What the names decide for `model` ahead of the registry ([`decision`]): the labels', else the
+/// flags' where they read first ([`flags_read_first`]); `None` when neither selects anything,
+/// which leaves the decision to the registry.
+fn named(names: &ModelNames<'_>, model: &str) -> Option<Decision> {
+    if let Some(decided) = decided_by(&names.labels, model) {
+        return Some(decided);
+    }
+    if flags_read_first(names.flags) {
+        return decided_by(names.flags, model);
+    }
+    None
+}
+
+/// Whether `model` itself marks the table [`decision`] reads it with: the facts of its cards
+/// mark one, or no name of the labels or the flags decides ([`named`]) and the registry knows
+/// the model by its name. `false` where a name decides, the name of the same table too; where
+/// the registry does not know the model's name, so that a name's table or the table of an alias
+/// reads it; and where no table reads it. Request building asks it for a table that names stop
+/// tokens: the ids of the format's own encoding stand in only for a model that marks the table
+/// (`helpers::table_stop_ids`).
+pub(crate) fn marked_by_the_model(names: &ModelNames<'_>, model: &str) -> bool {
+    names.labels.table.is_some() || (named(names, model).is_none() && table_for(model).is_some())
 }
 
 /// What one source's names decide for `model` ahead of the registry ([`decision`]): the response

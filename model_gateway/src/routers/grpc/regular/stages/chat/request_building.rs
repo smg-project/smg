@@ -197,6 +197,7 @@ impl ChatRequestBuildingStage {
             whole_turn,
             first_token,
             assignment,
+            marked_by_the_model,
         } = reading::decide(
             ctx,
             symphony::Asks::Chat(&chat_request),
@@ -228,13 +229,16 @@ impl ChatRequestBuildingStage {
         let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
         // The stop tokens the table that reads the response sends the engine:
-        // none for a table that names none, none under `ignore_eos`.
+        // none for a table that names none, none under `ignore_eos`; the ids
+        // of the format's own encoding stand in only for a model that itself
+        // marks the table.
         let engine_stop_ids = assignment
             .as_ref()
             .map(|assignment| {
                 helpers::table_stop_ids(
                     ctx,
                     assignment.format.engine_stops(),
+                    marked_by_the_model,
                     chat_request.ignore_eos,
                 )
             })
