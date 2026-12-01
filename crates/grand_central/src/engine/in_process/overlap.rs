@@ -1817,14 +1817,20 @@ impl Table {
     /// reported stands in the record alone. The time itself is the read's
     /// to ask ([`Self::read_record`]).
     fn recorded(&self, kind: HashKind, reader: Reader, row: Option<u32>) -> bool {
-        Self::every_worker(kind, reader) || self.past_index(row)
+        match (kind, row) {
+            (HashKind::Text, _) => true,
+            (HashKind::Token, _) if reader.hears_every_worker() => true,
+            (HashKind::Token, _) if self.index_alone() => false,
+            (HashKind::Token, Some(row)) => !is_set(&self.heard, row as usize),
+            (HashKind::Token, None) => self.unheard_any,
+        }
     }
 
-    /// The half of the rule ([`Self::recorded`]) that asks no worker:
-    /// whether the record speaks for every worker of the list, on a
-    /// request hashed by windows of its text, and to a reader that hears
-    /// every worker. A read that asks the rule of many workers asks this
-    /// half once, ahead of them ([`Self::read_record`]).
+    /// The rule's arms that ask no worker ([`Self::recorded`]): whether
+    /// the record speaks for every worker of the list, on a request hashed
+    /// by windows of its text, and to a reader that hears every worker. A
+    /// read that asks the rule of many workers asks these once, ahead of
+    /// them ([`Self::read_record`]).
     #[inline(always)]
     fn every_worker(kind: HashKind, reader: Reader) -> bool {
         match kind {
@@ -1833,18 +1839,14 @@ impl Table {
         }
     }
 
-    /// The half of the rule ([`Self::recorded`]) that asks the index's
-    /// word, where the first half says no ([`Self::every_worker`]): the
-    /// record speaks where the index does not decide the request alone,
-    /// for the worker at `row` the index holds no block for, and with
-    /// `None` where it holds none for some worker of the list.
+    /// The rule's arms behind those ([`Self::every_worker`]) for the
+    /// worker at `row`: the record speaks for it where the index does not
+    /// decide the request alone and holds no block for it. The rule itself
+    /// keeps its one statement ([`Self::recorded`]): the read that asks
+    /// in two parts holds the two equal.
     #[inline(always)]
-    fn past_index(&self, row: Option<u32>) -> bool {
-        !self.index_alone()
-            && match row {
-                Some(row) => !is_set(&self.heard, row as usize),
-                None => self.unheard_any,
-            }
+    fn past_index(&self, row: u32) -> bool {
+        !self.index_alone() && !is_set(&self.heard, row as usize)
     }
 
     /// [`Self::recorded`], with the word of an accounting time: the record
@@ -2320,8 +2322,15 @@ impl Table {
         // of the holders the walk asks of.
         let every = Self::every_worker(facts.hash_kind, reader);
         let usable = |id: WorkerId| {
-            self.row_by_id(id)
-                .is_some_and(|row| every || self.past_index(Some(row)))
+            self.row_by_id(id).is_some_and(|row| {
+                let speaks = every || self.past_index(row);
+                debug_assert_eq!(
+                    speaks,
+                    self.recorded(facts.hash_kind, reader, Some(row)),
+                    "the read's two parts are the rule"
+                );
+                speaks
+            })
         };
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
