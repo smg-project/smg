@@ -161,14 +161,22 @@ fn merge_roots(roots: Vec<ChatMessage>) -> Option<ChatMessage> {
 
 /// Two contents as one: texts joined by a blank line (an empty text adds
 /// nothing); when either is a parts list, the parts of both in order, a text
-/// as one text part.
+/// as one text part. The second text is appended to the first in place: a
+/// new text for every join would copy the text gathered so far once for each
+/// message that follows.
 fn join_content(first: MessageContent, second: MessageContent) -> MessageContent {
     match (first, second) {
         (MessageContent::Text(first), MessageContent::Text(second)) => {
             MessageContent::Text(match (first.is_empty(), second.is_empty()) {
                 (true, _) => second,
                 (_, true) => first,
-                (false, false) => format!("{first}\n\n{second}"),
+                (false, false) => {
+                    let mut joined = first;
+                    joined.reserve(second.len() + 2);
+                    joined.push_str("\n\n");
+                    joined.push_str(&second);
+                    joined
+                }
             })
         }
         (first, second) => {
