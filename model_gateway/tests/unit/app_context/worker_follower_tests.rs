@@ -651,8 +651,9 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
 /// put: the registry stores its answers of the spec ahead of it. A
 /// retirement can wait for a store's timer and walks each tree it empties,
 /// and a request reads the stored answers meanwhile. So while a retirement
-/// is held at the trees' stores, the registry already answers that the
-/// pushed spec keeps a sample.
+/// is held at the trees' stores, the registry already answers the text
+/// question as the pushed spec does. The engine answers by then that the
+/// spec keeps a sample: that word turns at the apply.
 #[tokio::test]
 async fn the_registry_stores_its_answers_ahead_of_a_pushed_specs_retirement() {
     use std::collections::BTreeMap;
@@ -673,39 +674,43 @@ async fn the_registry_stores_its_answers_ahead_of_a_pushed_specs_retirement() {
     let engine = policies.engine().expect("the gateway's own engine");
     let start = in_force(&app).0;
 
-    // The settings' own spec for a cache-aware policy, keeping every
-    // `sample`th decision.
+    // The settings' own spec for `policy`, keeping every `sample`th
+    // decision.
     let stages = StageRegistry::builtin();
-    let cached = RouterConfig {
-        policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 1, 4096),
-        ..config.clone()
-    };
-    let sampling = |number: u64, sample: u32| {
-        let (mut document, _) = cached
+    let sampling = |policy: PolicyConfig, number: u64, sample: u32| {
+        let settings = RouterConfig {
+            policy,
+            ..config.clone()
+        };
+        let (mut document, _) = settings
             .hosted_policy_with_labels(&BTreeMap::new(), number, &stages)
             .expect("the settings' own spec");
         document.explain.sample = sample;
-        let spec = cached
+        let spec = settings
             .hosted_policy(&document, &stages)
             .expect("the spec with its sample");
         (document, spec)
     };
 
-    // The first push lends the trees, and keeps no sample.
-    let (document, spec) = sampling(start + 1, 0);
+    // The first push is a cache-aware spec's: it lends the trees and reads
+    // a request's text, and keeps no sample.
+    let cached = PolicyConfig::cache_aware(0.5, 32, 1.1, 1, 4096);
+    let (document, spec) = sampling(cached, start + 1, 0);
     let put = policies.put_pushed(engine, workers, document, spec);
-    assert!(put.is_ok() && !policies.keeps_sample());
+    assert!(put.is_ok() && !engine.keeps_sample());
+    assert!(policies.any_policy_needs_request_text(None));
     let trees = policies.lent_trees().expect("the pushed spec lent them");
 
-    // The second is put on a thread of its own, with the stores held.
-    let (document, spec) = sampling(start + 2, 1);
+    // The second reads no text and keeps a sample. It is put on a thread
+    // of its own, with the stores held.
+    let (document, spec) = sampling(PolicyConfig::RoundRobin, start + 2, 1);
     let held = trees.hold_stores();
     let putting = {
         let (policies, workers) = (Arc::clone(policies), Arc::clone(workers));
         std::thread::spawn(move || policies.put_pushed(engine, &workers, document, spec))
     };
     until("the stored answer of the pushed spec", || {
-        policies.keeps_sample()
+        engine.keeps_sample() && !policies.any_policy_needs_request_text(None)
     })
     .await;
     assert!(!putting.is_finished(), "the retirement waits at the stores");
@@ -752,10 +757,7 @@ async fn a_decision_kept_behind_a_push_is_found_by_the_id_the_response_shows() {
     let context = Arc::new(context);
     let (policies, workers) = (&context.policy_registry, &context.worker_registry);
     let engine = policies.engine().expect("the gateway's own engine");
-    assert!(
-        !policies.keeps_sample(),
-        "the start's spec keeps no decision"
-    );
+    assert!(!engine.keeps_sample(), "the start's spec keeps no decision");
 
     let (url, sent) = counting_worker().await;
     let worker = BasicWorkerBuilder::new(url)
@@ -798,7 +800,7 @@ async fn a_decision_kept_behind_a_push_is_found_by_the_id_the_response_shows() {
             .expect("the spec with its sample");
         let put = policies.put_pushed(engine, workers, document, spec);
         assert!(put.is_ok(), "the engine's next number");
-        assert_eq!(policies.keeps_sample(), sample != 0);
+        assert_eq!(engine.keeps_sample(), sample != 0);
     };
     // The read of the decision kept under `id`: its status.
     let read = |id: &str| {
@@ -1321,7 +1323,8 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
             pd_pairing_mode: PdPairingMode::Strict,
             ..RouterConfig::default()
         };
-        // Until the first push the pairing word is the start's.
+        // A registry under an address whose engine is not made yet
+        // answers the start's setting.
         let start = PolicyRegistry::of_config(&config);
         assert_eq!(start.pd_pairing_mode(), PdPairingMode::Strict);
         let app = AppContext::from_config(config, 60, None, None)
@@ -2033,4 +2036,90 @@ async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_her
     let joined = tokio::task::spawn_blocking(move || serving.join());
     let ended = joined.await.expect("the join is waited for");
     ended.expect("the controller's thread ends");
+}
+
+/// The settings of a gateway of round robin that pairs by `pairing`: of
+/// many routers (`many_routers`), whose settings plan a pair, or a regular
+/// gateway of one router, whose settings plan none.
+fn pairing_by(pairing: PdPairingMode, many_routers: bool) -> RouterConfig {
+    use crate::config::types::PolicyConfig;
+
+    RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::RoundRobin,
+        enable_igw: many_routers,
+        pd_pairing_mode: pairing,
+        ..RouterConfig::default()
+    }
+}
+
+/// A gateway that pairs strictly by its settings ([`pairing_by`]), under a
+/// controller's address nobody serves: the keeper dials, and waits, and no
+/// spec is pushed.
+async fn strict_under_an_absent_controller(many_routers: bool) -> AppContext {
+    let config = RouterConfig {
+        grand_central_address: Some("127.0.0.1:1".to_owned()),
+        ..pairing_by(PdPairingMode::Strict, many_routers)
+    };
+    AppContext::from_config(config, 60, None, None)
+        .await
+        .expect("the gateway starts")
+}
+
+/// Puts in force on `app`'s engine, by hand, the settings' own spec of a
+/// gateway of many routers that pairs by `pairing`: a spec that plans a
+/// pair, and so states the word.
+fn push_a_spec_that_pairs_by(app: &AppContext, pairing: PdPairingMode) {
+    use std::collections::BTreeMap;
+
+    let settings = pairing_by(pairing, true);
+    let stages = StageRegistry::builtin();
+    let (document, _) = settings
+        .hosted_policy_with_labels(&BTreeMap::new(), in_force(app).0 + 1, &stages)
+        .expect("the settings' own spec");
+    let spec = settings
+        .hosted_policy(&document, &stages)
+        .expect("the checked spec");
+    let (policies, workers) = (&app.policy_registry, &app.worker_registry);
+    let engine = policies.engine().expect("the gateway's own engine");
+    let put = policies.put_pushed(engine, workers, document, spec);
+    assert!(put.is_ok(), "the engine's next number");
+}
+
+/// Under a controller's address the pairing word in force is the engine's
+/// own word of its spec in force. Until the first push that spec is the
+/// start's. A gateway of many routers plans a pair, so its start's spec
+/// states this gateway's own setting: one that pairs strictly by its
+/// settings reads strict off its engine ahead of any push. A pushed spec
+/// then says its own word.
+#[tokio::test]
+async fn under_an_address_the_starts_pairing_word_stands_until_the_first_push() {
+    use smg_grand_central::document::Pairing;
+
+    let app = strict_under_an_absent_controller(true).await;
+    let policies = &app.policy_registry;
+    let engine = policies.engine().expect("the gateway's own engine");
+    assert_eq!(engine.pairing(), Pairing::Strict, "the start's spec");
+    assert_eq!(policies.pd_pairing_mode(), PdPairingMode::Strict);
+
+    push_a_spec_that_pairs_by(&app, PdPairingMode::Lenient);
+    assert_eq!(engine.pairing(), Pairing::Lenient);
+    assert_eq!(policies.pd_pairing_mode(), PdPairingMode::Lenient);
+}
+
+/// A regular gateway of one router plans no pair. Its start's spec states
+/// no pairing word and says the plan's default, whatever this gateway's own
+/// setting says: under an address such a gateway reads lenient ahead of any
+/// push, beside a setting that pairs strictly. No route of such a gateway
+/// reads the word, and its readiness judges nothing by it: a pipeline is
+/// judged in the encode mode alone, whose start plans a pair. A pushed spec
+/// says its own word there as everywhere.
+#[tokio::test]
+async fn a_start_that_plans_no_pair_says_the_plans_default_until_the_first_push() {
+    let app = strict_under_an_absent_controller(false).await;
+    let policies = &app.policy_registry;
+    assert_eq!(policies.pd_pairing_mode(), PdPairingMode::Lenient);
+
+    push_a_spec_that_pairs_by(&app, PdPairingMode::Strict);
+    assert_eq!(policies.pd_pairing_mode(), PdPairingMode::Strict);
 }

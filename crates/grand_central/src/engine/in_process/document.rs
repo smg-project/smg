@@ -42,7 +42,7 @@ use super::{
     next_applied, InProcess, PoolMembers,
 };
 use crate::{
-    document::spec::AppliedSpec,
+    document::spec::{AppliedSpec, Pairing},
     engine::{
         decision::{Decision, PairSide, ShadowKind},
         explain::{
@@ -249,6 +249,34 @@ pub(super) enum SingleFirst {
     Target,
 }
 
+/// The bits of [`InForce::words`] that say the document's pairing: one of
+/// [`OFF`], [`LENIENT`] and [`STRICT`].
+const PAIRING: u8 = 0b11;
+/// [`Pairing::Off`] in the bits of [`PAIRING`].
+const OFF: u8 = 0;
+/// [`Pairing::Lenient`] in the bits of [`PAIRING`].
+const LENIENT: u8 = 1;
+/// [`Pairing::Strict`] in the bits of [`PAIRING`].
+const STRICT: u8 = 2;
+/// The bit of [`InForce::words`] that is set where the document keeps a
+/// sample of its decisions.
+const SAMPLES: u8 = 0b100;
+
+/// The pairing the byte `words` says ([`InForce::words`]).
+pub(super) const fn pairing_of(words: u8) -> Pairing {
+    match words & PAIRING {
+        OFF => Pairing::Off,
+        STRICT => Pairing::Strict,
+        _ => Pairing::Lenient,
+    }
+}
+
+/// Whether the byte `words` says that its document keeps a sample
+/// ([`InForce::words`]).
+pub(super) const fn samples_of(words: u8) -> bool {
+    words & SAMPLES != 0
+}
+
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -308,6 +336,20 @@ impl InForce {
             named,
             thread_keeps_under: applied,
         }
+    }
+
+    /// The two words of the document that an engine's host reads by one
+    /// load, in one byte ([`InProcess::pairing`],
+    /// [`InProcess::keeps_sample`]): the pairing in the bits of
+    /// [`PAIRING`], and [`SAMPLES`] where the document keeps a sample
+    /// ([`Self::samples`]).
+    pub(super) fn words(&self) -> u8 {
+        let pairing = match self.spec.pairing() {
+            Pairing::Off => OFF,
+            Pairing::Lenient => LENIENT,
+            Pairing::Strict => STRICT,
+        };
+        pairing | if self.samples { SAMPLES } else { 0 }
     }
 
     /// What decides a request of the binding at `binding` that names the
@@ -1001,7 +1043,7 @@ impl InProcess {
         if let Some(ids) = &ids {
             self.told(&new, &Membership::Snapshot(ids));
         }
-        let number = next.applied;
+        let (number, words) = (next.applied, next.words());
         self.document.store(next);
         // The document first, its number second: an entry that reads the
         // new number finds the new document in the cell. Until the number
@@ -1011,6 +1053,10 @@ impl InProcess {
         // the standing document under the new number, keep it, and read
         // the cell again at its next entry.
         self.applied.store(number, Ordering::Release);
+        // The two words a host reads by one load, behind the number: an
+        // entry made behind a read of the next word finds the next
+        // document.
+        self.words.store(words, Ordering::Release);
         self.members.owe_read();
         self.loads.handed_again();
         Ok(())
