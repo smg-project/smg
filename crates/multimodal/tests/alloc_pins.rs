@@ -1,5 +1,6 @@
 //! Allocation pins of the media pipeline, per image class and stage: what the decode,
-//! the frame copy the gateway makes before the processor, the one-pass preprocess into
+//! a copy of the decoded frame (the gateway borrows its frames and makes none; the pin
+//! holds what one costs a caller that makes it), the one-pass preprocess into
 //! the wire's dtype and the move of the wire bytes allocate today, counted by a global
 //! allocator. A pin holds the count where it stands, so a copy that comes back (or a new
 //! one) fails the test; it is lowered on purpose when a copy goes.
@@ -240,8 +241,9 @@ fn measure(processor: &dyn VisionPreProcessor, class: &Class) -> Measured {
 ///   decoder (`Frames`): each takes an eight-bit frame of 256 KiB or more from the buffer
 ///   pool, where the warm pass left one. The calls are not pinned: they differ between the
 ///   two decoders in their bookkeeping.
-/// - copy: one call, one large buffer: the gateway's per-frame clone before the processor
-///   (the first copy to go; its pin falls to zero calls when it does).
+/// - copy: one call, one large buffer: a clone of the decoded frame, made by this test.
+///   The gateway borrows the frame's own pixels and makes no such copy; the pin holds
+///   what one costs a caller that makes it.
 /// - preprocess: the calls of the resize, the layout and the wire write of one image, one
 ///   count per resize row path (`Calls`), and the large buffers among them (the same
 ///   under either decoder and on either path: both hand the processor RGB8 pixels).
@@ -794,5 +796,136 @@ fn a_jpeg_s_header_read_copies_no_file() {
         count.bytes < file.len() / 8,
         "the header read of a JPEG allocates a fraction of the file: {count:?} for {} bytes",
         file.len()
+    );
+}
+
+/// A float tensor asked as `float32` is its own wire: the consuming write hands the
+/// tensor's storage out and allocates nothing, where a copy takes a buffer of the wire's
+/// size; the payload over it costs its owner record alone, and holds the bytes a write
+/// copies out. Pinned on a little-endian target alone: elsewhere the write copies.
+#[cfg(target_endian = "little")]
+#[test]
+fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
+    let _window = window();
+    // Every task on this thread: no pool thread allocates into a measured window.
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    // Five tiles of 336 by 336 in three channels: the float batch of a tiled processor.
+    let tensor = ndarray::Array4::from_shape_fn((5, 3, 336, 336), |(n, c, y, x)| {
+        (n * 7 + c * 5 + y * 3 + x) as f32 * 0.125 - 40.0
+    });
+    let storage = tensor.as_ptr().cast::<u8>();
+    let input = EncoderInput::from(tensor);
+    let written = input.write_as(EncoderDtype::Float32);
+    let (wire, write) = counted(|| {
+        input
+            .into_wire_bytes_as(EncoderDtype::Float32)
+            .expect("wire")
+    });
+    assert_eq!(
+        (write.calls, write.large),
+        (0, 0),
+        "the float32 write of a float tensor allocates no wire"
+    );
+    assert_eq!(wire.as_ptr(), storage, "the wire is the tensor's storage");
+    let (payload, send) = counted(|| wire.into_payload());
+    assert_eq!(
+        (send.calls, send.large),
+        (1, 0),
+        "the payload costs its owner record alone"
+    );
+    assert_eq!(payload.as_ptr(), storage);
+    assert!(
+        payload.as_ref() == written.as_slice(),
+        "the payload differs from the written bytes"
+    );
+    buffer_pool::recycle(written);
+    // This thread keeps no float buffer: the payload's drop lays the storage on the float
+    // pool's shelf, which is emptied here so that a later pin finds nothing on it.
+    drop(payload);
+    empty_the_float_shelf();
+}
+
+/// Empties the float pool's shelf by the call a host makes on a period: the second call
+/// in a row frees what the first set aside (the buffer pool's idle buffers with it).
+#[cfg(target_endian = "little")]
+fn empty_the_float_shelf() -> usize {
+    buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
+}
+
+/// A tiled float batch that is preprocessed on one thread and sent from another comes
+/// round: the sending thread keeps no float buffer, so its drop of the payload lays the
+/// batch's storage on the float pool's shelf, and the next batch of the preprocessing
+/// thread is written into that storage where it allocated its own. The call a host
+/// makes on a period empties the shelf: two of them in a row free the shelved batch.
+/// Pinned on a little-endian target alone: elsewhere the batch is copied into its wire.
+#[cfg(target_endian = "little")]
+#[test]
+fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
+    // Only this pin uses the processor: its import is gated with the pin.
+    use llm_multimodal::vision::processors::LlavaNextProcessor;
+
+    let _window = window();
+    // Every task on this thread: no pool thread allocates into a measured window.
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    empty_the_float_shelf();
+    let processor = LlavaNextProcessor::default();
+    // Five tiles of 336 by 336 in three channels: a float batch of 6.5 MiB.
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1080, 1080, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let batch = || {
+        processor
+            .preprocess(&[&image])
+            .expect("preprocess")
+            .encoder_input
+    };
+    // The batch leaves as its own wire and ends as a sent request's does: its payload is
+    // dropped on a thread that never preprocesses. Returns where its storage stood.
+    let sent = |input: EncoderInput| {
+        let payload = input
+            .into_wire_bytes_as(EncoderDtype::Float32)
+            .expect("wire")
+            .into_payload();
+        let (storage, len) = (payload.as_ptr() as usize, payload.len());
+        std::thread::spawn(move || drop(payload))
+            .join()
+            .expect("the sending thread");
+        (storage, len)
+    };
+    // The warm pass ends by a plain drop, so the counted pass behind it finds no float
+    // buffer kept anywhere and allocates its batch.
+    drop(batch());
+    let (first, alone) = counted(batch);
+    let (storage, len) = sent(first);
+    let (second, behind) = counted(batch);
+    assert_eq!(
+        behind.large,
+        alone.large - 1,
+        "the batch behind a sent one allocates no storage of its own"
+    );
+    // Nothing is idle behind two trims, so what the next two free is the shelf's alone.
+    empty_the_float_shelf();
+    assert_eq!(
+        empty_the_float_shelf(),
+        0,
+        "nothing is idle while the batch is out"
+    );
+    assert_eq!(
+        sent(second),
+        (storage, len),
+        "it is the sent batch's storage"
+    );
+    assert_eq!(
+        empty_the_float_shelf(),
+        len,
+        "two trims in a row free the shelved batch"
     );
 }

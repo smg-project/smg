@@ -44,6 +44,7 @@ use super::qwen_vl_base::pixel_norm;
 use crate::vision::{
     preprocessor_config::PreProcessorConfig,
     processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+    scratch,
     transforms::{
         center_crop, crop_rgb, expand_to_square, extend_planes_by_table, mean_to_rgb, paste_rgb,
         pil_to_filter, resize, resize_bicubic_torch_aa, resize_bicubic_torch_aa_cropped,
@@ -957,7 +958,9 @@ fn batch_patches<'a>(
         return Err(TransformError::EmptyBatch);
     };
     let patch_len = 3 * h as usize * w as usize;
-    let mut data = Vec::with_capacity(num_images * max_patches * patch_len);
+    // From the float pool: the batch is sent from another thread than this
+    // one, and its storage comes round by the pool's shelf.
+    let mut data = scratch::take_f32_cap(num_images * max_patches * patch_len);
     for samples in samples_per_image {
         for sample in samples {
             // The first patch's pixels are the ones its shape was read from.
