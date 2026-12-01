@@ -739,3 +739,53 @@ fn an_inline_declaration_meets_the_first_standing_tool_of_its_name() {
     assert_eq!(second_box.len(), 1);
     assert_eq!(second_box[0]["description"], "second");
 }
+
+/// Where a standing namespace holds a member name twice, an inline member of
+/// that name meets the first and leaves the second.
+#[test]
+fn an_inline_member_meets_the_first_standing_member_of_its_name() {
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "box",
+                "description": "",
+                "tools": [
+                    declared_function("a", "first"),
+                    declared_function("a", "second")
+                ]
+            }
+        ],
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "inline")]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    let members = tools[0]["tools"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["description"], "inline");
+    assert_eq!(members[1]["description"], "second");
+}
