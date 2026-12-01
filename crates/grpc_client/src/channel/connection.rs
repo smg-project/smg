@@ -401,6 +401,18 @@ impl Wake for ClockWaker {
     }
 }
 
+/// A clock waker over `task` whose first ask is spent, and the question its
+/// connection puts to it: whether the clock is to be asked.
+#[cfg(test)]
+pub(super) fn spent_clock_waker(task: Waker) -> (Waker, impl Fn() -> bool + Send + Sync) {
+    let clock = Arc::new(ClockWaker {
+        woke: AtomicBool::new(false),
+        task,
+    });
+    let asked = Arc::clone(&clock);
+    (Waker::from(clock), move || asked.takes_wake())
+}
+
 /// Drives one connection to its end: the socket future, with a ping every
 /// `interval` and the connection dropped when its pong is `timeout` late,
 /// which `end` records first. Dropping it fails the connection's streams

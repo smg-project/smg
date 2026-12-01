@@ -20,8 +20,8 @@ use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
     connection::{
-        drive, open, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW, KEEPALIVE_INTERVAL,
-        KEEPALIVE_TIMEOUT, STREAM_WINDOW,
+        drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
+        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
@@ -1088,6 +1088,50 @@ async fn a_clock_turned_away_on_a_spent_budget_is_asked_again() {
         pings.load(Ordering::SeqCst)
     );
     driven.abort();
+}
+
+/// A task waker that puts its clock waker's question inside its own wake.
+#[derive(Default)]
+struct AsksInsideItsWake {
+    question: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    asked: AtomicUsize,
+    told_yes: AtomicUsize,
+}
+
+impl std::task::Wake for AsksInsideItsWake {
+    fn wake(self: Arc<Self>) {
+        if let Some(question) = self.question.get() {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if question() {
+                self.told_yes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// A clock waker notes its wake before it wakes the connection's task: a
+/// task that is polled on another thread the moment it is woken finds the
+/// clock to ask. The task waker of the test asks inside its own wake, which
+/// is the earliest such a poll can run.
+#[test]
+fn a_clock_waker_notes_its_wake_before_it_wakes_the_task() {
+    let task = Arc::new(AsksInsideItsWake::default());
+    let (clock, question) = spent_clock_waker(std::task::Waker::from(Arc::clone(&task)));
+    assert!(!question(), "the first ask of the clock waker is spent");
+    assert!(task.question.set(Box::new(question)).is_ok());
+
+    clock.wake_by_ref();
+
+    assert_eq!(
+        task.asked.load(Ordering::SeqCst),
+        1,
+        "the task is woken once"
+    );
+    assert_eq!(
+        task.told_yes.load(Ordering::SeqCst),
+        1,
+        "the wake is noted before the task is woken"
+    );
 }
 
 // --- transport faults under a call ---------------------------------------
