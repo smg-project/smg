@@ -91,6 +91,8 @@ pub struct WorkerDescriptor {
 struct UrlClaims {
     /// Local registrations which have reserved a URL but have no worker yet.
     pending: HashSet<String>,
+    /// Successful POST ids kept for polling a normalized worker or its ranks.
+    completed_aliases: HashSet<String>,
     /// Imports a local registration can take over under an equivalent spelling.
     guarded_imports: HashMap<String, WorkerId>,
 }
@@ -2302,6 +2304,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// the same URL return the same ID. Emits no events.
     pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
         let mut claims = self.url_claims.write();
+        if claims.completed_aliases.remove(url) {
+            claims.pending.insert(url.to_owned());
+        }
         self.url_to_id
             .entry(url.to_owned())
             .or_insert_with(|| {
@@ -2309,6 +2314,16 @@ impl<G: Generation> WorkerRegistry<G> {
                 WorkerId::new()
             })
             .clone()
+    }
+
+    /// The POST owning this reservation finished. Its polling URL can differ
+    /// from the URL of the registered worker or its data-parallel ranks.
+    pub fn finish_reservation(&self, url: &str, id: &WorkerId) {
+        let mut claims = self.url_claims.write();
+        if self.get_id_by_url_or_reservation(url).as_ref() == Some(id) && claims.pending.remove(url)
+        {
+            claims.completed_aliases.insert(url.to_owned());
+        }
     }
 
     /// Drop a reservation from [`Self::reserve_id_for_url`] whose worker never
@@ -2321,6 +2336,7 @@ impl<G: Generation> WorkerRegistry<G> {
             return;
         }
         claims.pending.remove(url);
+        claims.completed_aliases.remove(url);
         self.url_to_id
             .remove_if(url, |_, id| !self.workers.contains_key(id));
     }
@@ -2740,16 +2756,46 @@ impl<G: Generation> WorkerRegistry<G> {
             // The publisher's id is locked. No URL is bound to it until both
             // that id and the worker's published addresses have proved free.
             let mut claims = self.url_claims.write();
+            let mut retired_aliases = Vec::new();
             if self.url_to_id.iter().any(|entry| {
-                *entry.value() == worker_id
-                    || Scheme::matching_worker_urls(entry.key(), url)
+                let same_id = *entry.value() == worker_id;
+                let same_url = Scheme::matching_worker_urls(entry.key(), url)
                     || (published_url != url
-                        && Scheme::matching_worker_urls(entry.key(), published_url))
+                        && Scheme::matching_worker_urls(entry.key(), published_url));
+                if !same_id && !same_url {
+                    return false;
+                }
+                // A finished POST keeps its raw URL for GET /workers/{id} and a
+                // subsequent POST. It holds an endpoint only while its worker or
+                // ranks still stand there. Distinct explicit transports stay distinct.
+                if !claims.completed_aliases.contains(entry.key()) {
+                    return true;
+                }
+                let serves = |address: &str| {
+                    self.workers.iter().any(|worker| {
+                        let base = worker
+                            .metadata()
+                            .spec
+                            .dp_base_url
+                            .as_deref()
+                            .unwrap_or(worker.url());
+                        Scheme::matching_worker_urls(base, address)
+                    })
+                };
+                if serves(entry.key()) {
+                    return same_id || serves(url);
+                }
+                retired_aliases.push(entry.key().clone());
+                false
             }) {
                 drop(claims);
                 drop(_guard);
                 self.forget_lock_of_missing(&worker_id, lock);
                 return None;
+            }
+            for alias in retired_aliases {
+                self.url_to_id.remove(&alias);
+                claims.completed_aliases.remove(&alias);
             }
             self.url_to_id.insert(url.to_owned(), worker_id.clone());
             claims
@@ -3574,22 +3620,22 @@ impl<G: Generation> WorkerRegistry<G> {
         state: &RemoteWorkerState,
         can_install: &mut impl FnMut(&Arc<dyn Worker>) -> bool,
     ) -> Option<Arc<dyn Worker>> {
-        if self
-            .import_records
-            .get(import_id)
-            .is_some_and(|record| record.from_spec)
-        {
-            self.record_import_version(import_id, state.version);
+        let record = ImportRecord {
+            version: state.version,
+            from_spec: false,
+        };
+        // A no-spec publication retained by a spec-built worker advances the same
+        // record a replacement reads and writes under the worker's mutation lock.
+        let (rebuild, _) = self.transition_under_lock(import_id, None, |_| {
+            (self.import_rebuild_wanted(import_id, record), None)
+        })?;
+        if !rebuild {
             return None;
         }
         let replacement: Arc<dyn Worker> = Arc::new(self.import_from(state, None));
         if !can_install(&replacement) {
             return Some(replacement);
         }
-        let record = ImportRecord {
-            version: state.version,
-            from_spec: false,
-        };
         if self.replace_inner(import_id, replacement, None, None, Some(record)) {
             tracing::info!(
                 worker_id = %import_id.as_str(),

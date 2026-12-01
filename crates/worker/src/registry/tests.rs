@@ -1487,6 +1487,33 @@ fn a_newer_state_whose_spec_does_not_decode_here_keeps_the_import_as_built() {
 }
 
 #[test]
+fn a_newer_no_spec_publication_orders_with_spec_replacements() {
+    let registry = WorkerRegistry::new();
+    let url = "http://remote:8080";
+    let publication = |version, model: &str| {
+        let mut state = remote_state(
+            "peer",
+            url,
+            true,
+            spec_bytes(url, model, WorkerType::Regular),
+        );
+        state.version = version;
+        state
+    };
+    registry.on_remote_worker_state(&publication(1, "first"));
+    let mut no_spec = remote_state("peer", url, true, vec![]);
+    no_spec.version = 4;
+    registry.with_another_write_before_the_lock(
+        |registry| registry.on_remote_worker_state(&no_spec),
+        |registry| registry.on_remote_worker_state(&publication(2, "second")),
+    );
+    registry.on_remote_worker_state(&publication(3, "stale"));
+    assert_eq!(registry.get_by_url(url).unwrap().model_id(), "second");
+    let id = registry.get_id_by_url(url).unwrap();
+    assert_eq!(registry.import_records.get(&id).unwrap().version, 4);
+}
+
+#[test]
 fn a_newer_state_without_a_usable_spec_rebuilds_a_minimal_import() {
     // The import is the minimal worker already (the first state this node
     // saw carried no spec): a replacement without a usable spec rebuilds it
@@ -1900,7 +1927,7 @@ fn test_url_lookup_returns_none_for_bare_host_port_with_no_match() {
 #[test]
 fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
     let registry = WorkerRegistry::new();
-    let _reserved = registry.reserve_id_for_url("orphan:8080");
+    let reserved = registry.reserve_id_for_url("orphan:8080");
 
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://orphan:8080")
@@ -1910,6 +1937,16 @@ fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
             .build(),
     );
     let live_id = registry.register(worker).unwrap();
+    // Completing a different POST cannot release this reservation. The original
+    // id stays pollable after its own successful registration under a new URL.
+    registry.finish_reservation("orphan:8080", &live_id);
+    assert!(registry.has_pending_reservation("orphan:8080"));
+    registry.finish_reservation("orphan:8080", &reserved);
+    assert!(!registry.has_pending_reservation("orphan:8080"));
+    assert_eq!(
+        registry.get_url_by_id(&reserved).as_deref(),
+        Some("orphan:8080")
+    );
 
     assert_eq!(registry.get_id_by_url("orphan:8080"), Some(live_id.clone()));
     assert!(registry
@@ -1917,6 +1954,54 @@ fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
         .is_some_and(|w| w.url() == "grpc://orphan:8080"));
     assert!(registry.remove_by_url("orphan:8080").is_some());
     assert!(registry.get(&live_id).is_none());
+
+    // The exact retry reuses and re-arms the old id. Once it ends, the
+    // polling alias alone cannot block a mesh publisher at this address.
+    assert_eq!(registry.reserve_id_for_url("orphan:8080"), reserved);
+    assert!(registry.has_pending_reservation("orphan:8080"));
+    let peer = remote_state("peer", "grpc://orphan:8080", true, vec![]);
+    registry.on_remote_worker_state_if(&peer, |_| true);
+    assert!(registry.get_all().is_empty());
+    registry.finish_reservation("orphan:8080", &reserved);
+    registry.on_remote_worker_state_if(&peer, |_| true);
+    assert_eq!(registry.get_id_by_url(&peer.url).unwrap().as_str(), "peer");
+    assert_eq!(registry.get_id_by_url_or_reservation("orphan:8080"), None);
+    assert_eq!(registry.get_url_by_id(&reserved), None);
+}
+
+#[test]
+fn a_completed_post_keeps_its_id_until_its_last_rank_leaves() {
+    let registry = WorkerRegistry::new();
+    let raw = "dp:8080";
+    let base = "grpc://dp:8080";
+    let id = registry.reserve_id_for_url(raw);
+    let mut ranks = Vec::new();
+    for rank in 0..2 {
+        ranks.push(
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(base).dp_config(rank, 2).build(),
+                ))
+                .unwrap(),
+        );
+    }
+    registry.finish_reservation(raw, &id);
+    assert!(!registry.has_pending_reservation(raw));
+    let reused = remote_state(id.as_str(), "grpc://elsewhere:8080", true, vec![]);
+    let replacement = remote_state("another-peer", base, true, vec![]);
+    for rank in ranks {
+        registry.on_remote_worker_state_if(&reused, |_| true);
+        registry.on_remote_worker_state_if(&replacement, |_| true);
+        assert!(registry.get_id_by_url_or_reservation(&reused.url).is_none());
+        assert!(registry.get_id_by_url_or_reservation(base).is_none());
+        assert_eq!(registry.get_url_by_id(&id).as_deref(), Some(raw));
+        registry.remove(&rank).unwrap();
+    }
+    registry.on_remote_worker_state_if(&reused, |_| true);
+    assert_eq!(registry.get_id_by_url(&reused.url).as_ref(), Some(&id));
+    assert!(registry.get_id_by_url_or_reservation(raw).is_none());
+    registry.remove(&id).unwrap();
+    assert!(registry.get_url_by_id(&id).is_none());
 }
 
 #[test]
