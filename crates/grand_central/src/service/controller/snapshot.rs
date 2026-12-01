@@ -66,8 +66,13 @@
 //! period. The rows come by the gateways' names, bytewise, and `limit`
 //! keeps the first of that order. A quarter of a page's bytes bounds the
 //! slice ([`GATEWAYS_BYTES`]). Models name no gateway: the slice tells
-//! every gateway whatever models are asked. A row's `leases` is not told:
-//! it reads zero, and the leases slice names each lease's gateway.
+//! every gateway whatever models are asked.
+//!
+//! A row's `leases` counts the gateway's leases on file at this replica
+//! with a side in flight ([`MemoryStore::in_flight_by_gateway`]). A pair's
+//! lease counts one, where the leases slice tells it as two rows of one
+//! id. Each file keeps that count as its leases are filed and end, so the
+//! slice reads no lease for it.
 //!
 //! The gateways are this replica's own state too: no entry of the log
 //! carries a presence row. The day a standby serves the worker rows, the
@@ -112,18 +117,29 @@
 //! asked. A row's writer waits for one object's read, and the readers of
 //! the entries, a list's columns among them, share it.
 //!
-//! **The leases slice alone takes a lock a decision takes**: the turn of
-//! each file of leases, one file at a time, for one pass over a bounded
-//! part of it. That file's deciding thread waits for the pass at its next
-//! issue, as does a session's frame that is applied in place, and nothing
-//! of another file waits. The call is an operator's: no timer, no watch
-//! and no health read asks the slice.
+//! **The leases and the gateways slices take a lock a decision takes**:
+//! the turn of each file of leases, one file at a time. The leases slice
+//! holds it for one pass over a bounded part of the file. The gateways
+//! slice reads no lease. It holds the turn for one lookup a gateway it
+//! tells, in the count the file keeps, 4,096 gateways a hold at most.
 //!
-//! A file past the bound is read that far, and the answer says
-//! `truncated`. Each call reads from the table's start, in the table's
-//! order, and no call goes on where another stopped. That order is no
-//! order of age. The rows are then the longest on file of the part read: a
-//! side in the rest is not told, however long it waits.
+//! That file's deciding thread waits for the hold at its next issue, as
+//! does a session's frame that is applied in place, and nothing of another
+//! file waits. The call is an operator's: no timer, no watch and no health
+//! read asks either slice.
+//!
+//! A call that asks both slices takes each file's turn twice, one after
+//! the other and never both at once. The two slices of one answer are read
+//! at two instants: a lease that ends between them stands in one and not
+//! in the other.
+//!
+//! A file past the bound of a pass is read that far for the leases, and
+//! the answer says `truncated`. Each call reads from the table's start, in
+//! the table's order, and no call goes on where another stopped. That
+//! order is no order of age. The rows are then the longest on file of the
+//! part read: a side in the rest is not told, however long it waits. A
+//! gateway's count is kept and not read from the leases: it is whole
+//! whatever a file holds, and sets no `truncated`.
 //!
 //! The lease rows name their gateways from the presence table, behind the
 //! last file's turn. Its lock is taken once for each gateway among the
@@ -142,8 +158,9 @@
 //!
 //! The lock of the open decide streams' counts is held for a copy of them:
 //! a decide stream's open and its end wait there. No decision of a placed
-//! stream takes either lock. The rows are built, ordered and measured
-//! outside both.
+//! stream takes either lock. The files' turns come behind both, for the
+//! counts of the gateways the limit keeps. The rows are ordered, built and
+//! measured under no lock.
 //!
 //! The summary takes the KV tables' table lock for one copy of the lanes'
 //! ids and nothing else. Then it finds a lane under that lock and reads it
@@ -518,8 +535,13 @@ fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
 ///
 /// Two locks are taken, each alone: the table's for a copy of its rows'
 /// plain fields ([`Gateways::seen`]), then the open decide streams'
-/// ([`Streams::held`]). The rows are ordered, built and measured behind
-/// both.
+/// ([`Streams::held`]). The rows are ordered behind both.
+///
+/// Then the leases in flight of the gateways the limit keeps are read
+/// ([`MemoryStore::in_flight_by_gateway`]): each file's turn alone, for one
+/// lookup a gateway in the count the file keeps. No lease is read, and no
+/// count cuts the answer. Where the limit keeps no gateway, no turn is
+/// taken. The rows are built and measured behind the last turn.
 fn gateway_rows(
     asked: &SnapshotQuery,
     held: &Held<'_>,
@@ -537,10 +559,16 @@ fn gateway_rows(
         one.cmp(&other)
     });
     let mut cut = seen.len() > asked.rows.limit;
-    let mut rows = Vec::with_capacity(seen.len().min(asked.rows.limit));
+    seen.truncate(asked.rows.limit);
+    // Named before the first turn: the read lays no entry under one.
+    let mut leases: FxHashMap<GatewayId, u32> =
+        seen.iter().map(|gateway| (gateway.gateway, 0)).collect();
+    held.store.in_flight_by_gateway(&mut leases);
+    let mut rows = Vec::with_capacity(seen.len());
     let mut bytes = 0_usize;
-    for gateway in seen.into_iter().take(asked.rows.limit) {
-        let row = gateway_row(gateway, &streams, now);
+    for gateway in seen {
+        let in_flight = leases.get(&gateway.gateway).copied().unwrap_or(0);
+        let row = gateway_row(gateway, &streams, in_flight, now);
         bytes = bytes.saturating_add(message::encoded_len(13, &row));
         if bytes > GATEWAYS_BYTES {
             cut = true;
@@ -556,12 +584,17 @@ fn gateway_rows(
 /// decide streams it holds open at this replica. It holds what its latest
 /// `Hello` said of its zone and its protocol. Its idle time counts from
 /// the end of its last session, and reads zero while one stands. `leases`
-/// is not told: it reads zero.
-fn gateway_row(seen: Seen, streams: &FxHashMap<GatewayId, u32>, now: Instant) -> proto::GatewayRow {
+/// is the store's count of its leases with a side in flight.
+fn gateway_row(
+    seen: Seen,
+    streams: &FxHashMap<GatewayId, u32>,
+    leases: u32,
+    now: Instant,
+) -> proto::GatewayRow {
     proto::GatewayRow {
         acknowledged_generation: seen.accepted,
         decide_streams: streams.get(&seen.gateway).copied().unwrap_or(0),
-        leases: 0,
+        leases,
         idle_ms: seen
             .gone
             .map_or(0, |gone| wire::millis(now.saturating_duration_since(gone))),
@@ -590,9 +623,10 @@ fn serving(asked: &SnapshotQuery, read: &Rows) -> FxHashSet<WorkerId> {
 /// short of [`LEASES_BYTES`] too, whatever a name measures. Whether a
 /// bound left a side out comes with them.
 ///
-/// The files' turns are taken here and nowhere else in a take: each alone,
-/// for one pass ([`MemoryStore::longest_on_file`]). The names are read
-/// behind the last turn, once for each gateway among the rows
+/// The files' turns are taken here, each alone, for one pass
+/// ([`MemoryStore::longest_on_file`]). A take that asks the gateways too
+/// takes them once more, for its counts ([`gateway_rows`]). The names are
+/// read behind the last turn, once for each gateway among the rows
 /// ([`gateway_name`]).
 fn lease_rows(
     asked: &SnapshotQuery,
