@@ -34,6 +34,7 @@ use openai_protocol::{
 use smg_grand_central::{
     engine::Role,
     service::{
+        client::Link,
         controller::{Config, Controller, Listener, Scope, State},
         proto::GatewayAckRow,
         worker_follower::WorkerFollowerSettings,
