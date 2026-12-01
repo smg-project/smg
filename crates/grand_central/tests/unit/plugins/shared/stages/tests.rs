@@ -5,7 +5,7 @@ use std::sync::{
 
 use super::{BoundPlugin, Fallback, Loaded, PluginFilter, PluginPicker, PluginScorer, Stage};
 use crate::{
-    document::spec::{Needs, PolicySpec, SpecError},
+    document::spec::{Needs, PolicySpec},
     engine::{
         decision::{Decision, Pick, Target, Targets},
         framework::{DecisionScope, Engine, Picker, Scorer, TieBand},
@@ -762,9 +762,9 @@ impl Loaded for Loads {
 /// that a host's own adapter meets. Every host builds a hearing plugin's
 /// scorer, one whose leases are on file among them, and the engine built
 /// says it needs the lifecycle's calls. One whose plugin hears nothing
-/// needs none. A shadow profile may name a plugin under a binding of one
-/// profile; on a side of a pair it is refused as not in this build, by the
-/// side's path.
+/// needs none. A shadow profile may name a plugin, under a binding of one
+/// profile and on a side of a pair: that side's phase then says its rows
+/// are shown.
 #[test]
 fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let catalog_of = |listed: EventSet| {
@@ -801,13 +801,10 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let side = shadowed(
         r#"{"plan":"pd-pair","profiles":{"prefill":"live","decode":"live"},"shadow":{"decode":"p"}}"#,
     );
-    assert_eq!(
-        side.err(),
-        Some(SpecError::NotInBuild {
-            path: "bindings[0].shadow.decode".to_string(),
-            what: "a pair's shadow profile that holds a plugin stage",
-        })
-    );
+    let side = side.expect("a side's shadow may name a plugin");
+    // The plugin is shown the decodes: a host writes that side's rows.
+    let shown = [Phase::Prefill, Phase::Decode].map(|phase| side.reads_for("m", phase).1);
+    assert_eq!(shown, [false, true]);
 }
 
 /// A plugin's scorer and a plugin's picker answer whether they keep
