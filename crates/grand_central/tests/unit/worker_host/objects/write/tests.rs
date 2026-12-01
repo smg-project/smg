@@ -18,7 +18,7 @@ use crate::{
         tests::pins::{pin_of, pinned},
         Journal, LeadWord, Position, WorkerStatus,
     },
-    worker_host::Members,
+    worker_host::{Members, SoleLead},
 };
 
 pub(crate) const A: &str = "http://a:8000";
@@ -916,6 +916,124 @@ fn a_write_behind_a_moved_engine_id_is_taken() {
         }
         let stands = store.by_key(A).is_some_and(|row| row.id == id);
         assert!(!stands, "{write}: the row left");
+    }
+}
+
+/// [`facts`] of the first life, whose row states `engine_id` as its
+/// worker's KV transfer engine id where one is given.
+fn engine_facts(engine_id: Option<&str>) -> WorkerFacts {
+    let mut stated = facts(1, "gold");
+    let label = engine_id.map(|id| ("kv_engine_id".to_owned(), id.to_owned()));
+    stated.labels.extend(label);
+    stated
+}
+
+/// The object that stands under `A` in `replica`'s registry.
+fn standing(replica: &Replica) -> Arc<dyn Worker> {
+    let object = replica.object(A).expect("the object stands");
+    let registry = replica.objects.registry();
+    registry.get(&object).expect("the worker")
+}
+
+/// One write over the row `id` of `replica` that changes the row in place
+/// and states the id in force: a patch of one fact, which reads the row
+/// back off the object, or a registration that states the row's own id.
+fn written_in_place(replica: &Replica, id: WorkerId, write: &str) {
+    let moved = WorkerPatch {
+        priority: Some(7),
+        ..WorkerPatch::default()
+    };
+    let written = match write {
+        "a patch" => replica.objects.patch(&replica.store, id, moved, 1),
+        _ => replica.upsert(WorkerFacts {
+            priority: 7,
+            ..engine_facts(Some("engine-1"))
+        }),
+    };
+    assert!(written.is_some(), "{write}: the store takes it");
+}
+
+/// A health loop's re-read of a worker's KV transfer engine id did not
+/// complete, so its object is marked: the next probe that passes reads
+/// the id again. A write that changes the row in place lays another
+/// object in the standing one's place, and that object keeps the mark, a
+/// patch and a registration alike. A key's next life starts from its own
+/// registration, with no re-read owed.
+#[test]
+fn a_write_in_a_rows_life_keeps_the_mark_of_a_re_read_still_owed() {
+    for write in ["a patch", "a registration in place", "a next life"] {
+        let replica = Replica::new();
+        let registered = replica.upsert(engine_facts(Some("engine-1")));
+        let id = registered.expect("registered").id();
+        let stood = standing(&replica);
+        stood.set_kv_engine_id_confirmed(false);
+        if write == "a next life" {
+            let next = WorkerFacts {
+                incarnation: 2,
+                ..engine_facts(Some("engine-1"))
+            };
+            assert!(replica.upsert(next).is_some(), "{write}");
+        } else {
+            written_in_place(&replica, id, write);
+        }
+        let laid = standing(&replica);
+        assert!(!Arc::ptr_eq(&stood, &laid), "{write}: another object");
+        let owed = !laid.kv_engine_id_confirmed();
+        assert_eq!(owed, write != "a next life", "{write}");
+    }
+}
+
+/// A probe launched on the standing object may read the id behind a
+/// write's lay. Where the row the write leaves states the id in force,
+/// the object laid shares the standing object's state. So what the probe
+/// reads reaches it, a re-read that completes there is owed no more, and
+/// the tell behind the next probe that passes writes the row with the id.
+#[test]
+fn an_engine_id_read_behind_a_writes_lay_reaches_the_object_laid() {
+    for write in ["a patch", "a registration in place"] {
+        let replica = Replica::new();
+        let (store, objects) = (&replica.store, &replica.objects);
+        let registered = replica.upsert(engine_facts(Some("engine-1")));
+        let stood = standing(&replica);
+        stood.set_kv_engine_id_confirmed(false);
+        written_in_place(&replica, registered.expect("registered").id(), write);
+        // The re-read completes behind the lay, on the object it holds.
+        let read = Some("engine-2".to_owned());
+        assert!(stood.refresh_kv_engine_id(read.clone()), "{write}");
+        stood.set_kv_engine_id_confirmed(true);
+        let laid = standing(&replica);
+        assert_eq!(laid.kv_engine_id(), read, "{write}: on the object laid");
+        assert!(laid.kv_engine_id_confirmed(), "{write}: owed no more");
+        // The probe that passes next tells it.
+        let (object, probed) = (replica.object(A).expect("its id"), laid.revision());
+        let told = objects.tell_engine_id(store, &object, probed, SoleLead::TERM);
+        assert!(told.is_some_and(|built| built != probed), "{write}: told");
+        let row = store.by_key(A).expect("the row");
+        let stated = row.facts.labels.get("kv_engine_id");
+        assert_eq!(stated, read.as_ref(), "{write}: as the engine reported");
+    }
+}
+
+/// A write whose row states another id than the one in force, or none, is
+/// its writer's word: the object laid holds the row's id in a state of
+/// its own. It takes the mark as it stands at the lay, so its next probe
+/// that passes reads the engine again. What a probe of the object that
+/// stood reads or confirms behind the lay does not reach it.
+#[test]
+fn a_write_that_states_another_engine_id_stands_and_carries_the_mark() {
+    for stated in [Some("engine-9"), None] {
+        let replica = Replica::new();
+        let registered = replica.upsert(engine_facts(Some("engine-1")));
+        registered.expect("registered");
+        let stood = standing(&replica);
+        stood.set_kv_engine_id_confirmed(false);
+        let written = replica.upsert(engine_facts(stated));
+        assert!(written.is_some(), "{stated:?}: the store takes it");
+        assert!(stood.refresh_kv_engine_id(Some("engine-2".to_owned())));
+        stood.set_kv_engine_id_confirmed(true);
+        let laid = standing(&replica);
+        assert_eq!(laid.kv_engine_id().as_deref(), stated, "its writer's word");
+        assert!(!laid.kv_engine_id_confirmed(), "{stated:?}: still owed");
     }
 }
 

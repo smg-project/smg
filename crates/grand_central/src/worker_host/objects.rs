@@ -903,15 +903,12 @@ impl<G: Generation> Objects<G> {
 
     /// The object that stands for the row `row`, owned; `None` for a row
     /// the holder holds no object for. Asked of the worker a request's end
-    /// names, which may have left since its decision. One read of the
+    /// names, which may have left since its decision, and by a lay in the
+    /// standing object's place. One read of the
     /// entry under its read lock, one lookup by the row's id, a leaf: the
     /// caller may hold a turn of the leases' files. The lock is let go
     /// before the answer returns, so nothing is asked of the object under
     /// it.
-    #[cfg_attr(
-        not(feature = "controller"),
-        expect(dead_code, reason = "a controller's word to its engine asks it")
-    )]
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
         let held = self.held.read();
         held.objects
@@ -1134,11 +1131,7 @@ impl<G: Generation> Objects<G> {
     /// next probe, and an id a probe of the standing object reads behind
     /// the lay reaches the object laid in its place.
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
-        let standing = {
-            let held = self.held.read();
-            let laid = held.objects.get(&row.id);
-            laid.map(|(_, laid)| Arc::clone(&laid.object))
-        };
+        let standing = self.object_of(row.id);
         let standing = standing
             .as_deref()
             .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
@@ -1147,6 +1140,42 @@ impl<G: Generation> Objects<G> {
         };
         let mut object = self.built(&as_built(row, standing));
         object.share_kv_engine_state(standing);
+        Arc::new(object)
+    }
+
+    /// Build the object of `row` for a write that changes the row in
+    /// place: the object takes the place of the one the holder holds for
+    /// the row, and keeps that object's KV transfer engine state.
+    ///
+    /// The mark of a re-read that did not complete crosses the write: the
+    /// re-read is owed to the engine, whatever the row states. Where the
+    /// row states the id in force on the standing object, the object
+    /// shares that object's state, as a lay that writes no row shares it
+    /// ([`Self::build_again`]): an id a probe of the standing object reads
+    /// behind the lay reaches the object laid, and the tell behind the
+    /// next probe that passes writes the row with it. A patch states that
+    /// id, read back off the object, and so does a registration that is
+    /// silent of it at a door.
+    ///
+    /// Where the row states another id, or none, its writer's word stands.
+    /// The object holds the row's id in a state of its own, with the mark
+    /// as it stands at the lay: its next probe that passes reads the
+    /// engine again, and the tell writes what that read finds.
+    fn build_in_place(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        let standing = self.object_of(row.id);
+        let standing = standing
+            .as_deref()
+            .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
+        let Some(standing) = standing else {
+            return self.build(row);
+        };
+        let mut object = self.built(row);
+        let in_force = standing.kv_engine_id().filter(|id| !id.is_empty());
+        if object.kv_engine_id() == in_force {
+            object.share_kv_engine_state(standing);
+        } else {
+            object.set_kv_engine_id_confirmed(standing.kv_engine_id_confirmed());
+        }
         Arc::new(object)
     }
 
