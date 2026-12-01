@@ -292,27 +292,27 @@ async fn a_generate_stream_writes_each_logprob_row_once() {
     );
 }
 
-/// A stream whose chunks each carry every output logprob row so far (every
-/// wire but the delta one) replaces the kept rows at each chunk: an event
-/// carries the rows of its own chunk, none of an earlier chunk twice, in the
-/// text serde writes for them, and the finish event carries the rows of the
-/// last chunk. The rows of a chunk are written to the kept text once, at
-/// that chunk (the count is the test-only `LOGPROB_ROWS_WRITTEN` of the
-/// thread, which this test's runtime keeps the stream on).
-#[tokio::test]
-async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() {
-    const EVENTS: usize = 8;
+/// Drive a stream of cumulative chunks through the loop that carries
+/// logprobs: chunk `i` brings `chunks[i]`, the (logprob, token id) rows of
+/// the one choice so far. Every chunk event and the finish event must carry
+/// the rows of its own chunk (the finish event those of the last), none of an
+/// earlier chunk twice, in the text serde writes for them. Returns the rows
+/// written to the kept text (the test-only `LOGPROB_ROWS_WRITTEN` of the
+/// thread, which the caller's runtime keeps the stream on).
+async fn cumulative_logprob_rows_written(chunks: &[Vec<(f32, u32)>]) -> usize {
     const ROWS_PART: &str = "\"output_token_logprobs\":";
     let token = u32::from('a');
-    let mut frames: Vec<scheduler::GenerateResponse> = (1..=EVENTS)
-        .map(|rows| scheduler::GenerateResponse {
+    let mut frames: Vec<scheduler::GenerateResponse> = chunks
+        .iter()
+        .enumerate()
+        .map(|(at, rows)| scheduler::GenerateResponse {
             response: Some(SchedulerEvent::Chunk(scheduler::GenerateStreamChunk {
                 index: 0,
-                completion_tokens: rows as u32,
+                completion_tokens: at as u32 + 1,
                 token_ids: vec![token],
                 output_logprobs: Some(scheduler::OutputLogProbs {
-                    token_logprobs: (0..rows).map(|row| -0.5 - row as f32).collect(),
-                    token_ids: vec![token; rows],
+                    token_logprobs: rows.iter().map(|row| row.0).collect(),
+                    token_ids: rows.iter().map(|row| row.1).collect(),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -324,8 +324,8 @@ async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() 
         response: Some(SchedulerEvent::Complete(scheduler::GenerateComplete {
             index: 0,
             finish_reason: "stop".to_string(),
-            completion_tokens: EVENTS as u32,
-            output_ids: vec![token; EVENTS],
+            completion_tokens: chunks.len() as u32,
+            output_ids: vec![token; chunks.len()],
             ..Default::default()
         })),
         ..Default::default()
@@ -371,12 +371,17 @@ async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() 
         .collect();
     assert_eq!(
         with_rows.len(),
-        EVENTS + 1,
+        chunks.len() + 1,
         "every chunk event and the finish event carry the output rows"
     );
     for (at, event) in with_rows.iter().enumerate() {
-        let rows: Vec<Vec<Option<f64>>> = (0..(at + 1).min(EVENTS))
-            .map(|row| vec![Some(-0.5 - row as f64), Some(f64::from(token))])
+        let own = chunks
+            .get(at)
+            .or_else(|| chunks.last())
+            .expect("a stream of at least one chunk");
+        let rows: Vec<Vec<Option<f64>>> = own
+            .iter()
+            .map(|row| vec![Some(f64::from(row.0)), Some(f64::from(row.1))])
             .collect();
         let expected = format!(
             "{ROWS_PART}{},",
@@ -387,9 +392,96 @@ async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() 
             "event {at} carries the rows of its own chunk as serde writes them: {event}"
         );
     }
+    written
+}
+
+/// A stream whose chunks each carry every output logprob row so far (every
+/// wire but the delta one) replaces the kept rows at each chunk: an event
+/// carries the rows of its own chunk, none of an earlier chunk twice, in the
+/// text serde writes for them, and the finish event carries the rows of the
+/// last chunk. A row is written to the kept text once for the stream: a chunk
+/// that repeats the rows before its own writes its own alone.
+#[tokio::test]
+async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() {
+    const EVENTS: usize = 8;
+    let token = u32::from('a');
+    let chunks: Vec<Vec<(f32, u32)>> = (1..=EVENTS)
+        .map(|rows| (0..rows).map(|row| (-0.5 - row as f32, token)).collect())
+        .collect();
     assert_eq!(
-        written,
-        EVENTS * (EVENTS + 1) / 2,
-        "the rows of a chunk are written to the kept text once, at that chunk"
+        cumulative_logprob_rows_written(&chunks).await,
+        EVENTS,
+        "a chunk writes the rows behind the ones it repeats, none of those again"
+    );
+}
+
+/// A cumulative chunk that brings fewer rows than the last, or another
+/// logprob or token in a row the last brought, starts the kept text over: its
+/// event carries the rows of its own chunk as a rewrite of every row gives
+/// them (the sign of a zero is such a difference), and a chunk that then only
+/// adds rows writes those alone.
+#[tokio::test]
+async fn a_cumulative_chunk_that_changes_an_earlier_row_starts_the_rows_over() {
+    let token = u32::from('a');
+    let other = u32::from('b');
+    let chunks: [Vec<(f32, u32)>; 6] = [
+        // Three rows written.
+        vec![(-0.5, token), (0.0, token), (-2.5, token)],
+        // A row fewer: the two rows written again.
+        vec![(-0.5, token), (0.0, token)],
+        // A row more: that row written.
+        vec![(-0.5, token), (0.0, token), (-2.5, token)],
+        // The zero of the other sign in a kept row: all three written again.
+        vec![(-0.5, token), (-0.0, token), (-2.5, token)],
+        // Another token in a kept row: all three written again.
+        vec![(-0.5, token), (-0.0, token), (-2.5, other)],
+        // A row more: that row written.
+        vec![(-0.5, token), (-0.0, token), (-2.5, other), (-3.5, token)],
+    ];
+    assert_eq!(
+        cumulative_logprob_rows_written(&chunks).await,
+        3 + 2 + 1 + 3 + 3 + 1,
+        "a chunk that changes an earlier row is written whole, one that adds rows writes those"
+    );
+}
+
+/// The kept text takes the two kinds of chunk in any order (no wire mixes
+/// them): rows a delta chunk appended are not rows a cumulative chunk
+/// repeats, so the cumulative chunk behind them makes the text its own rows
+/// alone, in the bytes serde writes for the rows a delta chunk appends.
+#[test]
+fn a_cumulative_chunk_behind_delta_rows_starts_the_rows_over() {
+    let wire = scheduler::OutputLogProbs {
+        token_logprobs: vec![-0.5, -1.5],
+        token_ids: vec![u32::from('a'); 2],
+        ..Default::default()
+    };
+    let chunk = ProtoOutputLogProbs::Sglang(&wire);
+    let delta_rows = utils::convert_generate_output_logprobs(chunk);
+    let own = serde_json::to_vec(&delta_rows).expect("rows as JSON");
+    let written = || LOGPROB_ROWS_WRITTEN.with(std::cell::Cell::get);
+
+    let mut rows = LogprobRowsText::default();
+    rows.replace(chunk);
+    assert_eq!(
+        rows.as_bytes(),
+        own.as_slice(),
+        "a cumulative chunk writes a row as a delta chunk does"
+    );
+
+    rows.extend(&delta_rows);
+    let before = written();
+    rows.replace(chunk);
+    assert_eq!(rows.as_bytes(), own.as_slice(), "the chunk's rows alone");
+    assert_eq!(written() - before, 2, "both rows written again");
+
+    rows.extend(&[]);
+    let before = written();
+    rows.replace(chunk);
+    assert_eq!(rows.as_bytes(), own.as_slice());
+    assert_eq!(
+        written() - before,
+        0,
+        "a delta chunk with no row leaves the kept rows in step"
     );
 }
