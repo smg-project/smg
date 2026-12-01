@@ -203,8 +203,10 @@ impl Owed {
     }
 }
 
-/// A span in whole microseconds, saturating.
-fn micros(span: Duration) -> u32 {
+/// A span in whole microseconds, saturating: how a dispatch states the
+/// time since its decision, under a lease and for a send a placement owes
+/// under none.
+pub(super) fn micros(span: Duration) -> u32 {
     u32::try_from(span.as_micros()).unwrap_or(u32::MAX)
 }
 

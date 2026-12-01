@@ -153,7 +153,10 @@ use crate::{
         prefix_hash::HeadRule,
     },
     store::GatewayId,
-    tracking::{lease::ReleaseReason, DecisionGuard, Placement},
+    tracking::{
+        lease::ReleaseReason, placement::Unleased, rank_credit::SendSize, DecisionGuard, Encoders,
+        Placement,
+    },
 };
 
 /// A request's headers, as its caller holds them.
@@ -1566,6 +1569,34 @@ fn plain_of(
     })
 }
 
+/// The send a placement of `request` owes under no lease
+/// ([`Placement::taken`]), behind the pointer of its encoders
+/// ([`Encoders::owing`]): `engine`'s door, the `rank` of the target taken,
+/// and what the request states of the send at `now`, the decision's
+/// instant. That is the size a lease of the request's bare facts states
+/// ([`Made::bare`]: its tokens, and its text's bytes where it states
+/// none), and `now` on the engine's clock, the instant such a lease is
+/// issued at: a count of sends is so handed what the lease's dispatch
+/// would hand it. It reads the request and nothing of its making: the walk
+/// asks it while the call's record of its misses is lent. Out of line, in
+/// one call: the ask of a request whose placement owes no send keeps its
+/// body.
+#[inline(never)]
+fn owing(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    now: Instant,
+    rank: (WorkerId, u16),
+) -> Encoders {
+    let prompt = request.prompt;
+    let tokens = prompt_tokens_of(prompt.tokens);
+    let stated = Unleased {
+        size: SendSize::stating(tokens, prompt_bytes_of(prompt.tokens, prompt.text)),
+        issued_micros: engine.clock.micros(now),
+    };
+    Encoders::owing(engine.object, rank, stated, now)
+}
+
 impl RequestMaker for Made<'_, '_> {
     fn model(&self) -> &str {
         self.request.model
@@ -2222,6 +2253,13 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// caller: a walk leaves no lease behind. A decision that is not leased
 /// owes nothing, and its targets are asked with nothing between.
 ///
+/// `owes` answers the placement's encoders for the rank of the target
+/// taken ([`Placement::taken`]): the send it owes under no lease
+/// ([`owing`]), and no encoder for a decision of which nothing is owed. It
+/// is asked once, where a target is taken of a decision that is not
+/// leased, and never of one that is: a leased walk pays nothing for it. A
+/// walk that takes no target owes none: nothing was sent.
+///
 /// # Errors
 ///
 /// The decision's shed or its queue ([`picked`]).
@@ -2232,9 +2270,10 @@ pub(super) fn walk<'a>(
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
+    owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    walk_naming_side(engine, decided, later, now, missed, None, sides)
+    walk_naming_side(engine, decided, later, now, missed, None, owes, sides)
 }
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is
@@ -2248,6 +2287,10 @@ pub(super) fn walk<'a>(
 ///
 /// The decision's shed or its queue ([`picked`]).
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decision as its call holds it, the call's records of a miss and what the placement owes under no lease"
+)]
 pub(super) fn walk_naming_side<'a>(
     engine: Loaded<'static, '_>,
     decided: DecideOutcome,
@@ -2255,6 +2298,7 @@ pub(super) fn walk_naming_side<'a>(
     now: Instant,
     missed: &mut Vec<WorkerId>,
     unsent: Option<&mut Option<PairSide>>,
+    owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     let pick = picked(&decided.decision)?;
@@ -2303,7 +2347,7 @@ pub(super) fn walk_naming_side<'a>(
         return Ok(None);
     };
     Ok(Placement::taken(
-        engine, decided, later, now, index, worker, decode,
+        engine, decided, later, now, index, worker, decode, owes,
     ))
 }
 
@@ -2943,7 +2987,19 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
             };
             let (key, sent) = (made.key(), made.sent.get());
             let now = dated.unwrap_or_else(Instant::now);
-            let taken = walk(engine, decided, later, now, &mut call.missed, |target| {
+            // A pick that was issued no lease under a document whose counts
+            // of sends take a lease's dispatch owes them its send. The walk
+            // asks behind its own test of the lease: a leased decision
+            // reads nothing here.
+            let owes = |rank| {
+                if engine.document.owes_sends_alone {
+                    owing(engine, request, now, rank)
+                } else {
+                    Encoders::default()
+                }
+            };
+            let missed = &mut call.missed;
+            let taken = walk(engine, decided, later, now, missed, owes, |target| {
                 let worker = at(target.position);
                 // The lookup's answer stands for a target it asked.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {
@@ -3363,6 +3419,14 @@ impl InProcess {
     /// ([`Placement::id`]), the id a next attempt states as tried. A debug
     /// build fails a request placed on a worker its list's records name
     /// otherwise.
+    ///
+    /// A placement holds the lease of its decision where one was issued,
+    /// and says what its host still owes of it
+    /// ([`Placement::owes_events`]). Under a document where a count of
+    /// sends is all that takes a word of a lease, and no sample is kept, a
+    /// plain single request the call decides with no request made is
+    /// issued no lease. Its placement owes its send, and counts it where
+    /// the send is said ([`Placement::sent`]).
     ///
     /// Every decision of one call runs under the document in force where
     /// the call began. A document put in force during the call decides

@@ -1479,8 +1479,9 @@ pub(crate) struct PoolMembers {
     records: OnceLock<PoolRecords>,  // the unchanging half of each worker's record (5.3)
     signal: OnceLock<(Box<str>, Phase, bool)>, // whether a decision over this list reads a named signal
     wires: OnceLock<WireModes>,      // which protocols (HTTP, gRPC, ZMQ) the list's workers speak
-    alone: OnceLock<(Box<str>, Option<AloneProfile>)>, // the profile one pick can decide, or
-                                     // whose decision reads no built request (5.6)
+    alone: OnceLock<(Box<str>, Option<(AloneProfile, AloneAsks)>)>, // the profile one pick can
+                                     // decide, or whose decision reads no built request, beside
+                                     // what the short path asks ahead of it (5.6)
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,  // the shadow of this list's model, where the
                                      // document names one
     affinity: PoolAffinity,          // this list's lookup table for cache affinity
@@ -1993,11 +1994,12 @@ scorer and under another picker.
    model, the phase, a seed drawn as a built request's is, the budget, the prompt's size in
    tokens, the length of its text in characters and in bytes, and the request's id. At one seed
    the decision names the same workers, issues the same lease and tells each stage the same as
-   the decision over the built request. No routing key is derived, no block is hashed, no ring
-   is asked, and the decision reads no header. A document that keeps a sample keeps one as on
-   the whole pass. The list's value keeps the place's answer beside the profile one pick decides
-   (5.2). A host's own maker states its request's seed where it builds the request, so its
-   request is built.
+   the decision over the built request. Under a document where a count of sends is all that
+   takes a lease's event, and no sample is kept, the bare decision issues no lease. No routing
+   key is derived, no block is hashed, no ring is asked, and the decision reads no header. A
+   document that keeps a sample keeps one as on the whole pass. The list's value keeps the
+   place's answer beside the profile one pick decides (5.2). A host's own maker states its
+   request's seed where it builds the request, so its request is built.
 4. **The binding.** The first binding in document order whose model pattern and phase match gives
    the plan and the profile. No match is a refusal, `PolicyDeclined`, naming `binding`.
 5. **Short answers for a routing key.** A request with a routing key may be answered from the
@@ -2265,8 +2267,12 @@ encode phase first, and the engine's answer for an encode decision carries that 
 ## 6. The lease and its events **[built]**
 
 A lease is the engine's note that a decision's request is on its way. For a single request it
-exists only where the document takes a lease event. Where a stage or a count of sends takes one,
-every pick has a lease. Where the session table alone takes one, a pick the table is told nothing
+exists only where the document takes a lease event. Where a stage takes one, every pick has a
+lease. Where a count of sends is all that takes one and the document keeps no sample, a plain
+request the one call decides with no request made (section 5.6) has none: its placement owes its
+send. `sent` counts that send in every count of sends in force, by the function a lease's
+dispatch counts it by, with the same worker, rank, instant and size. Every other pick of such a
+document has a lease. Where the session table alone takes one, a pick the table is told nothing
 of has none, a request with no session key among them. The short path's pick is one of them where
 its worker reads ready a second time, and has a lease where it does not (section 5.6). A pair's
 first pick has one where a stage or a count of sends takes a lease event, where the session table
@@ -3499,7 +3505,7 @@ impl Placement<'_> {
     pub fn ended(&mut self, side: Side, outcome: Outcome); // one side ended
     pub fn id(&self) -> WorkerId;                // the worker's id, for the next attempt's `tried`
     pub fn decode_id(&self) -> Option<WorkerId>; // a pair's decode worker's id
-    pub fn owes_events(&self) -> bool;           // an end is still owed: a lease's, or a tell's
+    pub fn owes_events(&self) -> bool; // an event is still owed: a lease's, a send's or a tell's
     pub fn kept(self) -> Placement<'static>;     // without the borrowed key, to keep to the end
     // a pair's decode stands chosen: decode_again may pick it again
     pub fn decode_chosen(&self) -> bool;
@@ -3513,8 +3519,10 @@ impl Placement<'_> {
 What a placement holds, and so what these calls do, depends on the request:
 
 - **A single request.** Its placement holds a lease only where its pick has one (section 6). With
-  no lease, `sent` and `ended` tell the engine nothing. `decode_again` refuses a single request with
-  a lease or without one: it has no decode side.
+  no lease, `sent` and `ended` tell the engine nothing, but for a placement that owes its send
+  (section 6): its `sent` counts the send once, an `ended` with no send before it counts it first,
+  and `owes_events` answers yes until its end is said, as under a lease. `decode_again` refuses a
+  single request with a lease or without one: it has no decode side.
 - **A pair.** Its placement holds a lease only where its first pick has one (section 6). That is
   where a stage or a count of sends takes a word of a lease, where the session table takes one
   and the request states a session key, or where the request states a later decode. With no

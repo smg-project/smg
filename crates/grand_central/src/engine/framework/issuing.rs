@@ -36,6 +36,8 @@ use super::Takers;
 use super::{Engine, StagePlace};
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::RankSend;
 // `Needs` and `SessionTable` are named only by doc links of this module,
 // on functions under `in-process`.
 #[cfg(all(doc, feature = "in-process"))]
@@ -187,6 +189,18 @@ impl Engine {
     ) {
         for credit in &self.sent_credits {
             credit.dispatched(lease, target, side, since_decision_micros, &present);
+        }
+    }
+
+    /// Records a send that no lease states in each profile tally that
+    /// stages read: the send of a placement that owes it under no lease
+    /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
+    /// lease's dispatch ([`Self::dispatched_sent`]), by the same function
+    /// and under the same test of a rank it does not know.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+        for credit in &self.sent_credits {
+            credit.sent(sent, &present);
         }
     }
 

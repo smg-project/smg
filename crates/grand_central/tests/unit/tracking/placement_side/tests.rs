@@ -226,9 +226,18 @@ fn placed(
         .whole()
         .expect("a whole decision");
     assert_eq!(said_later, later);
-    Placement::taken(engine.loaded(), decided, later, now, 0, worker, decode)
-        .expect("a placement")
-        .kept()
+    Placement::taken(
+        engine.loaded(),
+        decided,
+        later,
+        now,
+        0,
+        worker,
+        decode,
+        |_| Default::default(),
+    )
+    .expect("a placement")
+    .kept()
 }
 
 /// A ready worker of `worker_type` at an address of `name`.
