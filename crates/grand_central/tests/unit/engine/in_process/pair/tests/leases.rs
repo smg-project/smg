@@ -135,6 +135,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         1,
         Arc::clone(prefill),
         Some(Arc::clone(decode)),
+        |_| Default::default(),
     );
     let mut placement = placement.expect("a placement");
     assert!(Arc::ptr_eq(&placement.worker, prefill));
@@ -163,6 +164,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         1,
         Arc::clone(prefill),
         Some(Arc::clone(decode)),
+        |_| Default::default(),
     );
     let mut unsent = unsent.expect("a placement");
     unsent.sent(Side::Encode);
@@ -634,6 +636,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             None,
             None,
             now,
+            |_| None,
             |_| true,
             SessionCountedUnder::default,
         );
@@ -644,9 +647,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             None,
             None,
             now,
+            |_| None,
+            overlap::no_list,
             |_| true,
             SessionCountedUnder::default,
             &|_| None,
+            false,
         );
         assert!(outcome.lease.is_some(), "the leasing form issues its pick");
         assert_eq!(alone.picked(&decision), leasing.picked(&outcome.decision));
@@ -662,6 +668,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         None,
         None,
         now,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
     );
@@ -672,9 +679,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         None,
         None,
         now,
+        |_| None,
+        overlap::no_list,
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
+        false,
     );
     assert_eq!(alone.picked(&first), leasing.picked(&outcome.decision));
     let (ours, theirs) = (target_at(&first, 0), target_at(&outcome.decision, 0));
@@ -700,6 +710,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         Some(&ours),
         None,
         call,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
     );
@@ -710,9 +721,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         Some(&held),
         None,
         call,
+        |_| None,
+        overlap::no_list,
         |_| true,
         SessionCountedUnder::default,
         &|_| None,
+        false,
     );
     assert!(issued.lease.is_some(), "the leasing form issues the decode");
     assert_eq!(alone.picked(&again), leasing.picked(&issued.decision));
@@ -727,6 +741,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         None,
         None,
         now,
+        |_| None,
         |_| true,
         SessionCountedUnder::default,
     ) {
@@ -748,9 +763,12 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
             behind,
             None,
             call,
+            |_| None,
+            overlap::no_list,
             |_| true,
             SessionCountedUnder::default,
             &|_| None,
+            false,
         );
         assert!(matches!(&declined.decision, Decision::Shed(shed) if shed.emptied_by == WIRES));
         assert!(declined.lease.is_none());

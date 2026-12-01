@@ -35,16 +35,16 @@ use super::{
 };
 use crate::{
     document::{AppliedSpec, PolicySpec},
-    engine::view::WorkerId,
+    engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::{
             config::Scope,
-            decision_slots::tests::{followed, unserved},
+            decision_slots::tests::{followed, ready, unserved},
             election::{tests::Said, ElectionObservation, LeasePlace},
             floor::{FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH},
             gateways::{
                 tests::{lease, PATIENT},
-                Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX, VETOES_MAX,
+                Gateways, Refused, SpecAnswer, ANSWER_ERROR_MAX, KINDS_MAX,
             },
             generations::{tests::switched, Format},
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
@@ -55,8 +55,10 @@ use crate::{
         },
         elector::{ElectionSettings, Elector, TickOutcome},
         proto::{
-            self, controller_frame, gateway_frame::Frame, grand_central_client::GrandCentralClient,
+            self, completed::Class, controller_frame, gateway_frame::Frame,
+            grand_central_client::GrandCentralClient,
         },
+        protocol::frame_ranges::VETOES_MAX,
     },
     store::{LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
@@ -1138,6 +1140,60 @@ async fn the_lifecycles_three_frames_are_applied_by_the_session() {
     assert_eq!(state(3), None);
 }
 
+/// The bound on a session's failed ends under own ids is heard once. The
+/// first failed end it keeps from a breaker writes one line, with the
+/// gateway and the worker, and a later one writes none. Such an end has
+/// no answer in the stream, and the session stands behind it.
+#[tokio::test]
+async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
+    // The subscriber of the Welcome's log case, for the same reason.
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let mut session = open(bed.addr).await;
+    session.welcomed(1).await;
+    for count in 1..=7 {
+        let failed = proto::Completed {
+            status: 500,
+            class: Class::ServerError.into(),
+            ..a_completed(LeaseId::OWN | count, served)
+        };
+        session.send(frame(1, Some(Frame::Completed(failed)))).await;
+    }
+    // A second Hello is refused by name: the seven before it were read in
+    // order and none ended the session.
+    session.send(hello(GATEWAY)).await;
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
+
+    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
+    let line = "a gateway's failed ends under its own ids met their bound for a worker";
+    assert_eq!(logged.matches(line).count(), 1, "{logged}");
+    let named = format!("gateway=gateway-a worker={}", served.0);
+    assert!(logged.contains(&named), "{logged}");
+    let object = objects.object_of(served).expect("the worker's object");
+    assert!(
+        object.routing_state().can_execute,
+        "seven failed ends of one session open no breaker"
+    );
+}
+
 /// The session's rule holds for the lifecycle: a frame under a closed
 /// fence is not applied.
 #[tokio::test]
@@ -1195,7 +1251,7 @@ async fn a_replaced_sessions_frame_is_not_applied() {
     assert!(judge(
         &bed.shared,
         GATEWAY,
-        &bed.shared.hand(gateway),
+        &mut bed.shared.hand(gateway),
         1,
         &seat,
         &report,
@@ -1214,7 +1270,7 @@ async fn a_replaced_sessions_frame_is_not_applied() {
     let status = judge(
         &bed.shared,
         GATEWAY,
-        &bed.shared.hand(gateway),
+        &mut bed.shared.hand(gateway),
         1,
         &seat,
         &late,
@@ -1240,7 +1296,7 @@ async fn a_replaced_sessions_frame_is_not_applied() {
     assert!(judge(
         &bed.shared,
         GATEWAY,
-        &bed.shared.hand(gateway),
+        &mut bed.shared.hand(gateway),
         1,
         &newer,
         &report,

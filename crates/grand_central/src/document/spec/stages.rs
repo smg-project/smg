@@ -165,8 +165,10 @@ pub struct PrefixAffinityParams {
     /// Where placements come from (default `merged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AffinitySource>,
-    /// How long an optimistic dispatch booking lives before the engine
-    /// reports it, in milliseconds (default 0, off).
+    /// How long a request the profile sent names its worker as a holder
+    /// of the request's prefix before the engine reports the blocks, in
+    /// milliseconds (default 0, off). Read under `source: merged` and a
+    /// tree index, for a model whose index of cache events holds a block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting_ttl_ms: Option<u64>,
     /// The spill gate.
@@ -184,6 +186,19 @@ impl Default for PrefixAffinityParams {
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+        }
+    }
+}
+
+impl PrefixAffinityParams {
+    /// The accounting time the stage reads, in milliseconds: the one it
+    /// writes, where its source reads sent prefixes beside cache events
+    /// (`merged`). Zero under any other source: a stage that reads one of
+    /// the two alone has no use of a time.
+    pub(crate) fn accounting_time(&self) -> u64 {
+        match self.source.unwrap_or_default() {
+            AffinitySource::Merged => self.accounting_ttl_ms.unwrap_or(0),
+            AffinitySource::Index | AffinitySource::Predictor => 0,
         }
     }
 }
@@ -363,7 +378,11 @@ pub struct ConsistentHashParams {
     /// the request's caller lends its ring no block is read: the request
     /// is keyed at the token, at each boundary it reaches or else at the
     /// depth, a shorter request whole, and a text at four characters a
-    /// token. A routing key the request's own id handed (a `rid` source)
+    /// token. The check of a host whose catalog says it lends its ring
+    /// holds the depth and each of the view's boundaries under such a ring
+    /// to no block where that ring places the profile: every ring of the
+    /// profile is cut at this one depth, and no binding names the profile as
+    /// a shadow. A routing key the request's own id handed (a `rid` source)
     /// leads no prompt under this form: it names the session alone, and
     /// the request is keyed by its prefix as one with no routing key. A
     /// gateway's frame states to a controller where the key came from.

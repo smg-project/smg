@@ -4,9 +4,7 @@
 //! Request building is the last reader of the parsed request; the spec it
 //! hands on (the Messages spec is begun by preparation, which renders its
 //! tools, and completed by request building) is the only request-derived
-//! input available to response processing and streaming tasks. The Harmony
-//! variant is the one deliberate exception: its tool loop re-reads the
-//! request across iterations, so its spec explicitly owns a handle to it.
+//! input available to response processing and streaming tasks.
 
 use std::sync::Arc;
 
@@ -18,7 +16,6 @@ use openai_protocol::{
     generate::GenerateRequest,
     messages::{self, CreateMessageRequest},
     profile::ProviderProfile,
-    responses::ResponsesRequest,
 };
 
 use crate::routers::grpc::{
@@ -40,7 +37,6 @@ pub(crate) enum ResponseSpec {
     /// Classify response processing needs only dispatch metadata.
     Classify,
     Decisions(DecisionsResponseSpec),
-    Harmony(HarmonyResponseSpec),
     Transcription(TranscriptionResponseSpec),
 }
 
@@ -430,15 +426,6 @@ impl CompletionResponseSpec {
             ignore_eos: request.ignore_eos,
         }
     }
-}
-
-/// Harmony's spec owns the request: the tool loop and channel parsers
-/// legitimately re-read it after dispatch. Post-build code reaches the
-/// request only through this explicit handle.
-#[derive(Clone)]
-pub(crate) enum HarmonyResponseSpec {
-    Chat(Arc<ChatCompletionRequest>),
-    Responses(Arc<ResponsesRequest>),
 }
 
 #[cfg(test)]

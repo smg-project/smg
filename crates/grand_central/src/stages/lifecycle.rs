@@ -44,8 +44,8 @@ use crate::{
 /// match. It is so in a gateway's own process and behind a controller,
 /// which keeps the rule's word on the lease it files. A side of a pair
 /// the rule placed alone is kept from its stages in the same way, each
-/// side by its own decision, in a gateway's own process: a controller
-/// takes `told` alone under `pd-pair`.
+/// side by its own decision, in either host: a controller's file keeps a
+/// word for each side.
 pub trait Lifecycle: Send + Sync {
     /// The engine issued `decision` under `lease`. Its host filed the
     /// lease as it issued it, in process as behind a served controller:

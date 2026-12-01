@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use openai_protocol::common::CachePartition;
 use smg_grpc_client::{
     mlx_proto as mlx,
     sglang_managed::{proto::PrefillStart, Limits},
@@ -234,6 +235,24 @@ impl ProtoGenerateRequest {
         }
     }
 
+    /// [`Self::clone_without_mm_pixels`] that also leaves the media
+    /// references out: for a side that never sends them, whose references
+    /// another side's answer replaces before it goes out. They are detached
+    /// for the clone and reattached to `self`, so they are not copied (an
+    /// inline `data:` URL's bytes included). A request of another engine
+    /// carries no references; its clone is [`Self::clone_without_mm_pixels`].
+    pub fn clone_without_mm_pixels_or_media_refs(&mut self) -> Self {
+        let refs = match self {
+            Self::Vllm(req) => req.media_refs.take(),
+            _ => None,
+        };
+        let clone = self.clone_without_mm_pixels();
+        if let Self::Vllm(req) = self {
+            req.media_refs = refs;
+        }
+        clone
+    }
+
     /// Clone for a PD side that carries no multimodal pixels (see
     /// `clear_mm_pixel_values`), without ever duplicating them: detach,
     /// clone, reattach to `self`. vLLM keeps `mm_hashes`/placeholders and the
@@ -404,6 +423,38 @@ impl ProtoGenerateRequest {
             Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => {
                 tracing::warn!("set_kv_transfer_params called on non-vLLM request, ignoring");
             }
+        }
+    }
+
+    /// Set the request's cache salt and extra key. A wire without a field
+    /// leaves it out. Worker selection sends a request with a field only to a
+    /// worker whose label lists it and whose wire carries it
+    /// ([`Self::cache_partition_fields`]). The LoRA adapter does not change here.
+    pub fn set_cache_partition(&mut self, partition: CachePartition<'_>) {
+        match self {
+            Self::Vllm(req) => req.cache_salt = partition.cache_salt.map(str::to_owned),
+            Self::Sglang(req) => {
+                req.cache_partition = Some(Box::new(sglang::CachePartition {
+                    cache_salt: partition.cache_salt.map(str::to_owned),
+                    extra_key: partition.extra_key.map(str::to_owned),
+                }));
+            }
+            Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => {}
+        }
+    }
+
+    /// The cache partition fields that [`Self::set_cache_partition`] writes on
+    /// the wire of `runtime`. A runtime without a gRPC wire has none.
+    pub fn cache_partition_fields(runtime: RuntimeType) -> &'static [&'static str] {
+        match runtime {
+            RuntimeType::Vllm => &["cache_salt"],
+            RuntimeType::Sglang => &["cache_salt", "extra_key"],
+            RuntimeType::Trtllm
+            | RuntimeType::Mlx
+            | RuntimeType::TokenSpeed
+            | RuntimeType::Unspecified
+            | RuntimeType::Generic
+            | RuntimeType::External => &[],
         }
     }
 

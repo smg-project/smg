@@ -5,6 +5,8 @@
 use super::*;
 use crate::engine::framework::InTheWay;
 
+mod sessions;
+
 /// Prompts of eight tokens or more under `long`, every other request
 /// under `short`, with every decision kept as a sample.
 fn by_size() -> &'static InProcess {
@@ -199,6 +201,64 @@ fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     assert_eq!(profile, held);
     miss(overlap);
     assert_eq!(place(&long), (profile, holder, all));
+}
+
+/// A canary stands beside a binding that matches by the request, and
+/// decides a share of that binding's requests. Here prompts of eight
+/// tokens or more are the first binding's, whose canary takes half of
+/// them, and every other request is the second's, which names none. The
+/// call gives each request a seed of its own, and no session key stands
+/// under such a document: each long prompt is drawn anew, about half fall
+/// to the canary, and one prompt sent again may change sides. The
+/// placement names the profile that decided, and the kept record the
+/// binding the request resolved to. No short prompt is the canary's.
+#[test]
+fn a_canary_beside_a_request_match_takes_a_share_of_its_bindings_requests() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "profiles":{
+          "long":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
+          "next":{"filter":["healthy","not-tried"],"pick":"random"},
+          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long",
+           "canary":{"profile":"next","percent":50}},
+          {"match":{"model":"*"},"profile":"short"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = hosted(engine_of(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placed_by = |tokens: &[u32], id: &str| {
+        let prompt = Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            request_id: Some(id),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let profile = engine.place(&request).expect("a placement").profile;
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (profile, record.binding)
+    };
+    let mut taken = 0;
+    for at in 0..400 {
+        let (profile, binding) = placed_by(&[7; 8], &format!("long-{at}"));
+        assert_eq!(binding, Some(0), "request {at}");
+        assert!(
+            ["long", "next"].contains(&profile),
+            "request {at}: {profile}"
+        );
+        taken += u32::from(profile == "next");
+        let short = placed_by(&[7; 7], &format!("short-{at}"));
+        assert_eq!(short, ("short", Some(1)), "request {at}");
+    }
+    assert!(
+        (150..=250).contains(&taken),
+        "{taken} of 400 at a share of 50"
+    );
 }
 
 /// A limit of record. A request that states a route's rule, of a model

@@ -1,6 +1,5 @@
 use super::{
     busy, credit, decided, Checked, Decided, Items, ItemsPlaced, Lists, Refusal, MAX_FRAME,
-    MAX_ITEMS,
 };
 use crate::{
     document::spec::{AppliedSpec, MAX_BLOCK_HASHES},
@@ -17,13 +16,14 @@ use crate::{
     service::{
         controller::frame_request::FrameRequest,
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
+        protocol::frame_ranges::MAX_ITEMS,
     },
 };
 
 impl Checked {
     /// The request's block hashes, in order from its first block. Its one
     /// reader is a case of the client's wire.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     pub(in crate::service) fn block_hashes(&self) -> &[u64] {
         &self.facts.block_hashes
     }

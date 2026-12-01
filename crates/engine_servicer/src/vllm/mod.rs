@@ -210,25 +210,27 @@ pub struct VllmModelInfo {
 /// What the engine enforces of a structured request, read off the
 /// launcher's facts: the backend `structured_outputs_backend` names.
 /// `outlines` and `lm-format-enforcer` compile JSON schemas, regular
-/// expressions and choices and fail a structural tag at compile. Neither
-/// compiles an EBNF grammar either; that kind stays set for them because a
-/// choice is judged by it, so a grammar still goes to the engine. `guidance`
-/// compiles all four, a structural tag by its `structures` and `triggers`
-/// alone: the adapter refuses it a tag without them. Every other name
-/// compiles all four kinds or is not judged here. The adapter refuses a
-/// constraint outside this before the engine, as on every wire.
+/// expressions and choices, `lm-format-enforcer` a bare JSON object too.
+/// Each fails an EBNF grammar and a structural tag at compile, and
+/// `outlines` a bare JSON object. `guidance` compiles every kind, a
+/// structural tag by its `structures` and `triggers` alone: the adapter
+/// refuses it a tag without them. Every other name compiles every kind or
+/// is not judged here. The adapter refuses a constraint outside this before
+/// the engine, as on every wire.
 pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {
     use StructuredOutputBackend::{LmFormatEnforcer, Outlines};
 
     let backend = structured_outputs_backend_from_config(&model.structured_outputs_backend);
     match backend {
-        StructuredOutputsBackendConfig::Pinned(Outlines | LmFormatEnforcer) => {
+        StructuredOutputsBackendConfig::Pinned(pinned @ (Outlines | LmFormatEnforcer)) => {
             StructuredOutputsSupport::new(
                 backend,
                 ConstraintKinds {
                     json_schema: true,
+                    json_object: pinned == LmFormatEnforcer,
                     regex: true,
-                    ebnf: true,
+                    ebnf: false,
+                    choice: true,
                     structural_tag: false,
                 },
             )

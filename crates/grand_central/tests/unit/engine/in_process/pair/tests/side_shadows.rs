@@ -16,6 +16,7 @@ use crate::{
     engine::{
         decision::{LiftedVeto, ShadowKind},
         explain::shadow::{ShadowSide, Shadowed, SHADOW_FLOOR},
+        framework::DecisionScope,
         in_process::{
             place::{Made, PlaceRequest},
             with_shadow::tests::{Heard, Rule, Takes},
@@ -249,16 +250,19 @@ fn said_behind(
     let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
     let lends: Lends<'_> = &|_| None;
     let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-    let decision = lists.decide_sides(
+    let decision = lists.decide_sides::<false>(
         own,
         sides,
         None,
         now,
         &mut request,
         held,
+        |_| None,
+        overlap::no_list,
         |_| true,
         counted,
         room,
+        false,
     );
     (decision, said)
 }
@@ -1088,16 +1092,19 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
         let (mut said, now): (SidesSaid, _) = ([None; 2], Instant::now());
         let lends: Lends<'_> = &|_| None;
         let (counted, room) = (SessionCountedUnder::default, Some((&mut said, lends)));
-        let decision = lists.decide_sides(
+        let decision = lists.decide_sides::<false>(
             own,
             sides,
             None,
             now,
             &mut request,
             None,
+            |_| None,
+            overlap::no_list,
             |_| true,
             counted,
             room,
+            false,
         );
         let shadow = said[PairSide::Decode.index()].expect("the decode's shadow");
         assert_ne!(shadow.kind, ShadowKind::Skipped, "the shadow ran");
@@ -1304,4 +1311,302 @@ fn a_later_decodes_shadow_is_held_to_the_decodes_word_where_each_side_states_its
             assert_eq!(shadows.len(), 1, "{next} reads no place: {taken:?}");
         }
     }
+}
+
+/// What each open of a case's scope was handed: how many rows it was
+/// shown, the request's budget, and the places whose own stalled bit was
+/// set.
+type SideOpens = Arc<Mutex<Vec<(usize, u32, Vec<u32>)>>>;
+
+/// A filter of a host's own build that opens a scope over its side's rows,
+/// as a plugin's stage does. It keeps every row and keeps what each open
+/// was handed. Its name says its frame: `shown` and `shown-slow` state a
+/// millisecond, and `shown-wide` ten seconds. The open of `shown-slow`
+/// takes five milliseconds on the clock.
+#[derive(Debug)]
+struct ShownSide {
+    name: &'static str,
+    opens: SideOpens,
+}
+
+impl DecisionScope for ShownSide {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        if self.name == "shown-slow" {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stalled = rows.iter().filter(|row| row.health.stalled);
+        let stalled = stalled.map(|row| row.position).collect();
+        let handed = (rows.len(), facts.budget_micros, stalled);
+        self.opens.lock().push(handed);
+    }
+
+    fn close(&self) {}
+
+    fn frame_micros(&self) -> u32 {
+        if self.name == "shown-wide" {
+            10_000_000
+        } else {
+            1_000
+        }
+    }
+}
+
+impl Filter for ShownSide {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// A host of two prefills and three decodes under the stock pair of
+/// `preset` on each side. Each side's shadow is its side's own profile
+/// with the scope stages `next` names for it, the prefill's then the
+/// decode's: a side with none names no shadow. With it, what the scopes
+/// were handed.
+fn showing_sides(preset: &str, next: [&[&str]; 2]) -> (Host, SideOpens) {
+    showing_sides_over(preset, [&[], &[]], next)
+}
+
+/// [`showing_sides`] whose live sides hold the scope stages of `live` too,
+/// the prefill's then the decode's. A side's shadow holds none of them.
+fn showing_sides_over(preset: &str, live: [&[&str]; 2], next: [&[&str]; 2]) -> (Host, SideOpens) {
+    let opens = SideOpens::default();
+    let mut catalog = StageRegistry::builtin();
+    for name in ["shown", "shown-slow", "shown-wide"] {
+        let kept = Arc::clone(&opens);
+        let added = catalog.filter(name, move || {
+            Box::new(ShownSide {
+                name,
+                opens: Arc::clone(&kept),
+            })
+        });
+        added.expect("a free name");
+    }
+    let document = PolicySpec::pair_presets(preset, preset);
+    let mut document = document.expect("the pair presets");
+    document.generation = 3;
+    let mut sides = BTreeMap::new();
+    for (side, stages) in ["prefill", "decode"].into_iter().zip(next) {
+        if stages.is_empty() {
+            continue;
+        }
+        let profile = document.profiles.get(side);
+        let mut twin = profile.expect("the side's profile").clone();
+        for &stage in stages {
+            twin.filter.push(stage.into());
+        }
+        let name = format!("{side}-next");
+        document.profiles.insert(name.clone(), twin);
+        sides.insert(side.to_owned(), name);
+    }
+    if !sides.is_empty() {
+        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+    }
+    for (side, stages) in ["prefill", "decode"].into_iter().zip(live) {
+        let profile = document.profiles.get_mut(side);
+        let profile = profile.expect("the side's profile");
+        for &stage in stages {
+            profile.filter.push(stage.into());
+        }
+    }
+    let digest = document.digest().expect("a digest");
+    let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
+    let spec = spec.unwrap_or_else(|refused| panic!("{preset}: {refused}"));
+    (Host::under((spec, Arc::default()), 2, 3), opens)
+}
+
+/// One pair asked of the host's engine through the entry that issues its
+/// lease, drawing by `seed`, under the vetoes its host states beside its
+/// two lists: for the prefills and then for the decodes, the places masked
+/// and those of them a hold stands on.
+fn asked_under(host: &Host, seed: u64, vetoes: [[&[u32]; 2]; 2]) -> DecideOutcome {
+    let classes = every(host.prefills.len(), host.decodes.len() as u32);
+    let mut asks = host.asks_by(&classes, (seed, false), None);
+    let [[prefill_stalled, prefill_held], [decode_stalled, decode_held]] = vetoes;
+    asks.1.prefill_stalled = prefill_stalled;
+    asks.1.prefill_held = prefill_held;
+    asks.1.decode_stalled = decode_stalled;
+    asks.1.decode_held = decode_held;
+    leased(host, &asks, Instant::now())
+}
+
+/// A side's shadow profile may hold a stage that shows its rows to a
+/// plugin. The engine opens that side's scope once a pair, behind the live
+/// decision: the prefill's over the prefills and then the decode's over
+/// the decodes. Each is handed what the request has left, the decode's no
+/// more than the prefill's. The pair is the one the document gives with no
+/// shadow, and each side is counted.
+#[test]
+fn a_sides_shadow_that_shows_its_rows_is_asked_once_a_pair_under_its_own_scope() {
+    let (host, opens) = showing_sides("least_load", [&["shown"], &["shown"]]);
+    let (plain, _) = showing_sides("least_load", [&[], &[]]);
+    for turn in 0..8 {
+        let pair = host.picked(&paired(&host).decision);
+        let alone = plain.picked(&paired(&plain).decision);
+        assert_eq!(pair, alone, "turn {turn}");
+    }
+    let handed = std::mem::take(&mut *opens.lock());
+    assert_eq!(handed.len(), 16, "one open a side a pair");
+    for pair in handed.chunks(2) {
+        let [(2, prefill_left, _), (3, decode_left, _)] = pair else {
+            panic!("the prefills' scope, then the decodes': {pair:?}");
+        };
+        assert!(*prefill_left > u32::MAX / 2, "no budget stated: {pair:?}");
+        assert!(
+            decode_left <= prefill_left,
+            "behind the prefill's: {pair:?}"
+        );
+    }
+    let said = side_kinds(&host);
+    for side in said {
+        assert_eq!((side.iter().sum::<u64>(), side[3]), (8, 0), "{said:?}");
+    }
+    assert_eq!(side_kinds(&plain), [[0; 4]; 2]);
+}
+
+/// Each side's shadow is held to its own frames, by what the request has
+/// left when the side is asked. A budget that holds the prefill's frame
+/// and not the decode's asks the prefill's shadow and counts the decode's
+/// as skipped: no scope opens for the decode's. A budget that holds both
+/// asks both, and one that holds neither beside the floor asks neither.
+#[test]
+fn a_budget_that_holds_the_prefills_frames_alone_skips_the_decodes_shadow() {
+    // The prefill's frame is a millisecond, and the decode's ten seconds.
+    let (host, opens) = showing_sides("least_load", [&["shown"], &["shown-wide"]]);
+    let handed = || std::mem::take(&mut *opens.lock());
+    let five_seconds = 5_000_000;
+    assert!(asked(&host, five_seconds).decision.pick().is_some());
+    let prefills = handed();
+    assert_eq!(prefills.len(), 1, "the prefill's scope alone: {prefills:?}");
+    assert_eq!(prefills[0].0, 2, "over the prefills");
+    assert!(prefills[0].1 <= five_seconds - floor(), "{prefills:?}");
+    let said = side_kinds(&host);
+    let prefill = (said[0].iter().sum::<u64>(), said[0][3]);
+    assert_eq!(prefill, (1, 0), "the prefill's is compared: {said:?}");
+    assert_eq!(said[1], [0, 0, 0, 1], "the decode's is skipped");
+
+    assert!(asked(&host, 60_000_000).decision.pick().is_some());
+    assert_eq!(handed().len(), 2, "both frames are left");
+    assert_eq!(side_kinds(&host).map(|side| side[3]), [0, 1]);
+
+    assert!(asked(&host, floor() + 999).decision.pick().is_some());
+    assert!(handed().is_empty(), "neither frame is left");
+    assert_eq!(side_kinds(&host).map(|side| side[3]), [1, 2]);
+}
+
+/// A side's shadow that shows its rows is stated what the request has left
+/// when the side is asked, read on the engine's clock: the prefill's behind
+/// the live pair's decision, the decode's behind the prefill's shadow, and
+/// a decode's behind the live call where the decode is asked again. Here
+/// the scope of the live decode profile and the scope of the prefill's
+/// shadow each take five milliseconds to open. Each scope behind one is
+/// handed that much less, and the live side reads the budget as stated.
+#[test]
+fn a_sides_shadow_that_shows_its_rows_is_stated_what_the_request_has_left() {
+    let slow: &[&str] = &["shown-slow"];
+    let (host, opens) = showing_sides_over("least_load", [&[], slow], [slow, &["shown"]]);
+    let handed = || std::mem::take(&mut *opens.lock());
+    let wide = 60_000_000;
+    let classes = every(2, 3);
+    let mut asks = host.asks(&classes, true);
+    asks.0.facts.budget_micros = wide;
+    let now = Instant::now();
+    let first = leased(&host, &asks, now);
+    let beside = handed();
+    let [(3, live, _), (2, prefill_left, _), (3, decode_left, _)] = &beside[..] else {
+        panic!("the live decodes' scope, then each side's shadow: {beside:?}");
+    };
+    assert_eq!(*live, wide, "the live side reads the budget as stated");
+    assert!(prefill_left + 5_000 <= wide - floor(), "{beside:?}");
+    assert!(decode_left + 5_000 <= *prefill_left, "{beside:?}");
+
+    let held = target_at(&first.decision, 0);
+    let _ = decode_again(&host, &asks, (&first, &held), now);
+    let again = handed();
+    let [(3, _, _), (3, later_left, _)] = &again[..] else {
+        panic!("the live decodes' scope, then the decode's shadow: {again:?}");
+    };
+    assert!(later_left + 5_000 <= wide - floor(), "{again:?}");
+}
+
+/// A standing veto its host states beside a side's list is written into
+/// that side's rows where the side's shadow shows them: the shadow is
+/// asked under the veto, and its stage reads the bits in the rows. Under
+/// each stock pair of policies the pair is the one the same document gives
+/// with no shadow, on workers the veto leaves.
+#[test]
+fn a_veto_beside_a_side_whose_shadow_shows_its_rows_is_written_into_them() {
+    use crate::document::spec::PRESETS;
+    // The first prefill is masked, and the first decode under a hold: one
+    // prefill and two decodes are left.
+    let vetoes: [[&[u32]; 2]; 2] = [[&[0], &[]], [&[0], &[0]]];
+    for preset in PRESETS {
+        let (host, opens) = showing_sides(preset, [&["shown"], &["shown"]]);
+        let (plain, _) = showing_sides(preset, [&[], &[]]);
+        for seed in 0..16 {
+            let pair = host.picked(&asked_under(&host, seed, vetoes).decision);
+            assert!(
+                pair.0 == 1 && pair.1 != 0,
+                "{preset}, seed {seed}: {pair:?}"
+            );
+            let alone = plain.picked(&asked_under(&plain, seed, vetoes).decision);
+            assert_eq!(pair, alone, "{preset}, seed {seed}");
+        }
+        let handed = std::mem::take(&mut *opens.lock());
+        // Each side that was asked opened its scope once, over rows that
+        // carry its side's veto.
+        let said = side_kinds(&host);
+        let asked = said.map(|side| side.iter().sum::<u64>() - side[3]);
+        assert_eq!(
+            handed.len() as u64,
+            asked[0] + asked[1],
+            "{preset}: {said:?}"
+        );
+        // Under `manual` the picker's assignment places each side, and a
+        // side so placed has no shadow decision yet: none is asked.
+        let none_asked = asked[0] + asked[1] == 0;
+        assert_eq!(none_asked, preset == "manual", "{preset}: {said:?}");
+        for (rows, _, stalled) in &handed {
+            assert!([2, 3].contains(rows), "{preset}");
+            assert_eq!(stalled, &[0], "{preset}: the veto is in the rows");
+        }
+    }
+}
+
+/// The decode asked again asks a decode's shadow that shows its rows once
+/// more, under its own scope over the decodes, where the call has the
+/// frame left. A call that has less beside the floor counts the shadow as
+/// skipped and opens no scope.
+#[test]
+fn a_decode_decided_again_asks_a_shadow_that_shows_its_rows_where_its_frame_is_left() {
+    let (host, opens) = showing_sides("least_load", [&[], &["shown"]]);
+    let handed = || std::mem::take(&mut *opens.lock());
+    let classes = every(2, 3);
+    let mut asks = host.asks(&classes, true);
+    let now = Instant::now();
+    let first = leased(&host, &asks, now);
+    let held = target_at(&first.decision, 0);
+    assert_eq!(handed().len(), 1, "the pair's decode side");
+    let again = decode_again(&host, &asks, (&first, &held), now);
+    assert!(again.decision.pick().is_some());
+    let shown = handed();
+    assert_eq!(shown.len(), 1, "the call's decode side: {shown:?}");
+    assert_eq!(shown[0].0, 3, "over the decodes");
+    let said = again_kinds(&host);
+    assert_eq!((said.iter().sum::<u64>(), said[3]), (1, 0), "{said:?}");
+
+    asks.0.facts.budget_micros = floor() + 999;
+    let first = leased(&host, &asks, now);
+    let held = target_at(&first.decision, 0);
+    let short = decode_again(&host, &asks, (&first, &held), now);
+    assert!(short.decision.pick().is_some());
+    assert!(handed().is_empty(), "the frame is not left");
+    assert_eq!(again_kinds(&host)[3], 1);
 }

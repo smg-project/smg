@@ -6,7 +6,13 @@
 //! the process is touched (`utils::isolation`). The panic is the test trap's,
 //! sprung by a marker in the output ([`arm_test_trap`]).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -19,11 +25,12 @@ use symphony::{formats::qwen3, CallSyntax};
 
 use super::{
     super::*,
+    completion_failure::CountsDecodedTokens,
     eof::{chat_spec, chunk, complete, dispatch, processor, scripted_stream, CharacterTokenizer},
     symphony_chat::{assigned, assigned_message, scraped, series_line},
 };
 use crate::routers::{
-    common::retry::is_retryable_response,
+    common::{retry::is_retryable_response, snapshot::WorkerRegistry},
     grpc::{
         regular::processor::ResponseProcessor,
         utils::isolation::{arm_test_trap, READER_PANICKED_CODE},
@@ -306,5 +313,189 @@ async fn a_reading_that_does_not_panic_is_untouched_by_the_isolation() {
             .iter()
             .all(|payload| !payload.contains("\"error\"")),
         "{payloads:?}"
+    );
+}
+
+/// A long whole answer is read a chunk of tokens at a time under the
+/// isolation: on the test's one thread another task finds the output partly
+/// decoded, which it cannot while the read holds the thread to its end.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_a_long_whole_chat_answer_is_read() {
+    const TOKENS: usize = 2_000;
+    let counting = Arc::new(CountsDecodedTokens::default());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..TOKENS).contains(&watched.decoded.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&"a".repeat(TOKENS))], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting;
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let result = whole_reader()
+        .process_non_streaming_chat_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            assigned(chat_spec(true), qwen3(CallSyntax::Json), PROMPT),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+            false,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (response, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&response).expect("an answer");
+    assert_eq!(
+        answer["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::len),
+        Some(TOKENS)
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the read of a long answer held the thread to its end"
+    );
+}
+
+/// The second pass over a long whole answer, which replays its tokens for
+/// the reasoning spans where the vocabulary falls back to bytes and the
+/// decoder held a token, runs a chunk of tokens at a time as well: on the
+/// test's one thread another task finds the replay partly done, which it
+/// cannot while the replay holds the thread to its end. The reasoning tokens
+/// count as they did.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_the_tokens_of_a_long_whole_chat_answer_are_replayed() {
+    const THOUGHT: usize = 1_000;
+    let output = format!(
+        "<think>\u{FFFD}{}</think>{}",
+        "a".repeat(THOUGHT - 1),
+        "b".repeat(1_000)
+    );
+    let tokens = output.chars().count();
+    let counting = Arc::new(CountsDecodedTokens::with_byte_fallback());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..tokens).contains(&watched.eager.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&output)], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting.clone();
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let older_reader = ResponseProcessor::new(
+        ToolParserFactory::new(),
+        ReasoningParserFactory::new(),
+        utils::ParserResolver::with_flags(
+            Arc::new(WorkerRegistry::new()),
+            None,
+            Some("qwen3".to_string()),
+        ),
+    );
+    let result = older_reader
+        .process_non_streaming_chat_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            chat_spec(false),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+            false,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (response, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&response).expect("an answer");
+    assert_eq!(
+        counting.eager.load(Ordering::Relaxed),
+        tokens,
+        "every token was replayed once"
+    );
+    assert_eq!(
+        answer["usage"]["completion_tokens_details"]["reasoning_tokens"], THOUGHT,
+        "{answer}"
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the replay of a long answer held the thread to its end"
+    );
+}
+
+/// A long whole message is read a chunk of tokens at a time under the
+/// isolation, as a long whole chat answer is: on the test's one thread
+/// another task finds the output partly decoded, which it cannot while the
+/// read holds the thread to its end.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_a_long_whole_message_is_read() {
+    const TOKENS: usize = 2_000;
+    let counting = Arc::new(CountsDecodedTokens::default());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..TOKENS).contains(&watched.decoded.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&"a".repeat(TOKENS))], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting;
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let result = whole_reader()
+        .process_non_streaming_messages_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (message, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&message).expect("a message");
+    assert_eq!(
+        answer["content"][0]["text"].as_str().map(str::len),
+        Some(TOKENS)
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the read of a long message held the thread to its end"
     );
 }

@@ -22,8 +22,8 @@ Engine matrix
 * **openai** cloud (``TestImageGenerationCloud``) — exercised against the
   real ``gpt-5-nano`` upstream; the mock MCP server replaces the image
   backend. Validates the OpenAI-compat router (R6.2).
-* **sglang** + gpt-oss-20b via harmony (``TestImageGenerationGrpc``,
-  engine=sglang) — validates the gRPC-harmony path (R6.3).
+* **sglang** + gpt-oss-20b (``TestImageGenerationGrpc``,
+  engine=sglang) — validates the gRPC path with a Harmony-format model (R6.3).
 * **vllm** + Llama-3.1-8B-Instruct via regular (``TestImageGenerationGrpc``,
   engine=vllm) — validates the gRPC-regular path (R6.4).
 

@@ -216,6 +216,198 @@ async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_des
     assert_eq!(list(SortOrder::Asc).await, ids[..101].to_vec());
 }
 
+/// A cursor late among links that share a score: 40 items linked with one stamp, which
+/// the server orders by their ids, two items linked before them and two behind. A page
+/// of one or two items behind the last of the 40 asks the index for fewer links than
+/// the 40, from the first of them, and reaches no link behind the cursor: the store
+/// reads on from the last link it read and counts the links of that score once. The
+/// page lists the items behind the cursor in both orders, and the page that reaches the
+/// last item says the list ended.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_page_behind_a_cursor_late_among_items_of_one_stamp_lists_the_items_behind_it() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let bundle = redis_bundle(&url)
+        .await
+        .expect("failed to initialize Redis storage");
+    let conversation = bundle
+        .conversation_storage
+        .create_conversation(NewConversation {
+            id: None,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("create conversation");
+    let items = bundle.conversation_item_storage;
+
+    // Two items, 40 that share one stamp, two more; their ids unique to this run (the
+    // server keeps the keys of earlier runs) and, among the 40, in the order of the list.
+    let nonce = &conversation.id.0;
+    let mut stamps = AddedAtSequence::new();
+    let mut links = vec![
+        ("a1".to_string(), stamps.next_added_at()),
+        ("a2".to_string(), stamps.next_added_at()),
+    ];
+    let one_stamp = stamps.next_added_at();
+    links.extend((0..40).map(|n| (format!("t{n:02}"), one_stamp)));
+    links.push(("z1".to_string(), stamps.next_added_at()));
+    links.push(("z2".to_string(), stamps.next_added_at()));
+    let mut ids = Vec::new();
+    for (name, added_at) in links {
+        let id = ConversationItemId::from(format!("msg_{name}_{nonce}").as_str());
+        items
+            .create_item(NewConversationItem {
+                id: Some(id.clone()),
+                response_id: None,
+                item_type: "message".to_string(),
+                role: Some("user".to_string()),
+                content: json!([]),
+                status: Some("completed".to_string()),
+                tenant: None,
+            })
+            .await
+            .expect("create item");
+        items
+            .link_item(&conversation.id, &id, added_at)
+            .await
+            .expect("link item");
+        ids.push(id);
+    }
+
+    let page = |order: SortOrder, after: &ConversationItemId, limit: usize| {
+        let items = items.clone();
+        let conversation_id = conversation.id.clone();
+        let params = ListParams {
+            limit,
+            order,
+            after: Some(after.0.clone()),
+        };
+        async move {
+            let (page, ended) = items
+                .list_page(&conversation_id, params)
+                .await
+                .expect("list page");
+            let ids: Vec<ConversationItemId> = page.into_iter().map(|item| item.id).collect();
+            (ids, ended)
+        }
+    };
+
+    // Oldest first the last of the 40 is the cursor, newest first the first of them.
+    let (first_of_40, last_of_40) = (&ids[2], &ids[41]);
+    assert_eq!(
+        page(SortOrder::Asc, last_of_40, 1).await,
+        (ids[42..43].to_vec(), false)
+    );
+    assert_eq!(
+        page(SortOrder::Asc, last_of_40, 2).await,
+        (ids[42..].to_vec(), true)
+    );
+    assert_eq!(
+        page(SortOrder::Desc, first_of_40, 1).await,
+        (ids[1..2].to_vec(), false)
+    );
+    assert_eq!(
+        page(SortOrder::Desc, first_of_40, 2).await,
+        (vec![ids[1].clone(), ids[0].clone()], true)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_walk_by_pages_through_items_of_one_stamp_lists_every_item_once() {
+    let Some(url) = test_redis_url() else {
+        return;
+    };
+    let bundle = redis_bundle(&url)
+        .await
+        .expect("failed to initialize Redis storage");
+    let conversation = bundle
+        .conversation_storage
+        .create_conversation(NewConversation {
+            id: None,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("create conversation");
+    let items = bundle.conversation_item_storage;
+
+    // Two items, 40 that share one stamp, two more, as in the case above: their ids
+    // unique to this run and, among the 40, in the order of the list.
+    let nonce = &conversation.id.0;
+    let mut stamps = AddedAtSequence::new();
+    let mut links = vec![
+        ("a1".to_string(), stamps.next_added_at()),
+        ("a2".to_string(), stamps.next_added_at()),
+    ];
+    let one_stamp = stamps.next_added_at();
+    links.extend((0..40).map(|n| (format!("t{n:02}"), one_stamp)));
+    links.push(("z1".to_string(), stamps.next_added_at()));
+    links.push(("z2".to_string(), stamps.next_added_at()));
+    let mut ids = Vec::new();
+    for (name, added_at) in links {
+        let id = ConversationItemId::from(format!("msg_{name}_{nonce}").as_str());
+        items
+            .create_item(NewConversationItem {
+                id: Some(id.clone()),
+                response_id: None,
+                item_type: "message".to_string(),
+                role: Some("user".to_string()),
+                content: json!([]),
+                status: Some("completed".to_string()),
+                tenant: None,
+            })
+            .await
+            .expect("create item");
+        items
+            .link_item(&conversation.id, &id, added_at)
+            .await
+            .expect("link item");
+        ids.push(id);
+    }
+
+    // A caller of the items route asks the page behind the last item of the page before
+    // it as long as a page is full and the list did not end. Three walks an order, begun
+    // behind none, one and two items, so that a cursor falls on every one of the 40.
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let mut in_order = ids.clone();
+        if order == SortOrder::Desc {
+            in_order.reverse();
+        }
+        for begun_behind in 0..3_usize {
+            let mut after = begun_behind
+                .checked_sub(1)
+                .map(|last| in_order[last].0.clone());
+            let mut listed = Vec::new();
+            loop {
+                let params = ListParams {
+                    limit: 3,
+                    order,
+                    after: after.take(),
+                };
+                let (page, ended) = items
+                    .list_page(&conversation.id, params)
+                    .await
+                    .expect("list page");
+                let full = page.len() == 3;
+                after = page.last().map(|item| item.id.0.clone());
+                listed.extend(page.into_iter().map(|item| item.id));
+                if ended || !full {
+                    break;
+                }
+            }
+            assert_eq!(
+                listed,
+                in_order[begun_behind..],
+                "{order:?}, begun behind {begun_behind} items"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
 async fn deleting_a_conversation_answers_once_whether_it_existed() {

@@ -106,8 +106,7 @@ fn the_draw_runs_from_the_deepest_match_to_an_even_one() {
 /// A stage with no temperature, and the tempered one at zero or with none
 /// written, score as the stage did: over pools, holders, loads and seeds
 /// drawn at random, under a plain gate and one that prices the held
-/// prefix, over the whole pool and behind a draw. A stage that draws is
-/// handed the whole pool alone.
+/// prefix, over the whole pool and behind a draw.
 #[test]
 fn with_no_temperature_the_stage_scores_as_it_did() {
     let spill = |prefix_margin_tokens| {
@@ -229,7 +228,10 @@ fn the_holders_of_one_match_are_one_group_whatever_the_seed() {
 
 /// A holder's part in the draw turns on its id and the request's seed
 /// alone: the stage draws one match whether it reads a column or the rows
-/// a host named, whatever order the rows are asked in.
+/// a host named, whatever order the rows are asked in. So it does behind
+/// a draw every holder joined, where it is handed some rows of the pool
+/// and each holder: the draw weighs the holders, and each stands among
+/// the rows handed.
 #[test]
 fn the_match_drawn_turns_on_no_order_and_no_feed() {
     let stages = [
@@ -290,6 +292,26 @@ fn the_match_drawn_turns_on_no_order_and_no_feed() {
             let named = read(Some(whole), asked);
             assert_eq!(named, by_column, "round {round}: the rows named");
         }
+        // Behind a draw: half the rows in that order, then every holder
+        // the draw did not reach, under the whole pool's mean in flight,
+        // so the spill gate judges each row as the whole pass does.
+        let mut joined = order[..order.len() / 2].to_vec();
+        for holder in &holders {
+            if !joined.contains(&holder.row) {
+                joined.push(holder.row);
+            }
+        }
+        let behind = AffinityRows {
+            mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &rows, &ascending)),
+            ..whole
+        };
+        let drawn = read(Some(behind), &joined);
+        for &row in &joined {
+            assert_eq!(
+                drawn[row as usize], by_column[row as usize],
+                "round {round}: row {row} behind a draw"
+            );
+        }
         let deepest = held.iter().copied().max().unwrap_or(0);
         let leads = (held.iter().zip(&by_column)).find(|(_, score)| **score == 1.0);
         shallow += u32::from(leads.is_some_and(|(&blocks, _)| blocks < deepest));
@@ -329,13 +351,17 @@ fn the_spill_gate_stands_behind_the_match_drawn() {
 /// The draw weighs every holder of the request, as the classic policy
 /// reads each holder under a selection temperature (`Gather::All`,
 /// `model_gateway/src/policies/cache_aware.rs`). So a stage that draws
-/// answers no row by row: a sample's rows would stand for the pool, and
-/// they name the deepest holders alone. With no temperature, or one of
-/// zero, the stage is asked row by row as it was.
+/// says that it weighs every holder: a sample's cap names the deepest
+/// holders alone, and under the word its profile is named each one. The
+/// stage answers row by row as it did, so that profile keeps its sample.
+/// With no temperature, or one of zero, the stage says no such word.
 #[test]
-fn a_stage_that_draws_is_not_asked_row_by_row() {
-    assert!(!tempered(1.0, None).row_wise());
-    assert!(!tempered(f32::from_bits(1), None).row_wise());
+fn a_stage_that_draws_says_that_it_weighs_every_holder() {
+    assert!(tempered(1.0, None).weighs_every_holder());
+    assert!(tempered(f32::from_bits(1), None).weighs_every_holder());
+    assert!(!tempered(0.0, None).weighs_every_holder());
+    assert!(!affinity(None).weighs_every_holder());
+    assert!(tempered(1.0, None).row_wise());
     assert!(tempered(0.0, None).row_wise());
     assert!(affinity(None).row_wise());
     // Sixteen holders of each of two matches, more than the preset's

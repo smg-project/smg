@@ -138,6 +138,10 @@ pub struct HuggingFaceTokenizer {
     /// The byte each `<0xHH>` token stands for, indexed by id (see
     /// [`byte_fallback_values`]); empty unless the decoder has ByteFallback.
     byte_fallback_values: Vec<Option<u8>>,
+    /// Whether the file marks a byte token special (see
+    /// [`marks_byte_token_special`]): only then can a stream skip a byte
+    /// token.
+    byte_token_marked_special: bool,
     /// The checkpoint ships the family's own vocabulary file beside the
     /// conversion (`tekken.json`): the file's own reader, the family's
     /// reference library, writes the control tokens of a request
@@ -267,6 +271,22 @@ fn byte_fallback_values<M: Model>(
         }
     }
     values
+}
+
+/// Whether the file marks a byte token special: an id of `values` (see
+/// [`byte_fallback_values`]) that the added vocabulary holds as a special
+/// token. Only in such a file can a stream that skips special tokens skip a
+/// byte token, so the streaming step asks its skip test of a byte only
+/// there. Read once at load: every byte behind a lost run would pay it.
+fn marks_byte_token_special<M: Model>(tokenizer: &TokenizerOf<M>, values: &[Option<u8>]) -> bool {
+    tokenizer
+        .get_added_vocabulary()
+        .get_added_tokens_decoder()
+        .iter()
+        .any(|(&id, token)| {
+            token.special
+                && usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
+        })
 }
 
 pub(crate) const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -1491,6 +1511,7 @@ impl HuggingFaceTokenizer {
         }
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
         let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
         tokenizer.get_model().bound(encoders.bpe_words_cached());
@@ -1616,6 +1637,7 @@ impl HuggingFaceTokenizer {
             renderer,
             has_byte_fallback,
             byte_fallback_values,
+            byte_token_marked_special,
             structural_controls,
             special_tokens_marked,
             kept,
@@ -1626,6 +1648,8 @@ impl HuggingFaceTokenizer {
     /// piece table or the token-text table when the vocabulary has one, else
     /// the `tokenizers` decode.
     fn window_decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
+        #[cfg(test)]
+        count_rendered(ids.len());
         if let Some(table) = &self.pieces {
             return Ok(table.render(ids, skip_special_tokens));
         }
@@ -1633,6 +1657,42 @@ impl HuggingFaceTokenizer {
             return Ok(table.render(ids, skip_special_tokens));
         }
         self.decode(ids, skip_special_tokens)
+    }
+
+    /// Whether `id` is a special token the stream skips: every window render
+    /// drops it before a piece is read (the tables by their own mark, the
+    /// `tokenizers` decode by the added vocabulary), so it adds nothing to a
+    /// window's text wherever it stands in it. A byte-level vocabulary
+    /// answers no: its streams do not step through a window.
+    // Inlined by request: with its second caller (the lost-run check) the
+    // compiler stopped inlining it into the window step, a call of 12
+    // instructions for every skipped special token of a run.
+    #[inline]
+    fn skipped_in_window(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        #[cfg(test)]
+        count_skip_test();
+        if let Some(table) = &self.pieces {
+            return table.skips(id, skip_special_tokens);
+        }
+        if let Some(table) = self.token_texts() {
+            return table.skips(id, skip_special_tokens);
+        }
+        skip_special_tokens && self.byte_level.is_none() && self.special_added_token(id)
+    }
+
+    /// Whether a window's text ends in a replacement character whenever `id`
+    /// is its last id: a token whose own text ends in one, by the table the
+    /// window renders from. A vocabulary without a table answers no (its
+    /// decoder chain decides what a token's text becomes), and so does a
+    /// byte token (what its run renders depends on the run).
+    fn ends_window_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.ends_in_replacement(id, skip_special_tokens);
+        }
+        if let Some(table) = self.token_texts() {
+            return table.ends_in_replacement(id, skip_special_tokens);
+        }
+        false
     }
 
     /// The window's end through a decoder chain that contains ByteLevel: the
@@ -1937,6 +1997,7 @@ impl HuggingFaceTokenizer {
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
         let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
         let token_texts = TokenTextTable::build(&tokenizer);
@@ -1976,6 +2037,7 @@ impl HuggingFaceTokenizer {
             profile: None,
             has_byte_fallback,
             byte_fallback_values,
+            byte_token_marked_special,
             structural_controls: false,
             special_tokens_marked: None,
             kept: None,
@@ -2544,6 +2606,38 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         count: bool,
     ) -> Result<DecodeStep> {
+        if let [id] = *new_ids {
+            if self.skipped_in_window(id, skip_special_tokens) && !step_renders_every_token() {
+                // A skipped special token renders nothing, so this step's
+                // decode is the last step's: held then, held now. With text
+                // emitted from the window the full step does nothing but
+                // take the id, which it takes here without the two renders:
+                // a run of such tokens costs each its push, not the window
+                // so far.
+                if !prefix.is_empty() {
+                    ids.push(id);
+                    return Ok(DecodeStep::default());
+                }
+                // In front of a stream's first id it stands for nothing in
+                // any later decode, and the window stays empty.
+                if ids.is_empty() {
+                    return Ok(DecodeStep::default());
+                }
+            }
+            if !prefix.is_empty()
+                && self.ends_window_in_replacement(id, skip_special_tokens)
+                && !step_renders_every_token()
+            {
+                // The token's own text ends in a replacement character, so
+                // the window's text ends in one with it: the full step
+                // renders the window, holds it as a possibly incomplete
+                // character and returns with the id taken and nothing else
+                // changed. Taken here without the render, a run of such
+                // tokens costs each its push, not the window so far.
+                ids.push(id);
+                return Ok(DecodeStep::default());
+            }
+        }
         if prefix.is_empty() && !ids.is_empty() {
             let new_prefix = self.window_decode(ids, skip_special_tokens)?;
             if !new_prefix.ends_with('\u{FFFD}') {
@@ -2586,6 +2680,65 @@ impl HuggingFaceTokenizer {
             prefix_mismatch,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The ids the window renders of this thread read: the decode work a
+    /// unit test counts, with the harness running each test on a thread of
+    /// its own.
+    static RENDERED_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the window step of this thread renders for every token.
+    static RENDERS_EVERY_TOKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The skip tests of this thread (`skipped_in_window`): what a unit test
+    /// counts to tell which tokens a step asks.
+    static SKIP_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one skip test on this thread.
+#[cfg(test)]
+fn count_skip_test() {
+    SKIP_TESTS.with(|count| count.set(count.get() + 1));
+}
+
+/// The skip tests this thread asked so far.
+#[cfg(test)]
+pub(crate) fn skip_tests() -> u64 {
+    SKIP_TESTS.with(std::cell::Cell::get)
+}
+
+/// Counts `ids` read by a window render on this thread.
+#[cfg(test)]
+fn count_rendered(ids: usize) {
+    RENDERED_IDS.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The ids this thread's window renders read so far.
+#[cfg(test)]
+pub(crate) fn rendered_ids() -> u64 {
+    RENDERED_IDS.with(std::cell::Cell::get)
+}
+
+/// Makes the window step of this thread render for every token (`true`), the
+/// step a skipped special token's short way is compared with, or take the
+/// short way again (`false`).
+#[cfg(test)]
+pub(crate) fn render_every_token(on: bool) {
+    RENDERS_EVERY_TOKEN.with(|every| every.set(on));
+}
+
+/// Whether the window step renders for every token: only where a unit test
+/// asked for the step the short way is compared with.
+#[cfg(test)]
+fn step_renders_every_token() -> bool {
+    RENDERS_EVERY_TOKEN.with(std::cell::Cell::get)
+}
+
+/// Whether the window step renders for every token: never outside the unit
+/// tests.
+#[cfg(not(test))]
+const fn step_renders_every_token() -> bool {
+    false
 }
 
 /// The part of `decoded` that follows what `emitted` already covers, when the
@@ -2750,11 +2903,23 @@ impl HuggingFaceTokenizer {
                 *prefix = prefill;
             }
         }
-        if self.has_byte_fallback
-            && !eager
-            && self.tainted_run(ids, prefix, *prefix_index)
-            && self.byte_fallback_value(token_id).is_some()
+        let lost_run =
+            self.has_byte_fallback && !eager && self.tainted_run(ids, prefix, *prefix_index);
+        let lost_byte = lost_run && self.byte_fallback_value(token_id).is_some();
+        if lost_run
+            && (!lost_byte || self.byte_token_marked_special)
+            && self.skipped_in_window(token_id, skip_special_tokens)
         {
+            // A special token the stream skips renders nothing and does not
+            // split the run in the decode. It leaves no id in the window, so
+            // the window stays the lost run and the bytes behind the token
+            // stream as they do without it. A byte token is asked only where
+            // the file marks one special (there the stream can skip a byte
+            // token, which renders nothing either): in every other file a
+            // byte behind a lost run goes on without the skip test.
+            return Ok(Stepped::Step(DecodeStep::default()));
+        }
+        if lost_byte {
             // A run that cannot become valid any more renders as one
             // replacement character per byte whatever follows: stream that
             // character now, without a decode. The window keeps the bytes that
@@ -2829,22 +2994,33 @@ impl HuggingFaceTokenizer {
             // those for the pending bytes now (the characters already sent
             // stay as sent).
             let pending = ids.len() - *prefix_index;
-            if pending >= LOST_RUN_BYTES {
+            if pending >= LOST_RUN_BYTES && self.byte_fallback_value(token_id).is_some() {
+                // A special token the window skips renders nothing and does
+                // not split the run (the decode drops it first): the pending
+                // bytes are read without it, four of them make the run. A
+                // token that is no byte adds none, so only a byte asks.
                 let bytes: Option<Vec<u8>> = ids[*prefix_index..]
                     .iter()
+                    .filter(|&&id| !self.skipped_in_window(id, skip_special_tokens))
                     .map(|&id| self.byte_fallback_value(id))
                     .collect();
-                let lost = bytes.as_deref().and_then(|bytes| {
-                    let error = std::str::from_utf8(bytes).err()?;
-                    Some((error.valid_up_to(), error.error_len()?))
-                });
-                if let Some((valid_up_to, error_len)) = lost {
+                let lost = bytes
+                    .as_deref()
+                    .filter(|bytes| bytes.len() >= LOST_RUN_BYTES)
+                    .and_then(|bytes| {
+                        let error = std::str::from_utf8(bytes).err()?;
+                        Some((bytes.len(), error.valid_up_to(), error.error_len()?))
+                    });
+                if let Some((pending, valid_up_to, error_len)) = lost {
                     // The batch decode rewrites characters already sent only
                     // when they belong to this run (the emitted text ends in a
-                    // byte token): that rewrite is the recovery the totals
-                    // count, and only the reporting step counts it.
+                    // byte token) and are not its replacement characters
+                    // already (a lost run with a skipped special token behind
+                    // it): that rewrite is the recovery the totals count, and
+                    // only the reporting step counts it.
                     let rewritten = *prefix_index > 0
-                        && self.byte_fallback_value(ids[*prefix_index - 1]).is_some();
+                        && self.byte_fallback_value(ids[*prefix_index - 1]).is_some()
+                        && !self.tainted_run(&ids[..*prefix_index], prefix, *prefix_index);
                     if rewritten {
                         debug!(
                             token_id,
@@ -2856,7 +3032,14 @@ impl HuggingFaceTokenizer {
                     let replacements: String = "\u{FFFD}".repeat(pending);
                     // The window keeps the invalid sequence and the byte that
                     // proved it so (at most four ids): their decode is one
-                    // replacement character per id whatever bytes follow.
+                    // replacement character per id whatever bytes follow. The
+                    // skipped ids among the pending ones leave it first.
+                    let emitted = *prefix_index;
+                    let mut seen = 0;
+                    ids.retain(|&id| {
+                        seen += 1;
+                        seen <= emitted || !self.skipped_in_window(id, skip_special_tokens)
+                    });
                     ids.drain(..*prefix_index + valid_up_to);
                     ids.truncate(error_len + 1);
                     *prefix = "\u{FFFD}".repeat(ids.len());

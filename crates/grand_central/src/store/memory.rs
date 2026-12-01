@@ -18,7 +18,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(feature = "controller")]
 use crate::engine::{sticky_sessions::SessionVerdict, CacheIndexes};
@@ -34,9 +34,7 @@ use crate::{
         journal::{Journal, Position},
         leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
         membership::same_worker,
-        snapshot::{
-            as_stated, left_models, micros, OutsideLists, StoreSnapshot, Writer, PUBLISH_WINDOW,
-        },
+        snapshot::{left_models, micros, StoreSnapshot, Writer},
         workers::{MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
         GatewayId, StaleGeneration,
     },
@@ -56,20 +54,12 @@ use blocks::{Blocks, Minted};
 pub(crate) use on_file::SideOnFile;
 pub use turn::{AtWork, Hand, LookOutcome};
 
-/// The host's wake: what the store calls to have its host read
-/// [`MemoryStore::publish_due`] again. It is called under the writer's
-/// locks: it sets a flag or a notification and returns.
-pub type Wake = Box<dyn Fn() + Send + Sync>;
-
 /// The store's counts one scrape reports.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct StoreStats {
-    /// The members outside the standing generation's lists.
-    pub outside: OutsideLists,
     /// The lifecycle calls of a lease that panicked and were held
-    /// ([`MemoryStore::lifecycle_faults`]): a count of its own, read
-    /// beside the first.
+    /// ([`MemoryStore::lifecycle_faults`]).
     pub lifecycle_faults: u64,
     /// The panics the store's engine held under its own catches, over
     /// every document the store applied: counts of their own too.
@@ -97,13 +87,6 @@ pub struct MemoryStore {
     /// What a decision reads, through one load: swapped whole at each
     /// publication.
     world: ArcSwap<StoreSnapshot>,
-    /// Every member on file that no published world lists yet, by its id.
-    /// The write that files a member puts it here, and no other write
-    /// does: a controller's world lists every member its build read. A
-    /// membership build empties the table behind its publication, and no
-    /// other publication touches it. A leaf lock: nothing is taken under
-    /// it.
-    joined: Mutex<Vec<WorkerId>>,
     /// The host's reader of a worker's count, once the host gave one
     /// ([`MemoryStore::counted_by`]): what a door of the leases asks where
     /// a side books a worker.
@@ -114,11 +97,6 @@ pub struct MemoryStore {
     /// for a store nobody follows. The membership writes tell through
     /// their table's own handle.
     journal: Option<Arc<dyn Journal>>,
-    /// The host's wake, once its loop handed one ([`MemoryStore::wake_with`]):
-    /// called where a membership write leaves a build owed and none was,
-    /// the one instant the host's loop cannot have read. A lock of its own,
-    /// the last taken and held for the call alone.
-    wake: Mutex<Option<Wake>>,
 }
 
 /// The replicated rows at one place of the log's history, cut from a
@@ -139,7 +117,7 @@ pub struct StoreCheckpoint {
 
 impl Default for MemoryStore {
     fn default() -> Self {
-        Self::with_publish_window(PUBLISH_WINDOW)
+        Self::built()
     }
 }
 
@@ -172,29 +150,15 @@ impl MemoryStore {
         Self::default()
     }
 
-    /// A store whose owed builds wait at most `window` for their
-    /// publication, where [`MemoryStore::new`] takes [`PUBLISH_WINDOW`]:
-    /// for a test of the window itself. A window the clock cannot add to an
-    /// instant never ends: once it is open, no instant pays a build. An ask
-    /// pays one ([`MemoryStore::publish_now`]), and so does a write that
-    /// pays as the ask does: a leave.
-    pub fn with_publish_window(window: Duration) -> Self {
-        Self::built(window, as_stated)
-    }
-
-    /// A store with no member and no journal, whose publication window is
-    /// `window` ([`Self::with_publish_window`]). Its writer is made with
-    /// `runtime_name`: for the store's life, each member's runtime name is
-    /// read through it before a generation's list of engine families is
-    /// asked for the name ([`Self::outside_lists`]).
-    fn built(window: Duration, runtime_name: fn(&str) -> &str) -> Self {
+    /// A store with no member and no journal.
+    fn built() -> Self {
         let now = Instant::now();
         // An hour before the store was made, where the host's clock reaches
         // that far: a sample older than the store keeps an instant of its
         // own.
         let history = Duration::from_millis(u64::from(LOAD_REPORT_CLOCK_HISTORY_MS));
         let origin = now.checked_sub(history).unwrap_or(now);
-        let writer = Writer::new(window, origin, runtime_name);
+        let writer = Writer::new(origin);
         let world = ArcSwap::new(writer.world());
         let leases = Leases::empty(0, origin);
         Self {
@@ -204,11 +168,9 @@ impl MemoryStore {
             files: turn::Files::one(leases),
             blocks: Blocks::default(),
             world,
-            joined: Mutex::default(),
             counted: OnceLock::new(),
             origin,
             journal: None,
-            wake: Mutex::new(None),
         }
     }
 
@@ -217,21 +179,6 @@ impl MemoryStore {
     /// section: a store a standby or a watcher of its rows can follow.
     pub fn journaled(journal: Arc<dyn Journal>) -> Self {
         Self::default().telling(journal)
-    }
-
-    /// A journaled store ([`Self::journaled`]) that reads each member's
-    /// runtime name through `read` before it asks a generation's list of
-    /// engine families for the name ([`Self::outside_lists`]): its host's
-    /// reading of a name, in place of the row's own text. `read` is asked
-    /// about each member the store reads under lists that name an engine
-    /// family, whatever the row states. A store of another maker compares
-    /// the name as the row states it.
-    #[cfg(feature = "controller")]
-    pub(crate) fn journaled_with_runtime_names(
-        journal: Arc<dyn Journal>,
-        read: fn(&str) -> &str,
-    ) -> Self {
-        Self::built(PUBLISH_WINDOW, read).telling(journal)
     }
 
     /// The store, telling `journal` its replicated writes
@@ -268,9 +215,8 @@ impl MemoryStore {
     /// restore's locks are let go. `false`, with nothing changed, where the
     /// journal refuses the place ([`Journal::restart`]).
     ///
-    /// The membership is built from the cut's rows at once, whatever the
-    /// publication window, and no build is left owed: a decision after the
-    /// restore reads its rows.
+    /// The world's members are laid from the cut's rows at once: a
+    /// decision after the restore reads its rows.
     ///
     /// A replica that restores holds no lease. What stands on file was
     /// filed while this replica led and is another history's by now: its
@@ -295,6 +241,16 @@ impl MemoryStore {
     /// behind it. Ahead of the restore, the journal weighs the cut
     /// against the take.
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
+        self.restore_handed(cut, Vec::new())
+    }
+
+    /// [`Self::restore_from`] with the rows the cut drops, as a holder of
+    /// worker objects states them of its objects: `dropped`. Each is held
+    /// to its member's key and revision, and a dropped key is filed as
+    /// gone under the facts handed ([`Workers::lay_gone`]). A member the
+    /// cut drops that comes with no such row is filed by the table's own
+    /// row, while the table keeps one.
+    pub(crate) fn restore_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is told behind them.
         let _released = self.releasing();
@@ -303,7 +259,7 @@ impl MemoryStore {
         // take lands whole ahead of the restore or whole behind it.
         let mut turns = self.every_turn();
         let term = cut.at.term;
-        let Some(ended) = self.lay_snapshot(cut, false) else {
+        let Some(ended) = self.lay_snapshot(cut, false, dropped) else {
             return false;
         };
         // The term rises and the leases on file are read under the turns.
@@ -333,8 +289,15 @@ impl MemoryStore {
     /// longer, as at a restore, and the lease files keep their own term.
     /// The two terms are in step after a restore and not after this door.
     pub fn watch_from(&self, cut: StoreCheckpoint) -> bool {
+        self.watch_handed(cut, Vec::new())
+    }
+
+    /// [`Self::watch_from`] with the rows the cut drops, as a holder of
+    /// worker objects states them of its objects
+    /// ([`Self::restore_handed`]).
+    pub(crate) fn watch_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
         let _released = self.releasing();
-        let Some(ended) = self.lay_snapshot(cut, true) else {
+        let Some(ended) = self.lay_snapshot(cut, true, dropped) else {
             return false;
         };
         self.forget_gone(&ended);
@@ -343,15 +306,23 @@ impl MemoryStore {
 
     /// Lays the rows and publishes their world. A watch carries the
     /// gateway vetoes on the ids it sees again. The session pins take the steps
-    /// of the writes the cut stands for ([`Workers::lay_gone`]). The ids
+    /// of the writes the cut stands for ([`Workers::lay_gone`]), read off
+    /// the cut's own rows and off `dropped`, the rows the cut drops as
+    /// its writer handed them. A member the cut drops that came with no
+    /// row is read off the table's own, while the table keeps one. The ids
     /// whose pins leave are returned, for the caller to forget behind its
     /// locks ([`Self::forget_gone`]). `None`, with the store as it was,
     /// where the journal refuses the cut's place.
-    fn lay_snapshot(&self, cut: StoreCheckpoint, keep_local: bool) -> Option<Vec<WorkerId>> {
+    fn lay_snapshot(
+        &self,
+        cut: StoreCheckpoint,
+        keep_local: bool,
+        dropped: Vec<WorkerRow>,
+    ) -> Option<Vec<WorkerId>> {
+        use std::collections::hash_map::Entry;
+
         let mut workers = self.workers.lock();
-        // The previous membership. Either door reads the rows the cut
-        // drops: their session pins take a leave's steps.
-        let mut previous;
+        let (follows, ended);
         {
             let mut health = self.health.lock();
             let mut loads = self.loads.lock();
@@ -360,12 +331,48 @@ impl MemoryStore {
                     return None;
                 }
             }
-            previous = mem::take(&mut workers.rows);
+            // The previous membership, less the members the cut keeps:
+            // the members it drops. Their session pins take a leave's
+            // steps, by the rows handed.
+            let stays: FxHashSet<WorkerId> = cut.rows.iter().map(|row| row.id).collect();
+            let mut previous = mem::take(&mut workers.rows);
+            previous.retain(|id, _| !stays.contains(id));
+            let mut left = Vec::with_capacity(dropped.len());
+            for row in dropped {
+                let Entry::Occupied(held) = previous.entry(row.id) else {
+                    continue;
+                };
+                let member = &held.get().row;
+                if member.facts.key != row.facts.key || member.revision != row.revision {
+                    continue;
+                }
+                // While the table stands, a debug build holds the facts
+                // of a handed row to the ones the table's row states, but
+                // for the labels ([`stated_alike`]).
+                debug_assert!(
+                    stated_alike(&row.facts, &member.facts),
+                    "a row its holder states of a dropped member is the row the table held"
+                );
+                held.remove();
+                left.push((row.id, row.facts));
+            }
+            // A member the cut drops that came with no row: the table's
+            // own row states its facts, while the table keeps one.
+            left.extend(previous.into_iter().map(|(id, held)| (id, held.row.facts)));
+            // The session pins take the steps of the writes the cut stands
+            // for, ahead of the world that lists its members: no decision
+            // reads a new row before its pins stand under its id. Until
+            // that world stands, a pin renamed here names a worker the
+            // standing world does not list: a request of its key is placed
+            // by the rule, as inside a replacement ([`Self::pins_follow`]).
+            let now = Instant::now();
+            (follows, ended) =
+                workers.lay_gone(&cut.rows, left.into_iter(), now, self.pins_absence());
             if !keep_local {
                 health.vetoes.clear();
-                // An unpublished build over no row drops the restore's old
-                // vetoes and the state derived from its membership.
-                drop(loads.writer.rebuild(std::iter::empty()));
+                // A world over no row, never shown, drops the restore's
+                // old vetoes and its members' ids.
+                drop(loads.writer.lay(std::iter::empty()));
             }
             workers.by_key.clear();
             workers.epoch = cut.epoch;
@@ -381,15 +388,6 @@ impl MemoryStore {
                 health.vetoes.retain(|(_, id), _| stays(id));
             }
         }
-        previous.retain(|id, _| !workers.rows.contains_key(id));
-        // The session pins take the steps of the writes the cut stands
-        // for, ahead of the world that lists its members: no decision reads
-        // a new row before its pins stand under its id. Until that world
-        // stands, a member the last one listed under its old id reads as in
-        // no pool: a request of its key is placed by the rule, as inside a
-        // replacement ([`Self::pins_follow`]).
-        let left = previous.into_iter().map(|(id, held)| (id, held.row.facts));
-        let (follows, ended) = workers.lay_gone(left, Instant::now(), self.pins_absence());
         for (old, new) in follows {
             self.pins_follow(old, new);
         }
@@ -417,14 +415,13 @@ impl MemoryStore {
     /// fixture. A holder is told nothing of a change written here. The row
     /// such a change leaves has no object until a cut is laid whole, and the
     /// holder's registration of its key is refused until then. A standby's
-    /// applier and a watcher also lay the row at the next event that tells
-    /// it and that the store takes.
+    /// applier and a watcher also lay it at the next event that tells the
+    /// row and that the store takes.
     ///
-    /// The membership build follows as at the leader's own write: a join, a
-    /// refresh and a patch leave their build owed, which the replica's loop
-    /// pays at the window's end where nothing paid it before, and a leave
-    /// pays its own before it is told: a removal, a replaced incarnation, a
-    /// registration that takes its worker off a model.
+    /// The world follows as at the leader's own write: a join lists its
+    /// member and a leave takes it out, each in the world its write
+    /// publishes and ahead of its word to the engine. A refresh and a patch
+    /// publish nothing.
     ///
     /// The change is applied only where it fits the tables: the epoch is
     /// the next one, a new row's id is free and a registration's key too,
@@ -441,11 +438,13 @@ impl MemoryStore {
     /// the new id, where a new incarnation replaced the row. A standby's
     /// stages hold what its leader's hold, with no step at a take.
     ///
+    /// The row before the change is read off the store's own table: this
+    /// call hands none. A host that keeps its rows hands that row with the
+    /// change ([`Self::follow_handed`]).
+    ///
     /// A status change that comes with no row has a door of its own, and
-    /// this call hands it on with no list of models
-    /// (`MemoryStore::status_followed`): where the store tells a journal the
-    /// status, it tells the models the table's row serves. One that comes
-    /// with a row fits no table.
+    /// this call hands it on (`MemoryStore::status_followed`). One that
+    /// comes with a row fits no table.
     pub fn follow(
         &self,
         at: Position,
@@ -460,13 +459,77 @@ impl MemoryStore {
         }
     }
 
+    /// [`Self::follow`] by a host that keeps its rows: `before` is the row
+    /// before the change, as the host holds it. It is the row a change in
+    /// place is laid over, the row a removal takes out, the old life a
+    /// key's next life replaces, and the row a status is about. A
+    /// registration comes with none.
+    ///
+    /// The store reads no row of its own table here. It holds the handed
+    /// row to the member's key and revision, and tells its journal the
+    /// rest as handed. A change over a
+    /// member that comes with no row before, or with a row that is not the
+    /// member's, does not fit: it writes nothing and tells the journal
+    /// nothing, as a change that names a row and comes with none.
+    ///
+    /// A host that writes a row by this call writes every later change of
+    /// that row by it. The store may keep of such a row no more than what
+    /// it holds a later write to: the member's key, its revision and its
+    /// status.
+    ///
+    /// While the store keeps a copy of its own, a debug build holds the
+    /// handed row to it: the row as the store last took it, with the
+    /// models that row stated. A row that leaves is held in every fact but
+    /// its labels. The row a change in place is laid over is held by its
+    /// width, its admission instant and its models.
+    ///
+    /// The handed row is the write's to use. The store lays the status
+    /// it holds over it. Where the write lands it takes out of it what it
+    /// keeps: the facts of a row that leaves, and the models a change
+    /// takes its worker off. A host that keeps its rows lays the row the
+    /// change leaves in its place.
+    ///
+    /// A status change names the models of the row before, which a status
+    /// entry holds. A status handed with no row before lands at a store
+    /// that tells no journal, and fits none that tells one.
+    pub fn follow_handed(
+        &self,
+        at: Position,
+        epoch: u64,
+        change: MembershipChange,
+        row: Option<WorkerRow>,
+        before: Option<&mut WorkerRow>,
+    ) {
+        if let (MembershipChange::StatusChanged { id, from, to }, None) = (change, &row) {
+            let mut workers = self.writing_at(Some(at));
+            let before = before.as_deref();
+            let told = workers.journal.is_some();
+            if epoch != workers.epoch + 1
+                || !before.is_none_or(|row| workers.stands_as(id, row))
+                || (told && before.is_none())
+            {
+                return;
+            }
+            // A status entry names the models of the row before: the list
+            // is built only where a journal stands to be told it.
+            let models = before.filter(|_| told);
+            let models = models.map(|before| before.facts.models.as_slice().into());
+            workers.follow_status(id, from, to, models);
+        } else if before.is_some() || matches!(change, MembershipChange::Registered { .. }) {
+            self.follow_landed(at, epoch, change, row, before);
+        }
+    }
+
     /// [`Self::follow`] for a membership change, and whether the change
     /// landed. A holder of worker objects asks it: the object of the row a
     /// change leaves is put in its registry only where the store took the
-    /// change. `left` is the row the change takes out, as the holder read
-    /// it back from its object: a removal's row, a replacement's old life.
-    /// The journal is told it, as at a leader's write
-    /// (`MemoryStore::follow_objects`). A status change fits no table
+    /// change. `before` is the row before the change, as the holder states
+    /// it of its object: the row a change in place is laid over, a
+    /// removal's row, a replacement's old life. The journal is told a row
+    /// the change takes out, as at a leader's write
+    /// (`MemoryStore::follow_objects`). A holder with no object under the
+    /// row's id hands none, and the table's own row stands in
+    /// ([`Self::decided`]). A status change fits no table
     /// here: it has its own door ([`Self::status_followed`]).
     pub(crate) fn follow_landed(
         &self,
@@ -474,10 +537,10 @@ impl MemoryStore {
         epoch: u64,
         change: MembershipChange,
         row: Option<WorkerRow>,
-        left: Option<&mut WorkerRow>,
+        before: Option<&mut WorkerRow>,
     ) -> bool {
         let workers = self.writing_at(Some(at));
-        epoch == workers.epoch + 1 && self.decided(workers, Instant::now(), change, row, left)
+        epoch == workers.epoch + 1 && self.decided(workers, Instant::now(), change, row, before)
     }
 
     /// One of the leader's status writes, applied as the replication
@@ -497,9 +560,9 @@ impl MemoryStore {
     /// The journal is told them with the status, and no row. A holder
     /// hands a list only where the store tells a journal
     /// (`MemoryStore::journals`), so a host that tells none builds none. A
-    /// writer that hands none to a store that tells one has the table's
-    /// row's told: a host that hands the store a status itself
-    /// ([`Self::follow`]), and a holder with no object under the row's id.
+    /// status that comes with none to a store that tells one names the
+    /// table's row's: the public [`Self::follow`] hands none, and so does
+    /// a holder with no object under the row's id.
     pub(crate) fn status_followed(
         &self,
         at: Position,
@@ -515,8 +578,8 @@ impl MemoryStore {
 
     /// A decided membership change, written under the write's hold of the
     /// membership lock: the tables, the epoch and the
-    /// journal's telling, the build
-    /// the write owes or pays, the word to the stages and the session
+    /// journal's telling, the world
+    /// the write shows, the word to the stages and the session
     /// pins. One body for every writer that hands a change with the
     /// row it leaves: [`Self::follow`] hands a leader's, and where the
     /// replica keeps worker objects their holder hands the ones it decided
@@ -535,21 +598,36 @@ impl MemoryStore {
     /// The journal is told the row its writer handed, with the admission
     /// instant of the row it is laid over, and the table takes that row
     /// behind the telling: the event of such a write tells no row read
-    /// from the table. The row a write takes out is told as its writer
-    /// handed it too, where one did: `left`, which a holder of worker
-    /// objects read back from the object, on a leader and on a standby.
-    /// The status the table held is laid over it here: the status the log
-    /// last told of a row is the log's own word, which the table holds for
-    /// it. It stays on the handed row where the journal refuses the write:
-    /// its holder reads that row no more, and the objects stand as they
-    /// stood.
+    /// from the table.
+    ///
+    /// `before` is the row before the change, as its writer holds it: the
+    /// row a change in place is laid over, a removal's row and the old
+    /// life a key's next life replaces. A holder of worker objects reads
+    /// it back from the object, on a leader and on a standby. The store
+    /// holds it to the member's key and revision
+    /// ([`Workers::stands_as`]), and reads the rest off it:
+    /// the width and the admission instant of a row changed in place, and
+    /// the whole row a write takes out, which the journal is told as
+    /// handed. A row that is not the member's does not fit.
+    ///
+    /// Where a change over a member comes with no row before, the table's
+    /// own row stands in, while the table keeps one: the public
+    /// [`Self::follow`] hands none, and neither does a holder with no
+    /// object under the row's id. The body reads that row where it
+    /// stands, so no row is copied on either road.
+    ///
+    /// The status the table held is laid over a handed row: the status
+    /// the log last told of a row is the log's own word, which the table
+    /// holds for it. It stays on the handed row where the journal refuses
+    /// the write: its holder reads that row no more, and the objects stand
+    /// as they stood. Behind a yes the write takes out of the row before
+    /// what it keeps: the facts a removal files its key as gone under, and
+    /// the models a change takes its worker off.
     /// A row changed in place is laid no status here: a standby's told
     /// row comes in its leader's status, and a leader's holder lays the
-    /// table's in its own entry (`MemoryStore::follow_objects`). A writer
-    /// that hands none tells the row the table held: [`Self::follow`], and
-    /// a holder with no object under the row's id. A status is no change
-    /// of this body: it comes with no row, its event holds none, and it
-    /// is written by a door of its own on a standby
+    /// table's in its own entry (`MemoryStore::follow_objects`). A status
+    /// is no change of this body: it comes with no row, its event holds
+    /// none, and it is written by a door of its own on a standby
     /// ([`Self::status_followed`]) and on a leader
     /// (`MemoryStore::status_told`).
     fn decided(
@@ -558,108 +636,154 @@ impl MemoryStore {
         now: Instant,
         change: MembershipChange,
         row: Option<WorkerRow>,
-        left: Option<&mut WorkerRow>,
+        before: Option<&mut WorkerRow>,
     ) -> bool {
         use std::collections::hash_map::Entry;
 
-        // The models a registration that stays under its id takes its
-        // worker off, for the stages: here as in the leader's own write.
-        let mut off = Vec::new();
         // A key's session pins, here as in the leader's own write: the ids
         // they follow their worker between, and the ids they leave with.
         let mut follows = None;
         let mut ended = Vec::new();
         // The row the change leaves, as its writer handed it: the journal
         // is told from it, and the table takes it behind the telling. With
-        // it, the id of the row the write takes out. A row's write is
-        // tested here by reads alone: it moves nothing ahead of the
-        // journal's word.
-        let (change, laid, out) = match (change, row) {
+        // it, the id of the member the change is over: the row a change in
+        // place is laid over, and the row a removal or a key's next life
+        // takes out. A row's write is tested here by reads alone: it moves
+        // nothing ahead of the journal's word.
+        let (mut laid, over) = match (change, row) {
             (MembershipChange::Registered { id }, Some(row))
                 if row.id == id
                     && !workers.rows.contains_key(&id)
                     && !workers.by_key.contains_key(&row.facts.key) =>
             {
-                (change, Some(row), None)
+                (Some(row), None)
             }
-            (
-                MembershipChange::Relabelled { id } | MembershipChange::Resized { id },
-                Some(mut row),
-            ) if row.id == id => {
-                let held = workers.rows.get(&id);
-                let Some(held) = held.filter(|held| held.row.facts.key == row.facts.key) else {
-                    return false;
-                };
-                let resized = held.row.facts.dp_size != row.facts.dp_size;
-                row.admitted_at = held.row.admitted_at;
-                if resized {
-                    (MembershipChange::Resized { id }, Some(row), None)
-                } else {
-                    (MembershipChange::Relabelled { id }, Some(row), None)
-                }
+            (MembershipChange::Relabelled { id } | MembershipChange::Resized { id }, Some(row))
+                if row.id == id =>
+            {
+                (Some(row), Some(id))
             }
             (MembershipChange::Replaced { old, new }, Some(row))
-                if row.id == new
-                    && !workers.rows.contains_key(&new)
-                    && workers
-                        .rows
-                        .get(&old)
-                        .is_some_and(|held| held.row.facts.key == row.facts.key) =>
+                if row.id == new && !workers.rows.contains_key(&new) =>
             {
-                (change, Some(row), Some(old))
+                (Some(row), Some(old))
             }
-            (MembershipChange::Removed { id }, None) if workers.rows.contains_key(&id) => {
-                (change, None, Some(id))
-            }
+            (MembershipChange::Removed { id }, None) => (None, Some(id)),
             // A status is no membership change: it has its own door
             // (`MemoryStore::status_followed`), and fits no table here.
             _ => return false,
         };
-        // The row the write takes out is told as its writer handed it, in
-        // the status the table holds, and as the table holds it where the
-        // writer handed none.
-        let held = out.and_then(|id| workers.rows.get(&id));
-        let held = held.map(|held| &held.row);
-        let goes_on = match (left, held) {
-            (Some(left), Some(held)) => {
-                // The handed row takes the table's status: the log is
-                // told from it, in the status it last told of the row.
-                // Behind a refusal its holder drops the row it handed.
-                left.status = held.status;
-                // While the table stands, a debug build holds a handed row
-                // to the one the table held, where an entry is told: the
-                // two are one row. A host with no journal tells nothing,
-                // and a gateway's refresh of a worker's models sets a fact
-                // of its object behind the build.
-                debug_assert!(
-                    workers.journal.is_none() || *left == *held,
-                    "a row its holder read back is the row the table held"
-                );
-                workers.tell(change, laid.as_ref(), Some(&*left))
-            }
-            (left, held) => {
-                debug_assert!(
-                    left.is_none(),
-                    "a row is handed as taken out by a write that takes one out"
-                );
-                workers.tell(change, laid.as_ref(), held)
-            }
+        // The row before a change over a member: its writer's where one
+        // is handed, and that row is the member's by its key and its
+        // revision ([`Workers::stands_as`]). Where none is
+        // handed, the table's own row stands in. A row handed where the
+        // change is over no member does not fit, and neither does a change
+        // over a member that does not stand.
+        let mut handed = match (over, before) {
+            (None, None) => None,
+            (Some(id), Some(before)) if workers.stands_as(id, before) => Some(before),
+            (Some(id), None) if workers.rows.contains_key(&id) => None,
+            _ => return false,
         };
+        // The status the table holds is laid over a handed row: the
+        // status the log last told of a row is the log's own word, which
+        // the table holds for it.
+        let told = over.and_then(|id| workers.rows.get(&id));
+        if let (Some(handed), Some(told)) = (handed.as_deref_mut(), told) {
+            handed.status = told.row.status;
+        }
+        // The reads ahead of the journal's word, off the row before as it
+        // stands: the handed one, or the table's.
+        let before = match &handed {
+            Some(handed) => Some(&**handed),
+            None => told.map(|told| &told.row),
+        };
+        // A row that stays keeps its key, and a key's next life too.
+        let keeps_key =
+            |row: &WorkerRow| before.is_none_or(|before| before.facts.key == row.facts.key);
+        if !laid.as_ref().is_none_or(keeps_key) {
+            return false;
+        }
+        // A row changed in place keeps the instant it was admitted at, and
+        // it is a resize where the width moved: both are read off the row
+        // before.
+        let mut change = change;
+        if let (
+            MembershipChange::Relabelled { id } | MembershipChange::Resized { id },
+            Some(row),
+            Some(before),
+        ) = (change, laid.as_mut(), before)
+        {
+            // While the table stands, a debug build holds what a change in
+            // place reads of the row before to what the table's row
+            // states: its width, its instant and its models.
+            debug_assert!(
+                told.is_some_and(|told| {
+                    told.row.facts.dp_size == before.facts.dp_size
+                        && told.row.admitted_at == before.admitted_at
+                        && told.row.facts.models == before.facts.models
+                }),
+                "what a change in place reads of the row before is what the table's row states"
+            );
+            row.admitted_at = before.admitted_at;
+            change = if before.facts.dp_size == row.facts.dp_size {
+                MembershipChange::Relabelled { id }
+            } else {
+                MembershipChange::Resized { id }
+            };
+        }
+        // The row a write takes out is told as its writer handed it, in
+        // the status the table holds, and as the table holds it where the
+        // writer handed none. A row changed in place is no row taken out:
+        // its event holds the row laid alone.
+        let out = matches!(
+            change,
+            MembershipChange::Replaced { .. } | MembershipChange::Removed { .. }
+        );
+        let left = before.filter(|_| out);
+        // While the table stands, a debug build holds a row a write takes
+        // out to the one the table held, whatever its host: the two are
+        // one row in every fact but the labels ([`held_alike`]).
+        debug_assert!(
+            left.is_none_or(|left| told.is_some_and(|told| held_alike(left, &told.row))),
+            "a row its holder read back is the row the table held"
+        );
         // A journal that refuses the write's term took no event, and
         // nothing has moved: the write ends here.
-        if !goes_on {
+        if !workers.tell(change, laid.as_ref(), left) {
             return false;
         }
         workers.step();
         // Behind the journal's word stand moves alone, and none refuses.
-        // The row a write takes out leaves first, and the worker's health
-        // tables go with it.
-        let held = out.and_then(|id| {
-            let held = workers.rows.remove(&id)?;
+        // First what the write reads and takes of the row before, where
+        // that row stands: whether a key's next life is the worker it was,
+        // the models a row that stays or a next life takes its worker off,
+        // for the stages ([`left_models`]), and the facts a removal files
+        // its key as gone under.
+        let old = match handed {
+            Some(handed) => Some(handed),
+            None => {
+                let held = over.and_then(|id| workers.rows.get_mut(&id));
+                held.map(|held| &mut held.row)
+            }
+        };
+        let same = match (&old, &laid) {
+            (Some(old), Some(row)) => same_worker(&old.facts, &row.facts),
+            _ => false,
+        };
+        let (off, gone) = match (old, &laid) {
+            (Some(old), Some(row)) => (left_models(&mut old.facts, &row.facts), None),
+            (Some(old), None) => (Vec::new(), Some(mem::take(&mut old.facts))),
+            (None, _) => (Vec::new(), None),
+        };
+        // The row a write takes out leaves, and the worker's health tables
+        // go with it.
+        if let Some(id) = over.filter(|_| out) {
+            workers.rows.remove(&id);
             self.forget_worker(id);
-            Some(held.row)
-        });
-        // The key's index, and what its session pins follow or leave with.
+        }
+        // The key's index, and what its session pins follow or leave with:
+        // a key's next life is the worker it was by the row before.
         match (change, &laid) {
             (MembershipChange::Registered { id }, Some(row)) => {
                 workers.by_key.insert(row.facts.key.clone(), id);
@@ -668,8 +792,7 @@ impl MemoryStore {
                 ended = past;
             }
             (MembershipChange::Replaced { old, new }, Some(row)) => {
-                let same = |held: &WorkerRow| same_worker(&held.facts, &row.facts);
-                if held.as_ref().is_some_and(same) {
+                if same {
                     follows = Some((old, new));
                 } else {
                     ended.push(old);
@@ -677,8 +800,9 @@ impl MemoryStore {
                 workers.by_key.insert(row.facts.key.clone(), new);
             }
             (MembershipChange::Removed { .. }, _) => {
-                if let Some(held) = &held {
-                    workers.by_key.remove(&held.facts.key);
+                // The key leaves the index by the row's own.
+                if let Some(facts) = &gone {
+                    workers.by_key.remove(&facts.key);
                 }
             }
             _ => {}
@@ -695,45 +819,46 @@ impl MemoryStore {
                         ),
                         "a row laid over the one that stands under its id is a change in place"
                     );
-                    let old = mem::replace(&mut held.get_mut().row, row);
-                    off = left_models(old.facts, &held.get().row.facts);
+                    held.get_mut().row = row;
                 }
                 Entry::Vacant(free) => {
-                    self.join(row.id);
                     free.insert(Row { row });
                 }
             }
         }
-        // The build each write leaves, as the leader's own: a join, a
-        // refresh and a patch owe it, and a leave pays its own before it is
-        // told, a registration that takes its worker off a model among
-        // them. What is owed, the replica's loop pays at the window's end
-        // where nothing paid it before.
+        // The world each write leaves, as the leader's own and in the
+        // write's own step, under the workers lock: a join lists its
+        // member and a leave takes its member out, each ahead of its word
+        // to the engine. A refresh and a patch publish nothing.
         match change {
             MembershipChange::Registered { .. } => {
-                self.owe(now);
+                #[cfg(feature = "controller")]
+                self.show_members(|writer| writer.join(change.id()));
                 self.tell_membership(change);
             }
-            MembershipChange::Replaced { new, .. } => {
+            MembershipChange::Replaced { old, new } => {
                 // A replacement that takes its worker off a model says so
-                // for the new id, behind the build it pays and behind its
-                // own word, as at the leader's own write.
-                let models = Self::replaced_models(held, workers.rows.get(&new));
-                self.pay_leave(&workers, now);
+                // for the new id, behind the world it publishes and behind
+                // its own word, as at the leader's own write.
+                #[cfg(feature = "controller")]
+                self.show_members(|writer| writer.replace(old, new, now));
+                #[cfg(not(feature = "controller"))]
+                self.show_members(|writer| writer.leave(old, now));
                 self.tell_membership(change);
-                self.tell_left(new, &models);
+                self.tell_left(new, &off);
             }
             MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. } => {
-                self.tell_leaving(&workers, change, &off, now);
+                self.tell_left(change.id(), &off);
+                self.tell_membership(change);
             }
             // A status never comes this far: its own door writes it.
             MembershipChange::StatusChanged { .. } => {}
             MembershipChange::Removed { id } => {
-                self.pay_leave(&workers, now);
+                self.show_members(|writer| writer.leave(id, now));
                 self.tell_membership(change);
                 // The key is filed as gone, by this store's own clock.
-                if let Some(row) = held {
-                    ended = workers.file_gone(row.facts, id, now, self.pins_absence());
+                if let Some(facts) = gone {
+                    ended = workers.file_gone(facts, id, now, self.pins_absence());
                 }
             }
         }
@@ -762,10 +887,9 @@ impl MemoryStore {
     }
 
     /// Apply a generation: every world from here on is published under
-    /// `spec`, the first at once, with the standing membership, each row's
-    /// engine family, zone and labels read under the generation's own
-    /// lists. The store's one entry for a generation; a store starts under
-    /// [`AppliedSpec::unbound`].
+    /// `spec`, the first at once, with the members' ids as they stand. The
+    /// store reads no row for it. The store's one entry for a generation;
+    /// a store starts under [`AppliedSpec::unbound`].
     ///
     /// The number only rises. A generation whose number is not above the
     /// standing one is refused by naming the standing one, and nothing is
@@ -778,8 +902,7 @@ impl MemoryStore {
     ///
     /// No member moved, so the store's epoch stays and no watcher is told:
     /// the members are published as they stood, under the new generation,
-    /// whatever its pairing mode, and a build the membership writes left
-    /// owed is left to its window. An apply takes the workers lock and then
+    /// whatever its pairing mode. An apply takes the workers lock and then
     /// the load lock, as a membership write does: a writer's wait, never a
     /// decision's.
     ///
@@ -918,14 +1041,12 @@ impl MemoryStore {
             // hold. A copy of them is so made under both locks: a taker of
             // the load lock alone waits for it.
             let writer = &mut loads.writer;
-            let (world, before) = writer.apply(spec, workers.members())?;
+            let (world, before) = writer.apply(spec)?;
             // A case's hook runs here, under both locks, between the engine's
             // turn and the publication of the generation's world.
             #[cfg(test)]
             seam::turned();
-            // The members are published as they stood: a build the membership
-            // writes left owed is left to its window, and with it the table
-            // of the members no world named.
+            // The members are published as they stood.
             writer.replaced(self.world.swap(world));
             drop(loads);
             // A stage the generation kept heard each member as it came.
@@ -983,16 +1104,25 @@ impl MemoryStore {
         micros(self.origin, at)
     }
 
-    /// Publish the members of a snapshot at once, with every row read again
-    /// under the generation's lists. The caller holds the workers lock.
+    /// Publish the members of a snapshot at once. The caller holds the
+    /// workers lock.
     fn swap_world(&self, workers: &Workers) {
         let mut loads = self.loads.lock();
         let writer = &mut loads.writer;
-        writer.clear_listed();
-        let world = writer.rebuild(workers.members());
+        let world = writer.lay(workers.rows.keys().copied());
         writer.replaced(self.world.swap(world));
-        // The build listed every member: none is left for the table.
-        self.listed();
+    }
+
+    /// Show the deciders the world a membership write made of the members'
+    /// ids, where it made one (`Writer::join`, [`Writer::leave`],
+    /// `Writer::replace`). Called under the workers lock, which the row's
+    /// own write holds: a row and its id among the published ids are one
+    /// step, and the load lock is taken under the workers lock as every
+    /// membership write takes it.
+    fn show_members(&self, write: impl FnOnce(&mut Writer) -> Option<Arc<StoreSnapshot>>) {
+        let mut loads = self.loads.lock();
+        let world = write(&mut loads.writer);
+        self.show(&mut loads.writer, world);
     }
 
     /// Tell every member once, by id ([`Membership::Snapshot`]), through
@@ -1017,16 +1147,15 @@ impl MemoryStore {
 
     /// Tell the standing generation's engine what `change` is to it
     /// ([`MembershipChange::as_lifecycle`]). Called by every membership
-    /// write under the workers lock, after the write left its build owed or
-    /// paid it, and with the load lock let go: the engine hears the
-    /// writes in their order, and an apply, which takes the workers lock, moves no
-    /// generation in between. A leave is told after the build that takes its
-    /// worker out of its pools: the worker is in no pool when its write
-    /// returns, whoever wrote. A list a holder of worker objects lent can
-    /// hold it still ([`Self::pay_leave`]). A join is told when the store takes it, and
-    /// the world that lists its worker follows at its window's build. A
+    /// write under the workers lock, after the write showed its world, and
+    /// with the load lock let go: the engine hears the writes in their
+    /// order, and an apply, which takes the workers lock, moves no
+    /// generation in between. A leave is told after the world that takes
+    /// its worker out: no world lists the worker when its write returns,
+    /// whoever wrote. A list a holder of worker objects lent can hold it
+    /// still. A join is told behind the world that lists its worker. A
     /// write in place that names a new model is told as a join is, and
-    /// leaves its build owed as one does. A decision takes neither
+    /// publishes nothing. A decision takes neither
     /// lock and meets the call at a stage's own lock or at a record of
     /// sent prefixes' own, and nowhere else. One that read its world
     /// before a leave's swap may still name the worker: a stage answers
@@ -1038,165 +1167,16 @@ impl MemoryStore {
         }
     }
 
-    /// [`MemoryStore::tell_membership`] for a registration that stays under
-    /// its id, with `left`, the models it takes its worker off
-    /// ([`left_models`]). Where it takes it off none, the build is owed to
-    /// the window as a join's is, a model it names anew among them: a
-    /// gateway's veto stands on the worker whatever it serves. Where it
-    /// takes the worker off a model, the write is a leave from those models
-    /// and pays its own build first, as a removal does
-    /// ([`MemoryStore::pay_leave`]), ahead of the engine's
-    /// [`Membership::Left`], said ahead of the write's own word
-    /// ([`MemoryStore::tell_left`]).
-    fn tell_leaving(
-        &self,
-        workers: &Workers,
-        change: MembershipChange,
-        left: &[String],
-        now: Instant,
-    ) {
-        if left.is_empty() {
-            self.owe(now);
-        } else {
-            self.pay_leave(workers, now);
-            self.tell_left(change.id(), left);
-        }
-        self.tell_membership(change);
-    }
-
     /// Tell the engine the models a write took its worker off, under the
     /// id that stands behind the write, and no word where it left none. A
-    /// replacement says it behind the build it pays and behind its own
-    /// word: a stage has retired the old id and carried its places to the
-    /// new one by then. A registration that stays under its id says it
-    /// behind its build and ahead of its own word
-    /// ([`MemoryStore::tell_leaving`]).
+    /// replacement says it behind the world it publishes and behind its
+    /// own word: a stage has retired the old id and carried its places to
+    /// the new one by then. A registration that stays under its id says it
+    /// ahead of its own word.
     fn tell_left(&self, id: WorkerId, models: &[String]) {
         if !models.is_empty() {
             self.tell_engine(&Membership::Left { id, models });
         }
-    }
-
-    /// The models a replaced incarnation stood in a pool of and its
-    /// successor does not ([`left_models`]), from the row a replacement
-    /// took out and the row it put in: none where either is not there.
-    fn replaced_models(old: Option<WorkerRow>, new: Option<&Row>) -> Vec<String> {
-        match (old, new) {
-            (Some(old), Some(new)) => left_models(old.facts, &new.row.facts),
-            _ => Vec::new(),
-        }
-    }
-
-    /// A membership write left a membership build owed. Called under the
-    /// workers lock by a write that leaves its build to the window: a
-    /// join, and a write in place that takes its worker off no model. The
-    /// build is owed until the store's window ends and takes in every
-    /// write since the last: a storm of those writes builds once a window,
-    /// never once a write. A lease asks for none: it books the count its
-    /// host keeps of the worker ([`Self::counted_by`]).
-    fn owe(&self, at: Instant) {
-        let first = self.loads.lock().writer.owe(at);
-        self.wake_host(first);
-    }
-
-    /// Have the host read the due instant again where a write left the
-    /// `first` build owed: its loop sleeps to an instant it read before.
-    /// Called with the load lock released, so the host's read does not wait
-    /// for this writer.
-    fn wake_host(&self, first: bool) {
-        if first {
-            if let Some(wake) = &*self.wake.lock() {
-                wake();
-            }
-        }
-    }
-
-    /// Pay the build the membership writes left owed: the membership as it
-    /// stands, in one world. Called under the workers lock; it takes the
-    /// load lock, as a membership write does. The host's call names its
-    /// instant, and a build is paid when it is due at it. The ask names no
-    /// instant and is paid at once.
-    fn pay(&self, workers: &Workers, at: Option<Instant>) {
-        let mut loads = self.loads.lock();
-        let writer = &mut loads.writer;
-        let (world, built) = match at {
-            Some(now) if !writer.build_due(now) => (None, false),
-            _ => {
-                let world = writer.build_owed(at, workers.members());
-                let built = world.is_some();
-                (world, built)
-            }
-        };
-        self.show(writer, world);
-        // A membership build lists every member: the table of the ones no
-        // world listed is emptied behind its publication.
-        if built {
-            self.listed();
-        }
-    }
-
-    /// A leave pays its own build. A removal, a replaced incarnation and a
-    /// registration that takes its worker off a model owe the build as
-    /// every membership write does and pay it in the same write, as the ask
-    /// pays it, with every write the window held. Called under the workers
-    /// lock, before the leave is told: the worker is in no pool it left
-    /// when its write returns, under every profile and stage and whoever
-    /// wrote, a served call or a followed change. A holder of worker
-    /// objects writes its registry behind this write, and a list it lent
-    /// ahead of that holds the worker still. A storm of removals so
-    /// builds once a removal. The window stands as it was, and the host is
-    /// not woken: nothing is left owed.
-    fn pay_leave(&self, workers: &Workers, at: Instant) {
-        self.loads.lock().writer.owe(at);
-        self.pay(workers, None);
-    }
-
-    /// Build what the membership writes left owed, now, whatever the
-    /// window. Where nothing is owed, nothing is done.
-    ///
-    /// The build of a registration, a refresh and a patch starts within one
-    /// publication window of their answer, when the store's host pays the
-    /// due instant ([`Self::publish_due`]), and they are in force for
-    /// decisions when it ends; a registration that takes its worker off a
-    /// model has paid its own. A caller
-    /// that needs its own write in force at once asks here: a test, a
-    /// bench's fill, a host with no loop. The ask builds the whole
-    /// membership under the workers lock and the load lock: a writer's
-    /// wait, never a decision's and never a lease's.
-    pub fn publish_now(&self) {
-        let workers = self.workers.lock();
-        self.pay(&workers, None);
-    }
-
-    /// When the build the membership writes left owed is due to be shown;
-    /// `None` when none is owed. The controller's serve keeps the instant;
-    /// a host that writes from a task of its own reads it after a write and
-    /// calls [`Self::publish`] at it. A host with no loop asks for the
-    /// build ([`Self::publish_now`]).
-    pub fn publish_due(&self) -> Option<Instant> {
-        self.loads.lock().writer.due()
-    }
-
-    /// Show the readers the build that waits, when `now` is at or past the
-    /// instant [`Self::publish_due`] names; a call before it shows nothing.
-    pub fn publish(&self, now: Instant) {
-        if !self.loads.lock().writer.build_due(now) {
-            return;
-        }
-        // A build is owed and due. The workers lock comes first, as every
-        // membership write takes it, and the build is asked again under
-        // both: another call may have paid it meanwhile.
-        let workers = self.workers.lock();
-        self.pay(&workers, Some(now));
-    }
-
-    /// Hand the store the host's wake. The store calls it, on the writing
-    /// thread, where a write leaves an instant for
-    /// [`Self::publish_due`] to name and none stood: the build a
-    /// membership write owes. The host's loop reads the instant again at
-    /// each call. The last wake handed stands.
-    pub fn wake_with(&self, wake: Wake) {
-        *self.wake.lock() = Some(wake);
     }
 
     /// Show the deciders the world a write made, when it made one. Called
@@ -1234,31 +1214,10 @@ impl MemoryStore {
 
     /// The counts one scrape reports.
     pub fn stats(&self) -> StoreStats {
-        let loads = self.loads.lock();
         StoreStats {
-            outside: loads.writer.outside(),
             lifecycle_faults: self.lifecycle_faults(),
             engine_faults: self.world.load().applied().faults(),
         }
-    }
-
-    /// How many members of the standing membership name an engine family
-    /// or a zone that the standing generation's list does not hold, by the
-    /// list. A generation that declares no list counts none.
-    ///
-    /// A family is a member's runtime name by the reading the store was
-    /// built with. A controller's store reads the name as its worker host
-    /// does, so the spellings that host knows of one runtime are one
-    /// family. A store built with no reading compares the name as the row
-    /// states it.
-    ///
-    /// A counted worker is admitted. Under a controller its candidate
-    /// reads position 0 in that field: a candidate takes its worker
-    /// object's runtime, and that object holds the same name or none.
-    /// Under another host it reads 0 where the host looks a candidate's
-    /// position up by the row's own text.
-    pub fn outside_lists(&self) -> OutsideLists {
-        self.stats().outside
     }
 
     /// A worker's row is gone (removed, or replaced by a new incarnation):
@@ -1316,13 +1275,11 @@ impl MemoryStore {
     /// name `new` where they named `old`, in the standing engine's
     /// table. Under the workers lock and behind the
     /// registration's own word, at the store's own write and at a
-    /// followed one. A registration leaves its build owed: no decision
-    /// reads the new row before its pins stand under its id. A
-    /// replacement has paid its build, and a decision between that build
-    /// and this call reads a pin no pool holds: that one request is
-    /// placed by the rule. Renamed ahead of that build, the pin would
-    /// read as in no pool to the old world's decisions for the build's
-    /// whole time.
+    /// followed one. The write's world stands by then and lists `new`: a
+    /// decision between that world and this call reads a pin on a worker
+    /// its world does not list, and that one request is placed by the
+    /// rule. Renamed ahead of that world, the pin would name a worker the
+    /// standing world did not list yet.
     fn pins_follow(&self, old: WorkerId, new: WorkerId) {
         self.world.load().spec().engine().pins_follow(old, new);
     }
@@ -1339,14 +1296,6 @@ impl MemoryStore {
     /// in one.
     pub fn publications(&self) -> u64 {
         self.loads.lock().writer.publications()
-    }
-
-    /// How many membership builds were made since the store was made. A
-    /// storm of writes that leave their build to the window builds once a
-    /// window, and a write that pays its own builds once: the count says
-    /// which by run.
-    pub fn membership_builds(&self) -> u64 {
-        self.loads.lock().writer.builds()
     }
 }
 
@@ -1391,11 +1340,30 @@ struct Workers {
     journal: Option<Arc<dyn Journal>>,
 }
 
+/// A member of the store. Of its row a write that comes with the row
+/// before reads three words here, beside the id it stands under: the key
+/// it is registered under, the revision its facts stand at and the
+/// status the log last told. Every other fact comes with the row its
+/// writer hands. A write that comes with none reads this record in that
+/// row's place: the public [`MemoryStore::follow`], the two bare cuts,
+/// and a holder with no object under the row. The record stands for
+/// them, for the cases' road and for the debug holds of a handed row.
 struct Row {
     row: WorkerRow,
 }
 
 impl Workers {
+    /// Whether `before` is the member that stands under `id`, by its key
+    /// and its revision. A handed row before a write is held to nothing
+    /// else.
+    fn stands_as(&self, id: WorkerId, before: &WorkerRow) -> bool {
+        let held = self.rows.get(&id);
+        before.id == id
+            && held.is_some_and(|held| {
+                held.row.facts.key == before.facts.key && held.row.revision == before.revision
+            })
+    }
+
     /// The ids of the keys gone longer than `bound` at `now`: they leave
     /// the list, and their pins are the caller's to forget.
     fn ended_gone(&mut self, now: Instant, bound: Duration) -> Vec<WorkerId> {
@@ -1465,42 +1433,50 @@ impl Workers {
     }
 
     /// A snapshot's rows are laid: the session pins take the steps of the
-    /// writes the snapshot stands for. `left` holds the rows it did not
-    /// keep, each by the id it had. A key the rows hold again, of `left`
-    /// or of the list, was registered again: its pins follow to its new
-    /// id where it is the worker it was, the pairs returned first.
-    /// Another worker's pins leave, with those of the keys gone longer
-    /// than `bound`: the ids returned second. A row of `left` whose key
-    /// the rows do not hold left: it is filed as gone at `now`, as a
-    /// followed removal files it, and where the list is full its pins
-    /// leave now.
+    /// writes the snapshot stands for. `cut` holds its rows, read here
+    /// ahead of their lay, and `left` the rows it did not keep, each by
+    /// the id it had, as their writer handed them. A key the cut holds
+    /// again, of `left` or of the list, was registered again: its pins
+    /// follow to its new id where it is the worker it was, the pairs
+    /// returned first. Another worker's pins leave, with those of the
+    /// keys gone longer than `bound`: the ids returned second. A row of
+    /// `left` whose key the cut does not hold left: it is filed as gone
+    /// at `now`, as a followed removal files it, and where the list is
+    /// full its pins leave now.
+    ///
+    /// The cut is read as its lay leaves it. An id the cut names twice
+    /// stands under its last row, and each of its keys names that id: a
+    /// key is the worker it was by the row that stands under its id.
     fn lay_gone(
         &mut self,
+        cut: &[WorkerRow],
         left: impl Iterator<Item = (WorkerId, WorkerFacts)>,
         now: Instant,
         bound: Duration,
     ) -> (Vec<(WorkerId, WorkerId)>, Vec<WorkerId>) {
         let mut follows = Vec::new();
         let mut ended = self.ended_gone(now, bound);
-        let (rows, by_key) = (&self.rows, &self.by_key);
-        let same = |facts: &WorkerFacts, new: WorkerId| {
-            let held = rows.get(&new);
-            held.is_some_and(|held| same_worker(facts, &held.row.facts))
-        };
+        let mut by_key: HashMap<&str, WorkerId> = HashMap::with_capacity(cut.len());
+        let mut rows: FxHashMap<WorkerId, &WorkerRow> = FxHashMap::default();
+        for row in cut {
+            by_key.insert(row.facts.key.as_str(), row.id);
+            rows.insert(row.id, row);
+        }
+        let laid = |key: &str| by_key.get(key).and_then(|id| rows.get(id)).copied();
         self.gone.retain(|key, gone| {
-            let Some(&new) = by_key.get(key) else {
+            let Some(new) = laid(key) else {
                 return true;
             };
-            if same(&gone.facts, new) {
-                follows.push((gone.id, new));
+            if same_worker(&gone.facts, &new.facts) {
+                follows.push((gone.id, new.id));
             } else {
                 ended.push(gone.id);
             }
             false
         });
         for (old, facts) in left {
-            match by_key.get(&facts.key) {
-                Some(&new) if same(&facts, new) => follows.push((old, new)),
+            match laid(&facts.key) {
+                Some(new) if same_worker(&facts, &new.facts) => follows.push((old, new.id)),
                 Some(_) => ended.push(old),
                 None if self.gone.len() < GONE_KEYS => {
                     let gone = Gone {
@@ -1514,11 +1490,6 @@ impl Workers {
             }
         }
         (follows, ended)
-    }
-
-    /// Every member as a build reads it: its row.
-    fn members(&self) -> impl Iterator<Item = &WorkerRow> {
-        self.rows.values().map(|row| &row.row)
     }
 
     /// The row under `id` when `revision` is still its revision. A status
@@ -1573,6 +1544,40 @@ impl DerefMut for Writing<'_> {
     }
 }
 
+/// Whether the facts a holder handed of a row are the ones the table's
+/// row states, for a debug build's hold: every fact but the labels. The
+/// labels a holder reads back hold the worker's KV engine id in force. A
+/// health loop moves that id on the object ahead of the row's write
+/// (`Objects::tell_engine_id`), so inside that window the two rows
+/// differ in that label. No write decides by a label of the row before.
+/// It leaves with the table's copy.
+fn stated_alike(handed: &WorkerFacts, table: &WorkerFacts) -> bool {
+    let mut handed = handed.clone();
+    handed.labels.clone_from(&table.labels);
+    handed == *table
+}
+
+/// [`stated_alike`] for a row a write takes out: its facts but the
+/// labels, and every other word of the row. The row is taken apart with
+/// no rest pattern, so a word added to it does not build until this hold
+/// names it.
+fn held_alike(handed: &WorkerRow, table: &WorkerRow) -> bool {
+    let WorkerRow {
+        id,
+        facts,
+        status,
+        revision,
+        admitted_at,
+        maker,
+    } = handed;
+    *id == table.id
+        && *status == table.status
+        && *revision == table.revision
+        && *admitted_at == table.admitted_at
+        && *maker == table.maker
+        && stated_alike(facts, &table.facts)
+}
+
 /// The models the table's `row` serves, as the one shared list a status
 /// entry holds: what a status tells where its writer handed no list. Each
 /// id is copied, under the membership lock. It is the one copy of the
@@ -1614,10 +1619,10 @@ impl Writing<'_> {
     /// the epoch the step gives, and no row. `models` is the list its
     /// writer handed. A writer that hands none tells the table's row's,
     /// copied here where a journal stands ([`table_models`]). Its writer
-    /// names no term, so the journal takes it. Behind the telling stand
-    /// the field's write and the epoch's step. The row is looked up once,
-    /// and no row is copied: the twin of `Writing::set_status` for a told
-    /// status.
+    /// names no term, so the journal takes it. Behind the
+    /// telling stand the field's write and the epoch's step. The row is
+    /// looked up once, and no row is copied: the twin of
+    /// `Writing::set_status` for a told status.
     fn follow_status(
         &mut self,
         id: WorkerId,
@@ -1704,7 +1709,7 @@ enum StatusSet {
     /// Nothing to write: the row holds the status already, or no row
     /// stands.
     Stood,
-    /// The journal refused the hold's term, and nothing moved.
+    /// The journal refused the hold's term: nothing moved.
     Refused,
 }
 
@@ -1795,8 +1800,8 @@ impl MemoryStore {
     ///   ([`Self::status_told`]);
     /// - the event of a row changed in place, which carries it: a status
     ///   moves by its own event alone ([`Self::follow_objects`]);
-    /// - the event of a row a write takes out, which is told in it where
-    ///   its writer handed the row ([`Self::decided`]);
+    /// - the event of a row a write takes out, which its writer handed
+    ///   and which is told in it ([`Self::decided`]);
     /// - a first copy, which the holder of the worker objects cuts with
     ///   each row's told status (`Objects::checkpoint`,
     ///   `Objects::rows_serving`), by this read;
@@ -1892,12 +1897,13 @@ impl MemoryStore {
     /// call: a change handed to the store around the holder
     /// ([`Self::follow`]) takes no turn of the holder.
     ///
-    /// `left` is the row the write takes out, as the holder read it back
-    /// in its turn: a removal's row, a replacement's old life, and none
-    /// for any other change. The journal is told it: of the rows such a
-    /// write tells, the table gives a status alone. That status stays on
-    /// `left` behind the call, where the store took the write and where it
-    /// refused the write's term. No holder reads `left` behind a refusal.
+    /// `before` is the row before the change, as the holder states it of
+    /// its object in its turn: the row a change in place is laid over, a
+    /// removal's row, a replacement's old life, and none for a
+    /// registration. The journal is told a row the write takes out: of
+    /// the rows such a write tells, the table gives a status alone. The
+    /// store holds `before` to the member's key and revision, and reads
+    /// every other fact of the row before off it ([`Self::decided`]).
     ///
     /// A worker object's status leads its row's. The holder read `row`'s
     /// off the object, and the rule every writer decides by handed it on
@@ -1926,7 +1932,7 @@ impl MemoryStore {
         change: MembershipChange,
         mut row: Option<WorkerRow>,
         seen: Option<u64>,
-        left: Option<&mut WorkerRow>,
+        before: Option<&mut WorkerRow>,
         term: Option<u64>,
     ) -> bool {
         let workers = self.writing_under(term);
@@ -1949,7 +1955,7 @@ impl MemoryStore {
                 row.status = over.status;
             }
         }
-        self.decided(workers, Instant::now(), change, row, left)
+        self.decided(workers, Instant::now(), change, row, before)
     }
 
     /// The status this replica's worker object states for the row `id`,
@@ -1983,8 +1989,8 @@ impl MemoryStore {
     /// row a leader's status entry holds the status it left alone. A
     /// holder hands a list only where the store tells a journal
     /// ([`Self::journals`]), so a host that tells none builds none. A
-    /// writer that hands none to a store that tells one has the table's
-    /// row's told.
+    /// status that comes with none to a store that tells one names the
+    /// table's row's.
     ///
     /// What the write found: the status moved; it stood, because the row
     /// holds it already; the row left `revision`; or no row stands.
@@ -2014,7 +2020,7 @@ impl MemoryStore {
         // the ones the table's row serves: the object was laid from that
         // row. A host with no journal is handed none and held to nothing
         // here: a gateway's refresh of a worker's models sets them on its
-        // object behind the build.
+        // object behind the write.
         debug_assert!(
             models
                 .as_deref()
@@ -2050,22 +2056,11 @@ impl MemoryStore {
 /// reachability), never a pool list.
 ///
 /// A write is answered once its row is written, told to the journal and
-/// counted in the epoch. What a decision reads follows it. The
-/// store builds its members' slots once a publication window
-/// ([`PUBLISH_WINDOW`]) for the writes that leave their
-/// build to it, however many the window took. The build of a
-/// registration, its refresh and a patch starts within one window of
-/// their answer, where the store's host pays the due instant
-/// ([`MemoryStore::publish_due`]), and they are in force
-/// for decisions when it ends. A caller that needs its own write in force
-/// at once, or whose host runs no loop, asks for the build
-/// ([`MemoryStore::publish_now`]). A removal and a replaced
-/// incarnation pay the build before they answer, and so does a
-/// registration that takes its worker off a model. A gateway's veto
-/// waits for no build ([`MemoryStore::gateway_veto`]). A
-/// status change builds nothing and publishes nothing: a
-/// decision reads a worker's status on its worker object, which the holder
-/// of the objects moves with the row's.
+/// counted in the epoch, and it is in force for decisions when it answers:
+/// a join lists its member and a leave takes its member out in the
+/// write's own step, and no call publishes, wakes or waits. A status
+/// change publishes nothing: a decision reads a worker's status on its
+/// worker object, which the holder of the objects moves with the row's.
 ///
 /// A host with a holder reads a row off its worker objects:
 /// `Objects::read_row`, `Objects::read_row_under` and
@@ -2151,10 +2146,9 @@ impl MemoryStore {
     /// veto the all-vetoed rule lifts as its last resort, says so through
     /// the noted door, with no hold. A veto for a worker without a row
     /// (never registered, or
-    /// removed) writes nothing; the clear needs no such guard. A veto on a
-    /// worker that no published world lists yet is published as any other:
-    /// a decision can pick such a worker, inside its registration window,
-    /// and the world this write leaves carries the veto. A gateway
+    /// removed) writes nothing; the clear needs no such guard. A worker
+    /// with a row is a member of the world that stands, so the world this
+    /// write leaves carries the veto on one of its members. A gateway
     /// gone past its grace period takes its vetoes with it
     /// ([`Self::drop_gateways`]).
     /// The controller's presence table alone writes a gateway's vetoes,
@@ -2414,10 +2408,19 @@ type Replaced = (DecodeSide, Instant);
 /// ([`MemoryStore::held_pair`]). The held prefill's worker comes first,
 /// then the worker and the rank of the decode its first decision chose,
 /// then the claim that decision made for the decode side: its key, and the
-/// worker it claimed, `WorkerId(0)` where it claimed none. Last comes the
-/// instant the lease was issued at.
+/// worker it claimed, `WorkerId(0)` where it claimed none. Then comes the
+/// instant the lease was issued at. Last comes the side's own word of
+/// whether it is kept from its profile ([`DecodeSide::untold`]), as its
+/// first decision filed it: a decode decided again keeps that word where
+/// it names the same decode.
 #[cfg(feature = "controller")]
-pub(crate) type HeldPair = (WorkerId, Option<(WorkerId, u16)>, (Session, WorkerId), u64);
+pub(crate) type HeldPair = (
+    WorkerId,
+    Option<(WorkerId, u16)>,
+    (Session, WorkerId),
+    u64,
+    bool,
+);
 
 impl FiledDecode {
     /// `side` as a door files it with `booked`, the handle of its worker's
@@ -3325,13 +3328,12 @@ impl Leases {
 /// Marks `record` as a door files it, in place, and gives the handle it
 /// books: with `pair` the record takes the mark of a pair's lease, and a
 /// prefill side that ended books none; a
-/// record alone is a single's and carries no mark. A pair's record states
-/// no word of a request kept from its profile, whatever its caller wrote
-/// ([`LeaseRecord::untold`]): both sides of a pair are told. In place: the
-/// record is not copied on its way to the file.
+/// record alone is a single's and carries no mark. A pair's record keeps
+/// the word its caller wrote of a request kept from its profile
+/// ([`LeaseRecord::untold`]): the prefill side's, as the decode side keeps
+/// its own. In place: the record is not copied on its way to the file.
 fn marked(record: &mut LeaseRecord, booked: Option<Count>, pair: &Paired) -> Option<Count> {
     record.decode = pair.as_ref().map(|_| DecodeMark);
-    record.untold &= pair.is_none();
     booked.filter(|_| pair.is_none() || record.state.is_live())
 }
 
@@ -3586,6 +3588,7 @@ impl MemoryStore {
                     decode.taken_decode(),
                     decode.claimed(),
                     issued_micros,
+                    decode.side.untold,
                 )
             })
     }
@@ -3878,26 +3881,17 @@ impl MemoryStore {
     }
 
     /// Whether the store lists `target`, a worker the world a decision
-    /// read does not list: in its table of the members that joined since
-    /// the last membership build, then in the world that stands. A
-    /// decision over worker objects can pick a member inside its
-    /// registration window: the objects follow a registration as its write
-    /// lands, a build ahead of the world that lists it. It can pick a
-    /// worker whose row a removal took too, until the object ends: such a
-    /// worker is listed here until the removal's build publishes, and one
-    /// no build had listed until that build empties the table. From there
-    /// neither the table nor the standing world lists the worker, and a
-    /// decision whose own world does not list it either files no lease for
-    /// a side it issues on the pick.
-    ///
-    /// A build publishes before it empties the table, so a target the
-    /// table no longer holds is read off the world again. The table's lock
-    /// is a leaf, taken with no lock held.
+    /// read does not list: in the world that stands. A decision in flight
+    /// can pick a member whose join's write landed behind the world it
+    /// read: the objects follow a registration as its write lands. It can
+    /// pick a worker whose row a removal took too, until the object ends:
+    /// the standing world does not list that one, and a decision whose own
+    /// world does not list it either files no lease for a side it issues
+    /// on the pick.
     #[cfg(feature = "controller")]
     #[cold]
     pub(crate) fn lists(&self, target: WorkerId) -> bool {
-        let joined = self.joined.lock().contains(&target);
-        joined || self.world.load().lists(target)
+        self.world.load().lists(target)
     }
 
     /// The term the calling decider's own file stands under
@@ -3908,22 +3902,6 @@ impl MemoryStore {
     #[cfg(feature = "controller")]
     pub(crate) fn acting_term(&self) -> u64 {
         self.files[self.acting()].take().term
-    }
-
-    /// Files the member a membership write made, by its id, until a world
-    /// lists it: a decision that picked it finds it here ([`Self::lists`]).
-    /// Called under the workers lock, by the write that makes the member's
-    /// row.
-    fn join(&self, id: WorkerId) {
-        self.joined.lock().push(id);
-    }
-
-    /// Empties the table of the members no world named. Called behind
-    /// the publication of a membership build, under the workers lock:
-    /// every member the table held is named by the published world or
-    /// has left.
-    fn listed(&self) {
-        self.joined.lock().clear();
     }
 
     /// Ends the leases past their dispatch deadline at `now`
@@ -4180,7 +4158,7 @@ impl MemoryStore {
     /// cleared on what it lists.
     pub fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize {
         // Each lease the pages list books the count its host keeps of its
-        // worker, asked under the file's turn: no build is asked for.
+        // worker, asked under the file's turn.
         let counts = self.counts();
         // Each file's turn in the files' order, one at a time: the
         // gateway's leases there go, and the records its ids name are

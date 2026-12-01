@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, LazyLock,
@@ -9,16 +10,19 @@ use std::{
 
 use prost::{encoding::message, Message as _};
 use smg_worker::{
+    health::port::{HealthSink, ProbeAnswer},
     identity::basic::Worker,
+    kv_events::port::BatchOutcome,
     load::state::LoadSnapshot,
-    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus as ObjectStatus},
 };
 use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery, WorkerRowsQuery,
-    LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
+    asked, gateway_name, health_row, in_turn, lease_row, records, served, stands, taken, Held,
+    Readers, Rows, SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS,
+    SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -30,8 +34,9 @@ use crate::{
     },
     service::{
         controller::{
+            decide::{Streams, MAX_STREAMS},
             election::LeasePlace,
-            gateways::{tests::leading, Gateways},
+            gateways::{tests::leading, Gateways, SpecAnswer},
             generations::{tests::LEAST_LOAD, Format, Generations},
             replication::tests::journaled_from,
             watch_workers::{fill_within, PAGE_BYTES},
@@ -41,11 +46,11 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{
-        memory::SideOnFile, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, StoreCheckpoint, WorkerFacts, WorkerRow,
+        memory::SideOnFile, DecodeSide, GatewayId, HealthPolicy, LeaseRecord, LeaseState,
+        MemoryStore, PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
     },
     tracking::lease::{Dispatch, Lease, LeaseId, ReleaseReason, Side},
-    worker_host::{Members, Objects},
+    worker_host::{tests::stored_chain, KvTables, Members, Objects},
 };
 
 /// The rows slice alone: every model, no limit.
@@ -55,6 +60,8 @@ const ROWS: SnapshotQuery = SnapshotQuery {
     loads: false,
     leases: false,
     spec: false,
+    gateways: false,
+    kv_index: false,
     rows: WorkerRowsQuery {
         models: Vec::new(),
         limit: usize::MAX,
@@ -140,6 +147,9 @@ fn no_report() -> Arc<LoadSnapshot> {
 /// what a take that tells no lease holds of the gateways.
 static NO_GATEWAY: LazyLock<Arc<Gateways>> = LazyLock::new(|| leading(GRACE).2);
 
+/// The open decide streams' counts of a controller no stream is open at.
+static NO_STREAM: LazyLock<Arc<Streams>> = LazyLock::new(|| Arc::new(Streams::new(MAX_STREAMS)));
+
 /// How long a gateway of these cases stays present behind its session.
 const GRACE: Duration = Duration::from_secs(30);
 
@@ -154,6 +164,7 @@ fn held<'a>(
         store,
         loads,
         gateways: &NO_GATEWAY,
+        streams: &NO_STREAM,
     }
 }
 
@@ -184,11 +195,11 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
 
 /// A slice this build does not serve is refused by its name, alone or
 /// beside a served one. A request that names no slice asks for every
-/// one, and is refused by the names of the four not served.
+/// one, and is refused by the names of the two not served.
 #[test]
 fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved.len(), 4);
+    assert_eq!(unserved.len(), 2);
     for slice in unserved {
         for request in [naming(&[slice]), naming(&[Slice::Workers, slice])] {
             let refused = asked(request).expect_err("refused");
@@ -196,7 +207,7 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
             assert_eq!(
                 refused.message(),
                 format!(
-                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC",
+                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS",
                     slice.as_str_name()
                 )
             );
@@ -206,13 +217,13 @@ fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
     let two = asked(naming(&[Slice::Plugins, Slice::Spec, Slice::Sessions])).expect_err("refused");
     assert_eq!(
         two.message(),
-        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC"
+        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
     );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
         every.message(),
-        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS, SLICE_KV_INDEX, SLICE_GATEWAYS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC"
+        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
     );
 }
 
@@ -664,6 +675,8 @@ fn the_header_names_the_generation_the_spec_slice_tells() {
     let status = SnapshotQuery {
         workers: false,
         spec: true,
+        gateways: false,
+        kv_index: false,
         ..ROWS
     };
     let (objects, loads) = (holder(), no_report());
@@ -1030,6 +1043,8 @@ fn three(limit: usize) -> SnapshotQuery {
         loads: true,
         leases: false,
         spec: false,
+        gateways: false,
+        kv_index: false,
         rows: WorkerRowsQuery {
             models: vec!["model-a".to_owned()],
             limit,
@@ -1047,10 +1062,15 @@ fn named(answer: &proto::Snapshot) -> [Vec<u64>; 3] {
 }
 
 /// The health slice tells what a decision reads of each worker object at
-/// the take, in the contract's bits, and the gateways whose veto stands on
-/// the worker at the take: a veto past its instant is not counted. The
-/// rows come in the worker rows' order. `probe_failures`, `reporting_ok`
-/// and `since_ms` read zero. The slices that are not asked stay empty.
+/// the take, in the contract's bits. It tells the gateways whose veto
+/// stands on the worker at the take: a veto past its instant is not
+/// counted. The rows come in the worker rows' order. The slices that are
+/// not asked stay empty.
+///
+/// No probe of these workers failed, so `probe_failures` reads zero.
+/// `reporting_ok` reads zero: it is not told. Each status was dated ahead
+/// of the take, so each `since_ms` reads the two seconds the take stands
+/// behind `now`, and no less.
 #[test]
 fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -1099,12 +1119,322 @@ fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
         ]
     );
     for row in &answer.health {
-        assert_eq!(
-            (row.probe_failures, row.reporting_ok, row.since_ms),
-            (0, 0, 0)
-        );
+        assert_eq!((row.probe_failures, row.reporting_ok), (0, 0));
+        assert!((2_000..62_000).contains(&row.since_ms), "{row:?}");
     }
     assert!(answer.workers.is_empty() && answer.loads.is_empty() && !answer.truncated);
+}
+
+/// A health row's `since_ms` is how long the worker's status has stood at
+/// this replica, at least: the time since the holder dated that status,
+/// behind its move. A longer time than the field holds reads its largest
+/// value. A status that moved and is not dated yet reads zero, never the
+/// time of the status it left. The tell behind the move starts the time
+/// anew.
+#[test]
+fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    let connects = Instant::now();
+    objects.connect_row(&store, row, 1);
+    let connected = Instant::now();
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    // The row's bits and its time, at a take at `now`.
+    let told = |now: Instant| {
+        let answer = taken(
+            &asked,
+            3,
+            "controller-0",
+            || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+            &held(&objects, &store, &loads),
+            &generations,
+            now,
+        )
+        .expect("the health");
+        let [health] = answer.health.as_slice() else {
+            panic!("one health row: {:?}", answer.health);
+        };
+        (health.health, health.since_ms)
+    };
+    // What the write between two instants adds to a time read behind the
+    // second, at most.
+    let within = |from: Instant, to: Instant| {
+        let took = to.saturating_duration_since(from).as_millis();
+        u32::try_from(took).expect("a brief write") + 1
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+
+    // Dated behind the connect signal's move: no later than `connected`.
+    let (bits, stood) = told(connected + Duration::from_secs(5));
+    assert_eq!(bits, healthy);
+    let most = 5_000 + within(connects, connected);
+    assert!((5_000..=most).contains(&stood), "{stood} of {most}");
+    let (_, stood) = told(connected + Duration::from_secs(60 * 24 * 3_600));
+    assert_eq!(stood, u32::MAX, "sixty days");
+
+    // A probe's verdict moves the object, and nothing is dated yet.
+    let revision = object.revision();
+    let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
+    let ProbeAnswer::Moved { old, new } = verdict else {
+        panic!("one failed probe of one moves a ready worker: {verdict:?}");
+    };
+    assert_eq!(told(Instant::now() + Duration::from_secs(5)), (0, 0));
+
+    // The tell behind it dates the status the object stands in.
+    let tells = Instant::now();
+    let told_store = objects.tell_status(&store, &id, revision, (old, new), &|| true);
+    assert!(told_store.stands().is_some(), "the store took the status");
+    let dated = Instant::now();
+    let (bits, stood) = told(dated + Duration::from_secs(1));
+    assert_eq!(bits, 0);
+    let most = 1_000 + within(tells, dated);
+    assert!((1_000..=most).contains(&stood), "{stood} of {most}");
+}
+
+/// A health row never tells one status's bits with the time another
+/// stood. The holder reads the status the time is of, and the row's bits
+/// are read behind it, as a decision reads them. A move of the object
+/// between the two reads leaves the row its bits and no time. The moves
+/// are a probe's verdict either way, a verdict between two statuses that
+/// state the same bits, and a drain.
+#[test]
+fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let revision = registry.get(&id).expect("it stands").revision();
+    // One probe, judged with no word to the holder yet: the object's move,
+    // the status it left and the one it took, where the probe moved it.
+    let probe = |passed: bool| {
+        let launched = registry.get(&id).expect("it stands").status();
+        match HealthSink::probe_outcome(registry, &id, passed, revision, launched) {
+            ProbeAnswer::Moved { old, new } => Some((old, new)),
+            ProbeAnswer::Stood(_) => None,
+            stale @ ProbeAnswer::Stale => panic!("the registry judges the probe: {stale:?}"),
+        }
+    };
+    // The tell behind a verdict dates the status the object stands in.
+    let tell = |moved: Option<(ObjectStatus, ObjectStatus)>| {
+        let moved = moved.expect("the probe moved the object");
+        let told = objects.tell_status(&store, &id, revision, moved, &|| true);
+        assert!(told.stands().is_some(), "the store took the status");
+    };
+    // The bits and the time of the row a take a minute on tells, where
+    // `moves` moves the object between the holder's read of its status and
+    // the read of the bits.
+    let torn = |moves: &dyn Fn()| {
+        let read = objects.read_object(row, |object, dated| {
+            moves();
+            let minute = Duration::from_secs(60);
+            let stood = dated.map(|(status, since)| (status, since.elapsed() + minute));
+            let told = health_row(row, object, 0, stood);
+            (told.health, told.since_ms)
+        });
+        read.expect("the row's object")
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+    let draining = proto::HealthFlag::Draining as u32;
+    let moved = Cell::new(None);
+
+    // Ready at the holder's read, and not ready at the read of the bits.
+    let fails = || moved.set(probe(false));
+    assert_eq!(torn(&fails), (0, 0), "a ready worker's minute");
+    tell(moved.take());
+    // Not ready at the holder's read, and ready at the read of the bits.
+    let passes = || moved.set(probe(true));
+    assert_eq!(torn(&passes), (healthy, 0), "a minute out of rotation");
+    tell(moved.take());
+    // Not ready at the holder's read, and failed at the read of the bits.
+    // The two statuses state the same bits: the status read again behind
+    // the bits tells the move.
+    tell(probe(false));
+    let stood = (probe(false), probe(false));
+    assert_eq!(
+        stood,
+        (None, None),
+        "two failed probes of the three that fail it"
+    );
+    assert_eq!(torn(&fails), (0, 0), "a not ready worker's minute");
+    let failed = Some((ObjectStatus::NotReady, ObjectStatus::Failed));
+    assert_eq!(moved.get(), failed, "the third failed probe");
+    tell(moved.take());
+    // Failed at the holder's read, and drained at the read of the bits.
+    let drains = || {
+        let drained = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Draining));
+        let written = registry.apply_if_revision(&id, revision, drained);
+        assert!(written.is_some(), "the object drains");
+    };
+    assert_eq!(torn(&drains), (draining, 0), "a minute before the drain");
+}
+
+/// The time a status has stood is told beside the bits that status states
+/// alone. Bits read inside a move that went there and back are another
+/// status's. The status read again behind them is the dated one, and the
+/// bits still tell no time with it: by the ready bit, and by the draining
+/// bit.
+#[test]
+fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    let revision = object.revision();
+    // The bits a decision reads of the object now.
+    let bits = || records::object_stated(object.as_ref()).0;
+    // Whether the time of `status` is told beside `health`.
+    let told = |status: ObjectStatus, health| stands(object.as_ref(), status, health);
+    assert!(told(ObjectStatus::Ready, bits()), "a ready worker at rest");
+
+    // A probe's verdict moves the ready object, its bits are read, and a
+    // tell under a term that ended takes the move back.
+    let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
+    let ProbeAnswer::Moved { old, new } = verdict else {
+        panic!("one failed probe of one moves a ready worker: {verdict:?}");
+    };
+    let moved = bits();
+    let refused = objects.tell_status(&store, &id, revision, (old, new), &|| false);
+    assert!(refused.stands().is_none(), "the store took no word");
+    assert_eq!(
+        object.status(),
+        ObjectStatus::Ready,
+        "the move is taken back"
+    );
+    assert!(
+        !told(ObjectStatus::Ready, moved),
+        "the bits of a not ready worker"
+    );
+    assert!(told(ObjectStatus::Ready, bits()), "at rest again");
+
+    // Another writer drains a not ready object and puts it back: the two
+    // statuses differ in the draining bit alone.
+    let write = |status: ObjectStatus| {
+        let lays = |_: &Arc<dyn Worker>| ((), Some(status));
+        let written = registry.apply_if_revision(&id, revision, lays);
+        assert!(written.is_some(), "the registry's own write");
+    };
+    write(ObjectStatus::NotReady);
+    let stood = bits();
+    write(ObjectStatus::Draining);
+    let drained = bits();
+    write(ObjectStatus::NotReady);
+    assert!(
+        told(ObjectStatus::NotReady, stood),
+        "a not ready worker at rest"
+    );
+    assert!(
+        !told(ObjectStatus::NotReady, drained),
+        "the bits of a drain"
+    );
+}
+
+/// A health row's `probe_failures` is the count the worker's next health
+/// verdict stands on. It is the failed probes in a row its object counts,
+/// as the registry's state machine steps them for the health adapter. A
+/// verdict the count brought sets it to zero, and so does a passed probe.
+#[test]
+fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 3,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    // One probe, judged by the registry's own state machine as the health
+    // adapter hands it on.
+    let probe = |passed: bool| {
+        HealthSink::probe_outcome(registry, &id, passed, object.revision(), object.status())
+    };
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    // The row's bits and its count, at a take.
+    let told = || {
+        let answer = taken(
+            &asked,
+            3,
+            "controller-0",
+            || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+            &held(&objects, &store, &loads),
+            &generations,
+            Instant::now(),
+        )
+        .expect("the health");
+        let [health] = answer.health.as_slice() else {
+            panic!("one health row: {:?}", answer.health);
+        };
+        (health.health, health.probe_failures)
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+    assert_eq!(told(), (healthy, 0), "no probe failed yet");
+    for failed in 1..=2 {
+        assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
+        assert_eq!(told(), (healthy, failed), "under the threshold of three");
+    }
+    // The third failed probe brings the verdict, and the count starts
+    // again toward the next one.
+    assert!(matches!(probe(false), ProbeAnswer::Moved { .. }));
+    assert_eq!(told(), (0, 0), "the verdict the count brought");
+    assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
+    assert_eq!(told(), (0, 1), "toward the verdict that fails the worker");
+    assert!(matches!(probe(true), ProbeAnswer::Moved { .. }));
+    assert_eq!(told(), (healthy, 0), "a passed probe");
 }
 
 /// The loads slice tells each worker's report as a decision's record
@@ -1378,6 +1708,7 @@ fn the_leases_slice_tells_each_side_in_flight() {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     store.issue_pair(prefill, decode).expect("filed");
     let on_decode = Dispatch {
@@ -1390,6 +1721,7 @@ fn the_leases_slice_tells_each_side_in_flight() {
         store: &store,
         loads: &loads,
         gateways: &gateways,
+        streams: &NO_STREAM,
     };
     let answer = taken(
         &leases(&[], usize::MAX),
@@ -1462,6 +1794,7 @@ fn a_limit_bounds_the_leases_and_no_limit_keeps_the_answers_own_bound() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || -> Rows { panic!("the leases of every model read no row") };
         taken(
@@ -1530,6 +1863,7 @@ fn the_leases_of_named_models_are_the_sides_on_their_workers() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         taken(
             asked,
@@ -1584,6 +1918,7 @@ fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || super::read(&asked, &readers, (&objects, &store));
         taken(
@@ -1613,7 +1948,8 @@ fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
 /// 253 bytes and every number at its widest. The answer's bound of rows
 /// holds that many under the leases' bytes. Every served slice asked
 /// together stays under a frame, and so does a page of worker rows alone
-/// beside the leases: with leases as wide as a file holds them.
+/// beside the leases. The leases are as wide as a file holds them, and
+/// the table of gateways is at its ceiling, each row at its largest.
 #[test]
 fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     const FRAME: usize = 4 * 1024 * 1024;
@@ -1624,6 +1960,16 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     let _seat = gateways
         .welcome(gateway, &"g".repeat(253), 1, t0)
         .expect("the table takes the Hello");
+    // The table at its ceiling: each gateway with the widest name and zone.
+    let zone = "z".repeat(256);
+    let seats: Vec<_> = (1_u64..1_024)
+        .map(|n| {
+            let seat = gateways.welcome(GatewayId(1_000 + n), &format!("{n:0>253}"), 1, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(u32::MAX, &zone);
+            seat
+        })
+        .collect();
     let far = 360_000 * SECOND;
     let widest = SideOnFile {
         issued_at: t0,
@@ -1642,7 +1988,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
         dp_rank: u16::MAX,
         waits_until: Some(t0 + 2 * far),
     };
-    let row = lease_row(&widest, &gateways, t0 + far);
+    let row = lease_row(&widest, gateway_name(gateway, &gateways), t0 + far);
     assert_eq!(message::encoded_len(8, &row), WIDEST);
     const { assert!(LEASE_ROWS * WIDEST <= LEASES_BYTES) };
 
@@ -1683,6 +2029,8 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             loads: with_health,
             leases: true,
             spec: true,
+            gateways: true,
+            kv_index: false,
             rows: WorkerRowsQuery {
                 models: Vec::new(),
                 limit: usize::MAX,
@@ -1693,6 +2041,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
         taken(
@@ -1725,9 +2074,19 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             .map(|row| message::encoded_len(4, row))
             .sum();
         assert!(workers > PAGE_BYTES * 9 / 10, "a page of rows: {workers}");
+        let told: usize = answer
+            .gateways
+            .iter()
+            .map(|row| message::encoded_len(13, row))
+            .sum();
+        assert!(
+            told > GATEWAYS_BYTES * 9 / 10 && told <= GATEWAYS_BYTES,
+            "the gateways' share: {told}"
+        );
         let measure = answer.encoded_len();
         assert!(measure < FRAME, "{with_health}: {measure}");
     }
+    assert_eq!(seats.len(), 1_023);
 }
 
 /// A name longer than any a caller states stops the leases short of their
@@ -1752,6 +2111,7 @@ fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
         store: &store,
         loads: &loads,
         gateways: &gateways,
+        streams: &NO_STREAM,
     };
     let answer = taken(
         &leases(&[], usize::MAX),
@@ -1802,12 +2162,15 @@ fn the_leases_slice_alone_takes_a_files_turn() {
             store: &store,
             loads: &loads,
             gateways: &gateways,
+            streams: &NO_STREAM,
         };
         let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
         taken(asked, 1, "controller-0", read, &held, &generations, t0).expect("the slices")
     };
     let others = SnapshotQuery {
         spec: true,
+        gateways: false,
+        kv_index: false,
         ..three(usize::MAX)
     };
     let before = store.turn_takes();
@@ -1826,4 +2189,280 @@ fn the_leases_slice_alone_takes_a_files_turn() {
     let answer = take(&leases(&["model-a"], usize::MAX));
     assert_eq!(lease_ids(&answer), [1]);
     assert_eq!(store.turn_takes(), before + 1, "the one file's turn, once");
+}
+
+/// The gateways slice alone: `limit` rows at most, with `models` named.
+fn gateways_alone(models: &[&str], limit: usize) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        gateways: true,
+        kv_index: false,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit,
+        },
+        ..ROWS
+    }
+}
+
+/// The gateways slice as `gateways` and `streams` hold it at `now`: no
+/// worker row is read for it.
+fn gateways_at(
+    asked: &SnapshotQuery,
+    (store, gateways): (&Arc<MemoryStore>, &Gateways),
+    streams: &Streams,
+    now: Instant,
+) -> proto::Snapshot {
+    let (objects, loads) = (holder(), no_report());
+    let generations = Generations::new(Arc::clone(store), Arc::new(StageRegistry::builtin()));
+    let held = Held {
+        objects: &objects,
+        store,
+        loads: &loads,
+        gateways,
+        streams,
+    };
+    let read = || -> Rows { panic!("the gateways read no worker row") };
+    taken(asked, 3, "controller-0", read, &held, &generations, now).expect("the gateways")
+}
+
+/// A session's answer to a pushed policy spec of `generation`.
+fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
+    SpecAnswer {
+        generation,
+        accepted,
+        error: String::new(),
+    }
+}
+
+/// The gateways slice tells each gateway the presence table holds, by
+/// name. A gateway whose session stands reads no idle time, the decide
+/// streams it holds open, and what its `Hello` said. Its generation is the
+/// last its session accepted: 0 before the first, and a refusal moves
+/// nothing.
+///
+/// A gateway whose session ended tells its idle time since that end and no
+/// stream, until its grace period is over. A zone over 256 bytes reads
+/// empty, and `leases` reads 0 on every row.
+#[test]
+fn the_gateways_slice_tells_each_gateway_the_table_holds() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    // The table's keys stand in the other order than the names.
+    let (stands, leaves) = (GatewayId(0xb), GatewayId(0xa));
+    let seat = gateways.welcome(stands, "gateway-a", 1, t0);
+    let seat = seat.expect("the table takes the Hello");
+    seat.said(3, "zone-1");
+    let left = gateways.welcome(leaves, "gateway-b", 1, t0);
+    let left = left.expect("the table takes the Hello");
+    left.said(2, &"z".repeat(257));
+    let streams = Arc::new(Streams::new(MAX_STREAMS));
+    let _open = (streams.opened(stands), streams.opened(stands));
+    let every = gateways_alone(&[], usize::MAX);
+    let take = |now: Instant| gateways_at(&every, (&store, &gateways), &streams, now);
+    let standing = |accepted: u64| proto::GatewayRow {
+        gateway_id: "gateway-a".to_owned(),
+        acknowledged_generation: accepted,
+        decide_streams: 2,
+        leases: 0,
+        zone: "zone-1".to_owned(),
+        idle_ms: 0,
+        protocol: 3,
+    };
+    let other = |idle_ms: u32| proto::GatewayRow {
+        gateway_id: "gateway-b".to_owned(),
+        acknowledged_generation: 0,
+        decide_streams: 0,
+        leases: 0,
+        zone: String::new(),
+        idle_ms,
+        protocol: 2,
+    };
+    let first = take(t0 + SECOND);
+    assert_eq!(first.gateways, [standing(0), other(0)], "no answer yet");
+    assert!(!first.truncated && first.workers.is_empty());
+
+    assert!(seat.answered(spec_answer(6, true)));
+    assert_eq!(take(t0 + SECOND).gateways[0], standing(6));
+    assert!(seat.answered(spec_answer(7, false)));
+    let refused = take(t0 + SECOND);
+    assert_eq!(refused.gateways[0], standing(6), "a refusal moves nothing");
+
+    // The session's end is dated by the clock, between these two reads.
+    let before = Instant::now();
+    drop(left);
+    let after = Instant::now();
+    let told = take(after + 7 * SECOND);
+    let idle = told.gateways[1].idle_ms;
+    let slack = u32::try_from((after - before).as_millis()).expect("a short while");
+    assert!((7_000..=7_000 + slack).contains(&idle), "{idle}");
+    assert_eq!(told.gateways, [standing(6), other(idle)]);
+
+    let over = take(after + GRACE);
+    assert_eq!(over.gateways, [standing(6)], "a period that is over");
+}
+
+/// The gateways come by name, bytewise, whatever order their keys have. A
+/// limit keeps the first of that order and says what it left out. Models
+/// name no gateway: every gateway is told whatever models are asked.
+#[test]
+fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let named = [(1, "gateway-c"), (2, "gateway-a"), (3, "gateway-B")];
+    let seats: Vec<_> = named
+        .iter()
+        .map(|&(key, name)| gateways.welcome(GatewayId(key), name, 1, t0))
+        .collect();
+    assert!(
+        seats.iter().all(Result::is_ok),
+        "the table takes each Hello"
+    );
+    let streams = Streams::new(MAX_STREAMS);
+    let names = |asked: &SnapshotQuery| {
+        let answer = gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+        let rows = answer.gateways.into_iter().map(|row| row.gateway_id);
+        (rows.collect::<Vec<_>>(), answer.truncated)
+    };
+    let by_name = ["gateway-B", "gateway-a", "gateway-c"].map(str::to_owned);
+    assert_eq!(
+        names(&gateways_alone(&[], usize::MAX)),
+        (by_name.to_vec(), false)
+    );
+    assert_eq!(
+        names(&gateways_alone(&[], 2)),
+        (by_name[..2].to_vec(), true),
+        "the first two of the order, and one left out"
+    );
+    assert_eq!(
+        names(&gateways_alone(&["model-a"], usize::MAX)),
+        (by_name.to_vec(), false),
+        "a model names no gateway"
+    );
+}
+
+/// Gateway rows at their largest stop short of the slice's bytes, and the
+/// answer says a gateway was left out. A row with a name of 253 bytes, a
+/// zone of 256 and the widest protocol number measures 524 bytes.
+#[test]
+fn a_cut_under_the_gateways_bytes_is_said() {
+    const WIDEST: usize = 524;
+
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let zone = "z".repeat(256);
+    let seats: Vec<_> = (0_u64..1_024)
+        .map(|n| {
+            let seat = gateways.welcome(GatewayId(n + 1), &format!("{n:0>253}"), 1, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(u32::MAX, &zone);
+            seat
+        })
+        .collect();
+    let streams = Streams::new(MAX_STREAMS);
+    let every = gateways_alone(&[], usize::MAX);
+    let answer = gateways_at(&every, (&store, &gateways), &streams, t0 + SECOND);
+    let measured = |row: &proto::GatewayRow| message::encoded_len(13, row);
+    assert_eq!(measured(&answer.gateways[0]), WIDEST);
+    assert_eq!(answer.gateways[0].gateway_id, format!("{:0>253}", 0));
+    let bytes: usize = answer.gateways.iter().map(measured).sum();
+    assert!(answer.truncated && answer.gateways.len() < seats.len());
+    assert!(
+        bytes <= GATEWAYS_BYTES && bytes + WIDEST > GATEWAYS_BYTES,
+        "{bytes}"
+    );
+}
+
+/// The cache index's summary alone, with `models` named.
+fn kv_index_alone(models: &[&str]) -> SnapshotQuery {
+    SnapshotQuery {
+        workers: false,
+        kv_index: true,
+        rows: WorkerRowsQuery {
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            limit: usize::MAX,
+        },
+        ..ROWS
+    }
+}
+
+/// The answer to `asked` over `objects`' KV tables. No worker row is read
+/// for it, and the store it is handed holds none.
+fn summed_over(asked: &SnapshotQuery, objects: &Objects<Members>) -> proto::Snapshot {
+    let (store, loads) = (Arc::new(MemoryStore::new()), no_report());
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let read = || -> Rows { panic!("the summary reads no worker row") };
+    let held = held(objects, &store, &loads);
+    let answer = taken(
+        asked,
+        3,
+        "controller-0",
+        read,
+        &held,
+        &generations,
+        Instant::now(),
+    );
+    answer.expect("the summary")
+}
+
+/// The cache index's summary tells the indexes of the models asked, and
+/// every index where no model is named. It tells their blocks, the rows
+/// that write them, and which of those rows were heard from. A row that
+/// asks for no cache event is no row of it.
+///
+/// A model that no row writes an index for tells five zeros, as a holder
+/// that was handed no tables does. A call that does not ask the slice is
+/// told no summary, and the summary never says `truncated`.
+#[test]
+fn the_cache_index_is_summed_for_the_models_asked() {
+    let tables = Arc::new(KvTables::default());
+    let objects = holder().with_kv_tables(Arc::clone(&tables));
+    let store = MemoryStore::new();
+    let asking = |n: usize, model: &str| {
+        let signals = Signals {
+            events: true,
+            ..Signals::default()
+        };
+        let facts = WorkerFacts {
+            signals,
+            ..stated(&url(n), model)
+        };
+        let written = objects.upsert(&store, facts, Registrant::Control);
+        written.expect("the store takes the write").id()
+    };
+    // Two rows write the index of "m" and one that of "n". A fourth row
+    // serves "m" and asks for no cache event.
+    let (first, _unheard, other) = (asking(1, "m"), asking(2, "m"), asking(3, "n"));
+    laid(&objects, &store, &url(4), "m");
+    let heard = stored_chain(&tables, first, 1, &[1, 2, 3]);
+    assert_eq!(heard, BatchOutcome::Applied);
+    assert_eq!(stored_chain(&tables, other, 1, &[1]), BatchOutcome::Applied);
+
+    let summed = |models: &[&str], objects: &Objects<Members>| {
+        let answer = summed_over(&kv_index_alone(models), objects);
+        assert!(!answer.truncated, "{models:?}");
+        answer.kv_index.expect("the slice was asked")
+    };
+    let every = proto::KvIndexSummary {
+        blocks: 4,
+        workers: 3,
+        ranks_live: 2,
+        ranks_resyncing: 0,
+        models: 2,
+    };
+    assert_eq!(summed(&[], &objects), every);
+    let one = proto::KvIndexSummary {
+        blocks: 3,
+        workers: 2,
+        ranks_live: 1,
+        ranks_resyncing: 0,
+        models: 1,
+    };
+    assert_eq!(summed(&["m"], &objects), one);
+    let none = proto::KvIndexSummary::default();
+    assert_eq!(summed(&["no-such-model"], &objects), none);
+    assert_eq!(summed(&[], &holder()), none, "a holder handed no tables");
+    // A call that does not ask the slice is told no summary.
+    let unasked = SnapshotQuery {
+        workers: false,
+        ..ROWS
+    };
+    assert_eq!(summed_over(&unasked, &objects).kv_index, None);
 }

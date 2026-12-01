@@ -212,12 +212,16 @@ impl Discovery {
     }
 
     /// States the event signal of this discovery's rows again, for as long
-    /// as it is polled: now, and behind each generation that enters
+    /// as it is polled: now, and behind each generation that enters, and
+    /// once more behind each of those, the provider's check interval later
     /// ([`EventSignals::run`]). The task polls it while the replica leads
     /// under one term. A discovery that registers nothing states none.
     async fn restating(&self) -> Infallible {
         match &self.signals {
-            Some((signals, entered)) => signals.run(entered.clone()).await,
+            Some((signals, entered)) => {
+                let (_, interval) = self.provider();
+                signals.run(entered.clone(), interval).await
+            }
             None => future::pending().await,
         }
     }

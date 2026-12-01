@@ -246,9 +246,8 @@ worker's other label, to the same table, by any name the table answers to, or to
 gateway refuses to start, or refuses the worker's registration or label update. The crate knows a table by its own name only (`Table::named`). The Harmony family (gpt-oss) has a
 table, `gpt_oss`, that the registry lists under no repository name: its name selects it, and so does a
 model card whose architecture, model type or id the table's row names (`formats::table_for_card`).
-Under `--parser symphony` the gateway reads the family with it on the Messages route and on the chat
-requests its Harmony pipeline does not take; the chat and Responses requests that pipeline takes stay
-on it.
+The gateway reads the family with it on the chat, Responses and Messages routes, under either
+`--parser` choice: no legacy parser reads the format.
 
 <!-- models: begin -->
 Newest first; the status column reads ready, replaying the set, awaiting fixtures, or pending.

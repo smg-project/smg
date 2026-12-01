@@ -14,11 +14,12 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
+    time::Instant,
 };
 
 use smg_worker::identity::basic::Worker;
 
-use super::{with_buffers, Buffers, Live, PoolRecords};
+use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords};
 use crate::{
     engine::{
         decision::{Decision, ShadowKind},
@@ -46,13 +47,19 @@ pub(crate) type Lends<'a> = &'a dyn Fn(u16) -> Option<(&'a dyn LentRing, &'a [u6
 /// over the whole write, which gives the pick the short write gives.
 ///
 /// A standing veto stated beside the records is written into them where
-/// the live profile shows its rows to a plugin, as [`super::decide`]
-/// writes it ([`super::vetoes::written`]). Both decisions then read the
-/// same records under the same constraints.
+/// the live profile or the shadow profile shows its rows to a plugin, as
+/// [`super::decide`] writes it ([`super::vetoes::written`]). Both
+/// decisions then read the same records under the same constraints.
 ///
-/// A shadow profile is not run in two cases, and its decision is counted
+/// A shadow profile is not run in three cases, and its decision is counted
 /// as skipped ([`ShadowKind::Skipped`]). A request with less than
 /// [`SHADOW_FLOOR`] of its stated budget left keeps that for its answer.
+/// A shadow profile that shows its rows to a plugin waits for the plugin's
+/// answer: the engine asks it only of a request that has the plugins'
+/// frames left beside that floor ([`Engine::shadow`]), and it is stated
+/// here what the request has left behind its live decision
+/// ([`left_behind`]). A shadow the engine declines for its frames is
+/// counted as skipped too ([`ShadowKind::of`]).
 /// And the affinity rows the live decision was handed are not the shadow
 /// profile's where that profile would be handed others: rows of another
 /// warm-up ruling or another record ([`ShadowRows::Apart`]), or rows of
@@ -85,16 +92,58 @@ pub(crate) fn decide(
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
     facts.now_micros = live.now_micros;
-    let facts = &*facts;
+    // A veto to write into the records, or a shadow profile that shows its
+    // rows to a plugin: out of line, so the road of every other request
+    // holds neither.
+    if cx.stalled.is_empty() && !shadow.1.shown() {
+        decide_as::<false>(engine, pool, workers, live, facts, cx, shadow)
+    } else {
+        decide_apart(engine, pool, workers, live, facts, cx, shadow)
+    }
+}
+
+/// [`decide`] under a standing veto stated beside the records, or for a
+/// shadow profile that shows its rows to a plugin: the same decision, out
+/// of line.
+#[cold]
+#[inline(never)]
+fn decide_apart(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    shadow: (u32, ShadowRows, Lends<'_>),
+) -> (Decision, Shadow) {
+    decide_as::<true>(engine, pool, workers, live, facts, cx, shadow)
+}
+
+/// The body of [`decide`]. `APART` is the decision under a veto to write
+/// or beside a shadow profile that shows its rows ([`decide_apart`]): it
+/// holds the write and the clock read of that shadow, and the decision of
+/// every other request holds neither. In line in each of the two.
+#[inline(always)]
+fn decide_as<const APART: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    shadow: (u32, ShadowRows, Lends<'_>),
+) -> (Decision, Shadow) {
     let (binding, reads, lends) = shadow;
-    let counted = |kind, first| {
+    let counted = move |kind, first| {
         Shadow::Said(Shadowed {
             binding,
             kind,
             first,
         })
     };
-    with_buffers(|buffers: &mut Buffers| {
+    // The closure takes its captures by value, as [`super::decide`]'s does:
+    // a borrow of one would be the address of this body's own copy of it.
+    with_buffers(move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
         }
@@ -109,7 +158,7 @@ pub(crate) fn decide(
             scratch.whole(pool.whole_rows(rows));
         }
         let written;
-        let cx = if cx.stalled.is_empty() {
+        let cx = if !APART || cx.stalled.is_empty() {
             cx
         } else {
             written = super::vetoes::written(engine, facts.model, facts.phase, rows, cx);
@@ -117,9 +166,24 @@ pub(crate) fn decide(
         };
         let decided = engine.decide_keeping(facts, &pool_facts, rows, cx, scratch);
         let left = budget_left(facts);
+        // A shadow profile that shows its rows to a plugin waits for an
+        // answer. It is stated what the request has left behind the live
+        // decision, and asked under the word of the rows it reads.
+        let behind;
+        let (reads, facts) = if APART && reads.shown() {
+            behind = left_behind(live.clock, live.now_micros, facts);
+            (reads.plain(), &behind)
+        } else {
+            (reads, facts)
+        };
         let reads = match reads {
             ShadowRows::Same | ShadowRows::Unnamed if left >= SHADOW_FLOOR => reads,
-            ShadowRows::Same | ShadowRows::Unnamed | ShadowRows::Own | ShadowRows::Apart => {
+            ShadowRows::Same
+            | ShadowRows::Unnamed
+            | ShadowRows::Own
+            | ShadowRows::Apart
+            | ShadowRows::SameShown
+            | ShadowRows::UnnamedShown => {
                 return (decided, counted(ShadowKind::Skipped, None));
             }
             // A pair's sides are no single's shadow.
@@ -170,4 +234,33 @@ pub(crate) fn decide(
         };
         (decided, outcome)
     })
+}
+
+/// `facts` as a shadow profile that shows its rows to a plugin is stated
+/// them ([`ShadowRows::SameShown`], [`ShadowRows::UnnamedShown`], and a
+/// pair's side of that kind): with what the request has left behind its
+/// live decision, whose instant on `clock` is `decided_micros`.
+///
+/// The engine asks such a shadow only of a request that has its plugins'
+/// frames left, by the budget it is handed ([`Engine::shadow`]). The budget
+/// a request came with is the time it had at its host's receipt, and a live
+/// decision that waited on a plugin of its own spent a part of it. So the
+/// time since the decision's instant is read here, on the decision's own
+/// clock, and the shadow is handed the rest: none left reads as none.
+///
+/// One clock read, for a shadow of this kind alone. Cold and out of line: a
+/// shadow profile that shows its rows to no plugin never comes here.
+#[cold]
+#[inline(never)]
+pub(crate) fn left_behind<'a>(
+    clock: &DecisionClock,
+    decided_micros: u64,
+    facts: &RequestFacts<'a>,
+) -> RequestFacts<'a> {
+    let spent = clock.micros(Instant::now()).saturating_sub(decided_micros);
+    let left = u64::from(facts.budget_micros).saturating_sub(spent);
+    RequestFacts {
+        budget_micros: u32::try_from(left).unwrap_or(u32::MAX),
+        ..*facts
+    }
 }

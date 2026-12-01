@@ -100,7 +100,7 @@ pub(super) fn encoding_by(encode: &str) -> Engine {
 }
 
 /// Each placed key's encoder under `engine`, by its row in the encode pool.
-fn encoders_of(bed: &Bed, engine: &Engine) -> Vec<u32> {
+pub(super) fn encoders_of(bed: &Bed, engine: &Engine) -> Vec<u32> {
     let (decision, placed) = bed.decide_with(engine);
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     placed.encoders().iter().map(|t| t.position).collect()

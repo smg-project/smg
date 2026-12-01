@@ -36,7 +36,10 @@ use super::{
     framework::{Engine, Issuing},
     view::{Session, WorkerId},
 };
-use crate::tracking::lease::{Lease, Said, Side};
+use crate::tracking::{
+    lease::{Lease, Said, Side},
+    rank_credit::RankSend,
+};
 
 /// Whether the stages hear the issue and the dispatch of `side` of a
 /// request's `decision`, and the profile counts that side among its
@@ -64,7 +67,8 @@ use crate::tracking::lease::{Lease, Said, Side};
 ///
 /// A controller asks where it files a pick's lease, and keeps the answer on
 /// the lease's record: the dispatch it tells off its file later follows it
-/// (`LeaseRecord::untold`).
+/// (`LeaseRecord::untold`). It asks of each side of a pair, and keeps the
+/// decode side's answer with that side (`DecodeSide::untold`).
 ///
 /// A pair's pick is read here a side at a time. Each side is placed by a
 /// decision of its own, under its own key, so the rule may place one side
@@ -123,6 +127,19 @@ pub(crate) fn of_host<I: Issuing>(
         sends,
         listed: |_, _| true,
     }
+}
+
+/// The counts' part of a dispatch, for a send that no lease states: the
+/// send of a placement that owes it under no lease
+/// ([`Placement::sent`](crate::tracking::Placement::sent)), told by a host
+/// that holds its decisions. Each count of sends of `sends`, the engine in
+/// force, takes it once, and a count takes it at a rank it does not know
+/// yet: what [`of_host`] says of a lease's dispatch. No session table and
+/// no stage is told: such a placement is made only under a document where
+/// a count alone takes a lease's word
+/// ([`Engine::owes_sends_alone`]).
+pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend) {
+    sends.sent(sent, || true);
 }
 
 /// Tells one word of a single's lease to those who hear it, from what the

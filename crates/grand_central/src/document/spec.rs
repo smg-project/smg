@@ -285,15 +285,20 @@ pub struct Needs {
     /// many rows and the rows the host names; `0` for none. A host that can
     /// name the request's holders and the pool's warming rows
     /// ([`AffinityRows`](crate::engine::AffinityRows)) hands those in the
-    /// column's place, each list capped at this many rows: the holders by
-    /// depth, whole depth groups from the deepest while they fit and the
+    /// column's place, each list capped at the decision's cap: the holders
+    /// by depth, whole depth groups from the deepest while they fit and the
     /// group at the cap's edge by a uniform draw from the decision's seed;
     /// the warming rows by that draw over their whole list. A host that
     /// cannot fills the column, and the pool is read whole. The cap of a
     /// decision is its own profile's, which
-    /// [`Engine::sample_for`](crate::engine::Engine::sample_for) says: the engine's
-    /// summary holds the largest sample of every profile, and a decode
-    /// worker's needs the larger of its two profiles'.
+    /// [`Engine::affinity_rows_cap`](crate::engine::Engine::affinity_rows_cap)
+    /// says, and it is not always this sample: a profile under a scorer
+    /// that weighs every holder keeps its sample and is named every row,
+    /// so a host that capped its lists at the sample would hide holders
+    /// from that scorer. The sample of a decision is its profile's too
+    /// ([`Engine::sample_for`](crate::engine::Engine::sample_for)): the
+    /// engine's summary holds the largest sample of every profile, and a
+    /// decode worker's needs the larger of its two profiles'.
     pub sample: u32,
     /// The signal cells beside the rows
     /// ([`RequestFacts::signal_cells`](crate::engine::RequestFacts::signal_cells)).
@@ -887,6 +892,31 @@ impl Default for Match {
     }
 }
 
+impl Match {
+    /// Whether the binding takes every request of the phases it covers: it
+    /// names every model and states no fact of the request. Its labels
+    /// choose no request: they hold the binding's workers, and a request
+    /// the binding takes is handed to no binding behind it.
+    fn takes_every_request(&self) -> bool {
+        // Every field by its name and no rest: a field added later does
+        // not build until this test reads it.
+        let Self {
+            model,
+            phase: _,
+            tenant,
+            priority,
+            header,
+            prompt_tokens,
+            labels: _,
+        } = self;
+        model == "*"
+            && tenant.is_none()
+            && priority.is_none()
+            && header.is_none()
+            && prompt_tokens.is_none()
+    }
+}
+
 /// The queued requests, summed over an engine's ranks, at or above which
 /// a binding whose overload block is on vetoes the engine's rows, where
 /// the worker's registration states no count: the crate's default. No
@@ -1001,10 +1031,43 @@ impl OverloadSwitch {
     /// one reading of the bindings' words: [`OverloadSwitch::Differ`] is
     /// the word of the bindings this names a place in.
     pub(crate) fn differs(bindings: &[BindingSpec]) -> Option<(usize, bool)> {
-        let first = Self::says(bindings.first()?);
-        let mut words = bindings.iter().map(Self::says).enumerate();
-        words.find(|&(_, says)| says != first)
+        first_that_differs(bindings, Self::says)
     }
+}
+
+/// The first binding of a document that says another shed word than the
+/// first one does ([`PolicySpec::shed_word`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShedWordDiffers {
+    /// Its place among the document's bindings, counted from zero.
+    pub at: usize,
+    /// The shed word it says, by its block or by the block's default.
+    pub word: bool,
+}
+
+/// The first of `bindings` whose word, as `says` reads it, is another than
+/// the first one's: its place and its word. None where they say one word,
+/// and under no binding. The one walk of the two words of an `overload`
+/// block that a host reads once for its process
+/// ([`OverloadSwitch::differs`], [`PolicySpec::shed_word`]).
+fn first_that_differs(
+    bindings: &[BindingSpec],
+    says: fn(&BindingSpec) -> bool,
+) -> Option<(usize, bool)> {
+    let first = says(bindings.first()?);
+    let mut words = bindings.iter().map(says).enumerate();
+    words.find(|&(_, word)| word != first)
+}
+
+/// The shed word `binding` says, by its block or by the block's default
+/// ([`OverloadSpec::shed_when_all_vetoed`]). No binding says the default.
+fn sheds(binding: Option<&BindingSpec>) -> bool {
+    let block = binding.and_then(|binding| binding.overload.as_ref());
+    block.map_or_else(
+        || OverloadSpec::default().shed_when_all_vetoed,
+        |block| block.shed_when_all_vetoed,
+    )
 }
 
 /// How a session key seen for the first time picks its worker. Under the
@@ -1118,9 +1181,8 @@ pub struct SessionsSpec {
     /// plan each side of a pair follows the word on its own: a side the
     /// rule placed alone is kept from that side's profile, beside a side
     /// the stages placed, which is told. A controller keeps the word on
-    /// the lease it files for a single request, and tells such a request
-    /// off its file by it all the same. Its file keeps no word of a pair's
-    /// side: a controller takes `told` alone under the `pd-pair` plan.
+    /// the lease it files, a single request's and each side's of a pair,
+    /// and tells such a request off its file by it all the same.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rule_placed: RulePlaced,
     /// The sides of a pair the rule covers: `prefill` or `decode`, or both,
@@ -1260,8 +1322,8 @@ pub struct KeySourceSpec {
 /// A second profile deciding a share of the binding's requests, the
 /// deciding profile named in the decision's trace. Exactly one of
 /// `percent`, `tenants` and `header` chooses the share. This build decides
-/// a `percent` of a binding of one profile, and refuses every other
-/// canary by its path.
+/// the canary of a binding of one profile in a host's own process, and
+/// refuses every other canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1274,11 +1336,14 @@ pub struct CanarySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: Option<u8>,
-    /// The tenants whose requests the canary decides.
+    /// The tenants whose requests the canary decides, each by its id. A
+    /// host that states no request's tenant refuses the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("uniqueItems" = true))]
+    #[schemars(inner(length(min = 1)), extend("uniqueItems" = true))]
     pub tenants: Vec<String>,
-    /// A request header that selects the canary.
+    /// A request header that selects the canary: a header of the view's
+    /// list, carried with one of the values, or carried at all where no
+    /// value is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<HeaderMatch>,
 }
@@ -1289,8 +1354,8 @@ pub struct CanarySpec {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Override {
-    /// A request that names a profile of the document is decided by it.
-    /// Under the `single` plan alone.
+    /// A request that names a profile of the document is decided by it:
+    /// on both sides of a pair, whose encode side stays the binding's.
     Allowed,
     /// The binding's profile decides every request: a name is ignored.
     #[default]
@@ -1355,6 +1420,20 @@ impl PlanName {
                 (Phase::Prefill, "prefill"),
                 (Phase::Decode, "decode"),
             ],
+        }
+    }
+
+    /// How a request of the family this plan is the narrowest one for is
+    /// bound: the phase its binding is found by, and the side that
+    /// binding's plan must name. A single request is found by its own
+    /// phase and needs the `single` side. A pair is found by its prefill
+    /// and needs that side. An encode request is found by its pair's
+    /// prefill too, and needs the `encode` side.
+    fn family(self) -> (Phase, &'static str) {
+        match self {
+            Self::Single => (Phase::Single, "single"),
+            Self::PdPair => (Phase::Prefill, "prefill"),
+            Self::Epd => (Phase::Prefill, "encode"),
         }
     }
 }
@@ -1445,7 +1524,7 @@ pub struct BindingSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default
-    /// `locked`). `allowed` is the `single` plan's.
+    /// `locked`). One name speaks for both sides of a pair.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
     /// Fairness admission; reserved in v1.
@@ -1729,6 +1808,8 @@ pub enum SpecError {
     DeniedHeader { path: String, name: String },
     #[error("{path}: header {name:?} is not in view.headers")]
     HeaderNotAllowed { path: String, name: String },
+    #[error("{path}: label {name:?} is not in view.labels")]
+    LabelNotListed { path: String, name: String },
     #[error("{path}: {name:?} appears twice")]
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
@@ -1803,6 +1884,7 @@ impl SpecError {
             | Self::NotInBuild { path, .. }
             | Self::DeniedHeader { path, .. }
             | Self::HeaderNotAllowed { path, .. }
+            | Self::LabelNotListed { path, .. }
             | Self::Duplicate { path, .. }
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
@@ -1977,6 +2059,64 @@ impl PolicySpec {
     #[must_use]
     pub fn index_for(&self, model: &str) -> Option<(&str, &IndexSpec)> {
         index_matching(&self.index, model)
+    }
+
+    /// The shed word the bindings say, taken together
+    /// ([`OverloadSpec::shed_when_all_vetoed`]): for a host that reads one
+    /// shed word for its process, as a gateway's routes do. A binding with
+    /// no `overload` block says the block's default, and so does a
+    /// document with no binding.
+    ///
+    /// # Errors
+    ///
+    /// The first binding that says another word than the first one does
+    /// ([`ShedWordDiffers`]). What a host makes of such a document is the
+    /// host's rule.
+    pub fn shed_word(&self) -> Result<bool, ShedWordDiffers> {
+        match first_that_differs(&self.bindings, |binding| sheds(Some(binding))) {
+            Some((at, word)) => Err(ShedWordDiffers { at, word }),
+            None => Ok(sheds(self.bindings.first())),
+        }
+    }
+
+    /// Whether the document binds a plan for a family of requests, named
+    /// by the narrowest plan that binds it: a single request under
+    /// `single`, a pair under `pd-pair`, an encode request under `epd`.
+    ///
+    /// It is the engine's rule, read off the document. A request is
+    /// decided by the first binding that covers the phase it is found by
+    /// ([`PlanName::family`]), and declined where that binding's plan has
+    /// no side for it. So an `epd` binding binds a pair, and a binding of
+    /// the single plan that covers the prefill phase binds none.
+    ///
+    /// No model is read. A binding with the side binds the family, for the
+    /// requests it takes. One without it ends the walk where it takes
+    /// every request ([`Match::takes_every_request`]): no binding behind it
+    /// is reached. So the answer is no only where no request of the
+    /// family is bound, whatever its model. No pattern is compared with
+    /// another, so a yes can name a binding that a narrower pattern ahead
+    /// of it covers whole.
+    ///
+    /// A document with no binding binds its one profile to every request
+    /// under the `single` plan, so it binds that family alone.
+    pub(crate) fn binds(&self, family: PlanName) -> bool {
+        if self.bindings.is_empty() {
+            return family == PlanName::Single;
+        }
+        let (phase, side) = family.family();
+        for binding in &self.bindings {
+            let matcher = &binding.matcher;
+            if !(matcher.phase.is_empty() || matcher.phase.contains(&phase)) {
+                continue;
+            }
+            if binding.plan.unwrap_or_default().sides().contains(&side) {
+                return true;
+            }
+            if matcher.takes_every_request() {
+                return false;
+            }
+        }
+        false
     }
 
     /// The JSON schema of the document, generated from these types: the

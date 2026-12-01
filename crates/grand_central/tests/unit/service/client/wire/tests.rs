@@ -1,3 +1,7 @@
+//! These cases read each frame back as the controller reads it: a build
+//! that holds the controller runs them.
+#![cfg(feature = "controller")]
+
 use std::time::{Duration, Instant};
 
 use super::{decided_asking, encode_request, frame, placed, request, Asks, Unread};
@@ -967,9 +971,11 @@ fn encoder(id: u64, dp_rank: u32) -> proto::Target {
 }
 
 /// The encoders an answer names are read onto the host's room in the
-/// keys' order, each by its worker and its rank, at position 0. The
-/// one key's encoder is read alone, and the room says so, also where
-/// the request's one key has no form. A decision
+/// keys' order, each by its worker and its rank, at position 0. An
+/// answer by chunks names fewer encoders than keys, and the room names
+/// the run of items each takes. The one key's encoder is read alone,
+/// and the room says so, also where the request's one key has no form.
+/// A decision
 /// that picks nothing places nothing, whatever stands beside it, and a
 /// pick of a request with no key wants no encoder. Each read empties
 /// what the room held.
@@ -994,6 +1000,15 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
     };
     placed(Some(&each), &picked, &items, &mut room).expect("an encoder a key");
     assert_eq!(room.encoders(), [named(9, 2), named(4, 0), named(9, 1)]);
+    assert!(!room.one());
+
+    let chunks = proto::EncodePlaced {
+        encoders: vec![encoder(9, 2), encoder(4, 0)],
+        one: false,
+    };
+    placed(Some(&chunks), &picked, &items, &mut room).expect("an encoder a chunk");
+    let runs: Vec<_> = room.runs(keys.len()).collect();
+    assert_eq!(runs, [(&named(9, 2), 0..2), (&named(4, 0), 2..3)]);
     assert!(!room.one());
 
     let one = proto::EncodePlaced {
@@ -1030,7 +1045,8 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
 }
 
 /// By the contract the encoders are one where the answer says so, else
-/// one a key, and an encoder names no pair. An answer that says
+/// no more than the keys: one a key or one a chunk of keys. An encoder
+/// names no pair. An answer that says
 /// otherwise is named by its field and leaves the room empty, also
 /// where the room held an earlier answer's encoders. So are a pick
 /// that names no encoder for its keys, and an answer that says the one
@@ -1066,7 +1082,6 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
     };
     let cases = [
         (None, items, "encode"),
-        (Some(told(&[9], false)), items, "encode.encoders"),
         (Some(told(&[9, 4, 7], false)), items, "encode.encoders"),
         (Some(told(&[], false)), items, "encode.encoders"),
         (Some(told(&[9, 4], true)), items, "encode.encoders"),

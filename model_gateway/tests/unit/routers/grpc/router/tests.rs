@@ -179,7 +179,6 @@ fn pipelines_of(router: &GrpcRouter) -> Vec<&RequestPipeline> {
         Some(&router.pipeline),
         Some(&router.messages_pipeline),
         Some(&router.completion_pipeline),
-        router.harmony_pipeline.as_ref(),
         router.embedding_pipeline.as_ref(),
         router.classify_pipeline.as_ref(),
         router.decisions_pipeline.as_ref(),
@@ -1274,77 +1273,6 @@ async fn epd_router_501s_responses_and_cancel() {
     assert_eq!(cancel.status(), StatusCode::NOT_IMPLEMENTED);
 }
 
-/// The router keeps its pick of the chat pipeline: in the regular mode a model whose worker's
-/// card marks the Harmony family by an architecture, a model type or a part of its id goes to
-/// the Harmony pipeline, a model with no worker by its name alone, and every other model to the
-/// regular pipeline; the EPD mode builds no Harmony pipeline, so every chat request takes its
-/// one chat pipeline.
-#[tokio::test]
-async fn the_chat_pipeline_is_picked_by_what_the_cards_of_a_models_workers_say() {
-    fn chat(model: &str) -> Arc<ChatCompletionRequest> {
-        Arc::new(
-            serde_json::from_value(
-                json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
-            )
-            .expect("a chat request"),
-        )
-    }
-    let ctx = grpc_ctx(regular_routing_mode()).await;
-    for (at, card) in [
-        ModelCard::new("openai/gpt-oss-20b"),
-        ModelCard::new("by-architecture").with_architectures(vec!["GptOssForCausalLM".to_string()]),
-        ModelCard::new("by-model-type").with_hf_model_type("gpt_oss"),
-        ModelCard::new("plain"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let worker = BasicWorkerBuilder::new(format!("grpc://worker-{at}:30000"))
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .model(card)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build();
-        ctx.worker_registry
-            .register(Arc::new(worker))
-            .expect("register worker");
-    }
-    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
-    let harmony = router
-        .harmony_pipeline
-        .as_ref()
-        .expect("the regular mode builds the Harmony pipeline");
-    let takes_harmony = |model: &str| {
-        let Ok((_, _, pipeline)) = router.chat_request_for_pipeline(chat(model), model) else {
-            panic!("the chat request of {model} is refused");
-        };
-        std::ptr::eq(pipeline, harmony)
-    };
-    for model in [
-        "openai/gpt-oss-20b",
-        "by-architecture",
-        "by-model-type",
-        "acme/GPT-OSS-tune",
-    ] {
-        assert!(takes_harmony(model), "{model}");
-    }
-    for model in ["plain", "acme/unregistered"] {
-        assert!(!takes_harmony(model), "{model}");
-    }
-
-    let ctx = grpc_ctx(epd_routing_mode()).await;
-    let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("epd router");
-    assert!(router.harmony_pipeline.is_none());
-    let model = "openai/gpt-oss-20b";
-    let Ok((_, _, pipeline)) = router.chat_request_for_pipeline(chat(model), model) else {
-        panic!("the chat request of {model} is refused");
-    };
-    assert!(std::ptr::eq(pipeline, &router.pipeline));
-}
-
 /// A Responses request addressed to an alias must reach the Responses
 /// layer under the canonical model ID. That layer builds its SSE events
 /// and tool-call responses from this request rather than from the pipeline
@@ -2137,6 +2065,257 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
     }
 }
 
+/// A served name whose id holds the part a table's row is marked by
+/// (`symphony::formats::table_for_card`).
+const MARKED_MODEL: &str = "acme/gpt-oss-test";
+/// The output the marked table reads: a thought and one call of the declared
+/// `lookup` tool.
+const MARKED_OUTPUT: &str = "<|channel|>analysis<|message|>plan<|end|><|start|>assistant\
+                             <|channel|>commentary to=functions.lookup <|constrain|>json\
+                             <|message|>{\"q\": 1}<|call|>";
+const MARKED_OUTPUT_ID: u32 = 102;
+/// A chat template whose generation prompt ends at the turn opener the marked
+/// table replays from.
+const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ message.role }}\
+                                    <|message|>{{ message.content }}<|end|>{% endfor %}\
+                                    {% if add_generation_prompt %}<|start|>assistant{% endif %}";
+
+/// One chat completion for the marked model through a router started under
+/// `flag`, sent under `headers`, in both modes: the marked table reads the
+/// answer (the thought and the call leave apart) and the answer names
+/// Symphony.
+async fn the_marked_table_reads_under(flag: ParserChoice, headers: &HeaderMap) {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, MARKED_MODEL)
+            .map(|table| table.name()),
+        Some("gpt_oss")
+    );
+    for mode in [Mode::Regular, Mode::PrefillDecode] {
+        let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+        register_tokenizer_for(
+            &ctx,
+            MARKED_MODEL,
+            MARKED_CHAT_TEMPLATE,
+            (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+        )
+        .await;
+        for worker_type in roles(mode) {
+            let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+            register_worker(
+                &ctx,
+                &format!("grpc://127.0.0.1:{port}"),
+                *worker_type,
+                ModelCard::new(MARKED_MODEL),
+            );
+        }
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let (status, parser, answer) = chat(&router, MARKED_MODEL, headers).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {answer}");
+        assert_eq!(parser.as_deref(), Some("symphony"), "{mode:?}: {answer}");
+        let message = &answer["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "plan", "{mode:?}: {answer}");
+        let call = &message["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "lookup", "{mode:?}: {answer}");
+        let arguments: serde_json::Value =
+            serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
+                .unwrap_or_else(|_| json!({}));
+        assert_eq!(arguments["q"], 1, "{mode:?}: {answer}");
+        assert_eq!(
+            answer["choices"][0]["finish_reason"], "tool_calls",
+            "{mode:?}: {answer}"
+        );
+    }
+}
+
+/// A model whose cards mark a table is read by that table where the gateway
+/// starts under `--parser legacy`: no legacy parser reads its format, which
+/// would leave as content.
+#[tokio::test]
+async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_flag() {
+    the_marked_table_reads_under(ParserChoice::Legacy, &HeaderMap::new()).await;
+}
+
+/// The same model is read by its table where the request's
+/// `X-SMG-Parser: legacy` asks for the legacy parsers.
+#[tokio::test]
+async fn a_model_the_cards_mark_is_read_by_its_table_under_the_legacy_header() {
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    the_marked_table_reads_under(ParserChoice::Symphony, &legacy).await;
+}
+
+/// The marked table's two stop tokens as one token each of a tokenizer, under
+/// ids that are not the ones the table names for the format's own encoding.
+const MARKED_STOPS: [(&str, u32); 2] = [("<|call|>", 7_012), ("<|return|>", 7_002)];
+
+/// A chat of the marked model through the router in the
+/// encode/prefill/decode mode asks its prefill and its decode worker with
+/// the stop tokens the marked table names (`Format::engine_stops`): a text
+/// turn takes the pair by the stages every model takes, and the table's stops
+/// ride on the request both sides get. Each is sent as the id the model's
+/// tokenizer holds its text under; a tokenizer that holds the texts as no
+/// single token sends the ids the table names, those of the format's own
+/// encoding. Each stop falls back by itself: a tokenizer that holds one of
+/// the two texts sends its own id for that one and the table's id for the
+/// other.
+#[tokio::test]
+async fn a_chat_of_the_marked_model_asks_its_pair_with_the_tables_stops_in_the_epd_mode() {
+    let no_stops: [(&str, u32); 0] = [];
+    for (held, sent) in [
+        (MARKED_STOPS.as_slice(), [7_012, 7_002]),
+        (no_stops.as_slice(), [200_012, 200_002]),
+        (&MARKED_STOPS[..1], [7_012, 200_002]),
+    ] {
+        the_pair_is_asked_with_the_stops(MARKED_MODEL, None, held, &sent).await;
+    }
+}
+
+/// A model no card marks and the registry does not know, which the marked
+/// table reads where the gateway's `--tool-call-parser` names the table.
+const NAMED_MODEL: &str = "acme/plain-test";
+
+/// A chat of a model the marked table reads by the gateway's
+/// `--tool-call-parser` alone asks its pair with the ids the model's tokenizer
+/// holds the table's stop texts under and with no other: the ids the table
+/// names are those of the format's own encoding, some other token of this
+/// model's vocabulary, so a tokenizer that holds neither text sends no stop
+/// token id and one that holds one of the two sends that one.
+#[tokio::test]
+async fn a_chat_of_a_model_a_flag_names_the_table_for_asks_its_pair_with_its_own_ids_alone() {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, NAMED_MODEL),
+        None
+    );
+    assert_eq!(::symphony::formats::table_for(NAMED_MODEL), None);
+    let no_stops: [(&str, u32); 0] = [];
+    let none: &[u32] = &[];
+    for (held, sent) in [
+        (MARKED_STOPS.as_slice(), &[7_012, 7_002][..]),
+        (no_stops.as_slice(), none),
+        (&MARKED_STOPS[..1], &[7_012][..]),
+    ] {
+        the_pair_is_asked_with_the_stops(NAMED_MODEL, Some("gpt_oss"), held, sent).await;
+    }
+}
+
+/// A chat of `model` through the router in the encode/prefill/decode mode,
+/// the gateway started with `flag` as its `--tool-call-parser` and the model's
+/// tokenizer holding the texts of `held` as one token each: the marked table
+/// reads the answer, and the prefill and the decode worker are asked with the
+/// stop token ids `sent`.
+async fn the_pair_is_asked_with_the_stops(
+    model: &str,
+    flag: Option<&str>,
+    held: &[(&str, u32)],
+    sent: &[u32],
+) {
+    let mode = Mode::EncodePrefillDecode;
+    let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, flag).await;
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new()
+            .with_chat_template(MARKED_CHAT_TEMPLATE)
+            .expect("chat template")
+            .with_deferred_chat_ids(vec![11, 12, 13])
+            .with_tokens(&[(MARKED_OUTPUT, MARKED_OUTPUT_ID)])
+            .with_tokens(held),
+    );
+    ctx.tokenizer_registry
+        .load(model, model, "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register the tokenizer");
+    let mut asked = Vec::new();
+    for worker_type in roles(mode) {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let engine = ScriptedEngine {
+            output_ids: vec![MARKED_OUTPUT_ID],
+            seen: Some(seen.clone()),
+            fail: None,
+        };
+        let service = Server::builder().add_service(TokenSpeedSchedulerServer::new(engine));
+        let port = serve_on_loopback(service).await.0.port();
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            *worker_type,
+            ModelCard::new(model),
+        );
+        asked.push((*worker_type, seen));
+    }
+    let router = GrpcRouter::new(&ctx, mode).expect("router");
+    let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{model} under {held:?}: {answer}");
+    assert_eq!(
+        parser.as_deref(),
+        Some("symphony"),
+        "{model} under {held:?}: {answer}"
+    );
+    assert_eq!(
+        answer["choices"][0]["finish_reason"], "tool_calls",
+        "{model} under {held:?}: {answer}"
+    );
+    for (worker_type, seen) in asked {
+        if matches!(worker_type, WorkerType::Encode) {
+            continue;
+        }
+        let stops = seen
+            .lock()
+            .expect("the recorded request")
+            .take()
+            .and_then(|request| request.sampling_params)
+            .map(|params| params.stop_token_ids);
+        assert_eq!(
+            stops.as_deref(),
+            Some(sent),
+            "{worker_type:?} of {model} under {held:?}: {answer}"
+        );
+    }
+}
+
+/// A model no card marks keeps its legacy reading under the legacy choice,
+/// by the flag and by the header, in both modes: the legacy parsers read
+/// it, one the registry knows too.
+#[tokio::test]
+async fn a_model_no_card_marks_keeps_its_legacy_reading_under_the_legacy_choice() {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, KNOWN_MODEL),
+        None
+    );
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    for (way, flag, headers) in [
+        ("the flag", ParserChoice::Legacy, HeaderMap::new()),
+        ("the header", ParserChoice::Symphony, legacy),
+    ] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            let ctx = grpc_ctx_with_parsers(routing_mode(mode), flag, None).await;
+            register_tokenizer_for(
+                &ctx,
+                KNOWN_MODEL,
+                CHAT_TEMPLATE,
+                (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+            )
+            .await;
+            for worker_type in roles(mode) {
+                let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+                register_worker(
+                    &ctx,
+                    &format!("grpc://127.0.0.1:{port}"),
+                    *worker_type,
+                    ModelCard::new(KNOWN_MODEL),
+                );
+            }
+            let router = GrpcRouter::new(&ctx, mode).expect("router");
+            let (status, parser, answer) = chat(&router, KNOWN_MODEL, &headers).await;
+            assert_eq!(status, StatusCode::OK, "{mode:?} by {way}: {answer}");
+            assert_eq!(
+                parser.as_deref(),
+                Some("legacy"),
+                "{mode:?} by {way}: {answer}"
+            );
+        }
+    }
+}
+
 /// The per-request media series count a `max_tokens: 0` request as the
 /// route counts it, as a Messages request; a count_tokens call of the same
 /// prompt is not a request and leaves the series as they were.
@@ -2198,7 +2377,7 @@ fn max_tokens_zero_records_the_requests_media_and_count_tokens_does_not() {
 /// A streamed regular Responses request persists from a task of its own (the
 /// stream's transform), where the middleware's storage-context task-local is
 /// gone: the route hands this request's context on in the `ResponsesContext`,
-/// as the Harmony and the background routes do, and every write of the
+/// as the background route does, and every write of the
 /// persist reaches the store under it. A hook on the stores reads the context
 /// each operation ran under.
 #[tokio::test]
@@ -2333,12 +2512,13 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
     let router = with_request_context(scope, async { GrpcRouter::new(&ctx, Mode::Regular) })
         .await
         .expect("regular router");
-    for context in [&router.responses_context, &router.harmony_responses_context] {
-        let context = context.as_ref().expect("a responses context");
-        assert!(
-            context.request_context.is_none(),
-            "the router stored a construction-time storage context: {:?}",
-            context.request_context
-        );
-    }
+    let context = router
+        .responses_context
+        .as_ref()
+        .expect("a responses context");
+    assert!(
+        context.request_context.is_none(),
+        "the router stored a construction-time storage context: {:?}",
+        context.request_context
+    );
 }

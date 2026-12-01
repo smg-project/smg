@@ -119,16 +119,17 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 - A predicted hit must exceed `threshold`.
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
-- The validator refuses a positive `accounting_ttl_ms` and `spill.uncached_credit: true`.
+- The validator refuses `spill.uncached_credit: true`.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
 - A holder stands at `match / (1 + decay * x)`. `x` is its waiting uncached tokens above the least among the holders that report, in blocks, over the request's blocks.
 - The holders of the highest standing lead, each within the spill rule at the price of its own match.
 - A holder with no report is not decayed and sets no floor. Where no holder reports, nobody is decayed.
+- A report of a queue's depth alone reads as no backlog, as in the classic policy: that holder sets the floor.
 - The workers a tree's match names stand at 1 each before the decay.
 - A backlog is read in 32 bits, from a report no older than the profile reads. The classic policy holds it in 64 and reads its monitor's last snapshot.
-- A decay weighs every holder. A profile whose `prefix-affinity` decays takes no sample and reads its whole pool, as the classic policy decays each holder.
+- A decay weighs every holder, as the classic policy decays each one. Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders. One that more hold reads the whole pool.
 
 Under a `temperature` above zero the stage draws which match leads, among the workers that hold a part of the prefix:
 
@@ -137,10 +138,23 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
 - The holder drawn names its match. Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
 - Holders of one match are one group, so nothing is drawn. Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
 - The draw reads the request's seed and the holder's id, so a decision replays.
-- The draw weighs every holder. A profile whose `prefix-affinity` draws takes no sample and reads its whole pool, as the classic policy reads each holder under a temperature.
+- The draw weighs every holder, as the classic policy reads each one under a temperature. Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders. One that more hold reads the whole pool.
 - Under a `decay`, `held` is the decayed match.
 
-The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. The gateway's settings write both flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
+Under an `accounting_ttl_ms` above zero a request the profile sent names its worker before the engine reports its blocks:
+
+- The engine's record of sent prefixes names the worker a prefix was sent to, for that many milliseconds after its last send. Each send arms the time again.
+- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block, on a request hashed by token blocks.
+- Under a `hash` index, for a model with no such block, and on a request hashed by its text, the record names as with no time.
+- On a pair plan each side reads under its own profile's time.
+- A stage whose `source` is `merged` reads the time. Under another source the stage is the one with no time.
+- For a stage that reads a time, a depth the record states counts at any share of the request, as a hit of the index does. Past the index's own depth it takes no decay, and its worker sets no floor.
+- Such a stage is handed every holder. Its profile keeps its sample, and a request is named each worker the index or the record names. Under its accounting time the classic policy reads a sample of 16 beside the holders, over more than 32 workers with cache events.
+- One time names a block's whole group. A worker sent the block long before is named beside the one sent it now.
+- Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
+- The record keys every block. The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
+
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events. The gateway's settings write the three flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
@@ -148,6 +162,7 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 | `decay` | 0: no decay | Finite, 0 or above. |
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
+| `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
@@ -200,7 +215,7 @@ A load bound can pass the owner over. Both parameters are unset by default.
 
 | Parameter | Default | Bound |
 |---|---|---|
-| `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. |
+| `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. A host that lends its ring holds neither bound in a profile its ring places. |
 | `bounded_load.factor` | 1.25, with the `bounded_load` block present | Finite, 1 or above. |
 | `bounded_load.abs_margin` | 10, with the block present | 0 to 4,294,967,295. |
 
@@ -346,7 +361,8 @@ The classic `cache_aware` policy weighs by the same formula. It tempers the over
 
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
 - A scorer works on a draw when it scores each drawn row from that row alone. These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`. So do `prefix-affinity` and `warmup-slice` while the KV gate is off. The scores are normalized over the drawn rows.
-- Under a `temperature` or a `decay` above zero `prefix-affinity` does not work on a draw: each weighs every holder.
+- Under a `temperature` or a `decay` above zero `prefix-affinity` weighs every holder, and the host names every holder and every warming row. Where neither list is longer than the sample, both join the draw.
+- A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
 - A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 - It runs at 16 or more rows and more than twice the sample size.
 - It makes at most twice the sample size in draws, to keep up to the sample size in distinct usable rows.

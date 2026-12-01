@@ -33,12 +33,15 @@ fn a_pairs_record_stands_until_its_decode_side_completes() {
     assert!(leases.get(gateway, LeaseId(5)).is_none());
 }
 
-/// A pair's record states no word of a request kept from its profile: the
-/// door that files a pair clears it, as it writes the pair's mark, so both
-/// sides of a pair are told whatever a caller wrote. A single's record
-/// keeps the word as it was filed.
+/// A pair's record keeps the word of a request kept from its profile as
+/// its caller wrote it: the record's own for the prefill side, and the
+/// decode side's with that side. The door that files a pair writes the
+/// pair's mark and clears neither word, in any of their four states. A
+/// single's record keeps the word as it was filed. The pick the file lends
+/// with a word of the decode side states both: its own for the prefill
+/// side, and its pair's for the decode side.
 #[test]
-fn the_door_that_files_a_pair_clears_the_word_of_a_kept_request() {
+fn the_door_that_files_a_pair_keeps_each_sides_word_of_a_kept_request() {
     let store = hosted(MemoryStore::new());
     let [p, d] = ["p", "d"].map(|name| ready(&store, &format!("http://{name}:1")));
     let leases: &MemoryStore = &store;
@@ -49,14 +52,31 @@ fn the_door_that_files_a_pair_clears_the_word_of_a_kept_request() {
         ..booking(gateway, 1, p, now)
     };
     leases.issue(kept).expect("free");
-    let (record, decode) = pair(2, p, &[d], now);
-    let kept = LeaseRecord {
-        untold: true,
-        ..record
-    };
-    issue_pair(leases, (kept, decode)).expect("free");
-    let word = |id| leases.get(gateway, LeaseId(id)).expect("on file").untold;
-    assert_eq!((word(1), word(2)), (true, false));
+    let single = leases.get(gateway, LeaseId(1)).expect("on file");
+    assert!(single.untold, "a single's word");
+    let states = [[false, false], [true, false], [false, true], [true, true]];
+    for (id, untold) in (2..).zip(states) {
+        let (record, decode) = pair(id, p, &[d], now);
+        let record = LeaseRecord {
+            untold: untold[0],
+            ..record
+        };
+        let decode = DecodeSide {
+            untold: untold[1],
+            ..decode
+        };
+        issue_pair(leases, (record, decode)).expect("free");
+        let filed = leases.sides(gateway, LeaseId(id)).expect("on file");
+        let side = filed.decode.expect("a pair's decode side");
+        assert_eq!([filed.record.untold, side.untold], untold);
+        let sent = Said::Dispatched(on(Side::Decode, 0), now);
+        let mut lent = Vec::new();
+        filed.with_held_pair(sent, |held, _| {
+            let pick = held.decision.pick().expect("a pick is lent");
+            lent.push([pick.untold(), pick.decode_untold()]);
+        });
+        assert_eq!(lent, [untold]);
+    }
 }
 
 /// Where each side of the pair's lease under `id` stands.
@@ -1011,7 +1031,7 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         let held = store.held_pair(owner, LeaseId(id));
         assert!(store.unlocked(), "the turn is given back");
         assert_eq!(file(), before, "the read moves nothing");
-        held.map(|(prefill, decode, _, issued)| (prefill, decode, issued))
+        held.map(|(prefill, decode, _, issued, _)| (prefill, decode, issued))
     };
     // No prefill was sent yet.
     assert_eq!(held(gateway, 1), Err(PrefillNotHeld));

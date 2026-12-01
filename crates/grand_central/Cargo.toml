@@ -121,7 +121,7 @@ rustix = { version = "1", default-features = false, features = ["fs", "process",
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
 
-# The build script compiles the protocol under the `controller` feature
+# The build script compiles the protocol under the `protocol` feature
 # alone: the engine's own build runs nothing and needs no `protoc`.
 [build-dependencies]
 tonic-prost-build = { version = "0.14.6", optional = true }
@@ -138,33 +138,39 @@ operator = [
     "dep:tokio",
     "dep:tracing",
 ]
+# The controller's protocol as code: the generated messages, service and
+# client (`service::proto`), and what both of its sides write by hand over
+# them (`service::protocol`). `follower` and `controller` each turn it on.
+protocol = [
+    "dep:prost",
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:tonic-prost-build",
+]
 # The standalone controller: the listeners with their scopes, the
-# protocol's generated service and client, the election, the gRPC health
-# service and the admin endpoints. It turns on `worker-host`, so every
-# controller keeps its worker objects, probes them and reads cache events,
-# and `in-process`, the engine over worker objects.
+# election, the gRPC health service and the admin endpoints, over
+# `protocol`. It turns on `worker-host`, so every controller keeps its
+# worker objects, probes them and reads cache events, and `in-process`,
+# the engine over worker objects.
 # Off by default: the engine alone has no server dependency. It builds on
 # Linux and macOS: the gRPC plugin kind dials a Unix socket and reads its
 # peer's user through `rustix`, which is declared for those two.
 controller = [
     "operator",
     "in-process",
+    "protocol",
     "worker-host",
     "dep:axum",
     "dep:clap",
     "dep:hyper-util",
     "dep:metrics",
     "dep:metrics-exporter-prometheus",
-    "dep:prost",
     "dep:rustls",
     "dep:smg-grpc-client",
     "dep:thread_local",
     "dep:tikv-jemallocator",
     "dep:tokio-stream",
-    "dep:tonic",
     "dep:tonic-health",
-    "dep:tonic-prost",
-    "dep:tonic-prost-build",
     "dep:tower",
     "dep:tracing-subscriber",
     "tokio/fs",
@@ -174,10 +180,28 @@ controller = [
 ]
 
 # The gateway's side of the controller's protocol: the reference client, the
-# link a host's requests share, the watcher and the worker follower. It adds
-# no dependency to the controller's. The gateway builds it on the targets
-# the controller builds on, to follow a controller.
-client = ["controller"]
+# link a host's requests share, the watcher and the link keeper, over
+# `protocol`. It builds no part of the controller: no listener, no server
+# and no binary. A host that follows a controller and starts none names
+# this alone. The watcher writes the host's worker objects (`worker-host`),
+# a pushed policy spec is applied in process (`operator`), and the host's
+# own engine decides (`in-process`). The blocking client drives its
+# connection on a runtime of its own, one worker thread
+# (`tokio/rt-multi-thread`).
+follower = [
+    "in-process",
+    "operator",
+    "protocol",
+    "worker-host",
+    "dep:tokio-stream",
+    "tokio/fs",
+    "tokio/rt-multi-thread",
+]
+
+# The gateway's side and the controller together. It is what `client` built
+# before `follower` stood, so a host that names `client` builds what it
+# built.
+client = ["follower", "controller"]
 
 # The Kubernetes Lease backend of the elector.
 kubernetes = ["dep:k8s-openapi", "dep:kube", "tokio/rt"]
@@ -209,13 +233,15 @@ discovery = ["controller", "dep:smg-service-discovery"]
 # objects, which reads a worker's health where the worker crate keeps it. It
 # names nothing of the store. Off by default: it brings the worker crate's
 # runtime. The engine's own task takes Tokio's timer, which that runtime
-# builds already.
+# builds already. The owner of the trees a host lends starts a task and a
+# blocking task for its host (`tokio/rt`), which that runtime builds too.
 in-process = [
     "dep:http",
     "dep:smg-worker",
     "dep:tokio",
     "smg-worker/runtime",
     "tokio/macros",
+    "tokio/rt",
     "tokio/time",
 ]
 
@@ -236,6 +262,11 @@ wasm = ["dep:wasmtime", "dep:thread_local", "dep:tracing", "dep:rustix"]
 # case makes: `tracking::Placed::into_guard`, `into_worker`, `keeps_side`
 # and the answer made of a worker of the case's own type. `into_worker`
 # lets the engine's side go, so a build of a host gets none of them.
+#
+# And five calls on the owner of the trees a host lends that only a case
+# makes (`engine::LentTrees`): `follows`, `hold_stores`, and the three asks
+# the engine's one object makes of it, `token_tree`, `string_tree` and
+# `placement_map`.
 test-util = ["smg-worker?/test-util"]
 
 [dev-dependencies]
@@ -257,7 +288,7 @@ criterion = "0.8"
 # the same stand-in served over HTTP.
 axum = { workspace = true }
 http = { workspace = true }
-# The worker follower's tests answer as a controller would: a body of frames
+# The link keeper's tests answer as a controller would: a body of frames
 # that ends with trailers, or never ends.
 http-body = "1.0"
 http-body-util = { workspace = true }
@@ -548,6 +579,24 @@ name = "decide_stream"
 harness = false
 path = "benches/service/decide_stream.rs"
 required-features = ["controller"]
+
+[[bench]]
+name = "asked_placing"
+harness = false
+path = "benches/service/asked_placing.rs"
+required-features = ["client"]
+
+[[bench]]
+name = "asked_answered"
+harness = false
+path = "benches/service/asked_answered.rs"
+required-features = ["client"]
+
+[[bench]]
+name = "asked_decode"
+harness = false
+path = "benches/service/asked_decode.rs"
+required-features = ["client"]
 
 [[bench]]
 name = "encode_classes"

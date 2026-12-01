@@ -1,4 +1,10 @@
-use std::{collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    future::Future,
+    hash::Hash,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+};
 
 use futures::FutureExt;
 use tokio::task::JoinHandle;
@@ -66,6 +72,8 @@ enum FetchSettings {
         sample_fps_bits: u64,
         max_long_side_pixel: Option<u32>,
         sampling: FrameSampling,
+        /// The loader rate's bits, compared as the sampling rate's are.
+        loader_fps_bits: Option<u64>,
         sglang: bool,
     },
     Audio,
@@ -81,6 +89,7 @@ impl FetchSettings {
             sample_fps,
             max_long_side_pixel,
             sampling,
+            loader_fps,
         } = *cfg;
         Self::Video {
             min_frames,
@@ -88,6 +97,7 @@ impl FetchSettings {
             sample_fps_bits: sample_fps.to_bits(),
             max_long_side_pixel,
             sampling,
+            loader_fps_bits: loader_fps.map(f64::to_bits),
             sglang,
         }
     }
@@ -108,7 +118,7 @@ struct Bucket {
     compared: Vec<Compared>,
     /// Later distinct payloads, kept as their digest only: nothing compares
     /// their bytes again, so the table does not hold them past their fetch.
-    hashed: Vec<Hashed>,
+    hashed: FirstSlots<[u8; 32]>,
 }
 
 struct Compared {
@@ -116,9 +126,33 @@ struct Compared {
     slot: usize,
 }
 
-struct Hashed {
-    digest: [u8; 32],
-    slot: usize,
+/// The slot first kept for each key, told by one hashed lookup however many
+/// keys are kept: a request full of distinct same-length payloads matches
+/// each part without a scan of every digest kept before it.
+struct FirstSlots<K> {
+    slots: HashMap<K, usize>,
+}
+
+impl<K> Default for FirstSlots<K> {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> FirstSlots<K> {
+    /// The slot an earlier call kept for `key`; otherwise `next` is kept for
+    /// it and the answer is `None`.
+    fn first_or_keep(&mut self, key: K, next: usize) -> Option<usize> {
+        match self.slots.entry(key) {
+            Entry::Occupied(first) => Some(*first.get()),
+            Entry::Vacant(free) => {
+                free.insert(next);
+                None
+            }
+        }
+    }
 }
 
 /// Where a fetched item's bytes come from, for a [`FetchReport`].
@@ -314,7 +348,12 @@ impl AsyncMultiModalTracker {
 
     /// Sample videos that name no `fps` at this rate (the caller's default for
     /// its clips: a rate the request or the server's start states, else the
-    /// model's reference default) instead of the connector default.
+    /// model's reference default) instead of the connector default. Under
+    /// [`FrameSampling::UpTo`] it is also the rate stated for the engine's
+    /// loader: a clip gives at most `floor(duration x rate)` frames, one at
+    /// least. The loader holds its rate to no range: under that rule a finite
+    /// rate above zero outside the range of a part's `fps` is the loader's
+    /// alone, and the sampling rate stays the connector default.
     pub fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
         self
@@ -487,16 +526,7 @@ impl AsyncMultiModalTracker {
         }
         // Past them the bucket is matched by digest: one pass over this
         // payload, and only its digest is kept.
-        let digest = source.digest();
-        if let Some(first) = bucket
-            .hashed
-            .iter()
-            .find(|candidate| candidate.digest == digest)
-        {
-            return Some(first.slot);
-        }
-        bucket.hashed.push(Hashed { digest, slot: next });
-        None
+        bucket.hashed.first_or_keep(source.digest(), next)
     }
 
     fn enqueue_image(
@@ -694,7 +724,13 @@ fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
 /// valid), else the caller's default for its clips
 /// ([`AsyncMultiModalTracker::with_default_video_sample_fps`]), else the
 /// connector default; plus the
-/// long-side cap when given and the model's frame placement.
+/// long-side cap when given and the model's frame placement. Under
+/// [`FrameSampling::UpTo`] the caller's default is also the rate stated for
+/// the engine's loader ([`VideoFetchConfig::loader_fps`]), which reads the
+/// rate of a request and never a part's own, and holds it to no range: a
+/// finite default above zero is the loader's whatever its size, and outside
+/// the range of a part's rate it is the loader's alone, no sampling rate and
+/// no refusal.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -705,14 +741,20 @@ fn video_fetch_config(
         sampling,
         ..VideoFetchConfig::default()
     };
-    match fps {
-        Some(fps) => cfg.sample_fps = validate_sample_fps(fps)?,
-        None => {
-            if let Some(default) = default_sample_fps {
-                cfg.sample_fps = validate_sample_fps(default)?;
-            }
+    let loader_fps = match sampling {
+        FrameSampling::UpTo { .. } => {
+            default_sample_fps.filter(|rate| rate.is_finite() && *rate > 0.0)
         }
+        _ => None,
+    };
+    match (fps, default_sample_fps) {
+        (Some(fps), _) => cfg.sample_fps = validate_sample_fps(fps)?,
+        (None, Some(default)) if loader_fps.is_none() || sample_fps_in_range(default) => {
+            cfg.sample_fps = validate_sample_fps(default)?;
+        }
+        (None, _) => {}
     }
+    cfg.loader_fps = loader_fps;
     if let Some(cap) = max_long_side_pixel {
         validate_video_long_side_cap(cap)?;
         cfg.max_long_side_pixel = Some(cap);
@@ -801,6 +843,48 @@ mod video_param_tests {
         }
     }
 
+    /// The engine's default loader reads the rate of a request and never a
+    /// part's own: under the budget sampler the caller's default is the
+    /// loader's rate, and no other placement carries one.
+    #[test]
+    fn the_callers_default_rate_is_the_loaders_under_the_budget_sampler() {
+        let budget = FrameSampling::UpTo { max_frames: 32 };
+        let stated = video_fetch_config(None, None, Some(1.0), budget).unwrap();
+        assert_eq!(stated.loader_fps, Some(1.0));
+
+        let beside_a_part_rate = video_fetch_config(Some(0.5), None, Some(1.0), budget).unwrap();
+        assert_eq!(beside_a_part_rate.sample_fps, 0.5);
+        assert_eq!(beside_a_part_rate.loader_fps, Some(1.0));
+
+        let part_rate_alone = video_fetch_config(Some(0.5), None, None, budget).unwrap();
+        assert_eq!(part_rate_alone.loader_fps, None);
+
+        // The loader holds a rate to no range: a default outside the range of
+        // a part's rate is the loader's all the same, beside a part's rate
+        // and without one, where it is no sampling rate and refuses nothing.
+        let connector_default = VideoFetchConfig::default().sample_fps;
+        for wide in [100.0, 5.1, 0.19] {
+            let beside = video_fetch_config(Some(0.5), None, Some(wide), budget).unwrap();
+            assert_eq!((beside.sample_fps, beside.loader_fps), (0.5, Some(wide)));
+            let alone = video_fetch_config(None, None, Some(wide), budget).unwrap();
+            assert_eq!(
+                (alone.sample_fps, alone.loader_fps),
+                (connector_default, Some(wide))
+            );
+        }
+        // What the loader reads as no rate is refused as a default, as before.
+        for no_rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                video_fetch_config(None, None, Some(no_rate), budget).is_err(),
+                "{no_rate}"
+            );
+        }
+
+        let other_placement =
+            video_fetch_config(None, None, Some(1.0), FrameSampling::Even).unwrap();
+        assert_eq!(other_placement.loader_fps, None);
+    }
+
     /// The rate a request names, and the model's own default, reach the picks
     /// as the doubles they are: 0.3 frames a second over 20 frames at 3 fps
     /// picks the reference's `[0, 11]`, not the `[0, 10]` of the rate narrowed
@@ -852,6 +936,8 @@ mod video_param_tests {
 
 #[cfg(test)]
 mod repeat_tests {
+
+    use std::{cell::Cell, hash::Hasher};
 
     use super::*;
     use crate::{
@@ -1392,10 +1478,13 @@ mod repeat_tests {
         let bucket = tracker
             .first_slot
             .values()
-            .find(|bucket| !bucket.hashed.is_empty())
+            .find(|bucket| !bucket.hashed.slots.is_empty())
             .expect("one bucket: same modality, settings, kind and length");
         assert_eq!(bucket.compared.len(), COMPARE_CANDIDATES);
-        assert_eq!(bucket.hashed.len(), sources.len() - COMPARE_CANDIDATES);
+        assert_eq!(
+            bucket.hashed.slots.len(),
+            sources.len() - COMPARE_CANDIDATES
+        );
         for (i, source) in sources.iter().enumerate() {
             let expected = if i < COMPARE_CANDIDATES { 2 } else { 1 };
             assert_eq!(
@@ -1415,8 +1504,75 @@ mod repeat_tests {
             .values()
             .find(|bucket| bucket.compared.len() == 1)
             .expect("its own bucket");
-        assert!(lone_bucket.hashed.is_empty());
+        assert!(lone_bucket.hashed.slots.is_empty());
         assert_eq!(Arc::strong_count(&lone), 2);
+    }
+
+    /// A key that counts every comparison made of it, so a case bounds the
+    /// work of a lookup by a count.
+    #[derive(Clone, Copy)]
+    struct CountedKey<'a> {
+        id: usize,
+        compares: &'a Cell<u64>,
+    }
+
+    impl PartialEq for CountedKey<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.compares.set(self.compares.get() + 1);
+            self.id == other.id
+        }
+    }
+
+    impl Eq for CountedKey<'_> {}
+
+    impl Hash for CountedKey<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[test]
+    fn a_key_keeps_the_slot_it_was_first_given() {
+        let mut slots = FirstSlots::default();
+        assert_eq!(slots.first_or_keep("a", 0), None);
+        assert_eq!(slots.first_or_keep("b", 1), None);
+        assert_eq!(
+            slots.first_or_keep("a", 2),
+            Some(0),
+            "a repeat reads its first slot"
+        );
+        assert_eq!(slots.first_or_keep("b", 3), Some(1));
+        assert_eq!(
+            slots.first_or_keep("c", 2),
+            None,
+            "a slot offered to a repeat was not kept"
+        );
+        assert_eq!(slots.first_or_keep("c", 5), Some(2));
+    }
+
+    #[test]
+    fn the_slots_of_many_keys_are_told_in_a_linear_count_of_compares() {
+        const KEYS: usize = 8192;
+        let compares = Cell::new(0_u64);
+        let key = |id| CountedKey {
+            id,
+            compares: &compares,
+        };
+        let mut slots = FirstSlots::default();
+        for id in 0..KEYS {
+            assert_eq!(slots.first_or_keep(key(id), id), None);
+        }
+        for id in 0..KEYS {
+            assert_eq!(slots.first_or_keep(key(id), usize::MAX), Some(id));
+        }
+        // A scan of the kept keys reads KEYS * KEYS compares over the two loops
+        // (67,108,864); a hashed lookup reads about one a call.
+        let calls = u64::try_from(2 * KEYS).expect("a small count");
+        assert!(
+            compares.get() <= 4 * calls,
+            "{} compares for {calls} lookups",
+            compares.get()
+        );
     }
 
     /// One image pushed as a data URL and again as a base64 source is one

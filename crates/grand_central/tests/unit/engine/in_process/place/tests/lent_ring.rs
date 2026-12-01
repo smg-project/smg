@@ -350,37 +350,11 @@ fn a_request_a_lent_ring_places_is_made_with_no_block_hashed() {
     }
 }
 
-/// A pair's request is hashed at its making under such a document, on a
-/// lent ring that places its heads: the making leaves the blocks out for a
-/// request over one list alone. A pair's sides read the list in their
-/// columns.
-#[test]
-fn a_pair_a_lent_ring_places_is_hashed_at_its_making() {
-    let list = pool(2);
-    let ring = Lent(vec![list[1].url().to_owned(), list[0].url().to_owned()]);
-    let document = PolicySpec::pair_presets("prefix_hash", "prefix_hash");
-    let engine = hosted(engine_of(&document.expect("the pair presets")));
-    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
-    let members = PublishedList::new(Arc::clone(&list));
-    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
-    let ids: Vec<u32> = (500..800).collect();
-    let request = PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids),
-            ..Prompt::NONE
-        },
-        ring: Some(&ring),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair_of(&members, &classes)))
-    };
-    let (hashed, _, places) = stated_of(engine, &request);
-    assert!(places > 0, "the ring places the pair's heads");
-    assert!(hashed > 0, "a pair is hashed at its making");
-}
-
 /// What a call's request states under `engine`: how many blocks it is made
 /// with, its size (its three lengths and its count of blocks), and how
-/// many places it states on a lent ring.
-fn stated_of(
+/// many places it states on a lent ring. A pair's cases read it too
+/// (`pair::no_block`), and an encode request's.
+pub(super) fn stated_of(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
 ) -> (usize, (u32, u32, u32, u32), usize) {
@@ -840,6 +814,26 @@ fn an_epd_models_prefill_is_answered_for_its_decode_profile_on_a_lent_ring() {
 /// past it, and a text.
 #[test]
 fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
+    places_hold_beside(&StageRegistry::builtin(), &[8, 32, 64]);
+}
+
+/// A host that lends its ring says so in its catalog, and its settings
+/// bind a prefix ring beside every block size: blocks of 48 and 100, which
+/// a depth of 256 tokens ends on no whole block of, and blocks of 512,
+/// which it holds none of. Over that catalog each of those gateways
+/// places its requests on the lent ring as beside blocks of 16, decision
+/// for decision, single requests and pairs.
+#[test]
+fn a_host_that_lends_its_ring_places_alike_beside_any_block_size() {
+    let lending = StageRegistry::builtin().lending_rings();
+    places_hold_beside(&lending, &[8, 32, 64, 48, 100, 512]);
+}
+
+/// The places of the two cases above. A pair gateway of one router, whose
+/// settings are asked over `stages` and whose document is validated over
+/// it, sends each prompt to one worker beside blocks of each of `sizes`
+/// and beside blocks of 16.
+fn places_hold_beside(stages: &StageRegistry, sizes: &[usize]) {
     use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
 
     let sized = |blocks: usize| {
@@ -867,10 +861,11 @@ fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
             },
             ..RoutingSettings::default()
         };
-        let document = settings.policy_document();
+        let document = settings.policy_document_in(stages);
         let document = document.expect("the settings' document");
         assert_eq!(document.bindings.len(), 2, "blocks of {blocks}");
-        hosted(engine_of(&document))
+        let applied = AppliedSpec::validate_in(&document, stages, &[]);
+        hosted(InProcess::new(applied.expect("the document validates")))
     };
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
@@ -931,7 +926,7 @@ fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
         own_singles.iter().any(|&worker| worker != first),
         "{own_singles:?}"
     );
-    for blocks in [8, 32, 64] {
+    for &blocks in sizes {
         assert_eq!(singles(blocks), own_singles, "blocks of {blocks}");
         assert_eq!(pairs(blocks), own_pairs, "blocks of {blocks}");
     }

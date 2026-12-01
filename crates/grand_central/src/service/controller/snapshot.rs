@@ -1,12 +1,19 @@
 //! The operators' snapshot (design 5.1 and 8): the control scope's read of
 //! what this replica holds, a slice at a time, under the header every
-//! snapshot carries. This build serves five slices: the worker rows, their
-//! health, their load reports, the leases in flight, and the spec's status.
+//! snapshot carries. This build serves seven slices: the worker rows, their
+//! health, their load reports, the leases in flight, the spec's status,
+//! the gateways, and the cache index's summary.
 //!
 //! **A slice asked for and not served is refused by its name, never
 //! answered empty.** An empty slice reads as a controller that holds
 //! nothing of the kind. A request that names no slice asks for every one,
 //! so it is refused too until every slice is served.
+//!
+//! One answer of zeros is not that refusal's case. The cache index's
+//! summary reads five zeros for a holder of worker objects that was handed
+//! no KV tables. The stock controller hands its holder the tables, so its
+//! zeros say an index that holds nothing. A host that hands none reads the
+//! same zeros, and they say nothing of an index.
 //!
 //! The answer is redacted ([`snapshot`]). Identifiers in clear are
 //! an admin's to ask and this build holds no role, so that request is
@@ -27,8 +34,11 @@
 //! ([`load_row`]): the report's ranks summed, aged at the take. A worker
 //! the load monitor holds no report of has none. A row whose object left
 //! since the rows were read is in neither slice: a worker row with no
-//! health row means that, and never a cut. A health row's `probe_failures`
-//! and `since_ms` are not told: both read zero.
+//! health row means that, and never a cut.
+//!
+//! A health row's `probe_failures` is the worker object's own count of
+//! failed probes in a row. Its `since_ms` is how long the worker's status
+//! has stood at this replica, at least ([`health_row`]).
 //!
 //! **One page's bytes bound a worker's parts together** ([`rows`]): its
 //! worker row, its health row and its sample are measured as one row, so
@@ -50,6 +60,26 @@
 //! [`LEASE_ROWS`] rows and half a page's bytes bound the slice apart from
 //! the worker rows, so the answer fits a frame with both asked. The leases
 //! are this replica's own state too: no entry of the log carries a lease.
+//!
+//! **The gateways slice tells each gateway the presence table holds**
+//! ([`gateway_rows`]): one whose session stands, and one inside its grace
+//! period. The rows come by the gateways' names, bytewise, and `limit`
+//! keeps the first of that order. A quarter of a page's bytes bounds the
+//! slice ([`GATEWAYS_BYTES`]). Models name no gateway: the slice tells
+//! every gateway whatever models are asked. A row's `leases` is not told:
+//! it reads zero, and the leases slice names each lease's gateway.
+//!
+//! The gateways are this replica's own state too: no entry of the log
+//! carries a presence row. The day a standby serves the worker rows, the
+//! leases and the gateways do not ride along either.
+//!
+//! **The cache index's summary is five counts and no row**
+//! ([`kv_summary`]): the indexes the workers' cache events write, their
+//! rows, their blocks, and how many rows are live or resyncing. With models
+//! named it tells those models' indexes. It never sets `truncated`. Each
+//! replica's streams feed its own tables, a standby's too: the summary is
+//! what this replica's streams wrote, and no entry of the log carries a
+//! block.
 //!
 //! The rows come by one of three roads ([`read`]). A cut kept at the log's
 //! last watched write is shared with no copy, as a watch's start shares it
@@ -86,10 +116,41 @@
 //! each file of leases, one file at a time, for one pass over a bounded
 //! part of it. That file's deciding thread waits for the pass at its next
 //! issue, as does a session's frame that is applied in place, and nothing
-//! of another file waits. A file past the bound is read that far, the same
-//! part at each call: the call does not see the rest, and its answer says
-//! `truncated`. The call is an operator's: no timer, no watch and no
-//! health read asks the slice.
+//! of another file waits. The call is an operator's: no timer, no watch
+//! and no health read asks the slice.
+//!
+//! A file past the bound is read that far, and the answer says
+//! `truncated`. Each call reads from the table's start, in the table's
+//! order, and no call goes on where another stopped. That order is no
+//! order of age. The rows are then the longest on file of the part read: a
+//! side in the rest is not told, however long it waits.
+//!
+//! The lease rows name their gateways from the presence table, behind the
+//! last file's turn. Its lock is taken once for each gateway among the
+//! rows, for one row's name.
+//!
+//! The gateways slice takes that lock once, and one lock more behind it,
+//! neither under another. The presence table's is held for a copy of each
+//! row's plain fields. A `Hello`, a session's end, a veto frame, a
+//! `SpecAck`, the table's sweep and a read of the spec's acknowledgements
+//! wait there. So does a decide stream at its open, and at its first
+//! request under a new term.
+//!
+//! That read applies the take's rule first, as a `Hello`, a decide
+//! stream's read and the sweep do: behind a take it starts each gone
+//! gateway's period again. Then it copies and writes nothing.
+//!
+//! The lock of the open decide streams' counts is held for a copy of them:
+//! a decide stream's open and its end wait there. No decision of a placed
+//! stream takes either lock. The rows are built, ordered and measured
+//! outside both.
+//!
+//! The summary takes the KV tables' table lock for one copy of the lanes'
+//! ids and nothing else. Then it finds a lane under that lock and reads it
+//! under the lane's own, a lane at a time and never one under the other. A
+//! request decided under a document that reads a block takes that table
+//! lock once, for its model's block size: it can wait for the one copy. A
+//! cache event's batch waits for one lane's read.
 //!
 //! **One snapshot is taken at a time, off the runtime's workers**
 //! ([`in_turn`]): one operator's copy is made at a time, and the take itself
@@ -105,21 +166,29 @@ use std::{
 };
 
 use prost::encoding::message;
-use rustc_hash::FxHashSet;
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smg_worker::{
+    identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerStatus as ObjectStatus,
+};
 use tonic::Status;
 
-use super::{gateways::Gateways, generations::Generations, watch_workers::Readers, wire};
+use super::{
+    decide::Streams,
+    gateways::{Gateways, Seen},
+    generations::Generations,
+    watch_workers::Readers,
+    wire,
+};
 use crate::{
     document::operator::snapshot::{self, Rows, WorkerRowsQuery},
     engine::{
         records,
-        view::{SignalSource, WorkerId},
+        view::{Health, SignalSource, WorkerId},
     },
     load::load_row,
     plugins::grpc::view,
     service::proto::{self, snapshot_request::Slice},
-    store::{memory::SideOnFile, MemoryStore},
+    store::{memory::SideOnFile, GatewayId, MemoryStore},
     worker_host::{Members, Objects},
 };
 
@@ -160,12 +229,26 @@ const LEASE_ROWS: usize = 3_000;
 /// the spec's status together stay under the 4 MiB of a frame.
 const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
 
+/// The bytes the gateway rows of one answer measure at most: a quarter of
+/// a page's. A page of worker rows with their health and their loads is
+/// 2 MiB, the leases 1 MiB and the gateways 512 KiB. That leaves 512 KiB
+/// of a frame's 4 MiB to the spec's status, the header and a first worker
+/// row past its page.
+const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;
+
 /// Whether this build serves `slice`: the worker rows, their health, their
-/// load reports, the leases in flight and the spec's status.
+/// load reports, the leases in flight, the spec's status, the gateways and
+/// the cache index's summary.
 const fn served(slice: Slice) -> bool {
     matches!(
         slice,
-        Slice::Workers | Slice::Health | Slice::Loads | Slice::Leases | Slice::Spec
+        Slice::Workers
+            | Slice::Health
+            | Slice::Loads
+            | Slice::Leases
+            | Slice::Spec
+            | Slice::KvIndex
+            | Slice::Gateways
     )
 }
 
@@ -214,17 +297,22 @@ pub(crate) struct SnapshotQuery {
     loads: bool,
     leases: bool,
     spec: bool,
+    gateways: bool,
+    kv_index: bool,
     rows: WorkerRowsQuery,
 }
 
-/// What the health, the loads and the leases slices read beside the rows.
-/// They are the worker objects, the store's standing vetoes and its files
-/// of leases, the load monitor's reports and the present gateways' names.
+/// What the health, the loads, the leases, the gateways and the cache
+/// index's summary read beside the rows. They are the worker objects and
+/// their KV tables, the store's standing vetoes and its files of leases,
+/// and the load monitor's reports. The presence table and the open decide
+/// streams' counts stand beside them.
 pub(crate) struct Held<'a> {
     pub(crate) objects: &'a Objects<Members>,
     pub(crate) store: &'a MemoryStore,
     pub(crate) loads: &'a LoadSnapshot,
     pub(crate) gateways: &'a Gateways,
+    pub(crate) streams: &'a Streams,
 }
 
 impl SnapshotQuery {
@@ -291,6 +379,8 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
         loads: named & bit(Slice::Loads) != 0,
         leases: named & bit(Slice::Leases) != 0,
         spec: named & bit(Slice::Spec) != 0,
+        gateways: named & bit(Slice::Gateways) != 0,
+        kv_index: named & bit(Slice::KvIndex) != 0,
         rows: WorkerRowsQuery {
             models: request.models,
             // Zero leaves the bound of a page's bytes alone.
@@ -335,7 +425,9 @@ pub(crate) fn read(
 /// `term`: the header, then each slice asked. The rows are `read`'s. It is
 /// called once where the worker rows, their health or their loads are
 /// asked, or the leases by models, and never else: the slices tell of one
-/// read. The leases are read first ([`lease_rows`]).
+/// read. The leases are read first ([`lease_rows`]), and the gateways last
+/// ([`gateway_rows`]): they read no worker row. The cache index is summed
+/// behind them ([`kv_summary`]), and reads no worker row either.
 ///
 /// The spec slice of a controller with no spec source is refused ahead of
 /// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
@@ -374,6 +466,11 @@ pub(crate) fn taken(
         Some(read) if of_workers => rows(asked, read, held, now),
         _ => Default::default(),
     };
+    let (gateways, shed) = if asked.gateways {
+        gateway_rows(asked, held, now)
+    } else {
+        Default::default()
+    };
     Ok(proto::Snapshot {
         term,
         generation: spec
@@ -385,9 +482,93 @@ pub(crate) fn taken(
         loads,
         leases,
         spec,
-        truncated: truncated || cut,
+        gateways,
+        kv_index: asked.kv_index.then(|| kv_summary(asked, held)),
+        truncated: truncated || cut || shed,
         ..proto::Snapshot::default()
     })
+}
+
+/// The cache index's summary: the indexes of the models asked, and every
+/// index where none is asked, as the worker objects' KV tables sum them.
+/// Five counts and no row: no bound cuts it, and it never says
+/// `truncated`. A holder that was handed no tables tells five zeros.
+///
+/// The tables' table lock is held for one copy of the lanes' ids. Then each
+/// lane is found under it and read under the lane's own lock, with the
+/// table's free.
+fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
+    let tables = held.objects.kv_tables();
+    let summed = tables.map(|tables| tables.summary(&asked.rows.models));
+    let summed = summed.unwrap_or_default();
+    proto::KvIndexSummary {
+        blocks: summed.blocks,
+        workers: summed.lanes,
+        ranks_live: summed.live,
+        ranks_resyncing: summed.resyncing,
+        models: summed.indexes,
+    }
+}
+
+/// The rows of the gateways slice: each gateway the presence table holds
+/// at `now`, by its name, bytewise. They are the caller's limit of them at
+/// most, and they stop short of [`GATEWAYS_BYTES`] whatever a name
+/// measures. Whether a bound left a gateway out comes with them. Models
+/// name no gateway.
+///
+/// Two locks are taken, each alone: the table's for a copy of its rows'
+/// plain fields ([`Gateways::seen`]), then the open decide streams'
+/// ([`Streams::held`]). The rows are ordered, built and measured behind
+/// both.
+fn gateway_rows(
+    asked: &SnapshotQuery,
+    held: &Held<'_>,
+    now: Instant,
+) -> (Vec<proto::GatewayRow>, bool) {
+    let mut seen = held.gateways.seen(now);
+    let streams = held.streams.held();
+    // One name has one key, so no two rows of a table tie by name. The key
+    // stands behind the name all the same, for an order that is whole.
+    seen.sort_unstable_by(|one, other| {
+        let (one, other) = (
+            (&one.subject, one.gateway.0),
+            (&other.subject, other.gateway.0),
+        );
+        one.cmp(&other)
+    });
+    let mut cut = seen.len() > asked.rows.limit;
+    let mut rows = Vec::with_capacity(seen.len().min(asked.rows.limit));
+    let mut bytes = 0_usize;
+    for gateway in seen.into_iter().take(asked.rows.limit) {
+        let row = gateway_row(gateway, &streams, now);
+        bytes = bytes.saturating_add(message::encoded_len(13, &row));
+        if bytes > GATEWAYS_BYTES {
+            cut = true;
+            break;
+        }
+        rows.push(row);
+    }
+    (rows, cut)
+}
+
+/// A gateway as the gateways slice tells it at `now`. The row holds its
+/// name in clear, the generation its latest session last accepted and the
+/// decide streams it holds open at this replica. It holds what its latest
+/// `Hello` said of its zone and its protocol. Its idle time counts from
+/// the end of its last session, and reads zero while one stands. `leases`
+/// is not told: it reads zero.
+fn gateway_row(seen: Seen, streams: &FxHashMap<GatewayId, u32>, now: Instant) -> proto::GatewayRow {
+    proto::GatewayRow {
+        acknowledged_generation: seen.accepted,
+        decide_streams: streams.get(&seen.gateway).copied().unwrap_or(0),
+        leases: 0,
+        idle_ms: seen
+            .gone
+            .map_or(0, |gone| wire::millis(now.saturating_duration_since(gone))),
+        protocol: seen.protocol,
+        gateway_id: seen.subject,
+        zone: seen.zone,
+    }
 }
 
 /// The workers that serve a model `asked` names, out of the rows one take
@@ -411,7 +592,8 @@ fn serving(asked: &SnapshotQuery, read: &Rows) -> FxHashSet<WorkerId> {
 ///
 /// The files' turns are taken here and nowhere else in a take: each alone,
 /// for one pass ([`MemoryStore::longest_on_file`]). The names are read
-/// behind the last turn, a row at a time.
+/// behind the last turn, once for each gateway among the rows
+/// ([`gateway_name`]).
 fn lease_rows(
     asked: &SnapshotQuery,
     told: Option<&FxHashSet<WorkerId>>,
@@ -422,8 +604,12 @@ fn lease_rows(
     let (sides, mut cut) = held.store.longest_on_file(most, told);
     let mut rows = Vec::with_capacity(sides.len());
     let mut bytes = 0_usize;
+    let mut names = FxHashMap::<GatewayId, String>::default();
     for side in &sides {
-        let row = lease_row(side, held.gateways, now);
+        let name = names
+            .entry(side.gateway)
+            .or_insert_with(|| gateway_name(side.gateway, held.gateways));
+        let row = lease_row(side, name.clone(), now);
         bytes = bytes.saturating_add(message::encoded_len(8, &row));
         if bytes > LEASES_BYTES {
             cut = true;
@@ -434,23 +620,28 @@ fn lease_rows(
     (rows, cut)
 }
 
-/// A side in flight as the leases slice tells it at `now`. Its gateway is
-/// named by the subject the presence table holds, and by its fingerprint
-/// where the table holds no row of it. That form is no gateway's name,
-/// since a name holds no blank. The request is named by the fingerprint of
-/// its id, the most significant byte first: the store keeps no id in
-/// clear.
+/// The name the leases slice tells `gateway` by: the subject the presence
+/// table holds, and its fingerprint where the table holds no row of it.
+/// That form is no gateway's name, since a name holds no blank. One hold
+/// of the table's lock.
+fn gateway_name(gateway: GatewayId, gateways: &Gateways) -> String {
+    gateways
+        .subject(gateway)
+        .unwrap_or_else(|| format!("fingerprint {:016x}", gateway.0))
+}
+
+/// A side in flight as the leases slice tells it at `now`, under its
+/// gateway's name ([`gateway_name`]). The request is named by the
+/// fingerprint of its id, the most significant byte first: the store keeps
+/// no id in clear.
 ///
 /// The age counts from the instant the side's lease was issued, a pair's
 /// decode side from its prefill's. A side that waits for its dispatch
 /// tells what is left of its dispatch deadline.
-fn lease_row(side: &SideOnFile, gateways: &Gateways, now: Instant) -> proto::LeaseRow {
+fn lease_row(side: &SideOnFile, gateway_id: String, now: Instant) -> proto::LeaseRow {
     let left = side.waits_until.map_or(Duration::ZERO, |deadline| {
         deadline.saturating_duration_since(now)
     });
-    let gateway_id = gateways
-        .subject(side.gateway)
-        .unwrap_or_else(|| format!("fingerprint {:016x}", side.gateway.0));
     proto::LeaseRow {
         lease: Some(wire::lease(&side.lease, left)),
         gateway_id,
@@ -487,9 +678,12 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
     let (page, truncated) = snapshot::worker_rows_page_with(&asked.rows, read, now, |row| {
         let worker = asked.workers.then(|| wire::snapshot_row(&row, now));
         let parts = (asked.health || asked.loads).then(|| {
-            held.objects.read_object(row.id, |object| {
+            held.objects.read_object(row.id, |object, dated| {
                 let health = vetoing.as_ref().map(|vetoing| {
-                    health_row(row.id, object, vetoing.get(&row.id).copied().unwrap_or(0))
+                    let vetoing = vetoing.get(&row.id).copied().unwrap_or(0);
+                    let stood =
+                        dated.map(|(status, since)| (status, now.saturating_duration_since(since)));
+                    health_row(row.id, object, vetoing, stood)
                 });
                 let load = asked
                     .loads
@@ -522,16 +716,74 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
 /// The row of the health slice for the worker `id`. It holds what a
 /// decision reads of its `object` now ([`records::object_stated`]) in the
 /// contract's bits, and how many gateways hold a veto on the worker
-/// (`vetoing`). `probe_failures` and `since_ms` are not told: both read
+/// (`vetoing`).
+///
+/// `probe_failures` is the object's own count of failed probes in a row,
+/// the one its health loop keeps: no second count is kept here. A failed
+/// probe steps it. A passed probe sets it to zero, and so do a connect
+/// signal and a verdict. A replica that never probed the worker reads
 /// zero.
-fn health_row(id: WorkerId, object: &dyn Worker, vetoing: u32) -> proto::HealthRow {
+///
+/// The loop judges a ready worker and a not ready one by this count, so a
+/// ready worker reads under its failure threshold. It judges a pending
+/// worker by the count of all its probes, not by this run. A failed
+/// worker's count grows until a probe passes.
+///
+/// `since_ms` is how long the worker's status has stood at this replica,
+/// at least. `stood` is the status the holder read off the object, and
+/// the time since it dated that status ([`Objects::read_object`]). It is
+/// the status's age alone. A stall, an open breaker and an overload
+/// verdict move no status, and the bits tell them with no time. The
+/// holder dates a status behind its move, so the time is never longer
+/// than the status stood.
+///
+/// The bits are read behind the holder's read of the status, and the
+/// object can move between the two. The row tells the time only where
+/// that status stands behind the bits too, and the bits are the ones it
+/// states ([`stands`]). So it never tells one status's bits with the time
+/// another stood. A row whose status is being moved, or moved under these
+/// reads, reads zero.
+///
+/// A replica counts from its own write, or from its own lay of the
+/// leader's word. So a new leader's time trails the old leader's write by
+/// the log's lag. A replica restored from a snapshot counts every row
+/// from the restore. The field's largest value stands for a longer time.
+fn health_row(
+    id: WorkerId,
+    object: &dyn Worker,
+    vetoing: u32,
+    stood: Option<(ObjectStatus, Duration)>,
+) -> proto::HealthRow {
     let (health, _) = records::object_stated(object);
+    let stood = stood.and_then(|(status, stood)| stands(object, status, health).then_some(stood));
+    let failed = object
+        .runtime_state()
+        .map_or(0, |state| state.consecutive_failures());
     proto::HealthRow {
         worker_id: id.0,
         health: view::health_bits(health),
+        probe_failures: u32::try_from(failed).unwrap_or(u32::MAX),
         vetoing_gateways: vetoing,
+        since_ms: stood.map_or(0, wire::millis),
         ..proto::HealthRow::default()
     }
+}
+
+/// Whether the time `status` has stood is a row's to tell beside `health`,
+/// the bits read off `object` behind the holder's read of that status.
+///
+/// The object's status is read once more here, behind the bits, and it
+/// must be `status` still. A move between the reads tells no time,
+/// whatever bits the two statuses state.
+///
+/// The bits must be the ones `status` states: ready in the ready status
+/// alone, and being drained in the draining one alone. They are another
+/// status's where a move went there and back around their read, as a move
+/// that is taken back does. The other bits move with no status.
+fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
+    object.status() == status
+        && health.healthy == (status == ObjectStatus::Ready)
+        && health.draining == (status == ObjectStatus::Draining)
 }
 
 /// The sample of the loads slice for the worker `id`. It is the report of

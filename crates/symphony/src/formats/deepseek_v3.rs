@@ -33,6 +33,12 @@ use crate::format::{CallSyntax, Emits, Format};
 /// The text between a call's name and its arguments: the fence the template opens.
 pub const FENCE_OPEN: &str = "\n```json\n";
 
+/// What the template writes between two calls of the block: one newline. The syntax and the
+/// layout both say it: the block holds its calls with the syntax's between them, and the tag of
+/// a required turn that may hold several calls reads the layout's to take the block and no free
+/// text, so the two read this one text.
+const BETWEEN_CALLS: &str = "\n";
+
 /// The DeepSeek V3 table. The tool outputs are a state of their own, entered from the calls block
 /// or from content on `<｜tool▁outputs▁begin｜>`, or from content or the thought on
 /// `<｜tool▁output▁begin｜>` (R1's, R1-Zero's, the bf16 mirror's and the distills' templates write
@@ -78,8 +84,9 @@ pub fn deepseek_v3() -> Format {
         .transition("outputs", "outputs_close", "content")
         .calls(CallSyntax::NamedArguments {
             marker: FENCE_OPEN,
-            between_calls: "\n",
+            between_calls: BETWEEN_CALLS,
         })
+        .with_layout(super::calls_layout(BETWEEN_CALLS))
         .opens_turn("<｜Assistant｜>")
 }
 
@@ -589,7 +596,8 @@ mod tests {
             }})
         );
         // `required` with parallel calls allowed: the template's newline before every call after
-        // the first, and nothing before the first.
+        // the first, and nothing before the first. The layout says that text, so the tag takes
+        // the blocks alone, back to back: it has no trigger, and no words stand after a block.
         let more = deepseek_v3()
             .grammar_for(
                 std::slice::from_ref(&tool),
@@ -603,8 +611,19 @@ mod tests {
             )
             .expect("a tag")
             .payload();
+        // The thought's close may stand once, before the first block; a later block opens by
+        // the block's opener alone.
         assert_eq!(
-            more["format"]["tags"][0]["content"],
+            more["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        let more = &more["format"]["elements"][1];
+        assert_eq!(more["type"], "tags_with_separator");
+        assert_eq!(more["separator"], "");
+        assert_eq!(more["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+        assert_eq!(more["tags"][1], value!(null));
+        assert_eq!(
+            more["tags"][0]["content"],
             value!({"type": "sequence", "elements": [
                 one_call,
                 {"type": "star", "content": {"type": "sequence", "elements": [

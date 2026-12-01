@@ -10,7 +10,8 @@ cargo bench -p smg-grand-central --locked --bench decision
 
 - `--bench` names one target of the tables below. Each is a `[[bench]]` entry of the crate's manifest.
 - Some targets need a Cargo feature, which their rows name. Add `--features` with that name.
-- `in_process` and `decide_stream` are programs of their own. The first takes arguments and the second reads environment variables: the head of each file lists them.
+- `in_process`, `decide_stream`, `asked_placing`, `asked_answered` and `asked_decode` are programs of their own. The second reads environment variables and the others take arguments: the head of each file lists them.
+- The `in_process` cells named `host_...` and `pair_host_...` add a stage of the host's own to a preset. [What a stage costs](extending.md#what-a-stage-costs) reads them.
 - Every other target runs under Criterion. A filter after `--` is a regular expression: only the rows whose ids match it run.
 - The head of each bench file says what its rows time.
 
@@ -77,6 +78,9 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 |---|---|
 | `elector` | The election's costs: the fence read before every decision, a holder's renewal, a follower's look, and a decision beside a renewing thread. |
 | `decide_stream` (feature `controller`) | A served controller's decision over loopback. The wire rows (round-trip percentiles, latency at an offered rate, decisions a second) do not run yet. Count cells read allocator calls a decision. |
+| `asked_placing` (feature `client`) | A request its host's own engine decides under a controller, over a session the bench serves: the placing, the kept side and the end told. Read by instructions. |
+| `asked_answered` (feature `client`) | A request the bench's controller answers: the call's two halves with the wait between them, the kept side, its dispatch and its end under the lease. Read by instructions. |
+| `asked_decode` (feature `client`) | A pair's decode asked again of the bench's controller behind its prefill: the call's second half on the kept decode side. Read by instructions. |
 | `kv_adapter` (feature `worker-host`) | A turn's two batches of cache events (its blocks stored, then evicted) through the worker host's adapter, beside the same writes on a bare index. |
 
 ## The gates

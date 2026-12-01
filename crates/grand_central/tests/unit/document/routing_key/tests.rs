@@ -387,3 +387,81 @@ fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
         assert_eq!(whole.client_key != 0, value.is_some());
     }
 }
+
+/// A header's name is kept in the form an HTTP server's map of headers
+/// finds it by where that form's text is the name as the document writes
+/// it. A name the map would write another way, and one it cannot hold,
+/// keep no such form. A reader is asked by the name's own text under each.
+#[test]
+fn a_names_kept_form_reads_as_the_document_writes_it() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let noting = |name: &str| -> Option<&'static [u8]> {
+        asked.borrow_mut().push(name.to_owned());
+        None
+    };
+    let long = "x".repeat(usize::from(u16::MAX) + 1);
+    let names = [
+        "x-smg-routing-key",
+        "X-Smg-Routing-Key",
+        "x routing key",
+        long.as_str(),
+    ];
+    for name in names {
+        assert_eq!(KeptName::of(name).read(name, &noting), None);
+    }
+    assert_eq!(*asked.borrow(), names);
+    #[cfg(feature = "in-process")]
+    {
+        let kept = |name: &str| KeptName::of(name).parsed.is_some();
+        assert!(kept("x-smg-routing-key"));
+        assert!(!kept("X-Smg-Routing-Key"), "the map writes it lowercase");
+        assert!(!kept("x routing key"), "no header's name");
+        assert!(!kept(&long), "past the map's bound");
+    }
+}
+
+/// A reader that finds a header by its kept form alone: by a name's text
+/// it holds nothing.
+#[cfg(feature = "in-process")]
+struct ByForm<'a>(&'a http::HeaderMap);
+
+#[cfg(feature = "in-process")]
+impl<'a> SourceRead<'a> for ByForm<'a> {
+    fn by_name(&self, _: &str) -> Option<&'a [u8]> {
+        None
+    }
+
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.0.get(name).map(http::HeaderValue::as_bytes)
+    }
+}
+
+/// The sources read a request by the kept form of each of their names. A
+/// reader that answers by that form alone hands the routing value, the
+/// client's value and the number a request names its worker by, as a
+/// reader by text hands them.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_sources_read_a_request_by_their_kept_names() {
+    let block = sources(
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"header":"x-forwarded-for","client":true},{"header":"x-smg-target-worker","target":true}]}"#,
+    );
+    let carried = [
+        ("x-smg-routing-key", "conv-1"),
+        ("x-forwarded-for", "10.0.0.1"),
+        ("x-smg-target-worker", "3"),
+    ];
+    let mut map = http::HeaderMap::new();
+    for (name, value) in carried {
+        let name = http::HeaderName::from_static(name);
+        map.insert(name, http::HeaderValue::from_static(value));
+    }
+    let by_text = |name: &str| map.get(name).map(http::HeaderValue::as_bytes);
+    let kept = ByForm(&map);
+    let session = block.session(&kept, None);
+    assert_eq!(session.map(|(_, text)| text), Some("conv-1"));
+    assert_eq!(session, block.session(&by_text, None));
+    assert_eq!(block.client(&kept), Some("10.0.0.1"));
+    assert_eq!(block.client(&kept), block.client(&by_text));
+    assert_eq!(block.target_by(&kept), Some(Some(3)));
+}

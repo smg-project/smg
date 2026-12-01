@@ -20,7 +20,7 @@ use tonic::{
 };
 use tonic_prost::ProstCodec;
 
-use super::{unanswered, Call, RpcStatus, Service, Shared};
+use super::{unanswered, Call, Follows, RpcStatus, Service, Shared};
 use crate::{
     service::{
         controller,
@@ -62,6 +62,15 @@ mod step_down;
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
+
+impl Shared {
+    /// This state's words to the election go through `door`, with no
+    /// election thread behind it: a case's own, for what a standby says
+    /// there. A second door changes nothing.
+    pub(in crate::service::controller) fn told_through(&self, door: election::ElectionNotifier) {
+        let _ = self.election.set(door);
+    }
+}
 
 /// A candidate over a lease of its own, the election's writer and one
 /// listener's service over that candidate's fence.
@@ -910,10 +919,43 @@ async fn a_watch_ends_at_a_role_told_after_its_open_and_at_none_before() {
     assert_eq!(service.shared.leading(Instant::now()), Some(1));
 }
 
+impl Follows {
+    /// The reader over `lead` and `lag`, for a case of a watch that builds
+    /// its stream's source itself.
+    pub(in crate::service::controller) fn of(
+        lead: election::Leadership,
+        lag: Arc<Lag>,
+    ) -> Arc<Self> {
+        Arc::new(Self { lead, lag })
+    }
+
+    /// The leader's address that `refused` names; empty where it names
+    /// nobody. `refused` reads as the refusal of a watch by a replica that
+    /// does not lead and is not synced: `UNAVAILABLE` and that refusal's
+    /// words. Its details say both again beside one `NotLeader`.
+    pub(in crate::service::controller) fn named_by(refused: &tonic::Status) -> String {
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (Code::Unavailable, super::NOT_SYNCED)
+        );
+        let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
+        assert_eq!(
+            (details.code, details.message.as_str()),
+            (Code::Unavailable as i32, super::NOT_SYNCED)
+        );
+        let [detail] = details.details.as_slice() else {
+            panic!("one detail: {details:?}");
+        };
+        let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
+        named.leader_address
+    }
+}
+
 /// A standby serves the watch while it is synced with its leader's log:
 /// from the frame that left it at its leader's head, until that sync is
 /// forgotten. One that is not synced refuses the open and names the
-/// leader its last sight of the lease names. A watch it opened stands.
+/// leader its last sight of the lease names. A watch it opened ends by
+/// that same refusal.
 #[tokio::test]
 async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
     let (_elector, standing, service, writer) = service_written(&[Scope::Gateway]);
@@ -921,16 +963,8 @@ async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
     let watch = || from("gateway-a", proto::WatchWorkersRequest::default());
     let not_synced = async || {
         let refused = service.watch_workers(watch()).await.expect_err("refused");
-        assert_eq!(
-            (refused.code(), refused.message()),
-            (Code::Unavailable, super::NOT_SYNCED)
-        );
-        let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
-        let [detail] = details.details.as_slice() else {
-            panic!("one detail: {details:?}");
-        };
-        let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
-        assert_eq!(named.leader_address, "10.0.0.8:30100");
+        assert_eq!(Follows::named_by(&refused), "10.0.0.8:30100");
+        refused
     };
     not_synced().await;
 
@@ -951,11 +985,19 @@ async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
     );
 
     // The lease names another leader's term: the standby's loop forgets
-    // the sync, and the next open is refused until that leader's frame.
+    // the sync. The next open is refused until that leader's frame, and
+    // the open watch ends as that open is refused: one status.
     writer.forget();
-    not_synced().await;
-    let idle = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
-    assert!(idle.is_err(), "the open watch stands: {idle:?}");
+    let refused = not_synced().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("a last word within five seconds")
+        .expect("the stream is open")
+        .expect_err("a status ends the watch");
+    assert_eq!(
+        (ended.code(), ended.message(), ended.details()),
+        (refused.code(), refused.message(), refused.details())
+    );
 }
 
 /// A watch that names two models is told the rows of both and no third
@@ -1305,8 +1347,9 @@ fn a_follower_says_its_lag_and_reads_synced_under_the_bound() {
     writer.applied(at);
     // The lag holds the frame's instant at a whole microsecond: read
     // from that instant, the bound is met to the nanosecond.
-    let at = at - service.shared.lag.age(at).expect("a frame applied");
-    let within = service.shared.lag.within();
+    let lagged = &service.shared.follows.lag;
+    let at = at - lagged.age(at).expect("a frame applied");
+    let within = lagged.within();
     let lag = |info: &proto::LeaderInfo| info.sync.map(|sync| sync.replication_lag_ms);
     let under = service.leader_info(at + within - Duration::from_millis(1));
     assert!(under.synced);

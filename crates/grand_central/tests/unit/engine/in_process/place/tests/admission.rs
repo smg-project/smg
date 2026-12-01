@@ -4,7 +4,10 @@
 //! decisions at most, and which workers its later decisions are held to.
 
 use super::*;
-use crate::{engine::sticky_sessions::SessionVerdict, tracking::lease::LeaseId};
+use crate::{
+    engine::sticky_sessions::SessionVerdict, policies::round_robin::RoundRobin,
+    tracking::lease::LeaseId,
+};
 
 /// A worker can be sent to while it is ready and its circuit breaker lets
 /// requests through: either one alone holds a send back. The overload veto
@@ -1031,35 +1034,272 @@ fn a_rule_that_takes_no_worker_reads_its_lists_records_for_a_demand_alone() {
     }
 }
 
-/// A KNOWN DIFFERENCE, AS IT STANDS: one set of workers turns two
-/// rotations where two roads reach it. Three workers, the second not
-/// ready, and a rule that refuses the second. Under the preset, a request
-/// with no rule whose turn lands on the second goes to the rotation of
-/// the two others as the short path's pass names them, and a ruled
-/// request goes to the rotation of the same two as the whole decision
-/// names them. A request with no rule, a ruled one, one with no rule and
-/// two ruled ones read the first, the third, the first, the first, the
-/// third. Each rotation is even, so the shares are.
+/// One set of workers turns one rotation where a request with no rule and
+/// a ruled one reach it. Three workers, the second not ready, and a rule
+/// that refuses the second. A request with no rule whose turn lands on
+/// the second goes to the rotation of the two others, and a ruled request
+/// goes to the rotation of the same two. Under the preset both go by the
+/// short path's pass, which names a set by its workers; under a profile
+/// that scores a whole decision decides both, and names it by its rows. A
+/// request with no rule, a ruled one, one with no rule and two ruled ones
+/// read the first, the third, the first, the third, the first, on each of
+/// round robin's roads.
 ///
 /// The gateway's classic selection turns one rotation for both, and
-/// reads the first, the third, the first, the third, the first
-/// (`model_gateway/src/policies/round_robin.rs`). Under a profile that
-/// scores, a whole decision decides both requests, and the engine reads
-/// classic's five. A cure of the preset's road turns this case.
+/// reads the same five (`model_gateway/src/policies/round_robin.rs`).
 #[test]
-fn one_set_of_workers_turns_two_rotations_where_two_roads_reach_it() {
+fn a_ruled_request_and_a_refused_turn_turn_one_rotation_of_their_workers() {
     let classic = [0, 2, 0, 2, 0];
-    let stands = [0, 2, 0, 0, 2];
-    let reads = [stands, classic, stands];
-    for ((road, fresh), five) in turning().into_iter().zip(reads) {
+    for (road, fresh) in turning() {
         let list = pool(3);
         list[1].set_status(WorkerStatus::NotReady);
         let members = PublishedList::new(Arc::clone(&list));
         let engine = fresh();
         let placed = |ruled: bool| placed_under(engine, &list, &members, ruled.then_some(1));
         let read = [false, true, false, true, true].map(placed);
+        assert_eq!(read, classic, "{road}");
+    }
+}
+
+/// One set of workers turns one rotation on both of its roads. Three
+/// workers, and a rule that refuses the second. Under the preset, a ruled
+/// request's first attempt is one pick among the two others, by the short
+/// path's pass. A ruled retry that tried the second is decided whole
+/// among the same two. The pass names their set as the whole decision
+/// names the rows it kept, by each one's id and DP rank, so the two turn
+/// one rotation. A first attempt, a retry, a first attempt and two
+/// retries read the third, the first, the third, the first, the third,
+/// on each of round robin's roads.
+///
+/// The gateway's classic selection turns one rotation for both too
+/// (`model_gateway/src/policies/round_robin.rs`): from its second turn on
+/// it reads the same five.
+#[test]
+fn a_ruled_first_attempt_and_a_ruled_retry_turn_one_rotation_of_their_workers() {
+    let five = [2, 0, 2, 0, 2];
+    for (road, fresh) in turning() {
+        let list = pool(3);
+        let members = PublishedList::new(Arc::clone(&list));
+        let engine = fresh();
+        let second = worker_id(list[1].as_ref());
+        let admits = |worker: &dyn Worker| worker_id(worker) != second;
+        let tried = [second];
+        let placed = |retry: bool| {
+            let request = PlaceRequest {
+                attempt: u8::from(retry),
+                tried: if retry { &tried[..] } else { &[] },
+                admits: Some(&admits),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let placement = engine.place(&request).expect("a placement");
+            let at = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+            list.iter().position(at).expect("a worker of the list")
+        };
+        let read = [false, true, false, true, true].map(placed);
         assert_eq!(read, five, "{road}");
     }
+}
+
+/// A ruled request that was held to the workers its rule takes is one
+/// pick among them where a plain request of its place is one pick: no
+/// request is made for it, so its placement names no routing value, as a
+/// plain request's names none. Under the preset with a routing key by
+/// the request's own id on its binding, a request with no rule and one
+/// whose rule refuses the second of four workers are each placed with no
+/// value named. With a scorer behind the picker a whole decision decides
+/// both, and each placement names the request's id.
+#[test]
+fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
+    fn keyed_by_id(scored: bool) -> &'static InProcess {
+        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+        document.generation = 1;
+        let rid = KeySourceSpec {
+            rid: true,
+            ..KeySourceSpec::default()
+        };
+        document.bindings[0].routing_key = Some(RoutingKeySpec {
+            sources: vec![rid],
+            strip_lineage: false,
+        });
+        if scored {
+            let profile = document.profiles.get_mut("round_robin");
+            profile
+                .expect("the preset's profile")
+                .score
+                .push("least-load".into());
+        }
+        hosted(engine_of(&document))
+    }
+    for scored in [false, true] {
+        let engine = keyed_by_id(scored);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let second = worker_id(list[1].as_ref());
+        let admits = |worker: &dyn Worker| worker_id(worker) != second;
+        let named = |admits: Option<WorkerRule<'_>>| {
+            let request = PlaceRequest {
+                request_id: Some("request-1"),
+                admits,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let placement = engine.place(&request).expect("a placement");
+            let refused = admits.is_some() && placement.id() == second;
+            assert!(!refused, "scored {scored}: the rule refuses the second");
+            placement.routing_key.map(str::to_owned)
+        };
+        let id = scored.then(|| "request-1".to_owned());
+        for _ in 0..4 {
+            assert_eq!(named(None), id, "no rule, scored {scored}");
+            assert_eq!(named(Some(&admits)), id, "a rule, scored {scored}");
+        }
+    }
+}
+
+/// A host's own picker that takes turns and places by itself: the
+/// crate's rotation under another name, with the trait's default pick
+/// among a set ([`Picker::pick_among`]), which takes the first.
+#[derive(Debug, Default)]
+struct HostTurns(RoundRobin);
+
+impl Lifecycle for HostTurns {}
+
+impl Picker for HostTurns {
+    fn name(&self) -> &'static str {
+        "host-turns"
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    fn takes_turns(&self) -> bool {
+        true
+    }
+
+    fn pick_alone(
+        &self,
+        pool: &PoolWord<'_>,
+        keep: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        self.0.pick_alone(pool, keep)
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        self.0.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// The pick among a rule's workers is the crate's own rotation's alone.
+/// A host's own picker that takes turns and keeps the default pick among
+/// a set has its ruled requests decided whole, as before, and its own
+/// `pick` turns them: over three workers with the first refused, six
+/// such requests go to the second and the third turn about. By the
+/// default every one of them would go to the second.
+#[test]
+fn a_hosts_own_picker_that_takes_turns_still_turns_its_ruled_requests() {
+    let mut stages = StageRegistry::builtin();
+    let added = stages.picker("host-turns", || Box::new(HostTurns::default()));
+    added.expect("a free name");
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("round_robin");
+    profile.expect("the preset's profile").pick = "host-turns".into();
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the stages hold the picker")));
+    let handle = engine.spec();
+    let alone = matches!(handle.place_for(MODEL, Phase::Single), Place::Alone(_));
+    assert!(alone, "one pick decides a plain request's place");
+    assert!(handle.engine().some_take_turns(), "the picker takes turns");
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let six: Vec<usize> = (0..6)
+        .map(|_| placed_under(engine, &list, &members, Some(0)))
+        .collect();
+    assert_eq!(six[0], 3 - six[1], "the second and the third: {six:?}");
+    assert_eq!(six[..2], six[2..4], "turn about: {six:?}");
+    assert_eq!(six[..2], six[4..], "turn about: {six:?}");
+}
+
+/// A rule that takes a worker when it is asked of the list and refuses
+/// it as the pick of a request held ahead places no request on it: the
+/// pick's answer stands. Under the preset, over three workers with the
+/// first refused, the pick among the two others is the third. The rule
+/// refuses it there, the call's next ask is decided whole among the
+/// workers the hold kept, past the third, and the request goes to the
+/// second. The rule pays five calls: the list's three, the pick, and the
+/// second decision's target.
+#[test]
+fn a_held_pick_its_rule_refuses_is_decided_again_among_the_workers_held() {
+    let engine = hosted(preset("round_robin"));
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let id = |at: usize| worker_id(list[at].as_ref());
+    let asked = RefCell::new(Vec::new());
+    // Call 4 is the pick's: the rule refuses whichever worker it is.
+    let admits = |worker: &dyn Worker| {
+        asked.borrow_mut().push(worker_id(worker));
+        asked.borrow().len() != 4 && worker_id(worker) != id(0)
+    };
+    let placed = placed_by(engine, &list, &members, Some(&admits));
+    assert_eq!(placed, 1, "the worker the pick did not name");
+    let calls = [0, 1, 2, 2, 1].map(id);
+    assert_eq!(*asked.borrow(), calls, "the list, the pick, the target");
+}
+
+/// Under a document none of whose pickers takes turns, a ruled request's
+/// call opens no hold: the build's mark says so in one read
+/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)),
+/// and the request goes to its first ask at once. Its rule is still asked
+/// of its pick, and decides. Under `passthrough`, whose every pick is the
+/// list's first worker, a rule that refuses that worker is asked of the
+/// pick, then of the list's four workers, then of the pick of the second
+/// decision, which is held to the workers it takes: the request goes to
+/// the second worker. Under `random` no request of sixty-four goes to the
+/// refused worker, and each one's last call of the rule is of the worker
+/// it goes to.
+#[test]
+fn a_rule_is_asked_of_the_pick_where_no_picker_of_the_document_takes_turns() {
+    for policy in ["passthrough", "random"] {
+        let engine = hosted(preset(policy));
+        let turns = engine.spec().engine().some_take_turns();
+        assert!(!turns, "{policy}: no picker of the document takes turns");
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        let id = |at: usize| worker_id(list[at].as_ref());
+        let asked = RefCell::new(Vec::new());
+        let admits = |worker: &dyn Worker| {
+            asked.borrow_mut().push(worker_id(worker));
+            worker_id(worker) != id(0)
+        };
+        if policy == "passthrough" {
+            let placed = placed_by(engine, &list, &members, Some(&admits));
+            assert_eq!(placed, 1, "{policy}");
+            let calls: Vec<_> = [0].into_iter().chain(0..4).chain([1]).map(id).collect();
+            assert_eq!(*asked.borrow(), calls, "{policy}: the pick first");
+            continue;
+        }
+        for turn in 0..64 {
+            let placed = placed_by(engine, &list, &members, Some(&admits));
+            assert_ne!(placed, 0, "{policy}, turn {turn}");
+            assert_eq!(asked.borrow().last(), Some(&id(placed)), "{policy}");
+        }
+    }
+    // A document one of whose pickers takes turns is marked, though the
+    // model's own does not: its call asks that picker's word of the model.
+    let mixed = beside("random", "round_robin");
+    assert!(mixed.spec().engine().some_take_turns());
 }
 
 /// The time a hold ahead of the first decision takes is the request's:

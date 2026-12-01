@@ -117,6 +117,12 @@ pub struct Answer {
     /// request asks for logprobs too, as the engine computes the row only
     /// then; one that does not is refused.
     pub token_id_logprobs: Option<Vec<f32>>,
+    /// How long the call is held before it is answered (`stall_ms`): its
+    /// first frame comes behind the hold, with the head of the response on
+    /// the gRPC and HTTP wires, and so does the status of an answer that
+    /// states one. A call of several choices is held for the longest of
+    /// its answers.
+    pub stall: Duration,
     /// The pause before every frame but the first.
     pub delay: Duration,
     /// Tokens per frame.
@@ -234,6 +240,16 @@ pub struct Scripted {
 }
 
 impl Answer {
+    /// How long a call of `answers` is held before it is answered: the
+    /// longest stall among them.
+    pub(crate) fn stall_of(answers: &[Answer]) -> Duration {
+        answers
+            .iter()
+            .map(|answer| answer.stall)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Read one answer from its JSON object:
     ///
     /// ```json
@@ -242,7 +258,7 @@ impl Answer {
     ///  "finish_reason": "stop", "matched_stop": 2 | "</s>",
     ///  "cached_tokens": 0, "prompt_tokens": 12, "completion_tokens": 3,
     ///  "logprobs": [-0.1, ...],
-    ///  "token_id_logprobs": [-0.2, ...], "delay_ms": 0, "chunk_tokens": 1,
+    ///  "token_id_logprobs": [-0.2, ...], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1,
     ///  "chunks": [2, 1], "status": {"code": 3, "message": "...", "trailers": {}}}
     /// ```
     ///
@@ -275,6 +291,7 @@ impl Answer {
             "completion_tokens",
             "logprobs",
             "token_id_logprobs",
+            "stall_ms",
             "delay_ms",
             "chunk_tokens",
             "chunks",
@@ -467,6 +484,7 @@ impl Answer {
                 return Err(format!("token_id_logprobs: expected an array, got {other}"))
             }
         };
+        let stall = Duration::from_millis(count("stall_ms")?.unwrap_or(0));
         let delay = Duration::from_millis(count("delay_ms")?.unwrap_or(0));
         let chunk_tokens = match count("chunk_tokens")? {
             None => 1,
@@ -561,6 +579,7 @@ impl Answer {
                 logprobs,
                 sampled_logprobs,
                 token_id_logprobs,
+                stall,
                 delay,
                 chunk_tokens,
                 chunks,
@@ -1392,10 +1411,11 @@ pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>>
 
 /// Why a request with `prompt_ids` that asks `ask` beyond them and found
 /// nothing fails, once the process's store holds a recording: the key it
-/// missed, and whether its prompt is recorded asked otherwise. `None` while
+/// missed, and whether its prompt is recorded asked otherwise, in words and
+/// as the fact (the log of such a request says what it asked). `None` while
 /// the store holds no recording: the request goes on to the engine.
 #[cold]
-pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
+pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
     let store = store();
     if !store.recorded {
         return None;
@@ -1405,7 +1425,7 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         held.strip_prefix(key.as_str())
             .is_some_and(|ask| ask.starts_with('/'))
     });
-    Some(format!(
+    let why = format!(
         "mock-worker: no recorded answer under the key {}: {}",
         asked_key(&key, ask),
         if prompt {
@@ -1414,7 +1434,8 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         } else {
             "this prompt is not in the record file"
         }
-    ))
+    );
+    Some((why, prompt))
 }
 
 /// A worker that started, by name (`grpc:<port>`, `http:<port>`,
@@ -1849,6 +1870,32 @@ mod tests {
     }
 
     #[test]
+    fn a_long_run_of_one_token_is_one_frame_under_a_chunk_of_its_length() {
+        let run = serde_json::json!({"output_ids": vec![65_533; 131_072], "chunk_tokens": 131_072});
+        let answer = Answer::parse(&run).expect("a long run").answer;
+        let frames = answer.chunk_frames();
+        assert_eq!(frames.len(), 1);
+        let frame = frames.first().expect("one frame");
+        assert_eq!(frame.ids.len(), 131_072);
+        assert!(frame.last);
+    }
+
+    #[test]
+    fn a_stall_is_read_in_milliseconds_and_a_call_takes_the_longest() {
+        let held = parse(r#"{"output_ids": [1], "stall_ms": 250}"#)
+            .expect("a stalled answer")
+            .answer;
+        assert_eq!(held.stall, Duration::from_millis(250));
+        let plain = parse(r#"{"output_ids": [1]}"#).expect("an answer").answer;
+        assert_eq!(plain.stall, Duration::ZERO);
+        assert_eq!(
+            Answer::stall_of(&[plain.clone(), held, plain]),
+            Duration::from_millis(250)
+        );
+        assert_eq!(Answer::stall_of(&[]), Duration::ZERO);
+    }
+
+    #[test]
     fn frames_cut_the_output_by_chunk_tokens_and_carry_what_aligns() {
         let answer = parse(
             r#"{"output_ids": [10, 11, 12], "output_text": ["a", "b", "c"], "logprobs": [-1, -2, -3], "chunk_tokens": 2}"#,
@@ -2208,6 +2255,55 @@ mod tests {
             .load(&path)
             .expect_err("a script line is keyed by its prompt, never by a text")
             .contains("needs key or input_ids"));
+    }
+
+    /// Per-piece logprobs align with the ids of an encoded text only where
+    /// the pieces were tokens: more logprobs than the encode gives ids are
+    /// refused with both counts, as fewer are (the case below).
+    #[test]
+    fn more_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        let pieces: Vec<String> = "hello world".chars().map(|c| format!("\"{c}\"")).collect();
+        let (count, pieces) = (pieces.len(), pieces.join(","));
+        assert!(ids < count, "fewer ids than characters");
+        let logprobs = vec!["-0.5"; count].join(",");
+        let line = format!(r#"{{"output_text": [{pieces}], "logprobs": [{logprobs}]}}"#);
+        let refused = parse(&line)
+            .expect("an answer of a piece a character")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that outnumber the encoded ids are refused");
+        let counts = format!("{count} logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
+    /// Fewer logprobs than the encode gives ids are refused the same way: a
+    /// text of one piece that encodes to two ids holds one logprob.
+    #[test]
+    fn fewer_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("Hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        assert!(ids > 1, "more ids than the one logprob");
+        let refused = parse(r#"{"output_text": "Hello world", "logprobs": [-0.5]}"#)
+            .expect("an answer of one piece")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that fall short of the encoded ids are refused");
+        let counts = format!("1 logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
     }
 
     #[test]

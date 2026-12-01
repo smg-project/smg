@@ -9,7 +9,6 @@ pub mod backend_client; // Polymorphism over gRPC vs ZMQ transports
 pub mod client; // Used by core/
 pub(crate) mod common;
 pub(crate) mod context;
-pub(crate) mod harmony;
 pub(crate) mod mode;
 pub(crate) mod multimodal;
 pub(crate) mod pipeline;
@@ -48,9 +47,18 @@ pub use common::stages::SelectionBench;
 pub mod zmq_client; // ZMQ backend adapter behind the vLLM client surface
 
 // Re-export for convenience
-pub use harmony::detector::is_harmony_card;
 pub use multimodal::worker as worker_media;
 pub use proto_wrapper::{MultimodalData, TensorBytes};
+
+/// Whether a model card describes a model of the Harmony response format: an architecture
+/// `GptOssForCausalLM`, the Hugging Face model type `gpt_oss`, or an id that contains
+/// `gpt-oss` (any case), which are the facts the Symphony registry marks that table by. `pub`
+/// so that the Python binding reads a checkpoint's `config.json` by the rule serving reads a
+/// worker's cards by.
+pub fn is_harmony_card(architectures: &[String], hf_model_type: Option<&str>, id: &str) -> bool {
+    symphony::formats::table_for_card(architectures, hf_model_type, id)
+        == Some(symphony::formats::Table::GptOss)
+}
 
 fn validate_text_only_output(request: &ChatCompletionRequest) -> Result<(), Box<Response>> {
     match text_only_output_refusal(request) {

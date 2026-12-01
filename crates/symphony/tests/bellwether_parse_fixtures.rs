@@ -119,8 +119,10 @@ use serde::Deserialize;
 use symphony::{
     adapt,
     formats::{for_model, groups, table_for, Table},
-    CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Input, ParseError,
-    Parser, Text, TokenSpan,
+    grammar::Options,
+    shape::CallLayout,
+    Bound, CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Grammar,
+    Input, ParseError, Parser, Text, TokenSpan,
 };
 
 const FIXTURES_ENV: &str = "BELLWETHER_FIXTURES";
@@ -1486,6 +1488,43 @@ fn every_recorded_models_text_after_the_thoughts_close_is_the_registrys() {
 /// The tags a call of the Qwen3 table and of its tagged form stands between, one pair a call.
 const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
 
+/// The texts a call of `format` stands between where every call has a tag of its own, as the
+/// table's tag writes them: the text that opens a call in free text, and the table's terminal
+/// that tag ends with. None for a table whose tag does not open in free text or ends with no
+/// terminal of the table (a call the end of its arguments closes), and for one whose tag is
+/// written from its layout: such a call begins with its lead, which holds the call's name, so
+/// what stands between two of them is no fixed text.
+fn call_tags(format: &Format) -> Option<(String, String)> {
+    if format
+        .layout()
+        .is_some_and(|layout| layout.call != CallLayout::default())
+    {
+        return None;
+    }
+    let tool: Tool = serde_json::from_value(serde_json::json!({
+        "type": "function",
+        "function": {"name": "f"},
+    }))
+    .ok()?;
+    let mut tag = format.grammar_for(&[tool], Options::default())?;
+    // The tags stand last, behind what the table writes before them.
+    while let Grammar::Sequence(parts) = tag {
+        tag = parts.into_iter().next_back()?;
+    }
+    let Grammar::TriggeredTags { triggers, tags, .. } = tag else {
+        return None;
+    };
+    let end = match &tags.first()?.end {
+        Bound::Text(text) => text,
+        Bound::Texts(texts) => texts.first()?,
+    };
+    let close = format
+        .terminal_texts()
+        .filter(|terminal| !terminal.is_empty() && end.ends_with(terminal))
+        .max_by_key(|terminal| terminal.len())?;
+    Some((triggers.into_iter().next()?, close.to_string()))
+}
+
 /// The text between two calls of one turn, read from each recorded model's recorded
 /// `calls-parallel-two` (`parse/common.jsonl`, the reference's `text`: the oracle's rendering of
 /// the assistant turn that made the two calls), or from its rendered
@@ -1493,9 +1532,10 @@ const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
 /// history holds such a turn) where the tree holds no such recorded turn, is one the tag of a
 /// required turn takes there: the registry's for the model (the layout's text between calls),
 /// that text twice, or nothing, since the tag takes that text after a call once or twice or
-/// leaves it out. The models of the Qwen3
-/// table and of its tagged form are read, the groups with a template of their own
-/// ([`MEASURED_AFTER`]) among them. Skipped where the tree is not given; a model the tree has not
+/// leaves it out. The models of every table whose layout says such a text and whose calls each
+/// stand in a tag of their own ([`call_tags`]) are read, the groups with a template of their own
+/// ([`MEASURED_AFTER`]) among them; a turn whose calls stand in one block holds no two such tags
+/// and is not read. Skipped where the tree is not given; a model the tree has not
 /// recorded and a table whose layout says no text between calls are not read; a tree under which
 /// nothing is read fails, and so does a measured group the tree records but this test cannot
 /// read.
@@ -1504,7 +1544,7 @@ const CALL_TAGS: (&str, &str) = ("<tool_call>", "</tool_call>");
     clippy::print_stderr,
     reason = "the skip notice and the count are test diagnostic output"
 )]
-fn every_recorded_qwen3_models_text_between_two_calls_is_one_its_tag_takes() {
+fn every_recorded_models_text_between_two_calls_is_one_its_tag_takes() {
     let Some(root) = std::env::var_os(FIXTURES_ENV).map(PathBuf::from) else {
         eprintln!(
             "skipping: {FIXTURES_ENV} is not set; \
@@ -1512,14 +1552,10 @@ fn every_recorded_qwen3_models_text_between_two_calls_is_one_its_tag_takes() {
         );
         return;
     };
-    let (open, close) = CALL_TAGS;
     let (mut read, mut none, mut twice, mut wrong) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (slug, _) in MODELS {
         let model = model_of(slug);
-        if !matches!(table_for(&model), Some(Table::Qwen3 | Table::Qwen3Tagged)) {
-            continue;
-        }
         let format = for_model(&model).unwrap_or_else(|| panic!("{slug}: not in the registry"));
         let Some(expected) = format
             .layout()
@@ -1527,37 +1563,31 @@ fn every_recorded_qwen3_models_text_between_two_calls_is_one_its_tag_takes() {
         else {
             continue;
         };
+        let Some((open, close)) = call_tags(&format) else {
+            continue;
+        };
+        let (open, close) = (open.as_str(), close.as_str());
         // The recorded turn first: it holds the calls alone, where a rendered prompt shows the
         // tags in its template's instructions too.
         let sets = [
-            (
-                "the recorded two calls",
-                "parse",
-                "/parse/calls-parallel-two",
-            ),
-            (
-                "the rendered history of two calls",
-                "render",
-                "/render/tools-history-parallel-calls",
-            ),
+            ("parse", "/parse/calls-parallel-two"),
+            ("render", "/render/tools-history-parallel-calls"),
         ]
-        .map(|(source, kind, suffix)| {
+        .map(|(kind, suffix)| {
             let sets = sets_of(&root, slug, kind).unwrap_or_else(|e| panic!("{e}"));
-            (source, sets, suffix)
+            (sets, suffix)
         });
-        if sets.iter().all(|(_, sets, _)| sets.is_none()) {
+        if sets.iter().all(|(sets, _)| sets.is_none()) {
             continue;
         }
-        let between = sets.into_iter().find_map(|(source, sets, suffix)| {
+        let [recorded, rendered] = sets.map(|(sets, suffix)| {
             let text = fs::read_to_string(sets?.dir.join("common.jsonl")).ok()?;
-            let text = text
-                .lines()
+            text.lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .find(|case| case["id"].as_str().is_some_and(|id| id.ends_with(suffix)))
-                .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))?;
-            let between = between_the_last_two_calls(&text, open, close)?;
-            Some((source, between.to_string()))
+                .and_then(|case| case["reference"]["text"].as_str().map(str::to_string))
         });
+        let between = between_two_calls_of(recorded.as_deref(), rendered.as_deref(), open, close);
         let Some((source, between)) = between else {
             // A measured group the tree records must be read: a rendering that cannot be read
             // as this test reads it would leave its text unchecked without a word.
@@ -1612,9 +1642,83 @@ fn between_the_last_two_calls<'a>(text: &'a str, open: &str, close: &str) -> Opt
         .then(|| &text[first + close.len()..second])
 }
 
+/// The text between two calls of a model and where it stands: in its recorded turn where the
+/// tree holds one, in its rendered history where the tree holds none. A recorded turn that holds
+/// no two calls has them in one block and is not read in the prompt instead: a prompt whose
+/// instructions show the block's tags would give what stands from their close to the turn's
+/// block as a text between two calls.
+fn between_two_calls_of<'a>(
+    recorded: Option<&'a str>,
+    rendered: Option<&'a str>,
+    open: &str,
+    close: &str,
+) -> Option<(&'static str, &'a str)> {
+    let (source, text) = recorded
+        .map(|text| ("the recorded two calls", text))
+        .or_else(|| rendered.map(|text| ("the rendered history of two calls", text)))?;
+    Some((source, between_the_last_two_calls(text, open, close)?))
+}
+
+#[test]
+fn a_recorded_turn_of_one_block_is_not_read_in_the_prompt_instead() {
+    // The tags of a table whose calls stand in one block are the block's: its recorded turn
+    // holds one pair of them, and its prompt shows them in the template's instructions too.
+    let (open, close) = ("<calls>", "</calls>");
+    let recorded = "<calls>\n<call>a</call>\n<call>b</call>\n</calls>";
+    let rendered = format!("Print <calls> first and </calls> last.<user>hi<assistant>{recorded}");
+    assert_eq!(
+        between_the_last_two_calls(&rendered, open, close),
+        Some(" last.<user>hi<assistant>"),
+        "the prompt alone reads as two calls"
+    );
+    assert_eq!(
+        between_two_calls_of(Some(recorded), Some(&rendered), open, close),
+        None
+    );
+    // Where the tree holds no recorded turn the rendered history is the one read, and the
+    // recorded turn where it holds both.
+    let (open, close) = CALL_TAGS;
+    let recorded = "<tool_call>a</tool_call>\n<tool_call>b</tool_call>";
+    let rendered = format!("<assistant>{recorded}<user>hi<assistant>");
+    assert_eq!(
+        between_two_calls_of(None, Some(&rendered), open, close),
+        Some(("the rendered history of two calls", "\n"))
+    );
+    assert_eq!(
+        between_two_calls_of(Some(recorded), Some(&rendered), open, close),
+        Some(("the recorded two calls", "\n"))
+    );
+    assert_eq!(between_two_calls_of(None, None, open, close), None);
+}
+
 #[test]
 fn the_text_between_two_calls_is_read_between_the_last_calls_tags() {
     let (open, close) = CALL_TAGS;
+    // The tags a table's calls are read by are its own: these two for the Qwen3 tables.
+    for table in [Table::Qwen3, Table::Qwen3Tagged] {
+        assert_eq!(
+            call_tags(&table.format()),
+            Some((open.to_string(), close.to_string())),
+            "{}",
+            table.name()
+        );
+    }
+    // A table whose tag is written from its layout has no such pair, whatever text it says.
+    for table in [Table::MuseSpark, Table::KimiK2] {
+        assert_eq!(call_tags(&table.format()), None, "{}", table.name());
+    }
+    // Every other table whose layout says that text and whose calls each stand in a tag built
+    // from its markers has its pair, so the fixture case reads its models and skips none of them
+    // without a word; the calls of `mistral_v13` alone end with no terminal of the table.
+    for table in Table::ALL {
+        let format = table.format();
+        let says = format.layout().is_some_and(|layout| {
+            layout.between_calls.is_some() && layout.call == CallLayout::default()
+        });
+        if says && !matches!(table, Table::MistralV13) {
+            assert!(call_tags(&format).is_some(), "{}", table.name());
+        }
+    }
     let between = |text| between_the_last_two_calls(text, open, close);
     assert_eq!(
         between("<tool_call>\n{\"name\": \"a\"}\n</tool_call>\n<tool_call>\n{\"name\": \"b\"}\n</tool_call>"),

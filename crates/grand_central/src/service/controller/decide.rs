@@ -157,6 +157,13 @@ impl Streams {
             gateway,
         })
     }
+
+    /// The streams each gateway holds open at this replica, as an
+    /// operator's snapshot reads them: one hold of the map's lock, for a
+    /// copy. A stream's open and its end wait there, and no decision does.
+    pub(crate) fn held(&self) -> FxHashMap<GatewayId, u32> {
+        self.open.lock().clone()
+    }
 }
 
 /// One open stream's place among its gateway's, given back at its drop.

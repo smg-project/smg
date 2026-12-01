@@ -596,10 +596,24 @@ async fn an_earlier_prompts_token_less_finish_is_the_bodys_first_frame_and_a_lat
 
 /// The character tokenizer, counting the tokens it decoded (`decoded`): a
 /// test reads how far the reading got when the body handed a frame out.
+/// `eager` counts the eager steps alone; `byte_fallback` is what it says of
+/// its vocabulary.
 #[derive(Default)]
-struct CountsDecodedTokens {
+pub(super) struct CountsDecodedTokens {
     inner: CharacterTokenizer,
-    decoded: AtomicUsize,
+    pub(super) decoded: AtomicUsize,
+    pub(super) eager: AtomicUsize,
+    byte_fallback: bool,
+}
+
+impl CountsDecodedTokens {
+    /// One whose vocabulary says it falls back to bytes.
+    pub(super) fn with_byte_fallback() -> Self {
+        Self {
+            byte_fallback: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Encoder for CountsDecodedTokens {
@@ -619,6 +633,10 @@ impl Encoder for CountsDecodedTokens {
 impl Decoder for CountsDecodedTokens {
     fn decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> anyhow::Result<String> {
         self.inner.decode(ids, skip_special_tokens)
+    }
+
+    fn uses_byte_fallback(&self) -> bool {
+        self.byte_fallback
     }
 
     fn decode_step(
@@ -643,6 +661,7 @@ impl Decoder for CountsDecodedTokens {
         skip_special_tokens: bool,
     ) -> anyhow::Result<Option<String>> {
         self.decoded.fetch_add(1, Ordering::Relaxed);
+        self.eager.fetch_add(1, Ordering::Relaxed);
         self.inner
             .decode_step_eager(token_id, ids, prefix, prefix_index, skip_special_tokens)
     }

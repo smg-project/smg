@@ -191,7 +191,7 @@ pub(crate) enum Line {
     /// whatever its bytes write: a controller's number starts again with
     /// its process. The standing document again is no change.
     #[cfg_attr(
-        not(feature = "client"),
+        not(feature = "follower"),
         expect(
             dead_code,
             reason = "Only a host under a controller reads a pushed document."
@@ -404,7 +404,7 @@ pub fn dry_run_against(
 /// fault held. Nothing is applied, held or counted. It answers the
 /// generation the document validated into, none where it is the standing
 /// document again, and the document as read under its number.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub(crate) fn pushed_against(
     standing: &AppliedSpec,
     stages: &StageRegistry,

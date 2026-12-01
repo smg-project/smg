@@ -2,9 +2,11 @@
 
 mod limit;
 mod named;
+mod overriding;
 mod rows;
 mod ruled;
 mod sessions;
+mod trace_rows;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -1195,4 +1197,36 @@ fn a_prompt_sent_past_a_refused_decode_goes_to_its_encode_requests_pair_again() 
         [(prefill, decode); 16],
         "the pair the prompt was sent to"
     );
+}
+
+/// An encode request is hashed at its making under a document whose prefix
+/// rings alone read a request's hashes, on a lent ring that places its
+/// pair's heads. The making leaves the blocks out for a request over one
+/// list and for a pair's two (`pair::no_block`): it asks nothing of an
+/// encode request's third side.
+#[test]
+fn an_encode_request_a_lent_ring_places_is_hashed_at_its_making() {
+    let document = PolicySpec::epd_presets("round_robin", "prefix_hash", "prefix_hash");
+    let engine = hosted(engine_of(&document.expect("the epd presets")));
+    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let sides = three.workers[0].iter().chain(three.workers[1].iter());
+    let ring = Lent(sides.map(|worker| worker.url().to_owned()).collect());
+    let ids: Vec<u32> = (500..800).collect();
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        },
+        ring: Some(&ring),
+        ..asking(three.lists((&[PLAIN], &[1, 1])), items)
+    };
+    let (hashed, _, places) = lent_ring::stated_of(engine, &request);
+    assert!(places > 0, "the ring places the pair's heads");
+    assert!(hashed > 0, "an encode request is hashed at its making");
 }

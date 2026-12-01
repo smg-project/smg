@@ -30,6 +30,42 @@ fn a_model_whose_last_worker_left_takes_its_partition_with_it() {
     assert_eq!(loads(&scorer), (vec![0, 0, 0], 0));
 }
 
+/// The stage's word of a listed worker follows its index: nobody ahead
+/// of a first listing, a worker from that listing on and while one of
+/// them stays, nobody once the last one left, and a worker again at the
+/// model's next listing. A booking at an issue counts wherever the index
+/// lists its worker.
+#[test]
+fn the_word_of_a_listed_worker_follows_the_index() {
+    let lists = |scorer: &Bucket| scorer.lists.load(atomic::Ordering::SeqCst);
+    let scorer = scorer(NEVER, 1.5, 5);
+    let pool = pool(2);
+    assert!(!lists(&scorer));
+    // An issue ahead of any listing books nothing and lists nobody.
+    book(&scorer, &pool, 0, 9, SECOND);
+    assert!(!lists(&scorer) && scorer.listed.load().is_empty());
+    assert_eq!(led(&scorer, &pool, 0, SECOND), Some(0));
+    assert!(lists(&scorer));
+    book(&scorer, &pool, 1, 100, SECOND);
+    assert_eq!(loads(&scorer), (vec![0, 100], 100));
+    // One of the two leaves: the index lists the other.
+    scorer.on_membership(&Membership::Removed(pool[0].id));
+    assert!(lists(&scorer));
+    book(&scorer, &pool, 1, 40, SECOND);
+    assert_eq!(loads(&scorer), (vec![140], 140));
+    // The last one takes the partition along, and the index lists nobody.
+    scorer.on_membership(&Membership::Removed(pool[1].id));
+    assert!(!lists(&scorer) && scorer.listed.load().is_empty());
+    // The feed names both again, and the model's next decision lists them.
+    for worker in &pool {
+        scorer.on_membership(&Membership::Added(worker.id));
+    }
+    assert_eq!(led(&scorer, &pool, 0, 2 * SECOND), Some(0));
+    assert!(lists(&scorer));
+    book(&scorer, &pool, 1, 70, 2 * SECOND);
+    assert_eq!(loads(&scorer), (vec![0, 70], 70));
+}
+
 /// The feed's walk takes a partition out where its word emptied the
 /// listing, and nowhere else. An entry a decision made and has listed
 /// nobody in yet stays, whatever the word, and that decision lists in

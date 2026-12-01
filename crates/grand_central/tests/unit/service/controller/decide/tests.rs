@@ -71,6 +71,15 @@ const OTHER: &str = "gateway-b";
 const HALF: u32 = WINDOW / 2;
 const MS: Duration = Duration::from_millis(1);
 
+impl Streams {
+    /// One more open stream of `gateway`, as a `Decide` call takes its
+    /// place: for a case of another module that counts the open streams.
+    /// The place goes back at the drop of what this returns.
+    pub(crate) fn opened(self: &Arc<Self>, gateway: crate::store::GatewayId) -> impl Sized {
+        self.place(gateway).expect("a place under the cap")
+    }
+}
+
 /// The inbound side of a stream a case polls by hand.
 type Frames = mpsc::Sender<Result<proto::DecideRequest, Status>>;
 

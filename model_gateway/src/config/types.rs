@@ -45,7 +45,8 @@ pub const TEMPLATE_PARSER: &str = "hf";
 #[serde(rename_all = "lowercase")]
 pub enum ParserChoice {
     /// The tool-call and reasoning parser crates, one parser per model family: the way back
-    /// from the default, for the whole gateway or for one request.
+    /// from the default, for the whole gateway or for one request. A model whose cards mark a
+    /// table is read by that table under either choice.
     Legacy,
     /// Symphony's tables, the default, by one precedence per model
     /// (`routers::grpc::regular::symphony::names::reads`):

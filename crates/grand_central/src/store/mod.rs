@@ -36,11 +36,11 @@
 //!
 //! A decision reads none of the tables behind those entries. The store
 //! derives a [`StoreSnapshot`] from them (each gateway's standing vetoes
-//! and each member's slot, with no row of a worker's facts or status) and
-//! publishes it by pointer swap: `snapshot` holds the read side. Every
-//! world is published under the generation the store holds, which
-//! [`MemoryStore::apply`] alone replaces: a decision reads the world and its
-//! engine in one load.
+//! and, in a controller's build, the members' ids, with no row of a
+//! worker's facts or status) and publishes it by pointer swap: `snapshot`
+//! holds the read side. Every world is published under the generation the
+//! store holds, which [`MemoryStore::apply`] alone replaces: a decision
+//! reads the world and its engine in one load.
 
 pub(crate) mod applied;
 pub(crate) mod encoding;
@@ -55,7 +55,7 @@ pub(crate) mod workers;
 
 #[cfg(test)]
 #[path = "../../tests/unit/store/tests/mod.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub use applied::EngineFaults;
 pub use encoding::{EncodeHandoff, EncodeOffer};
@@ -68,8 +68,8 @@ pub use leases::{
 };
 #[cfg(feature = "controller")]
 pub(crate) use memory::DecodeIssue;
-pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats, Wake};
-pub use snapshot::{OutsideLists, StoreSnapshot, PUBLISH_WINDOW};
+pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats};
+pub use snapshot::StoreSnapshot;
 pub use workers::{
     identity, identity_of, token, HealthPolicy, MembershipChange, Overload, ProviderKey,
     ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,

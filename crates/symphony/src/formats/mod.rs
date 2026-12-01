@@ -51,6 +51,7 @@ pub mod plain;
 pub mod qwen2_5;
 pub mod qwen3;
 pub mod registry;
+pub mod sarashina;
 pub mod seed_oss;
 pub mod steptml;
 pub mod xlam;
@@ -93,17 +94,19 @@ pub use plain::plain;
 pub use qwen2_5::qwen2_5;
 pub use qwen3::qwen3;
 pub use registry::{for_model, for_model_shared, groups, table_for, table_for_card, Table};
+pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
 pub use steptml::steptml;
 pub use xlam::xlam;
 
-/// The one part of its chat template's layout a registry table that thinks carries: the thought
-/// closed by `close`, and `after` written after the close before the content or the first call
-/// (Qwen3's two newlines, GLM 4.6's one, Seed-OSS's one). The structural tags write it, so a
-/// forced call written where the close left the engine begins as the template does there and not
-/// with the call's marker ([`Format::grammar_for`](crate::Format::grammar_for)); parsing does not
-/// read it.
-fn thought_layout(close: &str, after: &str) -> Layout {
+/// The parts of its chat template's layout a registry table that thinks carries: the thought
+/// closed by `close`, `after` written after the close before the content or the first call
+/// (Qwen3's two newlines, GLM 4.6's one, Seed-OSS's one), and `between`, what the template writes
+/// between two calls of one turn, as `calls_layout` says it. The structural tags write `after`,
+/// so a forced call written where the close left the engine begins as the template does there and
+/// not with the call's marker ([`Format::grammar_for`](crate::Format::grammar_for)); parsing does
+/// not read it.
+fn thought_layout(close: &str, after: &str, between: &str) -> Layout {
     Layout {
         thought: Some(Message {
             before: "".into(),
@@ -111,6 +114,21 @@ fn thought_layout(close: &str, after: &str) -> Layout {
             stops: false,
             close: Some(close.into()),
         }),
+        ..calls_layout(between)
+    }
+}
+
+/// The one part of its chat template's layout a registry table carries where the template writes
+/// every call in a tag of its own and the table has no other use for a layout: `between`, what
+/// the template writes between two calls of one turn (nothing, or one newline). The tag of a
+/// required turn that may hold several calls then takes the calls, that text after each and no
+/// other text ([`Format::grammar_for`](crate::Format::grammar_for)); parsing does not read it.
+/// A table whose template writes the calls of a turn in one block says it the same way
+/// (DeepSeek V3.1, DeepSeek V3, Hy V3, Hy4, K2-Horizon): the block holds that text between its
+/// calls, and the tag takes the block and no other text.
+fn calls_layout(between: &str) -> Layout {
+    Layout {
+        between_calls: Some(between.into()),
         ..Layout::default()
     }
 }

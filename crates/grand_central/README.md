@@ -163,7 +163,7 @@ A host can add stages of its own in three ways:
 
 - **A Rust stage.** Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog. See [Register a Rust stage](docs/extending.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
 - **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit). A policy spec can name a loaded component: see [Name a plugin in a spec](docs/extending.md#name-a-plugin-in-a-spec).
-- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto).
+- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto). A policy spec can name a loaded plugin of either kind.
 
 ## Reference
 
@@ -181,15 +181,17 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for its decisions.
-- A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside seven things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed`, a canary or a `consistent-hash` scorer.
+- An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. The pair router's token count is not asked either. Its regular HTTP router asks for a single request, typed or streamed through, and for a multipart transcription.
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
+- A binding that lists labels (`match.labels`) in an SMG gateway, and one under `pd-pair` or `epd` in any host. The standalone service takes the field, and so does a host whose stage catalog says that it holds labels.
+- A match on a prompt size, a header, a tenant or a priority beside four things. A spec with one is refused if it also has a pair plan, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
-- A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
+- A sessions rule beside such a match in an SMG gateway and in the standalone service. A host takes it where its catalog says that it keys a request by the request's own binding (`StageRegistry::keying_by_binding`). Neither says so yet, and each refuses the rule.
+- A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` beyond a share of a `single` binding's requests: by tenants or a header, on a pair, or in the standalone service.
-- A `canary` beside a shadow on its binding, or in a spec that matches on a prompt size, a header, a tenant or a priority.
-- A plugin loaded with no host code. A policy spec names a WebAssembly plugin that host code loaded, and no gRPC plugin yet.
+- A `canary` on a pair. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
+- A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
+- A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

@@ -355,7 +355,6 @@ pub(crate) fn output_budget(request_type: &RequestType) -> Option<u32> {
         RequestType::Chat(request) => request.max_output_tokens(),
         RequestType::Completion(request) => request.max_output_tokens(),
         RequestType::Messages(request) => request.max_output_tokens(),
-        RequestType::Responses(request) => request.max_output_tokens(),
         RequestType::Generate(request) => request.max_output_tokens(),
         RequestType::Embedding(_)
         | RequestType::Classify(_)

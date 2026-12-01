@@ -1573,8 +1573,8 @@ pub struct ChatCompletionResponse {
     /// special tokens and the generation prefix the template wrote. The
     /// gateway's gRPC path returns it for a request that sends the worker no
     /// media; where media
-    /// travels to the worker with the prompt, and for a model served through
-    /// the Harmony pipeline, the answer carries none. The rule follows what
+    /// travels to the worker with the prompt, the answer carries none. The
+    /// rule follows what
     /// was sent: an image that a text-only model's template turned into a
     /// note in the prompt sent no media, and the answer carries the prompt,
     /// note included. Absent otherwise.

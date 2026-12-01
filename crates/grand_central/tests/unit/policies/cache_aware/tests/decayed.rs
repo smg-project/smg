@@ -121,8 +121,8 @@ fn a_holder_with_no_report_is_not_decayed() {
 /// nothing is decayed: the stage scores as the one with no decay, and
 /// under a temperature as the one that draws, seed for seed. Over pools,
 /// holders, loads and seeds drawn at random, under a plain gate and one
-/// that prices the held prefix, by a column and over the rows a host
-/// named. No draw's rows reach a stage that decays or draws.
+/// that prices the held prefix, by a column, over the rows a host named
+/// and behind a draw.
 #[test]
 fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
     let spill = |prefix_margin_tokens| {
@@ -162,6 +162,10 @@ fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
             .filter(|&row| row == 0 || draw.below(4) != 0)
             .collect();
         let whole = named(&holders, &[], false);
+        let drawn = AffinityRows {
+            mean_in_flight: Some(mean_in_flight(&RequestFacts::default(), &rows, &order)),
+            ..whole
+        };
         let gate = &gates[round as usize % gates.len()];
         let scored = |stage: &dyn Scorer, named: Option<AffinityRows<'_>>| {
             let facts = RequestFacts {
@@ -174,14 +178,14 @@ fn with_no_backlog_to_tell_holders_apart_the_stage_scores_as_it_did() {
             stage.score(&facts, &rows, &order, &mut out);
             out
         };
-        for named in [None, Some(whole)] {
+        for named in [None, Some(whole), Some(drawn)] {
             let plain = scored(&affinity(gate.clone()), named);
             let under_a_decay = scored(&decayed(0.5, None, gate.clone()), named);
             assert_eq!(under_a_decay, plain, "round {round}");
-            let drawn = scored(&tempered(1.0, gate.clone()), named);
+            let drew = scored(&tempered(1.0, gate.clone()), named);
             let both = scored(&decayed(0.5, Some(1.0), gate.clone()), named);
-            assert_eq!(both, drawn, "round {round}: under a temperature");
-            drew_another += u32::from(drawn != plain);
+            assert_eq!(both, drew, "round {round}: under a temperature");
+            drew_another += u32::from(drew != plain);
         }
     }
     // The rounds hold draws that left the deepest match: the stage under
@@ -274,15 +278,18 @@ fn a_stage_under_a_decay_declares_the_loads_it_reads() {
 /// A decay weighs every holder of the request, as the classic policy
 /// decays each holder where a decay and a snapshot stand (`Gather::All`,
 /// `model_gateway/src/policies/cache_aware.rs`). So a stage that decays
-/// answers no row by row: a sample's rows would stand for the pool, and
-/// they name the deepest holders alone. With no decay, or one of zero, the
-/// stage is asked row by row as it was.
+/// says that it weighs every holder: a sample's cap names the deepest
+/// holders alone, and under the word its profile is named each one. The
+/// stage answers row by row as it did, so that profile keeps its sample.
+/// With no decay, or one of zero, the stage says no such word.
 #[test]
-fn a_stage_that_decays_is_not_asked_row_by_row() {
-    assert!(!decayed(0.5, None, None).row_wise());
-    assert!(!decayed(f32::from_bits(1), None, None).row_wise());
+fn a_stage_that_decays_says_that_it_weighs_every_holder() {
+    assert!(decayed(0.5, None, None).weighs_every_holder());
+    assert!(decayed(f32::from_bits(1), None, None).weighs_every_holder());
+    assert!(!decayed(0.0, None, None).weighs_every_holder());
+    assert!(!affinity(None).weighs_every_holder());
+    assert!(decayed(0.5, None, None).row_wise());
     assert!(decayed(0.0, None, None).row_wise());
-    assert!(affinity(None).row_wise());
     // Sixteen holders of eight blocks, two request's sizes over the floor,
     // and sixteen of six at the floor: more holders than the preset's
     // sample. The eight stand at four, and every holder of six leads.
@@ -298,6 +305,45 @@ fn a_stage_that_decays_is_not_asked_row_by_row() {
     let scored = scores(&decayed(0.5, None, None), &facts(16), &pool);
     assert!(scored[..16].iter().all(|&score| score == 0.5), "{scored:?}");
     assert!(scored[16..].iter().all(|&score| score == 1.0), "{scored:?}");
+}
+
+/// Behind a draw the stage is handed the rows drawn and every holder, so
+/// the decay's floor is the least backlog among all of them, as over a
+/// pool read whole. The eight blocks stand at four, two request's sizes
+/// over the floor, and the holder of six at the floor leads. Handed the
+/// holder of eight alone, as a cap of one holder names it, that holder is
+/// its own floor and leads: so the stage is named every holder.
+#[test]
+fn behind_a_draw_the_floor_is_the_least_backlog_of_every_holder() {
+    let pool = [
+        waiting(0, 0, 8, 512),
+        waiting(1, 0, 6, 0),
+        waiting(2, 0, 0, 0),
+        waiting(3, 0, 0, 0),
+        waiting(4, 0, 0, 0),
+    ];
+    let stage = decayed(0.5, None, None);
+    let request = facts(16);
+    assert_eq!(scores(&stage, &request, &pool), [0.5, 1.0, 0.5, 0.5, 0.5]);
+    let rows = rows(&pool);
+    let holders = [holder(0, 8), holder(1, 6)];
+    let behind = |holders: &[AffinityHolder], asked: &[u32]| {
+        let drawn = AffinityRows {
+            mean_in_flight: Some(0.0),
+            ..named(holders, &[], false)
+        };
+        let facts = RequestFacts {
+            named: Some(drawn),
+            ..request
+        };
+        let mut out = vec![0.0; asked.len()];
+        stage.score(&facts, &rows, asked, &mut out);
+        out
+    };
+    // The draw landed on rows 4 and 2, and both holders joined it.
+    assert_eq!(behind(&holders, &[4, 2, 0, 1]), [0.5, 0.5, 0.5, 1.0]);
+    // The deepest holder alone, as a cap of one names it.
+    assert_eq!(behind(&holders[..1], &[4, 2, 0]), [0.5, 0.5, 1.0]);
 }
 
 /// A decay past every number stands at the largest one, so the division

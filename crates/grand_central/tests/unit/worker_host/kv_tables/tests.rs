@@ -224,11 +224,7 @@ fn publisher(key: &str, models: &[&str]) -> WorkerFacts {
 }
 
 fn admitted(store: &Kept, key: &str) -> WorkerId {
-    let id = store.upsert(publisher(key, &[MODEL])).id();
-    // The build this registration owes, asked: the cases read the row at
-    // once.
-    store.publish_now();
-    id
+    store.upsert(publisher(key, &[MODEL])).id()
 }
 
 /// The facts of the row of `engine` at `rank` of `ranks`.
@@ -748,7 +744,6 @@ fn a_lane_made_again_under_one_row_id_reads_another_value() {
         "a row that asks for no events holds no lane"
     );
     assert_eq!(store.upsert(publisher("a", &[MODEL])).id(), a);
-    store.publish_now();
     assert_ne!(read(), old);
 }
 
@@ -1797,4 +1792,294 @@ fn a_publisher_restart_and_a_resync_clear_the_rank_and_a_removal_forgets_it() {
     assert_eq!(sink.block_size("m"), Some(16), "only ever raised");
     sink.set_block_size("m", 32);
     assert_eq!(sink.block_size("m"), Some(32));
+}
+
+/// The cases of a controller's summary of the indexes ([`KvTables::summary`]).
+#[cfg(feature = "controller")]
+mod summary {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::{super::KvSummary, *};
+
+    /// How long a case waits for a thread that must answer.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    fn named(models: &[&str]) -> Vec<String> {
+        models.iter().map(ToString::to_string).collect()
+    }
+
+    /// A lane is counted by what its cursor reads. One not heard from is a
+    /// lane and in neither rank count. A heard one is live, or it is
+    /// resyncing: a replay asked, a set a gap left partial, or both. A
+    /// block two rows hold counts twice.
+    #[test]
+    fn the_summary_counts_each_lane_by_its_cursor() {
+        let store = Kept::new();
+        let quiet = admitted(&store, "quiet");
+        let live = admitted(&store, "live");
+        let asks = admitted(&store, "asks");
+        let partial = admitted(&store, "partial");
+        let both = admitted(&store, "both");
+        let blocks = stored(None, &chain(&[1, 2, 3]));
+        let gap = |expected: u64, received: u64| BatchOutcome::Gap { expected, received };
+
+        assert_eq!(
+            store.drive(live, 0, batch(1), &blocks),
+            BatchOutcome::Applied
+        );
+        assert_eq!(store.drive(live, 0, batch(2), &[]), BatchOutcome::Applied);
+        // A gap asks a replay, and the batch that showed it is not applied.
+        assert_eq!(
+            store.drive(asks, 0, batch(1), &blocks),
+            BatchOutcome::Applied
+        );
+        assert_eq!(store.drive(asks, 0, batch(3), &[]), gap(2, 3));
+        // A second gap is lost history: the set is partial until a resync.
+        for row in [partial, both] {
+            assert_eq!(store.drive(row, 0, batch(1), &[]), BatchOutcome::Applied);
+            assert_eq!(store.drive(row, 0, batch(3), &[]), gap(2, 3));
+            assert_eq!(store.drive(row, 0, batch(5), &[]), BatchOutcome::Applied);
+        }
+        assert_eq!(store.drive(both, 0, batch(8), &[]), gap(6, 8));
+        let read = |row: WorkerId| {
+            let cursor = store.cursor(row, 0)?;
+            Some((cursor.replay_pending, cursor.degraded))
+        };
+        assert_eq!(
+            [quiet, live, asks, partial, both].map(read),
+            [
+                None,
+                Some((false, false)),
+                Some((true, false)),
+                Some((false, true)),
+                Some((true, true))
+            ]
+        );
+        assert_eq!(
+            store.kv().summary(&[]),
+            KvSummary {
+                blocks: 6,
+                lanes: 5,
+                live: 1,
+                resyncing: 3,
+                indexes: 1,
+            }
+        );
+    }
+
+    /// The summary tells the indexes of the models named, and every index
+    /// where none is named. A row of two models writes its first model's
+    /// index alone, a name said twice is one index, and a model no lane
+    /// writes has none.
+    #[test]
+    fn the_summary_tells_the_indexes_of_the_models_named() {
+        let store = Kept::new();
+        let first = store.upsert(publisher("a", &["model-a"])).id();
+        store.upsert(publisher("b", &["model-b"]));
+        store.upsert(publisher("ab", &["model-a", "model-b"]));
+        let blocks = stored(None, &chain(&[1, 2]));
+        assert_eq!(
+            store.drive(first, 0, batch(1), &blocks),
+            BatchOutcome::Applied
+        );
+        let told = |models: &[&str]| {
+            let summary = store.kv().summary(&named(models));
+            (summary.indexes, summary.lanes, summary.live, summary.blocks)
+        };
+        assert_eq!(told(&[]), (2, 3, 1, 2));
+        assert_eq!(told(&["model-a"]), (1, 2, 1, 2));
+        assert_eq!(told(&["model-b"]), (1, 1, 0, 0), "its second model");
+        assert_eq!(told(&["model-b", "model-a", "model-b"]), (2, 3, 1, 2));
+        assert_eq!(told(&["model-c"]), (0, 0, 0, 0));
+        assert_eq!(told(&["model-c", "model-b"]), (1, 1, 0, 0));
+    }
+
+    /// A rank of a data-parallel engine is a row, and so a lane of its own.
+    #[test]
+    fn a_data_parallel_engines_ranks_are_lanes_of_the_summary() {
+        let store = Kept::new();
+        store.upsert(ranked("engine", 0, 2));
+        let second = store.upsert(ranked("engine", 1, 2)).id();
+        assert_eq!(store.drive(second, 1, batch(1), &[]), BatchOutcome::Applied);
+        let summary = store.kv().summary(&[]);
+        assert_eq!(
+            (
+                summary.indexes,
+                summary.lanes,
+                summary.live,
+                summary.resyncing
+            ),
+            (1, 2, 1, 0)
+        );
+    }
+
+    /// A row that left between the summary's two steps is counted nowhere.
+    #[test]
+    fn a_row_that_left_between_the_two_steps_is_counted_nowhere() {
+        let store = Kept::new();
+        let stays = admitted(&store, "stays");
+        let leaves = admitted(&store, "leaves");
+        assert_eq!(store.drive(stays, 0, batch(1), &[]), BatchOutcome::Applied);
+        assert_eq!(store.drive(leaves, 0, batch(1), &[]), BatchOutcome::Applied);
+        let (ids, indexes) = store.kv().lanes_of(&[]);
+        assert_eq!((ids.len(), indexes), (2, 1));
+        store.kv().forget(leaves);
+        let summary = store.kv().summed(&ids, &[], indexes);
+        assert_eq!((summary.lanes, summary.live), (1, 1));
+    }
+
+    /// A row stated anew between the summary's two steps keeps its id, and
+    /// its lane is made again under its new first model. The summary reads
+    /// that id and finds the new lane. It counts it for its new model
+    /// where that one is asked, or for nobody: never for the old model.
+    #[test]
+    fn a_row_made_again_under_another_model_between_the_two_steps_is_not_summed() {
+        // The summary of `asked` over a row stated `m` then `n`, where the
+        // row is stated the other way round between the two steps: the
+        // same id, and a lane made anew that writes the index of `n`, with
+        // a block in it.
+        let restated = |asked: &[&str]| {
+            let store = Kept::new();
+            let moves = store.upsert(publisher("moves", &["m", "n"])).id();
+            let stores = |seq: u64| store.admit_through(moves, 0, batch(seq), &mut one_block(seq));
+            assert_eq!(stores(1), BatchOutcome::Applied);
+            let asked = named(asked);
+            let (ids, indexes) = store.kv().lanes_of(&asked);
+            assert_eq!((ids.as_slice(), indexes), ([moves].as_slice(), 1));
+            assert_eq!(store.upsert(publisher("moves", &["n", "m"])).id(), moves);
+            assert_eq!(stores(1), BatchOutcome::Applied);
+            let summary = store.kv().summed(&ids, &asked, indexes);
+            (summary.lanes, summary.live, summary.blocks)
+        };
+        assert_eq!(restated(&["m"]), (0, 0, 0), "never for the old model");
+        assert_eq!(restated(&["m", "n"]), (1, 1, 1), "for its new model");
+        assert_eq!(restated(&[]), (1, 1, 1), "for every index");
+    }
+
+    /// The summary takes no lane's lock under the table's. While a batch's
+    /// body holds one lane, the summary waits for that lane. A read of a
+    /// model's block size and of another row's cursor answers meanwhile:
+    /// each takes the table's lock.
+    #[test]
+    fn the_summary_waits_for_a_lane_with_the_tables_lock_free() {
+        let store = Kept::new();
+        let busy = admitted(&store, "busy");
+        let other = admitted(&store, "other");
+        assert_eq!(store.drive(other, 0, batch(1), &[]), BatchOutcome::Applied);
+        store.set_block_size(MODEL, 16);
+        let store = &store;
+        std::thread::scope(|scope| {
+            // A batch's body holds the busy row's lane until the case lets go.
+            let (entered, enters) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                store.admit_through(busy, 0, batch(1), &mut |_| {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                })
+            });
+            enters.recv_timeout(PATIENCE).expect("the body runs");
+            let (summed, sums) = mpsc::channel();
+            scope.spawn(move || summed.send(store.kv().summary(&[])));
+            std::thread::sleep(Duration::from_millis(20));
+            let (probed, probes) = mpsc::channel();
+            scope.spawn(move || probed.send((store.block_size(MODEL), store.cursor(other, 0))));
+            let probe = probes.recv_timeout(PATIENCE);
+            let waits = sums.try_recv().is_err();
+            // The body is let go before any word is judged, so no thread of
+            // the scope is left waiting where the case fails.
+            let _ = release.send(());
+            let (size, cursor) = probe.expect("the table's lock is free while the summary waits");
+            assert_eq!(
+                (size, cursor.map(|cursor| cursor.applied)),
+                (Some(16), Some(1))
+            );
+            assert!(waits, "the summary waits for the lane");
+            let summary = sums.recv_timeout(PATIENCE).expect("the summary ends");
+            assert_eq!((summary.lanes, summary.live), (2, 2));
+        });
+    }
+
+    /// The summary's first step, counted ([`KvTables::lanes_of`]): it makes
+    /// its room, then holds the table's lock for one copy. The time told is
+    /// the whole step's, so the hold is no longer than it. The tables hold
+    /// 4,096 lanes and 16,384, under models of 1,024 rows each.
+    ///
+    /// Each shape is read with no model named, with one, and with 128, the
+    /// most a snapshot names. A model's name is 256 bytes, its longest. Each
+    /// runs back to back, and then with a walk over 256 MiB ahead of each
+    /// read, which puts the table out of the caches.
+    ///
+    /// Then the whole summary is timed: behind its first step it finds and
+    /// reads a lane at a time.
+    #[test]
+    #[ignore = "a measurement for the Numbers table, run by name"]
+    fn the_first_hold_of_the_tables_lock_by_a_summary_measured() {
+        use std::{io::Write as _, time::Instant};
+
+        const PASSES: usize = 25;
+        let mut out = std::io::stdout();
+        let ballast = vec![1_u8; 256 << 20];
+        let walk = || {
+            let lines = ballast.iter().step_by(64);
+            let sum: u64 = lines.map(|byte| u64::from(*byte)).sum();
+            std::hint::black_box(sum);
+        };
+        let mut told = |what: &str, mut holds: Vec<Duration>| {
+            holds.sort_unstable();
+            let (median, longest) = (holds[PASSES / 2], holds[PASSES - 1]);
+            let (median, longest) = (median.as_micros(), longest.as_micros());
+            writeln!(out, "{what}: median {median} us, longest {longest} us").expect("stdout");
+        };
+        for models in [4_usize, 16] {
+            let store = Kept::new();
+            for model in 0..models {
+                let name = format!("{model:0>256}");
+                for row in 0..INDEX_WORKERS {
+                    store.upsert(publisher(&format!("{model}/{row}"), &[name.as_str()]));
+                }
+            }
+            let lanes = models * INDEX_WORKERS;
+            assert_eq!(store.kv().lanes(), lanes);
+            // The first names are the tables' models, and the rest name none.
+            let most: Vec<String> = (0..128).map(|model| format!("{model:0>256}")).collect();
+            let shapes = [
+                ("no model named", &[][..], lanes),
+                ("one model named", &most[..1], INDEX_WORKERS),
+                ("128 models named", &most[..], lanes),
+            ];
+            for (label, asked, counted) in shapes {
+                for (caches, walked) in [("in", false), ("out of", true)] {
+                    let step = || {
+                        if walked {
+                            walk();
+                        }
+                        let since = Instant::now();
+                        let (ids, _) = store.kv().lanes_of(asked);
+                        let hold = since.elapsed();
+                        assert_eq!(ids.len(), counted);
+                        hold
+                    };
+                    let holds = (0..PASSES).map(|_| step()).collect();
+                    told(
+                        &format!("{lanes} lanes, {label}, {caches} the caches, the first step"),
+                        holds,
+                    );
+                }
+            }
+            let whole = || {
+                walk();
+                let since = Instant::now();
+                let summary = store.kv().summary(&[]);
+                let taken = since.elapsed();
+                assert_eq!(usize::try_from(summary.lanes), Ok(lanes));
+                taken
+            };
+            let calls = (0..PASSES).map(|_| whole()).collect();
+            told(
+                &format!("{lanes} lanes, no model named, out of the caches, the whole summary"),
+                calls,
+            );
+        }
+    }
 }

@@ -163,6 +163,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
                 pair_drawn: _,
             override_allowed: _,
+            labels: _,
             #[cfg(feature = "in-process")]
                 stands: _,
             canary: _,
@@ -199,7 +200,8 @@ impl Engine {
         // profile whose scorer places nothing by itself. A profile that
         // draws is the draw's, over rows or over engines. A request that is
         // lent no ring, or states no place on it, is placed over every row.
-        let draws = marks.first() & (Marks::DRAWS_FIRST | Marks::JOINED | Marks::ENGINES) != 0;
+        let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
+        let draws = marks.first() & drawn != 0;
         let unplaced = facts.ring.is_none() || facts.ring_positions.is_empty();
         if marks.by_assignment() || !marks.owns() || draws || unplaced {
             return None;

@@ -1,7 +1,7 @@
 //! The encode side of a pair decision, over small pools built by hand: what
 //! the recorded sheet does not hold (a column of another length, a binding
-//! of another plan, the rows read back from the admitted pools, the
-//! affinity columns) and each gap by its stage.
+//! of another plan, the rows read back from the lists a decision reads,
+//! the affinity columns) and each gap by its stage.
 
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -24,6 +24,7 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod bound_families;
 mod item_placement;
 mod lent_rings;
 mod masks;
