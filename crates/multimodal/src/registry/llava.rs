@@ -628,6 +628,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_bare_size_and_a_bare_crop_size_read_as_their_map_spellings() {
+        let config = json!({
+            "model_type": "llava",
+            "image_token_index": 32000,
+            "vision_config": {"model_type": "clip_vision_model", "patch_size": 14, "image_size": 336}
+        });
+        // Both keys bare, the older spelling: the grid of the reference image
+        // processor for a 1000 x 700 picture, and that of the map spelling.
+        let bare = grid(&config, &tower_config(r#""size": 224, "crop_size": 224"#));
+        assert_eq!(bare, (vec![1, 3, 224, 224], vec![256]));
+        let maps = r#""size": {"shortest_edge": 224}, "crop_size": {"height": 224, "width": 224}"#;
+        assert_eq!(bare, grid(&config, &tower_config(maps)));
+
+        // A bare size is the shortest edge, not a square: with no center crop
+        // the picture keeps its aspect (448 x 640), as in the reference.
+        let bare = grid(
+            &config,
+            &tower_config(r#""do_center_crop": false, "size": 448"#),
+        );
+        assert_eq!(bare.0, [1, 3, 448, 640]);
+        let map = r#""do_center_crop": false, "size": {"shortest_edge": 448}"#;
+        assert_eq!(bare, grid(&config, &tower_config(map)));
+    }
+
+    #[test]
+    fn a_bare_crop_size_is_the_square_tile_of_llava_next() {
+        let pinpoints = json!([[336, 672], [672, 336], [672, 672], [1008, 336], [336, 1008]]);
+        let config = json!({
+            "model_type": "llava_next",
+            "image_token_index": 32000,
+            "image_grid_pinpoints": pinpoints,
+            "vision_config": {"model_type": "clip_vision_model", "patch_size": 14, "image_size": 336}
+        });
+        let rest = format!(r#""do_pad": true, "image_grid_pinpoints": {pinpoints}"#);
+        // Ten tiles of 224 x 224 for a 1000 x 700 picture, as in the reference.
+        let bare = grid(
+            &config,
+            &tower_config(&format!(r#""crop_size": 224, {rest}"#)),
+        );
+        assert_eq!(bare, (vec![1, 10, 3, 224, 224], vec![1922]));
+        let map = format!(r#""crop_size": {{"height": 224, "width": 224}}, {rest}"#);
+        assert_eq!(bare, grid(&config, &tower_config(&map)));
+    }
+
+    /// The `preprocessor_config.json` of a CLIP tower at 336, with `overrides`
+    /// (JSON members) laid over it.
+    fn tower_config(overrides: &str) -> PreProcessorConfig {
+        let mut config = json!({
+            "do_center_crop": true, "do_convert_rgb": true, "do_normalize": true,
+            "do_rescale": true, "do_resize": true, "resample": 3,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "crop_size": {"height": 336, "width": 336}, "size": {"shortest_edge": 336}
+        });
+        let overrides: serde_json::Value =
+            serde_json::from_str(&format!("{{{overrides}}}")).expect("the overrides");
+        for (key, value) in overrides.as_object().expect("an object") {
+            config[key] = value.clone();
+        }
+        PreProcessorConfig::from_value(config).expect("the config loads")
+    }
+
+    /// What the registry's processor makes of one 1000 x 700 picture: the shape
+    /// of the pixel tensor and the token counts.
+    fn grid(
+        config: &serde_json::Value,
+        preprocessor: &PreProcessorConfig,
+    ) -> (Vec<usize>, Vec<usize>) {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use crate::Modality;
+
+        let tokenizer = TestTokenizer::new(&[("<image>", 32000)]);
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config,
+        };
+        let registry = ModelRegistry::new();
+        let spec = registry.lookup(&metadata).expect("a spec");
+        let processor = spec
+            .vision_processor(config, preprocessor, Modality::Image)
+            .unwrap();
+        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(1000, 700, Rgb([90, 120, 150])));
+        let out = processor.preprocess(&[&image]).unwrap();
+        (
+            out.encoder_input.shape().to_vec(),
+            out.feature_token_counts.clone(),
+        )
+    }
+
     fn pixtral_tokenizer() -> TestTokenizer {
         TestTokenizer::new(&[("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)])
     }

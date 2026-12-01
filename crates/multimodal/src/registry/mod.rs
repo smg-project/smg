@@ -720,4 +720,60 @@ mod tests {
         .collect();
         assert_eq!(served, Vec::<String>::new());
     }
+
+    /// A bare `size` is the shortest edge, as its one-element list is. These
+    /// four families take no shortest edge from `size` alone, so the bare
+    /// number moves their grid no more than the map spelling does. (Their
+    /// reference image processors read a bare `size` otherwise, or refuse it
+    /// at the call.)
+    #[test]
+    fn a_bare_size_moves_no_grid_where_the_shortest_edge_map_moves_none() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let registry = ModelRegistry::new();
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1000,
+            700,
+            image::Rgb([90, 120, 150]),
+        ));
+        for (model_config, shape, tokens) in [
+            // The model config, then the grid and the token count of a
+            // 1000 x 700 picture under the processor's own defaults.
+            (
+                json!({"model_type": "llava", "vision_config": {"model_type": "pixtral"}}),
+                vec![1, 3, 704, 1008],
+                2772,
+            ),
+            (json!({"model_type": "qwen2_vl"}), vec![3600, 1176], 900),
+            (json!({"model_type": "qwen3_vl"}), vec![2728, 1536], 682),
+            (
+                json!({"model_type": "inkling_mm_model"}),
+                vec![468, 2, 40, 40, 3],
+                468,
+            ),
+        ] {
+            let spec = registry
+                .lookup(&metadata(&tokenizer, &model_config))
+                .expect("a vision spec");
+            for size in [
+                "{}",
+                r#"{"size": {"shortest_edge": 448}}"#,
+                r#"{"size": 448}"#,
+            ] {
+                let config = PreProcessorConfig::from_json(size).expect(size);
+                let processor = spec
+                    .vision_processor(&model_config, &config, Modality::Image)
+                    .unwrap();
+                let output = processor.preprocess(&[&image]).unwrap();
+                assert_eq!(
+                    (
+                        output.encoder_input.shape().to_vec(),
+                        output.feature_token_counts
+                    ),
+                    (shape.clone(), vec![tokens]),
+                    "{} {size}",
+                    spec.name()
+                );
+            }
+        }
+    }
 }
