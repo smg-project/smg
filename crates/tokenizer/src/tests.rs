@@ -2201,19 +2201,44 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
         serde_json::json!({"type": "Fuse"}),
         &[(3, "[EOS]"), (4, "[NEW]")],
     );
+    // Two texts on one id (1) hide the gap at 2: four texts fill the ids up
+    // to the largest (3), a token of the model, so the ids read as having no
+    // gap. The hidden id then answers as a token and takes the full step.
+    let (hidden_native, hidden) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "twin": 1, "far": 3}),
+        serde_json::json!({"type": "Fuse"}),
+        &[],
+    );
+    let hidden_model = hidden_native.get_model();
+    assert_eq!(tokenizers::Model::get_vocab_size(hidden_model), 4);
+    assert_eq!(tokenizers::Model::id_to_token(hidden_model, 2), None);
+    assert_eq!(
+        tokenizers::Model::id_to_token(hidden_model, 3).as_deref(),
+        Some("far")
+    );
     // Each vocabulary with an id it has no token for (the first past its
-    // last where it has no gap, else a gap) and whether its ids have a gap.
+    // last where it has no gap, else a gap), whether the model is asked (its
+    // ids have a gap the count sees) and the id that ends the stream: the
+    // largest id where it is a token of the model, whose text comes at its
+    // own step.
     let vocabularies = [
-        ("added tokens outside the model", outside, 5u32, false),
-        ("added tokens inside the model", fused_words().1, 6, false),
-        ("a gap", gapped, 2, true),
+        ("added tokens outside the model", outside, 5u32, false, 1u32),
+        (
+            "added tokens inside the model",
+            fused_words().1,
+            6,
+            false,
+            1,
+        ),
+        ("a gap", gapped, 2, true, 1),
+        ("two texts on one id hide a gap", hidden, 2, false, 3),
     ];
-    for (name, tokenizer, absent, gap) in vocabularies {
+    for (name, tokenizer, absent, gap, last) in vocabularies {
         for unknown in [absent, 1_000] {
             for skip in [true, false] {
                 let mut ids = vec![unknown; RUN];
                 ids.insert(0, 1);
-                ids.push(1);
+                ids.push(last);
                 let mut decoder = StopSequenceDecoder::new(
                     tokenizer.clone(),
                     StopSequenceConfig::default(),
@@ -2221,8 +2246,12 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
                 );
                 let before = model_lookups();
                 let mut emitted = String::new();
-                for &id in &ids {
+                let mut last_step = String::new();
+                for (index, &id) in ids.iter().enumerate() {
                     if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                        if index + 1 == ids.len() {
+                            last_step.push_str(&delta);
+                        }
                         emitted.push_str(&delta);
                     }
                 }
@@ -2231,7 +2260,13 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
                 }
                 let asked = model_lookups() - before;
                 let case = format!("{name} id={unknown} skip={skip}");
-                assert_eq!(emitted, tokenizer.decode(&ids, skip).unwrap(), "{case}");
+                let whole = tokenizer.decode(&ids, skip).unwrap();
+                assert_eq!(emitted, whole, "{case}");
+                // The id that ends the stream is a token: its text comes at
+                // its own step. The end of the stream would give a held id
+                // its text back, so the joined text alone does not tell.
+                let before_last = tokenizer.decode(&ids[..ids.len() - 1], skip).unwrap();
+                assert_eq!(last_step, whole[before_last.len()..], "{case}: the last id");
                 if gap {
                     assert!(
                         asked >= RUN as u64,

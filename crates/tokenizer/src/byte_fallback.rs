@@ -21,18 +21,20 @@ use crate::{
     word_cache::{token_of, Listing},
 };
 
-/// What an id contributes to a decode.
+/// What an id contributes to a decode. The two kinds a decode always reads
+/// stand ahead of the two it can skip: the skip test a window step asks of
+/// every id is then one compare of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Piece {
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
     /// A piece of text (its bytes in the table).
     Text,
+    /// A `<0xHH>` token: one byte of a byte run.
+    Byte(u8),
     /// A special added token: text when kept, nothing when
     /// `skip_special_tokens` strips it.
     Special,
-    /// A `<0xHH>` token: one byte of a byte run.
-    Byte(u8),
+    /// Not in the vocabulary: the decode skips it.
+    Absent,
 }
 
 /// Per-id text and kind for a vocabulary whose decoder chain is the one this

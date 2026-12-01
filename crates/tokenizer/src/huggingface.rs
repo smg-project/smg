@@ -229,6 +229,10 @@ fn finish_byte_level_chain(
     }
 }
 
+/// Pending byte tokens from which a ByteFallback run can be lost: a valid
+/// character has at most four bytes, a complete one streams at once.
+const LOST_RUN_BYTES: usize = 4;
+
 /// The byte each `<0xHH>` token of a ByteFallback vocabulary stands for,
 /// indexed by id: the streaming step reads it per token, so it is a table
 /// rather than a vocabulary lookup and a parse. Empty for other vocabularies.
@@ -1667,6 +1671,7 @@ impl HuggingFaceTokenizer {
     /// of the added vocabulary answers for an id it holds (skipped where it
     /// is special and the stream skips special tokens); only an id it does
     /// not hold asks whether the model has a token for it.
+    #[cold]
     #[inline(never)]
     fn skipped_without_table(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         if self.byte_level.is_some() {
@@ -1770,13 +1775,17 @@ impl HuggingFaceTokenizer {
     /// as its own replacement character (a valid run renders fewer characters
     /// than it has ids, a literal U+FFFD is three ids for one), nothing
     /// pending. The cheap conditions come first: on a valid run this is one
-    /// `ends_with`.
+    /// `ends_with`. The characters are compared as bytes: behind the length
+    /// test the prefix is whole groups of three.
     fn tainted_run(&self, ids: &[TokenIdType], prefix: &str, prefix_index: usize) -> bool {
+        // U+FFFD as its three bytes.
+        const REPLACEMENT: [u8; 3] = [0xEF, 0xBF, 0xBD];
+        let (groups, _) = prefix.as_bytes().as_chunks::<3>();
         prefix.ends_with('\u{FFFD}')
             && prefix_index == ids.len()
             && prefix_index > 0
-            && prefix.len() == prefix_index * '\u{FFFD}'.len_utf8()
-            && prefix.chars().all(|c| c == '\u{FFFD}')
+            && prefix.len() == prefix_index * REPLACEMENT.len()
+            && groups.iter().all(|group| *group == REPLACEMENT)
             && self.byte_fallback_value(ids[prefix_index - 1]).is_some()
     }
 
@@ -2906,9 +2915,6 @@ impl HuggingFaceTokenizer {
         eager: bool,
         count: bool,
     ) -> Result<Stepped<'_>> {
-        // Pending byte tokens from which a ByteFallback run can be lost: a
-        // valid character has at most four bytes, a complete one streams at once.
-        const LOST_RUN_BYTES: usize = 4;
         // Ids a lost run's window keeps: at most four and the latest byte.
         const TAINTED_WINDOW: usize = LOST_RUN_BYTES + 1;
         // A seeded sequence (every id so far is seed, nothing pending): its prompt
@@ -3021,67 +3027,96 @@ impl HuggingFaceTokenizer {
             // stay as sent).
             let pending = ids.len() - *prefix_index;
             if pending >= LOST_RUN_BYTES && self.byte_fallback_value(token_id).is_some() {
-                // A special token the window skips and an id with no token
-                // render nothing and do not split the run (the decode drops
-                // them first): the pending bytes are read without them, and
-                // four bytes make the run. A token that is no byte adds
-                // none, so only a byte asks.
-                let bytes: Option<Vec<u8>> = ids[*prefix_index..]
-                    .iter()
-                    .filter(|&&id| !self.skipped_in_window(id, skip_special_tokens))
-                    .map(|&id| self.byte_fallback_value(id))
-                    .collect();
-                let lost = bytes
-                    .as_deref()
-                    .filter(|bytes| bytes.len() >= LOST_RUN_BYTES)
-                    .and_then(|bytes| {
-                        let error = std::str::from_utf8(bytes).err()?;
-                        Some((bytes.len(), error.valid_up_to(), error.error_len()?))
-                    });
-                if let Some((pending, valid_up_to, error_len)) = lost {
-                    // The batch decode rewrites characters already sent only
-                    // when they belong to this run (the emitted text ends in a
-                    // byte token) and are not its replacement characters
-                    // already (a lost run with a skipped special token behind
-                    // it): that rewrite is the recovery the totals count, and
-                    // only the reporting step counts it.
-                    let rewritten = *prefix_index > 0
-                        && self.byte_fallback_value(ids[*prefix_index - 1]).is_some()
-                        && !self.tainted_run(&ids[..*prefix_index], prefix, *prefix_index);
-                    if rewritten {
-                        debug!(
-                            token_id,
-                            emitted = prefix.len(),
-                            pending,
-                            "an invalid byte collapsed a byte run already streamed; streaming its replacement characters"
-                        );
-                    }
-                    let replacements: String = "\u{FFFD}".repeat(pending);
-                    // The window keeps the invalid sequence and the byte that
-                    // proved it so (at most four ids): their decode is one
-                    // replacement character per id whatever bytes follow. The
-                    // skipped ids among the pending ones leave it first.
-                    let emitted = *prefix_index;
-                    let mut seen = 0;
-                    ids.retain(|&id| {
-                        seen += 1;
-                        seen <= emitted || !self.skipped_in_window(id, skip_special_tokens)
-                    });
-                    ids.drain(..*prefix_index + valid_up_to);
-                    ids.truncate(error_len + 1);
-                    *prefix = "\u{FFFD}".repeat(ids.len());
-                    *prefix_index = ids.len();
-                    if rewritten && count {
-                        note_prefix_mismatch(true);
-                    }
-                    return Ok(Stepped::Step(DecodeStep {
-                        text: Some(replacements),
-                        prefix_mismatch: rewritten,
-                    }));
+                let lost = self.lost_pending_run(
+                    token_id,
+                    ids,
+                    prefix,
+                    prefix_index,
+                    skip_special_tokens,
+                    count,
+                );
+                if let Some(lost) = lost {
+                    return Ok(Stepped::Step(lost));
                 }
             }
         }
         Ok(Stepped::Step(step))
+    }
+
+    /// The pending bytes of a held step as a lost run: where they fail
+    /// UTF-8 at a definite position the window becomes the invalid
+    /// sequence with the byte that proved it, and the step is one
+    /// replacement character per pending byte. `None` where the pending
+    /// bytes can still become valid. Out of line: only a fourth pending
+    /// byte asks, and inlined its two skip tests cost every step of
+    /// [`Self::stepped`] a register.
+    #[inline(never)]
+    fn lost_pending_run(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+        count: bool,
+    ) -> Option<DecodeStep> {
+        // A special token the window skips and an id with no token
+        // render nothing and do not split the run (the decode drops
+        // them first): the pending bytes are read without them, and
+        // four bytes make the run. A token that is no byte adds
+        // none, so only a byte asks.
+        let bytes: Option<Vec<u8>> = ids[*prefix_index..]
+            .iter()
+            .filter(|&&id| !self.skipped_in_window(id, skip_special_tokens))
+            .map(|&id| self.byte_fallback_value(id))
+            .collect();
+        let lost = bytes
+            .as_deref()
+            .filter(|bytes| bytes.len() >= LOST_RUN_BYTES)
+            .and_then(|bytes| {
+                let error = std::str::from_utf8(bytes).err()?;
+                Some((bytes.len(), error.valid_up_to(), error.error_len()?))
+            });
+        let (pending, valid_up_to, error_len) = lost?;
+        // The batch decode rewrites characters already sent only
+        // when they belong to this run (the emitted text ends in a
+        // byte token) and are not its replacement characters
+        // already (a lost run with a skipped special token behind
+        // it): that rewrite is the recovery the totals count, and
+        // only the reporting step counts it.
+        let rewritten = *prefix_index > 0
+            && self.byte_fallback_value(ids[*prefix_index - 1]).is_some()
+            && !self.tainted_run(&ids[..*prefix_index], prefix, *prefix_index);
+        if rewritten {
+            debug!(
+                token_id,
+                emitted = prefix.len(),
+                pending,
+                "an invalid byte collapsed a byte run already streamed; streaming its replacement characters"
+            );
+        }
+        let replacements: String = "\u{FFFD}".repeat(pending);
+        // The window keeps the invalid sequence and the byte that
+        // proved it so (at most four ids): their decode is one
+        // replacement character per id whatever bytes follow. The
+        // skipped ids among the pending ones leave it first.
+        let emitted = *prefix_index;
+        let mut seen = 0;
+        ids.retain(|&id| {
+            seen += 1;
+            seen <= emitted || !self.skipped_in_window(id, skip_special_tokens)
+        });
+        ids.drain(..*prefix_index + valid_up_to);
+        ids.truncate(error_len + 1);
+        *prefix = "\u{FFFD}".repeat(ids.len());
+        *prefix_index = ids.len();
+        if rewritten && count {
+            note_prefix_mismatch(true);
+        }
+        Some(DecodeStep {
+            text: Some(replacements),
+            prefix_mismatch: rewritten,
+        })
     }
 }
 

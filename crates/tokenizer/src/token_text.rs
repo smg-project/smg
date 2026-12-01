@@ -32,16 +32,18 @@ use crate::{
     word_cache::{token_of, Listing},
 };
 
-/// What an id contributes to a decode.
+/// What an id contributes to a decode. The kind a decode always reads
+/// stands ahead of the two it can skip: the skip test a window step asks of
+/// every id is then one compare of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Token {
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
     /// A token with text.
     Text,
     /// A special added token: text when kept, nothing when
     /// `skip_special_tokens` strips it.
     Special,
+    /// Not in the vocabulary: the decode skips it.
+    Absent,
 }
 
 /// Per-id text, as the first token decoded and as a later one, for a
