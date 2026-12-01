@@ -9136,10 +9136,10 @@ mod tests {
     /// made: the engine hears a failed connection, not the server's error.
     #[tokio::test]
     async fn the_engine_hears_a_failed_connection_as_the_routers_status() {
-        // A port nobody listens on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // A port nobody listens on, held refused for the whole case: a port
+        // bound and let go is drawn by a neighbouring case's listener.
+        let refused = RefusedAddress::reserve();
+        let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -9389,10 +9389,10 @@ mod tests {
     /// made: the engine hears a failed connection, not the server's error.
     #[tokio::test]
     async fn the_engine_hears_a_transcriptions_failed_send_as_the_routers_status() {
-        // A port nobody listens on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // A port nobody listens on, held refused for the whole case: a port
+        // bound and let go is drawn by a neighbouring case's listener.
+        let refused = RefusedAddress::reserve();
+        let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
