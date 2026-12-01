@@ -191,10 +191,11 @@ fn bench_source_resize(c: &mut Criterion) {
                     futures::future::join_all(jobs).await
                 })
             };
-            // Pin token counts as well as timing: the arms differ where the source
-            // policy rounds a side up to the grid. A thin image takes one grid on
-            // both: the processor raises no short side, and the source policy
-            // scales an enlarged image back under the cap.
+            // Pin token counts as well as timing: the arms can differ where the
+            // source policy rounds a side up to the grid or raises a short side.
+            // The two thin rows end on the same grid on both arms: the raise puts
+            // their long side past the cap, and the scale back under it gives the
+            // size the processor rounds to; the processor raises no short side.
             let [grid_h, grid_w] = expected_grids[usize::from(source_policy)];
             for out in run() {
                 assert_eq!(out.feature_token_counts, vec![grid_h * grid_w / 4]);
