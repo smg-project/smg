@@ -57,6 +57,7 @@ mod document;
 pub(super) mod encode;
 mod keys;
 mod labels;
+pub(super) mod lent_trees;
 pub(crate) mod lists;
 pub(super) mod membership;
 pub mod overlap;

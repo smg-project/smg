@@ -1075,9 +1075,10 @@ cluster run did not.
 
 **The engine as designed [partly].** It follows classic's rule above: one request reads one
 record. For B and C the engine keeps no tree of its own. The host lends its own trees, through
-the trait it already answers for cache events (`CacheIndexes`). The engine decides inside the
-lent tree's one walk, as classic does, and the walk stores the request once, for the worker the
-request goes to.
+the trait it already answers for cache events (`CacheIndexes`). A host can keep them in the
+crate's owner of lent trees (`LentTrees`), which the host makes and holds. The engine decides
+inside the lent tree's one walk, as classic does, and the walk stores the request once, for the
+worker the request goes to.
 
 - **[built]** A single request that hands token ids, for a model with no index of cache events,
   under a profile that reads sent prefixes and names the holders' rows, as the `cache_aware`
