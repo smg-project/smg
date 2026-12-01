@@ -715,14 +715,15 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
     assert_eq!(more["elements"][0]["value"], "\n");
 }
 
-/// Several required calls on the Hy V3 and Hy4 tables, whose layouts say what their templates
-/// write between two calls: the tag takes the blocks alone, back to back, with no trigger, so no
-/// free text stands after a block or between two.
+/// Several required calls on the Hy V3, Hy4 and K2-Horizon tables, whose layouts say what their
+/// templates write between two calls: the tag takes the blocks alone, back to back, with no
+/// trigger, so no free text stands after a block or between two.
 #[test]
-fn several_required_calls_on_the_hy_tables_take_their_blocks_and_no_free_text() {
+fn several_required_calls_on_the_keyed_block_tables_take_their_blocks_and_no_free_text() {
     for (table, begin, end) in [
         ("hy_v3", "<tool_calls>", "</tool_calls>"),
         ("hy4", "<tool_calls:opensource>", "</tool_calls:opensource>"),
+        ("k2_horizon", "<ifm|tool_calls>", "</ifm|tool_calls>"),
     ] {
         let Ok(Prepared::Constraint {
             constraint: ToolConstraint::StructuralTag(tag),

@@ -1729,6 +1729,15 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
             "</tool_calls:opensource>",
         ],
     ),
+    (
+        "k2_horizon",
+        "\n",
+        [
+            "<ifm|tool_calls>\n",
+            "<ifm|tool_call>get_weather\n<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Paris</ifm|arg_value>\n</ifm|tool_call>",
+            "\n</ifm|tool_calls>",
+        ],
+    ),
 ];
 
 /// Each of those tables, by the acceptor above: its layout says the text of the list between two
