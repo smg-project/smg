@@ -4282,3 +4282,207 @@ fn a_carried_rebuild_of_an_import_gives_its_model_no_settings() {
     assert_eq!(registry.origin_of(&id), Some(WorkerOrigin::Local));
     assert_eq!(retries_of(&registry, "model"), Some(3));
 }
+
+/// A worker at `url` with no health check.
+fn plain_worker(url: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    )
+}
+
+/// Upserts `worker` over `first`, the worker of its URL, in the order where
+/// the upsert finds that URL taken and then free: its registration is
+/// refused, a removal of `first` ends, the URL reads free, and `meanwhile`
+/// runs before the upsert goes on. Returns the id the upsert returned.
+fn upsert_over_a_removal(
+    registry: &WorkerRegistry,
+    first: &WorkerId,
+    worker: Arc<dyn Worker>,
+    meanwhile: impl FnOnce(),
+) -> WorkerId {
+    upsert_over_a_removal_by(
+        registry,
+        first,
+        || registry.register_or_replace(worker),
+        meanwhile,
+    )
+}
+
+/// [`upsert_over_a_removal`] for either form of the upsert: `upsert` is the
+/// call that hands the worker in.
+fn upsert_over_a_removal_by(
+    registry: &WorkerRegistry,
+    first: &WorkerId,
+    upsert: impl FnOnce() -> WorkerId + Send,
+    meanwhile: impl FnOnce(),
+) -> WorkerId {
+    use std::{sync::mpsc, time::Duration};
+
+    let pause = || {
+        let (reached, at_pause) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        registry
+            .transition_test_hooks
+            .lock()
+            .upsert_pauses
+            .push_back((reached, resumed));
+        (at_pause, resume)
+    };
+    let (refused, url_free) = (pause(), pause());
+    std::thread::scope(|scope| {
+        let upsert = scope.spawn(upsert);
+        refused
+            .0
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the registration is refused");
+        registry
+            .remove(first)
+            .expect("the removal takes the first worker");
+        refused.1.send(()).expect("the upsert waits");
+        url_free
+            .0
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the upsert reads its URL free");
+        meanwhile();
+        url_free.1.send(()).expect("the upsert waits");
+        upsert.join().expect("the upsert ends")
+    })
+}
+
+#[test]
+fn an_upsert_whose_url_was_freed_keeps_a_registration_made_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+
+    let id = upsert_over_a_removal(&registry, &first, Arc::clone(&upserted), || {
+        registry
+            .register(plain_worker(url))
+            .expect("the URL is free for a registration");
+    });
+
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+    let reached = registry.get_by_url(url).expect("the URL reaches a worker");
+    assert!(
+        Arc::ptr_eq(&reached, &upserted),
+        "the upsert replaced the worker registered meanwhile"
+    );
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    registry
+        .remove_by_url(url)
+        .expect("the URL leads to its worker");
+    assert!(
+        registry.is_empty(),
+        "a removal of the URL leaves no worker behind"
+    );
+}
+
+#[test]
+fn an_upsert_whose_url_was_freed_keeps_a_reservation_made_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+
+    let mut reserved = None;
+    let id = upsert_over_a_removal(&registry, &first, plain_worker(url), || {
+        reserved = Some(registry.reserve_id_for_url(url));
+    });
+
+    assert_eq!(
+        reserved.as_ref(),
+        Some(&id),
+        "the worker stands under the id reserved for its URL"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+#[test]
+fn an_upsert_whose_url_was_freed_registers_where_nothing_took_the_url_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+
+    let id = upsert_over_a_removal(&registry, &first, Arc::clone(&upserted), || {});
+
+    assert_ne!(id, first, "the removed id is not taken again");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// The status of a worker upserted over a removal of its URL where,
+/// meanwhile, another worker registered there and was marked `Draining`.
+/// The upsert that starts over keeps its form, so the replacement it ends
+/// in clears that mark for `register_or_replace_clearing_drain` alone.
+fn status_of_an_upsert_over_a_drain_marked_meanwhile(clearing_drain: bool) -> WorkerStatus {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    upsert_over_a_removal_by(
+        &registry,
+        &first,
+        || {
+            if clearing_drain {
+                registry.register_or_replace_clearing_drain(handed)
+            } else {
+                registry.register_or_replace(handed)
+            }
+        },
+        || {
+            let second = registry
+                .register(plain_worker(url))
+                .expect("the URL is free for a registration");
+            registry
+                .transition_status(&second, WorkerStatus::Draining)
+                .expect("the worker registered meanwhile is marked");
+        },
+    );
+
+    let reached = registry.get_by_url(url).expect("the URL reaches a worker");
+    assert!(
+        Arc::ptr_eq(&reached, &upserted),
+        "the upsert replaced the worker registered meanwhile"
+    );
+    reached.status()
+}
+
+#[test]
+fn a_clearing_upsert_whose_url_was_freed_clears_a_drain_marked_meanwhile() {
+    assert_eq!(
+        status_of_an_upsert_over_a_drain_marked_meanwhile(true),
+        WorkerStatus::Pending
+    );
+}
+
+#[test]
+fn a_plain_upsert_whose_url_was_freed_keeps_a_drain_marked_meanwhile() {
+    assert_eq!(
+        status_of_an_upsert_over_a_drain_marked_meanwhile(false),
+        WorkerStatus::Draining
+    );
+}
