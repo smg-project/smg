@@ -728,7 +728,7 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
-- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway states none yet, and refuses the field by its path. The standalone service states it, and refuses a canary whole, at `canary`.
+- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway states none yet, and refuses the field by its path. The standalone service states it.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
@@ -755,12 +755,21 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - The column's count of sent prefixes is filled by the binding's profile's `source`. So a canary profile that reads sent prefixes there is refused unless both profiles read them by one `source`.
 - In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a request is named its holders by its binding's own profile. So a canary profile that reads who holds a prompt is refused there behind a profile that reads none.
 
+**Through the stock controller.** The standalone service decides a canary as a host's own process does:
+
+- A share is drawn by the session key or the seed that the asking gateway's frame carries. So a key falls on one side at every replica, and behind a change of leader.
+- A header is read off the frame by its place in `view.headers`, as `match.header` is. A gateway states the places of the spec it runs. Until it runs the controller's spec, the canary reads whatever header stands at that place in the gateway's list, or none.
+- A tenant is the one the frame states, read as `match.tenant` reads it. A frame that states none is decided by the binding's own profile.
+- The canary's lease is filed as any lease is, and its words reach every stage that takes them.
+- Where either profile of the binding holds a stage that may refuse by a late report, the controller applies its gateways' late reports ahead of every decision of the binding.
+- A canary beside a match on the request decides the frames of its own binding. A stage that may refuse by a late report may stand in any profile of the model's bindings, own or canary. The controller then applies late reports ahead of every decision of that model.
+
 **Not built yet.** The validator refuses each of these by its own path:
 
 | Path | What is refused |
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
-| `canary` | A canary under `pd-pair` or `epd`, or through the stock controller. |
+| `canary` | A canary under `pd-pair` or `epd`. |
 | `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own. |
 
 **Limits.**

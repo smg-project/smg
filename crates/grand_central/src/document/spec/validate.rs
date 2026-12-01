@@ -541,10 +541,6 @@ struct BindingContext<'a> {
     /// The profiles whose built picker leaves the placement to a sessions
     /// rule ([`Picker::by_assignment`](crate::engine::Picker::by_assignment)), by name.
     by_assignment: &'a [&'a str],
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand ([`StageRegistry::makes_lifecycle_calls`]). One that does
-    /// not tells a lease's words off a file of leases.
-    lifecycle: bool,
     /// What the host states of each request ([`Stated::by`]).
     stated: Stated,
     /// Whether a binding of the document matches by a fact of the request
@@ -972,12 +968,12 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
     "under 100 beside a shadow: the canary would decide every request and the shadow none";
 
 /// What this build lacks for the canary of the binding `b`, by the path
-/// that asks it: `None` for the canary of a binding of one profile, in a
-/// host that makes the lifecycle's calls. A canary by tenants is taken
-/// under a host that states each request's tenant
-/// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
-/// The engine takes that canary where its profile decides over what the
-/// binding's own is handed ([`Engine::decides_a_share`]).
+/// that asks it: `None` for the canary of a binding of one profile, in
+/// any host. A canary by tenants is taken under a host that states each
+/// request's tenant ([`StageRegistry::stating_tenants`]), as a binding's
+/// `match.tenant` is. The engine takes that canary where its profile
+/// decides over what the binding's own is handed
+/// ([`Engine::decides_a_share`]).
 fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -987,14 +983,10 @@ fn canary_lacks(
     if !canary.tenants.is_empty() && !cx.stated.tenants {
         return Some((at.field("tenants"), "a canary by tenants"));
     }
-    let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
-        "a canary under a pair plan"
-    } else if !cx.lifecycle {
-        "a canary through a served controller"
-    } else {
-        return None;
-    };
-    Some((at.0.clone(), lacks))
+    if b.plan.unwrap_or_default() != PlanName::Single {
+        return Some((at.0.clone(), "a canary under a pair plan"));
+    }
+    None
 }
 
 /// The first stage that needs to open a decision scope, in stage order.
@@ -1597,7 +1589,6 @@ impl PolicySpec {
                 live_profiles: &live_profiles,
                 scoped_stages: &scoped_stages,
                 by_assignment: &by_assignment,
-                lifecycle: catalog.makes_lifecycle_calls(),
                 stated,
                 matches_requests,
                 names_profiles: catalog.names_profiles(),

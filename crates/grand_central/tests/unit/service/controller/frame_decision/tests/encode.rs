@@ -471,7 +471,7 @@ fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_bindin
 /// mode's default, it is a random one.
 #[test]
 fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
-    let catalog = StageRegistry::builtin().without_lifecycle();
+    let catalog = StageRegistry::builtin();
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let plan = encode_plan_in(&catalog, 1, ["random", "manual", "manual"]);

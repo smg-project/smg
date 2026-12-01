@@ -259,7 +259,7 @@ fn pick_of(profile: &str) -> Option<WorkerId> {
 /// decisions does: it makes each of them.
 #[test]
 fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file() {
-    let on_file = kept_catalog().without_lifecycle();
+    let on_file = kept_catalog();
     for profile in [
         r#"{"score":["kept"],"pick":"best"}"#,
         r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,

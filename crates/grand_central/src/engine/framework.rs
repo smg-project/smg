@@ -6252,6 +6252,13 @@ impl Marks {
         self.0 & Self::BY_REPORTS != 0
     }
 
+    /// These marks with [`Self::by_reports`] of `second`, the marks of a
+    /// second profile that may decide in this one's place: a binding's
+    /// canary. No other mark of it is taken.
+    const fn with_reports_of(self, second: Self) -> Self {
+        Self(self.0 | (second.0 & Self::BY_REPORTS))
+    }
+
     /// A scorer that places by the place stated for a key's own text.
     const fn key_place(self) -> bool {
         self.0 & Self::KEY_PLACE != 0
@@ -8005,7 +8012,10 @@ impl Engine {
     /// reports late applies them first for such a decision. It carries a
     /// pair's side as the second word does. A profile kept its
     /// word when the engine was built, so a decision under no such stage
-    /// reads nothing more for it.
+    /// reads nothing more for it. Under a binding that names a canary the
+    /// word is true where it is true of the binding's own profile or of
+    /// the canary's: a decision of the binding may be either's, so such a
+    /// host applies its reports first for every request of the binding.
     ///
     /// Under a binding that says `override: allowed` each word is true
     /// where it is true of any profile of the document.
