@@ -660,8 +660,20 @@ impl<G: Generation> Objects<G> {
         let mut laid = 0;
         // Each row as the holder holds it: a row the holder has not read
         // is built under the word where a cut laid whole lays it.
-        for row in changed.into_iter().filter_map(|id| self.row(id)) {
-            self.lay(&row);
+        for object in changed.into_iter().filter_map(|id| self.object(id)) {
+            let (Some(row), Some(stood)) = (self.row_of(&object), self.remainder(&object)) else {
+                continue;
+            };
+            // The object is built again of what its worker is now. This
+            // lay writes no row, so the entry keeps the models its row
+            // stated: a write over the row hands the store those
+            // ([`Self::row_before`]), whatever a refresh of the worker's
+            // cards set on the object since.
+            let beside = RowRemainder {
+                models: stood.models.clone(),
+                ..RowRemainder::of(&row)
+            };
+            self.put_beside(&row, self.build(&row), beside);
             // What lays an object in another's place settles the two.
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
@@ -710,13 +722,6 @@ impl<G: Generation> Objects<G> {
     /// does not hold as stated: the facts a decision reads of the row
     /// alone among them. `None` as [`Self::standing`] answers it. The
     /// remainder is shared with the entry: a row laid again gets another.
-    #[cfg_attr(
-        not(any(test, feature = "follower", feature = "controller")),
-        expect(
-            dead_code,
-            reason = "a standby and a gateway's watcher read the instant a row was admitted at"
-        )
-    )]
     pub(crate) fn remainder(&self, object: &ObjectId) -> Option<Arc<RowRemainder>> {
         let held = self.held.read();
         held.rows
@@ -734,6 +739,19 @@ impl<G: Generation> Objects<G> {
         held.rows
             .get(object)
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
+    }
+
+    /// The row before a write over the row the object under `object`
+    /// stands for, as the holder hands it to the store: the row of
+    /// [`Self::row_of`] with the models that row stated
+    /// ([`RowRemainder::row_before`]). A read of a row takes
+    /// [`Self::row_of`]. A write over one decides over that read too, and
+    /// hands the store this one. `None` as [`Self::row_of`] answers it.
+    fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {
+        let held = self.held.read();
+        held.rows
+            .get(object)
+            .map(|laid| laid.remainder.row_before(laid.object.as_ref()))
     }
 
     /// The row and revision the holder built this object from. A writer
@@ -859,7 +877,20 @@ impl<G: Generation> Objects<G> {
         self.len() == 0
     }
 
-    /// A cut's rows, whole: the objects of rows that went are dropped
+    /// The rows a cut of `rows` drops, by the objects that stand: the id
+    /// of each row that holds an object and that the cut does not name.
+    /// It is the one list of a cut's dropped rows. The store's entry is
+    /// handed their rows by it, and [`Self::reconcile`] ends their objects
+    /// by it.
+    fn dropped_by(&self, rows: &[WorkerRow]) -> Vec<WorkerId> {
+        let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
+        let held = self.held.read();
+        let gone = held.objects.keys().filter(|id| !stand.contains(id));
+        gone.copied().collect()
+    }
+
+    /// A cut's rows, whole: the objects of rows that went (`gone`, by
+    /// [`Self::dropped_by`]) are dropped
     /// first, each leaving its URL to a later incarnation's, then every row
     /// its object does not state as it stands is laid again. No
     /// revision held is trusted alone here: in another history, a row
@@ -867,16 +898,7 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
-    fn reconcile(&self, rows: &[WorkerRow]) {
-        let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
-        let gone: Vec<WorkerId> = self
-            .held
-            .read()
-            .objects
-            .keys()
-            .filter(|id| !stand.contains(id))
-            .copied()
-            .collect();
+    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>) {
         for id in gone {
             self.end(id);
         }
@@ -904,12 +926,17 @@ impl<G: Generation> Objects<G> {
         })
     }
 
-    /// Whether the entry kept for `row` names another maker of the row, or
-    /// another time it was admitted at, than the row states.
+    /// Whether the entry kept for `row` names another maker of the row,
+    /// another time it was admitted at, or other models as stated, than
+    /// the row states. Models set on the object since its build can read
+    /// back as the row's while the entry keeps the ones its own row
+    /// stated.
     fn remade(&self, row: &WorkerRow) -> bool {
         let held = self.held.read();
         held.objects.get(&row.id).is_some_and(|(_, laid)| {
-            laid.remainder.maker != row.maker || laid.remainder.admitted_at != row.admitted_at
+            laid.remainder.maker != row.maker
+                || laid.remainder.admitted_at != row.admitted_at
+                || *laid.remainder.models != *row.facts.models
         })
     }
 
@@ -1113,6 +1140,14 @@ impl<G: Generation> Objects<G> {
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
     fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
+        self.put_beside(row, object, RowRemainder::of(row));
+    }
+
+    /// [`Self::put`] with what the entry keeps beside the object handed
+    /// in: `beside`. A put behind a write of the row states it of that
+    /// row. A lay that writes no row hands the standing entry's own
+    /// statement of the models ([`Self::state_overload_switch`]).
+    fn put_beside(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
@@ -1140,7 +1175,7 @@ impl<G: Generation> Objects<G> {
         };
         let since = since.unwrap_or_else(|| Arc::new(Since::new(object.status(), Instant::now())));
         let laid = Laid {
-            remainder: Arc::new(RowRemainder::of(row)),
+            remainder: Arc::new(beside),
             object: Arc::clone(&object),
             count: host_count::of(&object),
             since,

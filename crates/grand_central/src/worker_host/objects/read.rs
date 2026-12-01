@@ -271,6 +271,13 @@ impl<G: Generation> Objects<G> {
         self.row_of(&self.object(id)?)
     }
 
+    /// The row before a write over the row `id`, as the holder hands it
+    /// to the store ([`Self::row_before_of`]). It takes no turn: the
+    /// holder's write asks it inside its own.
+    pub(super) fn row_before(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.row_before_of(&self.object(id)?)
+    }
+
     /// The row under `key`, as [`Self::row`] reads one. Under the exact
     /// key, as the store's table finds a row: the registry's other lookup
     /// also finds a bare address under the form with its scheme, and that

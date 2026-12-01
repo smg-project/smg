@@ -44,7 +44,7 @@ mod gateways;
 mod host_count;
 mod leases;
 mod pairs;
-mod pins;
+pub(crate) mod pins;
 mod snapshots;
 mod turn;
 mod workers;

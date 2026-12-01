@@ -55,7 +55,7 @@ pub(crate) mod workers;
 
 #[cfg(test)]
 #[path = "../../tests/unit/store/tests/mod.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub use applied::EngineFaults;
 pub use encoding::{EncodeHandoff, EncodeOffer};

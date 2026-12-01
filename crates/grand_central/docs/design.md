@@ -4270,7 +4270,7 @@ tells the data once more:
 |---|---|---|
 | the worker record | the store's table of records (`store/memory.rs`) | the code that keeps the objects, among its reads: a record's status where a leader's log tells it, and a first copy, for the status the log told of each record; and the store itself, for its published copy and the membership log's event |
 | the worker object | the worker-crate registry | the health checker, the follower of cache events, a decision, and a watcher's, a standby's and an operator's first copy |
-| the remainder: 17 of the 24 facts and one bit of an eighteenth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
+| the remainder: 18 of the 24 facts and one bit of a nineteenth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
 | the published copy: of a record its id alone, in a controller's list of the members and in a gateway's vetoes; with them the generation and the clock | the store | a decision, for its gateway's vetoes and to test its pick against the list of members; every other loader reads the generation; no row of a record stands in it and no request is decided over it. A pick's booking reads no copy: the lease's file asks the code that keeps the objects for the worker's count, and keeps the handle it is answered |
 | the membership log's event | `service/replication/log.rs` | a watcher behind its first copy; a standby |
 
@@ -4305,8 +4305,10 @@ reading of a worker's spec lays the pairing protocol and the KV connector the sp
 among those labels. The controller's registration calls decide a write over a
 whole record read back (step 1 below). Of the 24 facts a worker's record holds:
 
-- Six stand on the object whole, and the remainder holds none of them: the address, the role,
-  the models, the labels, the cache block size and the bootstrap port. So does the status.
+- Six stand on the object whole: the address, the role, the models, the labels, the cache
+  block size and the bootstrap port. So does the status. The remainder holds one of the six
+  too, the models as the record stated them. A gateway's refresh of a worker's cards sets the
+  object's and writes no record, and a write decides by the models the record stated.
 - Eight stand twice, in a narrower form on the object and as stated in the remainder; of the
   engine's address the remainder holds one bit, whether a registration named one. The rank
   and the width share a line:
@@ -4357,27 +4359,30 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    body, ahead of the table's write, and the event of such a write tells no record read from
    the table. The revision an event tells is the keeper's, of the write that made the record.
 
-   The record a leader's write takes out is handed too: a removal's record, and the old life
-   that a key's next life replaces, are told as the keeper read them back, in the status the
-   log last told of the record. A standby's applier hands its own log the record its applied
-   change takes out the same way, read back from the object.
+   The record before a write is handed too: the record a change in place is laid over, a
+   removal's record, and the old life that a key's next life replaces. The store reads the
+   handed record in its own record's place, and holds it to the record's key and revision. A
+   record a write takes out is told as the keeper read it back, in the status the log last
+   told of the record. A standby's applier hands the record before its applied change the
+   same way, read back from the object.
 
-   The table still gives an event five things until step 4:
+   The table still gives an event three things until step 4:
 
    - The first is the status the log last told of a record. A handed record is told in it,
      and a status event names it as the status its record left. It is the log's own word,
      which the table holds for the log.
-   - The second is the instant a record changed in place was admitted at. The one body lays
-     the table's over every writer's record. A keeper and a standby's applier hand that same
-     instant where the record has its object.
-   - The third is for a change that a host hands the store itself through
-     `MemoryStore::follow`: the record it takes out, and the models of a status. No product
-     code calls it. A keeper's status that hands none is told the table's: a keeper hands
-     them wherever a log is told.
-   - The fourth is the record a standby's applied change takes out, and the models of a
-     status it applies, where that record has no object.
-   - The fifth is the kind of a change in place. The one body tells a resize where the width
-     of the table's record differs from the handed record's, whatever kind its writer handed.
+   - The second is for a change that a host hands the store itself through
+     `MemoryStore::follow`: the record before it, and the models of a status. No product
+     code calls it. A host that keeps its records hands that record with the change
+     (`MemoryStore::follow_handed`), and the table gives such a write its status alone. A
+     keeper's status that hands no models is told the table's: a keeper hands them wherever
+     a log is told.
+   - The third is the record before a standby's applied change, and the models of a status
+     it applies, where that record has no object.
+
+   The instant a record changed in place was admitted at, and the kind of a change in place,
+   are read off the record before: a resize is told where its width differs from the laid
+   record's, whatever kind the writer handed.
 
    A status event holds no record. It names the models its writer handed, or the table's
    record's where it handed none. They are the one fact a reader of a status reads, for a
@@ -4396,9 +4401,10 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    A second writer is the other way to such a difference: of an object's facts, as said below,
    or of the table around the keeper.
 
-   Two more reads of the table in that body reach no event, and they end with the table too:
-   the test whether a key's next life is the same worker, for its session pins, and the models
-   a registration takes its worker off, which the stages are told.
+   Two more reads in that body reach no event: the test whether a key's next life is the same
+   worker, for its session pins, and the models a registration takes its worker off, which the
+   stages are told. Both read the record before, by the models that record stated. The
+   remainder keeps those beside the object, since a gateway's refresh sets the object's own.
 
    In a controller the
    code that keeps the objects alone writes a worker object's own facts, so the record a change
