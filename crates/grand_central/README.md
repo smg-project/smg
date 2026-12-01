@@ -182,6 +182,7 @@ A host can add stages of its own in three ways:
 ## Not built yet
 
 - An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. The pair router's token count is not asked either. Its regular HTTP router asks for a single request, typed or streamed through, and for a multipart transcription.
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
 - A binding that lists labels (`match.labels`) in an SMG gateway, and one under `pd-pair` or `epd` in any host. The standalone service takes the field, and so does a host whose stage catalog says that it holds labels.
 - A match on a prompt size, a header, a tenant or a priority beside five things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.

@@ -299,6 +299,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A pushed spec can set `explain.sample`, and clear it. The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows. While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`. A request such a worker does not answer inside the request timeout ends in 504.
+- The gateway presents no client certificate to a worker of the list and calls it with no key. `--client-cert-path` and `--client-key-path` reach no such worker, and `--api-key` is no such worker's key.
+- A worker of the list on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The list states no HTTP version, and the gateway probes none.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
 
@@ -717,5 +720,9 @@ For example, the watch may start again while a request is running. Its lease sta
 
 A worker object built from a membership row carries no credential, and no row, log or watch holds one.
 
-- The one exception is the stock controller's own. It hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
+- There are three exceptions, and each is a host's own.
+- The stock controller hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
+- It hands the same objects a client that presents [the client identity](#the-client-identity) of its start.
+- A host can hand the holder its own HTTP clients, with `Objects::with_http_clients`. Each object that dials over HTTP takes its client from them, whoever made its row.
+- Where the host built those clients with a client certificate, every such worker is presented it. The SMG gateway builds them with none: it did not write the list it follows.
 - A host built with `worker-host` has no door that gives its worker objects a key. Its registration line, `worker_host::registration_into_store`, keeps none.
