@@ -1129,9 +1129,9 @@ pub(crate) enum Decider {
 /// A single placement that is asked of this gateway's controller. It holds
 /// the gateway's own engine, which makes the request and decides it where
 /// no answer comes, and the gateway's side of the controller. The route
-/// keeps it until the answer is placed: the ask borrows it. The registry
-/// lets go of its own at the gateway's leave
-/// ([`PolicyRegistry::leave_controller`]), and a request that asks then
+/// keeps it until the answer is placed: the ask borrows it. The registry's
+/// cell is emptied at the gateway's leave
+/// ([`PolicyRegistry::controller`]), and a request that asks then
 /// still asks and reports over the link it holds here.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct Asking {

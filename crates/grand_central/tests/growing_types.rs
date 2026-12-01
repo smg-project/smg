@@ -706,12 +706,24 @@ mod a_controllers_start {
     }
 }
 
-/// What a gateway starts its link keeper with.
+/// What a gateway starts its link keeper with, and what the keeper hands
+/// it.
 #[cfg(feature = "follower")]
 mod a_keepers_start {
-    use smg_grand_central::service::worker_follower::{
-        ClientIdentity, PemFile, Tls, WorkerFollowerSettings,
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::Arc,
     };
+
+    use smg_grand_central::{
+        service::worker_follower::{
+            ClientIdentity, LinkKeeper, PemFile, Tls, UnderController, WorkerFollowerSettings,
+        },
+        store::MemoryStore,
+        worker_host::{Members, Objects},
+    };
+    use smg_worker::registry::WorkerRegistry;
+    use tokio::net::TcpSocket;
 
     /// A PEM file is made by its call, which takes both fields, and read
     /// by a pattern that ends open.
@@ -781,6 +793,30 @@ mod a_keepers_start {
             tls.map(|files| files.ca_cert.path).as_deref(),
             Some("an authority")
         );
+    }
+
+    /// What a host asks its controller through is taken from a keeper's
+    /// cell, and read by a pattern that ends open.
+    #[tokio::test]
+    async fn what_a_host_asks_through_is_taken_from_a_cell_and_read_by_a_pattern_that_ends_open() {
+        // An address nobody listens at: the keeper's link has no session.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let settings = WorkerFollowerSettings::of(address, None, "gateway-0".to_owned());
+        let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
+        let store = Arc::new(MemoryStore::new());
+        let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+        let cell = keeper.under_controller(Arc::clone(&objects));
+        let under = cell.get().expect("the cell holds what a request asks");
+        let UnderController {
+            link,
+            objects: held,
+            ..
+        } = &*under;
+        assert!(!link.stands() && Arc::ptr_eq(held, &objects));
     }
 }
 
