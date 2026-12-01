@@ -3101,27 +3101,46 @@ fn trace_by<const DRAWN: bool>(
 /// order decision after decision: a row that beats nobody kept is passed
 /// over by one test, which a processor predicts.
 ///
+/// The read has two parts, over one walk of the rows. The first fills the
+/// slots, a slot a row, and answers there where the list ends among
+/// them. Behind it the lowest kept score is held beside the slots, so
+/// the test of a row that beats nobody reads no slot. One loop over
+/// every row asked at each row whether the slots were full, and loaded
+/// that score from them.
+///
 /// The slots are the caller's, not an array handed back: by count, the
 /// array by value cost a whole pass a copy a decision in the ranked push
 /// and four instructions a row in the trace.
 #[inline(always)]
 pub(crate) fn top_pass<const K: usize>(scores: &[f32], top: &mut [(usize, f32); K]) -> usize {
+    let mut rows = scores.iter().enumerate();
     let mut len = 0usize;
-    for (i, &score) in scores.iter().enumerate() {
-        if len == K && score <= top[K - 1].1 {
-            continue;
-        }
-        let mut slot = if len < K {
-            len += 1;
-            len - 1
-        } else {
-            K - 1
+    while len < K {
+        let Some((i, &score)) = rows.next() else {
+            return len;
         };
+        let mut slot = len;
         while slot > 0 && score > top[slot - 1].1 {
             top[slot] = top[slot - 1];
             slot -= 1;
         }
         top[slot] = (i, score);
+        len += 1;
+    }
+    let Some(&(_, mut lowest)) = top.last() else {
+        return len;
+    };
+    for (i, &score) in rows {
+        if score <= lowest {
+            continue;
+        }
+        let mut slot = K - 1;
+        while slot > 0 && score > top[slot - 1].1 {
+            top[slot] = top[slot - 1];
+            slot -= 1;
+        }
+        top[slot] = (i, score);
+        lowest = top[K - 1].1;
     }
     len
 }
