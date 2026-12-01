@@ -14,8 +14,11 @@
 //! cell for its own value of the list, once a decision. A pair's first
 //! decision writes one record for each worker of the prefill list and of
 //! the decode list, each in its list's order, as the workers stand at that
-//! call ([`PoolRecords::write`](crate::engine::records::PoolRecords::write));
-//! a pair each side of which is asked by its draw writes the records of
+//! call ([`PoolRecords::write_kept`](crate::engine::records::PoolRecords::write_kept)).
+//! The records stand in the thread's buffers for its next decision over
+//! the same list: one that reads its workers writes over them, and one
+//! whose records rest behind another that rested copies none again.
+//! A pair each side of which is asked by its draw writes the records of
 //! the workers its draws ask about alone.
 //! The decode decided again writes the decodes' records and, of the
 //! prefills', the held prefill's alone where its list names its place
@@ -138,7 +141,7 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{vetoes, with_shadow::Lends, HeldCells, Live, PoolRecords},
+        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Phase, PoolFacts, RequestFacts, Role, Session,
@@ -775,7 +778,7 @@ impl<'a> PairLists<'a> {
                         ),
                     ],
                     &mut admits,
-                    [&mut *prefills, &mut *decodes],
+                    [prefills.taken(), decodes.taken()],
                     &mut buffers.scratch,
                 );
                 if let Some(decision) = drawn {
@@ -809,20 +812,28 @@ impl<'a> PairLists<'a> {
             // ([`Live::stands_still`]).
             //
             // The decode asked again reads one prefill, the held one.
+            //
+            // Each list is written into the buffer the thread keeps for
+            // it: rows that stand there from the decision before are not
+            // copied again ([`PoolRecords::write_kept`]). The held
+            // prefill's one row and a decode's rows that are written over
+            // below stand for no later decision.
             let (prefills, prefill_facts) = match held {
-                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills),
-                None => prefill_records.write(workers, &live, prefills),
+                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills.taken()),
+                None => prefill_records.write_kept(workers, &live, prefills),
             };
-            let (decodes, decode_facts) =
-                decode_records.write(decode_workers, &decode_live, decodes);
+            let counted = held
+                .filter(|_| cx.counted_on_decode)
+                .and_then(|held| held.pair);
+            let (decodes, decode_facts) = match counted {
+                Some(_) => decode_records.write(decode_workers, &decode_live, decodes.taken()),
+                None => decode_records.write_kept(decode_workers, &decode_live, decodes),
+            };
             // A host that counts the request on its first decode
             // ([`Constraints::counted_on_decode`]) is answered over that
             // decode's record without the request. The decode is read at
             // its first place, and looked for where the list moved.
-            if let Some(first) = held
-                .filter(|_| cx.counted_on_decode)
-                .and_then(|held| held.pair)
-            {
+            if let Some(first) = counted {
                 let is_first = |row: &Candidate| row.id == first.decode_id;
                 let place = Some(first.decode_position as usize)
                     .filter(|&place| decodes.get(place).is_some_and(is_first))
@@ -1080,7 +1091,11 @@ fn held_prefill<'a, 'f>(
 }
 
 /// What one thread keeps for its pair decisions: each list's records, the
-/// prefills' first, and the engine's scratch. An encode request's decision
+/// prefills' first, and the engine's scratch. The records of a list stand
+/// for the thread's next decision over that list, a pair's or an encode
+/// request's, with the word of which rows they are ([`KeptRows`]): a
+/// writer that is handed the rows themselves takes the word back. An
+/// encode request's decision
 /// keeps its encoders' records here too ([`super::encode`]): a pair's
 /// leaves them as they were. A request that states a hard demand keeps
 /// here the places that meet it of each side it judges, the prefills'
@@ -1093,7 +1108,7 @@ fn held_prefill<'a, 'f>(
 /// host's admission answered of every place here for that decision.
 #[derive(Debug, Default)]
 pub(super) struct Buffers {
-    pub(super) rows: [Vec<Candidate>; 2],
+    pub(super) rows: [KeptRows; 2],
     pub(super) encoders: Vec<Candidate>,
     pub(super) scratch: Scratch,
     pub(super) gates: GatesRead,

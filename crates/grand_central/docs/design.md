@@ -1518,7 +1518,10 @@ The identity half is filled once for a list and cached (`PoolRecords`, `engine/r
 live half is read from the worker object once for each decision. A thread keeps the rows its
 decision of a single request wrote whole for a list. Where its next such decision would copy from
 the same rows, and reads the same session counts, it writes the live half over them and copies
-nothing. The load report comes from the
+nothing. It keeps each list of a pair's decision and of an encode request's the same way. Rows
+written ready stand as they are for the next decision that writes them ready, which reads no
+worker and copies no row. A draw, the one held prefill of a decode decided again and a decode
+its host counts the request on leave no rows standing. The load report comes from the
 load snapshot, a kept report included (decision 12), and is as old as its sample. A snapshot's
 reports are converted once for a list and cached. Until the list
 holds them, a record written alone takes its report by one read of the snapshot, which looks

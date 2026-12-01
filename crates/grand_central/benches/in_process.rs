@@ -567,6 +567,13 @@ const CELLS: &[Cell] = &[
         document: || preset("least_load"),
         ..Cell::PLAIN
     },
+    // The manual preset with a request that states no key: its rule places
+    // no such request.
+    Cell {
+        name: "manual_no_key",
+        document: || preset("manual"),
+        ..Cell::PLAIN
+    },
     // The hash ring's pair document with a request that carries no key
     // and bounds its completion: a pair's decodes alone are held to that
     // demand. `--entry place_named` counts the pair's numbers under it.
@@ -682,6 +689,20 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "pair_least_load",
         document: || pair::of("least_load"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    // Two presets more on both sides of a pair, each with a pair's plain
+    // request: the bucket rule and `passthrough`.
+    Cell {
+        name: "pair_bucket",
+        document: || pair::of("bucket"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_passthrough",
+        document: || pair::of("passthrough"),
         request: pair::request,
         ..Cell::PLAIN
     },
