@@ -4605,6 +4605,11 @@ fn unwritten(fixed: &Candidate) -> Candidate {
 /// about holds whatever an earlier decision of the thread left in `rows`;
 /// a debug build overwrites it first ([`unwritten`]).
 ///
+/// The host hands it no request held to places ([`Engine::decide_drawn`]):
+/// the whole pass opens its set with them, so no draw answers such a
+/// request, and a draw that stepped aside here wrote every row one by one
+/// on its way to the pass. A debug build asserts it.
+///
 /// In a gateway's own process alone: no other host keeps its rows in two
 /// halves.
 #[cfg(feature = "in-process")]
@@ -4636,8 +4641,13 @@ fn run_drawn_written(
     let mut draw = Draw::new(facts.seed);
     let masked = tests.is_some_and(|tests| tests.masked(cx));
     // A request held to places is the whole pass's, which opens its set
-    // with them: nothing is drawn, and every row is written below.
-    let drew = !places::stated(cx) && {
+    // with them: the host asks this draw of none ([`Engine::decide_drawn`]).
+    // The host's own test of the places is the one such a decision pays.
+    debug_assert!(
+        !places::stated(cx),
+        "a request held to places is asked no draw over rows written when asked"
+    );
+    let drew = {
         // The row a draw lands on, written at its place: the written
         // record is the one the filters are asked about.
         let mut ask = |fixed: &Candidate| {
@@ -9391,6 +9401,15 @@ impl Engine {
     /// same rule and, with every row kept, the same two rows; behind it
     /// the trace counts no survivors, as behind every draw. No lock and no
     /// allocation beyond the stages' own.
+    ///
+    /// The host asks it of no request held to places
+    /// ([`Constraints::places`]). The whole pass opens its set with the
+    /// places, so no draw answers such a request: the host writes its list
+    /// whole and asks [`Self::decide`], as it does where
+    /// [`Self::drawn_for`] says no draw. That question reads no
+    /// constraint, so the host asks this one of its own. A debug build
+    /// asserts it, and [`Self::decide_claimed`] leaves such a request
+    /// before it comes here.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
