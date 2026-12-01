@@ -3199,6 +3199,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             start: parts.start,
             vocabulary: parts.vocabulary,
             continues: false,
+            answer_opened: false,
         };
         (told(&built), key)
     };
@@ -3331,6 +3332,62 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
         "planted",
         "the request reads the kept text"
     );
+}
+
+/// A forced call's tag from inside the answer a prompt opened is kept apart from the tag of the
+/// turn: over one kept set and the same other parts, each request reads its own tag, the one
+/// built anew for it past the set, owed from the first token for the answer's alone, and the
+/// set keeps both.
+#[test]
+fn a_kept_forced_call_from_inside_the_answer_is_kept_apart_from_the_turns() {
+    use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+    const MODEL: &str = "acme/thinker-1";
+    let _serial = PREPARED_TOOLS_SERIAL
+        .lock()
+        .expect("the table's tests run one at a time");
+    let tools: Vec<Tool> = serde_json::from_value(json!([
+        {"type": "function", "function": {
+            "name": "kept_opened_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }},
+    ]))
+    .expect("tools");
+    prepare_tools(&tools).expect("prepared");
+    let chat = request(json!({"model": MODEL, "tool_choice": "required"}));
+    let read = reading(
+        ParserChoice::Symphony,
+        &names(Some("kimi_k3"), Some("kimi_k3")),
+        MODEL,
+        &templates(),
+    )
+    .expect("a table reads");
+    let asked = |answer_opened: bool, through_the_set: bool| -> Told {
+        let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+        told(
+            &constraint_for(
+                &read,
+                Asks::Chat(&chat),
+                &tools,
+                through_the_set.then_some(&*calls),
+                false,
+                false,
+                answer_opened,
+                symphony::GrammarStart::Unknown,
+                TagVocabulary::Current,
+            )
+            .expect("a tag"),
+        )
+    };
+    let (inside, turn) = (asked(true, false), asked(false, false));
+    assert_ne!(inside, turn);
+    // Through the set twice: the first request keeps its tag, the second reads it.
+    for _ in 0..2 {
+        assert_eq!(asked(true, true), inside);
+        assert_eq!(asked(false, true), turn);
+    }
+    let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+    assert_eq!(calls.kept().len(), 2);
 }
 
 /// What a kept set gives back is what `calls_tag` built, in each shape its type can take: a
