@@ -694,6 +694,10 @@ impl AppliedSpec {
     /// source: the request carries no key. Under a document that states no
     /// request field the answer is [`Self::key_sources_for`]'s, for every
     /// model and phase.
+    ///
+    /// A host that derives its keys by this call says so on its catalog
+    /// ([`StageRegistry::keying_by_binding`]). The validator takes a
+    /// sessions rule beside such a match over that catalog alone.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;

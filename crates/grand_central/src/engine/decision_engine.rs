@@ -55,6 +55,13 @@ use crate::{
 /// sources of its routing key for one ([`AppliedSpec::key_sources_for`]),
 /// is then of the same generation as the engine that decides.
 ///
+/// Under a document that matches by a fact of the request, a maker asks
+/// [`AppliedSpec::key_sources_of`] with the request's facts:
+/// [`AppliedSpec::key_sources_for`] answers none there for a model whose
+/// first binding asks such a fact. A host whose maker asks so says it on
+/// its catalog
+/// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
+///
 /// A request its host stated ahead is its own maker ([`Request`]).
 ///
 /// The wire contract's `SnapshotRequest` is another thing: the operator's

@@ -547,8 +547,8 @@ struct BindingContext<'a> {
     /// ([`matches_requests`]).
     matches_requests: bool,
     /// Whether the host keys a request by the request's own binding
-    /// ([`StageRegistry::keys_by_binding`]). One that cannot say so may key
-    /// it by its model alone.
+    /// ([`StageRegistry::keying_by_binding`]). One that does not say so
+    /// may key it by its model alone.
     keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
@@ -769,14 +769,15 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// the call that takes a name places it (`InProcess::place_overriding`),
 /// so a binding may let a request name its profile beside a match.
 ///
-/// A sessions rule is taken under a host that keys a request by the
-/// request's own binding (`keys_by_binding`, the catalog's word:
-/// [`StageRegistry::keys_by_binding`]). The engine reads the rule's pin
+/// A sessions rule is taken under a host that says it keys a request by
+/// the request's own binding (`keys_by_binding`, the catalog's word:
+/// [`StageRegistry::keying_by_binding`]). The engine reads the rule's pin
 /// where the decision finds the request's binding, and such a host reads
 /// the sources of the request's key off that binding too
-/// (`AppliedSpec::key_sources_of`). A host that may key a request by its
-/// model alone would pin no such request of a model whose first binding
-/// asks a fact: the rule is refused there, by its own path.
+/// (`AppliedSpec::key_sources_of`). A host that does not say the word may
+/// key a request by its model alone, and would pin no such request of a
+/// model whose first binding asks a fact: the rule is refused there, by
+/// its own path.
 fn note_beside_request_match(
     b: &BindingSpec,
     at: &At,

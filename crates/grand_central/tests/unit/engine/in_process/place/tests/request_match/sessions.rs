@@ -1,9 +1,20 @@
 //! The cases of a sessions rule in a document one of whose bindings
 //! matches by a fact of the request: the call reads a request's key off
 //! the binding that takes the request, and that binding's rule pins it.
+//! Each document is validated over a catalog that says its host keys a
+//! request so ([`StageRegistry::keying_by_binding`]): the stock table
+//! refuses the rule there.
 
 use super::*;
 use crate::tracking::TransportClass;
+
+/// An engine over `document`, as a host that keys a request by the
+/// request's own binding holds it: validated over `catalog` with that
+/// word.
+fn keyed_by_binding(document: &PolicySpec, catalog: StageRegistry) -> &'static InProcess {
+    let spec = AppliedSpec::validate_in(document, &catalog.keying_by_binding(), &[]);
+    hosted(InProcess::new(spec.expect("the document validates")))
+}
 
 /// A document that matches by a prompt's size, under a view that shows a
 /// stage the headers `x-talk` and `x-chat`, with every decision kept as a
@@ -21,7 +32,7 @@ fn by_size(long: &str, short: &str) -> &'static InProcess {
           {{"match":{{"model":"*"}},"profile":"turns"{short}}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
-    hosted(engine_of(&document))
+    keyed_by_binding(&document, StageRegistry::builtin())
 }
 
 /// A sessions rule that reads a session's key in `x-talk`.
@@ -189,7 +200,7 @@ fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
            "canary":{"profile":"next","percent":50}},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let engine = hosted(engine_of(&document));
+    let engine = keyed_by_binding(&document, StageRegistry::builtin());
     let members = PublishedList::new(pool(4));
     let decided_by = |key: &str| {
         let (headers, ids) = ([("x-talk", key)], [7; 8]);
@@ -239,9 +250,7 @@ fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
            "override":"allowed","sessions":{"sticky_header":"x-talk"}},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let catalog = StageRegistry::builtin().naming_profiles();
-    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
-    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let engine = keyed_by_binding(&document, StageRegistry::builtin().naming_profiles());
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     // One long prompt that carries `headers` and names `name`, or names no

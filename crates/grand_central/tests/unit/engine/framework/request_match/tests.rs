@@ -522,8 +522,8 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 /// states no request field takes each of them as before. A canary is
 /// taken beside such a match, and one under a pair's plan is still refused
 /// by the canary's own word. A sessions rule is taken beside such a match
-/// under a host that keys a request by the request's own binding, and
-/// refused by its path under one that keys a request by its model alone.
+/// over a catalog that says its host keys a request by the request's own
+/// binding, and refused by its path over any other.
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -613,25 +613,27 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         document
     };
     // A sessions rule beside a request match, on a binding that asks
-    // nothing and on the one that asks. The stock catalog's host keys a
-    // request by the request's own binding, and takes the rule. A host
-    // that keys a request by its model alone would pin no request of a
-    // model whose first binding asks: the rule is refused there, by the
-    // path of the binding that states it. Such a host takes the rule in a
-    // document that states no request field.
+    // nothing and on the one that asks. A host that does not say it keys
+    // a request by the request's own binding may key it by its model
+    // alone, and would pin no request of a model whose first binding
+    // asks. So the stock catalog refuses the rule, by the path of the
+    // binding that states it, and a catalog that says the word takes it.
+    // The stock catalog takes the rule in a document that states no
+    // request field.
     let sessions = r#"{"profile":"second","sessions":{"sticky_header":"x-session-id"}}"#;
     let asking = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
         r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"second"}"#
     );
-    let by_model = StageRegistry::builtin().keying_by_model();
+    let by_binding = StageRegistry::builtin().keying_by_binding();
     for (bindings, path) in [
         (format!("{sized},{sessions}"), "bindings[1].sessions"),
         (asking.to_owned(), "bindings[0].sessions"),
     ] {
-        assert!(ruled(&bindings).validate().is_ok(), "{bindings}");
+        let taken = ruled(&bindings).validate_in(&by_binding, &[]);
+        assert!(taken.is_ok(), "{bindings}");
         assert_eq!(
-            ruled(&bindings).validate_in(&by_model, &[]).err(),
+            ruled(&bindings).validate().err(),
             Some(SpecError::NotInBuild {
                 path: path.to_owned(),
                 what: "a sessions rule in a document that matches by a fact of the request",
@@ -639,8 +641,16 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "{bindings}"
         );
     }
+    let refused = ruled(asking).validate().err();
+    assert_eq!(
+        refused.map(|refusal| refusal.to_string()).as_deref(),
+        Some(concat!(
+            "bindings[0].sessions: a sessions rule in a document that matches by a fact of ",
+            "the request is not in this build"
+        ))
+    );
     assert!(ruled(sessions).validate().is_ok());
-    assert!(ruled(sessions).validate_in(&by_model, &[]).is_ok());
+    assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
 
     // A profile that reads a hash ring, bound or not.
     let mut ring = document(sized);

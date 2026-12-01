@@ -436,14 +436,8 @@ pub struct StageRegistry {
     /// Whether the host lends its hash ring to every request a ring
     /// places ([`Self::lending_rings`]).
     lends_rings: bool,
-    /// Whether the host keys a request by the request's own binding: it
-    /// reads the sources of a request's key off the binding the request's
-    /// facts resolve to (`AppliedSpec::key_sources_of`), as the engine's
-    /// own placing call does. The standalone controller cannot say so:
-    /// each client states its frame's key, and one that reads the sources
-    /// by the model alone states none for a model whose first binding
-    /// asks a fact. A sessions rule in a document that matches by a fact
-    /// of the request needs the first, and is in no build of that host.
+    /// Whether the host keys a request by the request's own binding
+    /// ([`Self::keying_by_binding`]).
     keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
@@ -508,7 +502,7 @@ impl StageRegistry {
             states_tenants: false,
             states_priorities: false,
             lends_rings: false,
-            keys_by_binding: true,
+            keys_by_binding: false,
             names_profiles: false,
             holds_labels: false,
             judge: None,
@@ -662,18 +656,35 @@ impl StageRegistry {
         self
     }
 
-    /// The catalog of a host that may key a request by its model alone,
-    /// as a client of the standalone controller may key its frame: the
-    /// validator refuses through it a sessions rule in a document that
-    /// matches by a fact of the request, by the rule's path.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn keying_by_model(mut self) -> Self {
-        self.keys_by_binding = false;
+    /// The catalog of a host that keys a request by the request's own
+    /// binding. The host owes one thing for the word: the key a request
+    /// carries is read by the sources of the binding the request's facts
+    /// resolve to. A host that places through `InProcess::place` or
+    /// `InProcess::place_overriding` keeps the word there: the call reads
+    /// the key. A host that makes its facts itself asks
+    /// [`AppliedSpec::key_sources_of`] with the request's facts, and not
+    /// [`AppliedSpec::key_sources_for`] with its model.
+    ///
+    /// The validator takes a sessions rule in a document that matches by a
+    /// fact of the request over this catalog. Over any other it refuses
+    /// the rule as not in this build, by the rule's path. No one binding
+    /// answers there for a model whose first binding asks such a fact: a
+    /// host that reads the sources by the model states no key for that
+    /// model, and the rule would pin nothing.
+    ///
+    /// The standalone controller does not say the word. Each client states
+    /// its frame's key, and the controller cannot say that the key was
+    /// read off the request's own binding.
+    ///
+    /// [`AppliedSpec::key_sources_of`]: crate::document::AppliedSpec::key_sources_of
+    /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for
+    #[must_use]
+    pub fn keying_by_binding(mut self) -> Self {
+        self.keys_by_binding = true;
         self
     }
 
-    /// Whether the host keys a request by the request's own binding, and
-    /// not by its model alone.
+    /// Whether the host keys a request by the request's own binding.
     pub(crate) fn keys_by_binding(&self) -> bool {
         self.keys_by_binding
     }

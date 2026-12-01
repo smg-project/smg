@@ -1245,13 +1245,24 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let of_code = plain.key_sources_for("code/a", Phase::Single);
     assert_eq!(headers(of_code), Some(vec!["x-talk"]));
 
-    let sized = AppliedSpec::validate(&doc(
+    // A rule beside the match: taken over a catalog that says its host keys
+    // a request by the request's own binding, and refused over the stock
+    // table, which does not say so.
+    let sized = doc(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
                 {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-chat"}},
                 {"profile":"p"}]}"#,
-    ))
-    .expect("the document validates");
+    );
+    let refused = AppliedSpec::validate(&sized).err();
+    let at = refused.as_ref().map(ToString::to_string);
+    assert!(
+        matches!(refused, Some(SpecError::NotInBuild { .. })),
+        "{at:?}"
+    );
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    let sized = AppliedSpec::validate_in(&sized, &by_binding, &[]);
+    let sized = sized.expect("the document validates over the word");
     let of_model = |model| sized.key_sources_for(model, Phase::Single);
     let of_request = |model, tokens| sized.key_sources_of(&facts(model, Phase::Single, tokens));
     assert_eq!(of_model("code/a"), None, "no one binding answers");

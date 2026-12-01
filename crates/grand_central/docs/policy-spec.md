@@ -368,7 +368,7 @@ In this build a spec that states one of the four is refused where it also holds 
 |---|---|
 | A binding under `pd-pair` or `epd`. | `bindings[N].plan` |
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
-| A binding with `sessions`, in the standalone controller. | `bindings[N].sessions` |
+| A binding with `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice`. | `profiles.NAME`, the second by name |
@@ -379,7 +379,7 @@ A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profi
 
 A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
-A binding of such a spec can state a `sessions` rule in a host that links the library. [Sessions](#sessions) says how its keys and its pins go there.
+A binding of such a spec can state a `sessions` rule in a host whose catalog says `StageRegistry::keying_by_binding`. [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
 
 ### The workers' labels
 
@@ -532,15 +532,17 @@ A binding with no block says the defaults.
 - A gateway's own engine tells its table of no worker that left. So there a key that a sent request pinned leaves at its end alone.
 - So a table full of such keys stays full under a rule with no expiry.
 
-**Beside a match on the request.** A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can state a rule in a host that links the library:
+**Beside a match on the request.** A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can state a rule in a host whose catalog says `StageRegistry::keying_by_binding`:
 
+- The word says that the host keys a request by the request's own binding. The engine's own calls do: `InProcess::place` and `InProcess::place_overriding`.
 - A request's key is read off the binding that takes the request. So two bindings of one model can read two headers.
 - The pins are a model's. A session is its key within its model and its phase, so the bindings of one model share a key's pin.
 - Two rules that read two headers share a pin where the two values are equal.
 - Each read goes by the rule of the binding that takes the request: its idle time, its cap and its assignment. So a pin written under one rule is read under another's idle time.
 - A request whose binding states no rule carries no key and moves no pin.
 - A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. `AppliedSpec::key_sources_for` answers none for a model whose first binding matches on such a fact.
-- The standalone controller refuses the rule there by its path, `bindings[N].sessions`. A client states each request's key, and the controller cannot say that the key was read off the request's own binding.
+- Over any other catalog the validator refuses the rule by its path, `bindings[N].sessions`. A host that keys by the model would pin no request of a model whose first binding matches on such a fact.
+- The SMG gateway and the standalone controller do not say the word yet, and each refuses the rule. A client of the controller states each request's key, and the controller cannot say that the key was read off the request's own binding.
 
 ### The request's key
 
