@@ -10,7 +10,8 @@
 //! streams through, and a multipart transcription. A request whose named
 //! worker cannot take it is refused under a controller as in process. And
 //! the name the gateway states to its controller. A followed HTTP worker is
-//! dialed with the gateway's client settings, less its client certificate.
+//! dialed with the gateway's client settings, less its client certificate,
+//! and a followed worker's breaker takes the gateway's settings.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -52,8 +53,13 @@ use smg_grand_central::{
     worker_host::{self, Objects},
 };
 use smg_worker::{
-    identity::basic::{ConnectionMode, Worker, WorkerType},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig as WorkerBreaker, CircuitState},
+        resilience::resolve_resilience,
+    },
+    identity::basic::{BasicWorker, ConnectionMode, Worker, WorkerType},
     test_support::no_health_check,
+    worker::ResilienceUpdate,
 };
 use tokio::sync::oneshot;
 
@@ -2303,4 +2309,100 @@ async fn a_followed_worker_that_never_answers_ends_its_request_in_504() {
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
+}
+
+/// The breaker of the one worker a gateway started with `settings` follows
+/// from a controller of its own: its settings, and how many failed ends in
+/// a row opened it. None where it stood closed behind twelve.
+async fn followed_breaker(settings: RouterConfig) -> (WorkerBreaker, Option<u32>) {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let app = gateway_of(settings, address, &url).await;
+        let followed = app.worker_registry.get_all().swap_remove(0);
+        let object = followed.as_any().downcast_ref::<BasicWorker>();
+        let breaker = object.expect("a holder's object").circuit_breaker_config();
+        let closed = || followed.circuit_breaker_state() == CircuitState::Closed;
+        let mut failures = 0;
+        while closed() && failures < 12 {
+            followed.record_outcome(502);
+            failures += 1;
+        }
+        let opened = (!closed()).then_some(failures);
+        stop.send(()).expect("the controller still serves");
+        (breaker, opened)
+    };
+    let (served, read) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+    read
+}
+
+/// How many failed ends in a row open the breaker of the worker a gateway
+/// started with `settings` follows. Its settings are those a registration
+/// with no words of its own resolves from `settings`: the breaker of a
+/// worker the gateway registers.
+async fn opens_as_a_registered_workers(settings: RouterConfig) -> Option<u32> {
+    let registration = settings.registration_settings();
+    let (_, registered) = resolve_resilience(
+        &registration.retry,
+        &registration.circuit_breaker,
+        registration.retries_enabled,
+        registration.circuit_breaker_enabled,
+        &ResilienceUpdate::default(),
+    );
+    let (followed, opened) = Box::pin(followed_breaker(settings)).await;
+    assert_eq!(followed, registered, "a registered worker's settings");
+    opened
+}
+
+/// A followed worker's breaker takes its gateway's settings, as the breaker
+/// of a worker the gateway registers does. With no flag that is the
+/// gateway's default: ten failures in a row open it.
+#[tokio::test]
+async fn a_followed_workers_breaker_takes_the_gateways_default_with_no_flag() {
+    let opened = Box::pin(opens_as_a_registered_workers(RouterConfig::default())).await;
+    assert_eq!(opened, Some(10));
+}
+
+/// A stated threshold opens a followed worker's breaker there, and the
+/// other three stated settings reach it with it.
+#[tokio::test]
+async fn a_followed_workers_breaker_takes_the_gateways_stated_settings() {
+    let mut stated = RouterConfig::default();
+    stated.circuit_breaker.failure_threshold = 2;
+    stated.circuit_breaker.success_threshold = 1;
+    stated.circuit_breaker.timeout_duration_secs = 7;
+    stated.circuit_breaker.window_duration_secs = 9;
+    let opened = Box::pin(opens_as_a_registered_workers(stated)).await;
+    assert_eq!(opened, Some(2));
+}
+
+/// The gateway's off switch reaches a followed worker's breaker: no count
+/// of failures opens it, as none opens a registered worker's.
+#[tokio::test]
+async fn the_gateways_off_switch_reaches_a_followed_workers_breaker() {
+    let off = RouterConfig {
+        disable_circuit_breaker: true,
+        ..RouterConfig::default()
+    };
+    let opened = Box::pin(opens_as_a_registered_workers(off)).await;
+    assert_eq!(opened, None);
 }

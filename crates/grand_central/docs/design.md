@@ -4847,9 +4847,17 @@ path. The gateway opens no cache-event stream to such a worker: a registration's
 and the list does not. Under `cache_aware` the engine then reads only the prefixes this gateway
 sent it.
 
-Of the list itself two things are not built. The dial is plain. Under TLS the contract holds
+Of the list itself one thing is not built. The dial is plain. Under TLS the contract holds
 the name to the certificate's subject, and the change that brings TLS settles the name there.
-A followed worker's breaker runs on the worker crate's own settings, not the gateway's.
+
+A followed worker's breaker takes the gateway's own settings, as the breaker of a worker the
+gateway registers does: the four breaker options, their defaults where none is stated, and the
+switch that turns the breaker off. The gateway hands them to the holder of worker objects
+(`Objects::with_circuit_breaker`), and each object is built with them. A row states no breaker
+settings of its own, so every followed worker takes the same. An object laid in a standing
+object's place keeps that object's breaker. The controller keeps a breaker of its own for each
+worker, on the worker crate's default, and no option of a gateway reaches it. So two breakers
+judge one worker, the gateway's and the controller's, each by its own numbers.
 
 A followed HTTP worker is dialed with a client of the gateway's settings, as a worker the gateway
 registers is: its request timeout, the idle timeout of a pooled connection and its private CAs.

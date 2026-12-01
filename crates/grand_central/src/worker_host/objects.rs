@@ -30,7 +30,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
-    health::overload::OverloadThresholds,
+    health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
@@ -381,6 +381,9 @@ pub struct Objects<G> {
     /// dials over HTTP takes its client from, where the host handed them
     /// ([`Self::with_http_clients`]).
     http_clients: Option<Arc<WorkerHttpClientCache>>,
+    /// The host's own breaker settings, which every object is built with,
+    /// where the host handed them ([`Self::with_circuit_breaker`]).
+    breaker: Option<CircuitBreakerConfig>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
     /// The host's own names for models, an alias to its model, where the
@@ -508,6 +511,7 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             http_clients: None,
+            breaker: None,
             host_local_unchecked: false,
             model_aliases: HashMap::new(),
             overload_defaults: None,
@@ -616,6 +620,25 @@ impl<G: Generation> Objects<G> {
     #[must_use]
     pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.http_clients = Some(clients);
+        self
+    }
+
+    /// Build each object with `settings`, the host's own breaker settings:
+    /// so a worker of another's list is held back, and tried again, where
+    /// a worker the host registers is. A row states no breaker settings of
+    /// its own, so every object takes these.
+    ///
+    /// A host that hands none builds its objects on the worker crate's
+    /// default: five failures in a row open a breaker for 30 seconds, each
+    /// within 60 seconds of the one before, and two successes in a row
+    /// close it. The stock controller hands none.
+    ///
+    /// An object takes the settings at its build. One laid in a standing
+    /// object's place is built with the same settings, so it keeps that
+    /// object's breaker: its count of failures and its open window.
+    #[must_use]
+    pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
+        self.breaker = Some(settings);
         self
     }
 
@@ -1207,6 +1230,11 @@ impl<G: Generation> Objects<G> {
             if !external(&row.facts.engine_kind) && self.defaults_on.load(Relaxed) {
                 worker = worker.overload_defaults(defaults);
             }
+        }
+        // The host's own breaker settings, where it handed them: a row
+        // states none of its own.
+        if let Some(settings) = &self.breaker {
+            worker = worker.circuit_breaker_config(settings.clone());
         }
         // The registry's signal sender: the object says its connect signal
         // and each move of its liveness veto to the collector's loop.
