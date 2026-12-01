@@ -8147,6 +8147,23 @@ impl Engine {
         self.with_sends(self.stages_hear)
     }
 
+    /// Whether a count of sends is all that takes a word of a lease under
+    /// the document, and the document keeps no sample: a count stands, no
+    /// stage and no part of the engine's own (its session table, its
+    /// record of dispatched prefixes) takes an issue, a dispatch, an end or
+    /// a release, and no decision is kept to be read later
+    /// ([`Self::explain_sample`]). A count reads of a lease its dispatch
+    /// alone, and of that dispatch the rank, the instant and the size. So
+    /// under such a document a request that is decided with none made is
+    /// issued no lease: its placement owes its send, and counts it by
+    /// [`Self::sent`].
+    #[cfg(feature = "in-process")]
+    pub(crate) fn owes_sends_alone(&self) -> bool {
+        !self.sent_credits.is_empty()
+            && !self.hears.intersects(EventSet::LEASE)
+            && self.explain_sample == 0
+    }
+
     /// `hears` with the dispatch a count of sends takes.
     fn with_sends(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {

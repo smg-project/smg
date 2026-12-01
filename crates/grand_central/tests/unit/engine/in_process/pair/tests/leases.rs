@@ -135,6 +135,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         1,
         Arc::clone(prefill),
         Some(Arc::clone(decode)),
+        |_| Default::default(),
     );
     let mut placement = placement.expect("a placement");
     assert!(Arc::ptr_eq(&placement.worker, prefill));
@@ -163,6 +164,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         1,
         Arc::clone(prefill),
         Some(Arc::clone(decode)),
+        |_| Default::default(),
     );
     let mut unsent = unsent.expect("a placement");
     unsent.sent(Side::Encode);

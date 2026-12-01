@@ -415,6 +415,96 @@ async fn an_answer_no_target_of_which_holds_is_given_up_and_the_host_decides() {
     assert!(silent(&mut peer));
 }
 
+/// A request its host placed itself under a controller, under a document
+/// where a count of sends is all that takes a lease's word: its placement
+/// holds no lease, owes its send to the host's own count and its end to the
+/// controller, one behind the pointer of the other. The send is counted
+/// once and says the controller nothing. The end is told under an id of the
+/// engine's count, as a place's is, and nothing is owed behind it.
+#[tokio::test(start_paused = true)]
+async fn a_request_its_host_placed_under_no_lease_counts_its_send_and_tells_its_end() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::of(preset("power_of_two"), 3, &peer);
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    assert!(placement.owes_events(), "its send and its end");
+    // The engine's count stands one past the id the tell took.
+    let next = host.engine.own_id().0;
+    let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+    let at = host.workers.iter().position(listed);
+    let taken = placement.id();
+    let counted = || unleased::counted(host.engine, taken).0[0];
+    placement.sent(Side::Single);
+    placement.sent(Side::Single);
+    assert!(silent(&mut peer), "no dispatch is said");
+    assert_eq!(counted(), 1, "the send is counted once");
+    assert!(placement.owes_events(), "its end");
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    let told = told_of(report(&mut peer).await);
+    assert_eq!(told.served, host.rows[at.expect("a listed worker")].0);
+    assert_eq!(told.lease_id, next - 1, "one of the engine's count");
+    assert!(!placement.owes_events(), "its end is told");
+    assert_eq!(counted(), 1, "an end counts nothing more");
+    assert!(silent(&mut peer));
+}
+
+/// A host leaves a placement's encoders in place, as the field's text
+/// says: what such a placement owes rides their pointer. One line of a
+/// host takes the field out, and what is owed goes with it. The placement
+/// then answers that no event is owed, its send is not counted, and its
+/// controller is told nothing: not at the send, not at the end, and not
+/// where the value taken out is dropped.
+#[tokio::test(start_paused = true)]
+async fn a_placement_whose_encoders_were_taken_out_counts_no_send_and_tells_nothing() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::of(preset("power_of_two"), 3, &peer);
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    assert!(placement.owes_events(), "its send and its end");
+    let taken = placement.id();
+    let counted = || unleased::counted(host.engine, taken).0[0];
+    let encoders = std::mem::take(&mut placement.encoders);
+    assert!(encoders.workers().is_empty(), "it names no encoder");
+    assert!(!placement.owes_events(), "what was owed left with it");
+    placement.sent(Side::Single);
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert_eq!(counted(), 0, "the send is not counted");
+    assert!(silent(&mut peer), "and its controller is told nothing");
+    drop(encoders);
+    assert_eq!(counted(), 0, "nor where the value is dropped");
+    assert!(silent(&mut peer));
+}
+
+/// A side its host keeps of such a placement hands a handle on its end,
+/// for the tell. An end reported through it with no send said counts the
+/// send ahead of the end, as the placement's own end does, and the end is
+/// told once the side and the handle are gone.
+#[tokio::test(start_paused = true)]
+async fn a_side_kept_under_no_lease_counts_its_send_at_its_reported_end() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::of(preset("power_of_two"), 3, &peer);
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+    let placement = asked.place(&host.request()).expect("a placement");
+    let taken = placement.id();
+    let counted = || unleased::counted(host.engine, taken).0[0];
+    let (side, _) = placement.kept().sides();
+    let end = side.side_end();
+    assert!(!end.is_empty(), "a handle that reports");
+    end.reported(Outcome::reported(502, TransportClass::ServerError));
+    drop(side);
+    drop(end);
+    let told = told_of(report(&mut peer).await);
+    assert_eq!(told.status, 502);
+    assert_eq!(counted(), 1, "the send is counted ahead of its end");
+    assert!(silent(&mut peer));
+}
+
 /// The completion a tell said, as its frame carries it.
 fn told_of(frame: Frame) -> proto::Completed {
     let Frame::Completed(told) = frame else {

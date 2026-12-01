@@ -1163,6 +1163,47 @@ pub(super) fn issued(
     }
 }
 
+/// [`issued`] for a decision over a request's bare facts
+/// ([`Loaded::decide_bare_at`]), which the engine's own call for a request
+/// alone asks: its answer goes into a placement and nowhere else.
+///
+/// Under a document where a count of sends is all that takes a word of a
+/// lease, and that keeps no sample ([`InForce::owes_sends_alone`]), the
+/// pick is issued no lease: no id is taken, and nothing of the pick is
+/// told. A count reads of a lease its dispatch alone, and of that the
+/// rank, the instant and the size. The placement states the three itself
+/// at its send ([`Placement::sent`](crate::tracking::Placement::sent)), by
+/// what the call that placed the request states of it
+/// (`place::owing`). Such a place's binding states no
+/// sessions rule, so the pick is the profile's own and its session table
+/// has no word for it.
+///
+/// Under any other document the decision is issued as every whole
+/// decision is.
+///
+/// [`InForce::owes_sends_alone`]: super::document::InForce
+pub(super) fn issued_bare(
+    own: Loaded<'_, '_>,
+    decision: Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> DecideOutcome {
+    if !own.document.owes_sends_alone {
+        return issued(own, decision, request, now);
+    }
+    debug_assert!(
+        decision
+            .pick()
+            .is_none_or(|pick| { pick.session_verdict == SessionVerdict::None && !pick.untold() }),
+        "a place decided with no request made states no sessions rule"
+    );
+    DecideOutcome {
+        decision,
+        lease: None,
+        decode_session: Session::NONE,
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/single/tests.rs"]
 pub(crate) mod tests;
