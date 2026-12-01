@@ -172,7 +172,7 @@ pub(super) fn ask<'a>(
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
     let missed = &mut call.missed;
-    let placement = walk_naming_side(engine, decided, later, now, missed, unsent, no_send, held)?;
+    let placement = walk_naming_side(engine, &decided, later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label(engine, request.model));

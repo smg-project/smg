@@ -129,7 +129,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
     let decode = &host.decodes[pair.decode_position as usize];
     let placement = crate::tracking::Placement::taken(
         host.engine.loaded(),
-        decided,
+        &decided,
         later,
         now,
         1,
@@ -158,7 +158,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
     let (decided, later, now, _, _) = whole();
     let unsent = crate::tracking::Placement::taken(
         host.engine.loaded(),
-        decided,
+        &decided,
         later,
         now,
         1,

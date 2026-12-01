@@ -190,7 +190,7 @@ fn asked<'a>(
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
-    let mut taken = walk(engine, decided, later, now, missed, no_send, |target| {
+    let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
         let (_, down) = read.get_or_init(&encoders);
         let sides = sides(request, &lists.pair, target, &kept)?;
         if down.is_empty() {

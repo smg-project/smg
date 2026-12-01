@@ -228,7 +228,7 @@ fn placed(
     assert_eq!(said_later, later);
     Placement::taken(
         engine.loaded(),
-        decided,
+        &decided,
         later,
         now,
         0,

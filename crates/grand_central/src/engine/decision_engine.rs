@@ -913,6 +913,26 @@ impl DecideOutcome {
         self.lease
             .is_some_and(|leased| leased.lease.side == Side::Prefill)
     }
+
+    /// The outcome again, part by part: each of the three is a plain copy.
+    /// For a caller that reads the outcome in the room its call keeps and
+    /// holds it elsewhere: the value is then written once, into the place
+    /// that holds it.
+    ///
+    /// The copy carries the same lease. One guard at most is made of an
+    /// outcome: taken by value an outcome had one owner, and a second
+    /// guard of it did not compile. The room a guard was made from is read
+    /// as a value alone from then on: a second guard of it would say the
+    /// lease's words twice.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn copied(&self) -> Self {
+        Self {
+            decision: self.decision,
+            lease: self.lease,
+            decode_session: self.decode_session,
+        }
+    }
 }
 
 /// A pick's lease as its host receives it, with its dispatch deadline.

@@ -384,8 +384,13 @@ pub(super) fn still_ready(pick: AlonePick, members: &PoolMembers) -> bool {
 /// whole pass's is ([`issued`]). The lease states the size `plain` states,
 /// the two lengths of its `text`, characters and bytes, and no session, and
 /// is dated at `now` on the engine's clock. The issue is told where a
-/// stage takes it, under a catch of its own as a whole pass's is. `None`
-/// where the list holds no worker at the place.
+/// stage takes it, under a catch of its own as a whole pass's is.
+///
+/// The decision is written into `whole`, the room its caller keeps, with
+/// no later decode, and the answer is whether it was: no, with `whole`
+/// left as it stood, where the list holds no worker at the place. Handed
+/// back as a value it was written twice, into its answer and into that
+/// room.
 pub(super) fn noted(
     own: Loaded<'_, '_>,
     pick: AlonePick,
@@ -393,14 +398,19 @@ pub(super) fn noted(
     plain: Plain,
     text: (u32, u32),
     now: Instant,
-) -> Option<DecideOutcome> {
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> bool {
     let position = pick.place as usize;
-    let worker = members.workers().get(position)?;
+    let Some(worker) = members.workers().get(position) else {
+        return false;
+    };
     // The list's records name each worker once a list: a pick reads the id
     // there and hashes no address.
     let document = own.document;
     let records = members.records(&document.spec, &own.clock);
-    let id = *records.ids().get(position)?;
+    let Some(&id) = records.ids().get(position) else {
+        return false;
+    };
     let dp_rank = records::worker_rank(worker.as_ref());
     let lease = Lease {
         id: lease_id(own),
@@ -424,11 +434,12 @@ pub(super) fn noted(
         }),
         decode_session: Session::NONE,
     };
+    let (decided, _) = whole.insert((decided, false));
     if document.takes(EventKind::Issued) {
         let stages = document.spec.engine();
         own.word_caught(|| stages.on_decision_issued(&lease, &decided.decision));
     }
-    Some(decided)
+    true
 }
 
 /// How a made request's whole decision runs over its pool's records. The
@@ -1123,6 +1134,47 @@ pub(super) fn issued(
     request: &Request<'_>,
     now: Instant,
 ) -> DecideOutcome {
+    let lease = leased(own, &decision, request, now);
+    DecideOutcome {
+        decision,
+        lease,
+        decode_session: Session::NONE,
+    }
+}
+
+/// [`issued`], written into `whole` beside `later`, the room the caller of
+/// the pass keeps for its whole decision. The decision is written there
+/// first and once, and its lease is issued over it where it stands
+/// ([`leased`]): a stage that takes the issue is handed it there. Handed
+/// back as a value it was written three times, out of the arm that
+/// decided it, into its outcome and into that room.
+#[inline(always)]
+pub(super) fn issued_into(
+    own: Loaded<'_, '_>,
+    decision: Decision,
+    request: &Request<'_>,
+    now: Instant,
+    later: bool,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) {
+    let decided = DecideOutcome {
+        decision,
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    let (decided, _) = whole.insert((decided, later));
+    decided.lease = leased(own, &decided.decision, request, now);
+}
+
+/// The lease `decision`'s pick is issued, due a dispatch's time behind
+/// `now`, and `None` for a decision that is issued none ([`issued`]). The
+/// stages that take the issue hear of it here.
+fn leased(
+    own: Loaded<'_, '_>,
+    decision: &Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> Option<Leased> {
     let facts = &request.facts;
     let document = own.document;
     let noted = decision
@@ -1149,18 +1201,14 @@ pub(super) fn issued(
     if let Some(lease) = lease.as_ref().filter(|_| issue) {
         // Asked behind the document's own word: a document whose stages
         // take no issue reads nothing of the pick here.
-        if lease_events::stages_hear(&decision, Side::Single) {
-            own.word_caught(|| document.spec.engine().on_decision_issued(lease, &decision));
+        if lease_events::stages_hear(decision, Side::Single) {
+            own.word_caught(|| document.spec.engine().on_decision_issued(lease, decision));
         }
     }
-    DecideOutcome {
-        decision,
-        lease: lease.map(|lease| Leased {
-            lease,
-            due: now + DISPATCH_TTL,
-        }),
-        decode_session: Session::NONE,
-    }
+    lease.map(|lease| Leased {
+        lease,
+        due: now + DISPATCH_TTL,
+    })
 }
 
 /// [`issued`] for a decision over a request's bare facts
@@ -1179,17 +1227,20 @@ pub(super) fn issued(
 /// has no word for it.
 ///
 /// Under any other document the decision is issued as every whole
-/// decision is.
+/// decision is. Either way it is written into `whole`, the room its
+/// caller keeps, once and with no later decode ([`issued_into`]).
 ///
 /// [`InForce::owes_sends_alone`]: super::document::InForce
+#[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
     decision: Decision,
     request: &Request<'_>,
     now: Instant,
-) -> DecideOutcome {
+    whole: &mut Option<(DecideOutcome, bool)>,
+) {
     if !own.document.owes_sends_alone {
-        return issued(own, decision, request, now);
+        return issued_into(own, decision, request, now, false, whole);
     }
     debug_assert!(
         decision
@@ -1197,11 +1248,12 @@ pub(super) fn issued_bare(
             .is_none_or(|pick| { pick.session_verdict == SessionVerdict::None && !pick.untold() }),
         "a place decided with no request made states no sessions rule"
     );
-    DecideOutcome {
+    let decided = DecideOutcome {
         decision,
         lease: None,
         decode_session: Session::NONE,
-    }
+    };
+    *whole = Some((decided, false));
 }
 
 #[cfg(test)]
