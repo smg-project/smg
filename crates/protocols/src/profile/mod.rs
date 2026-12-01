@@ -1384,6 +1384,7 @@ mod tests {
         });
         assert_eq!(reads, [8_256, 258, 2_000, 16_000]);
     }
+
     /// The set of a long turn ends with its turn, as the list does: a result
     /// behind another role, or behind a later assistant turn that issued
     /// other calls, is not answered from the set of the turn before.

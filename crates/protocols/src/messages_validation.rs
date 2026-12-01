@@ -786,6 +786,37 @@ mod tests {
         );
     }
 
+    /// A call id that stands twice among the calls of one turn is one id to
+    /// answer: one result answers both blocks, a second result for it is
+    /// refused as answered twice, and with no result the turn is refused
+    /// naming the id once for each block.
+    #[test]
+    fn a_call_id_that_stands_twice_in_a_turn_is_one_id_to_answer() {
+        accepted(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}));
+        let again = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a"), tool_result("toolu_a")]}
+        ]}));
+        assert!(
+            again.contains("messages.2.content.1: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."),
+            "{again}"
+        );
+        let open = rejection(json!({"messages": [
+            {"role": "user", "content": "weather?"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [tool_result("toolu_b")]}
+        ]}));
+        assert!(
+            open.contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_a. Each `tool_use` block"),
+            "{open}"
+        );
+    }
+
     /// A turn of many calls costs the pairing rule two reads a call, whatever
     /// the count: each pending id is read once to index it and each result
     /// probes the index once. A search of the pending calls for every result
