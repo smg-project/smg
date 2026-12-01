@@ -11,7 +11,7 @@
 //! three sides, whose encode side places nothing of a pair. A cell named
 //! `pair_..._by_size` places its pair behind a binding that asks a prompt's
 //! size, which no turn meets: each pair's binding is found by its request,
-//! and a decode decided again by the first binding of the pair's model.
+//! at its first decision and at a decode decided again.
 //! The cell `pair_round_robin_past_least_load` gives that binding a prefill
 //! profile that reads each worker's load: the two bindings differ in
 //! whether their rows stand, and each pair rests by its own binding's word.

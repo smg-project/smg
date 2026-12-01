@@ -909,9 +909,9 @@ impl<'a> PairLists<'a> {
             // beside either. The decode asked again writes one prefill: it
             // takes the prefills' kept answer and asks no prefill. The
             // word is the binding's this decision runs under: the one its
-            // request takes, and for the decode asked again the first of
-            // the model's pair bindings.
-            let stands = spec.engine().pair_rows_stand(facts, held.is_some());
+            // request takes, at a first decision and at the decode asked
+            // again.
+            let stands = spec.engine().pair_rows_stand(facts);
             let mut live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()

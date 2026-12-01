@@ -973,13 +973,19 @@ impl Placement<'_> {
     /// `request` states the request again, as its first call stated it: the
     /// same model, and [`PlaceRequest::decode_again`]. The engine makes the
     /// request of it anew, as it makes a first call's, and decides under
-    /// the binding of the model it states. Every fact of the decode's
-    /// decision is this request's: the pair's two lists as their caller
-    /// holds them now, with their pair classes, the request's size, its
-    /// routing value and the workers it tried among them. The prefill is
-    /// found again in its list by its id. [`Placement::routing_key`],
+    /// the binding that takes the request it states. Every fact of the
+    /// decode's decision is this request's: the pair's two lists as their
+    /// caller holds them now, with their pair classes, the request's size,
+    /// its routing value and the workers it tried among them. The prefill
+    /// is found again in its list by its id. [`Placement::routing_key`],
     /// [`Placement::profile`] and [`Placement::decode_profile`] stay as
     /// the first call wrote them.
+    ///
+    /// Under a spec whose bindings match on a fact of the request, a
+    /// request stated with another size or other headers is decided under
+    /// the binding those take: that binding's sessions rule answers, and
+    /// the key is read by its sources. Where none of the model's pair
+    /// bindings takes them, the first of those bindings decides.
     ///
     /// **A named pair.** A pair that named its profile
     /// ([`InProcess::place_overriding`]) is decided again by the profile of

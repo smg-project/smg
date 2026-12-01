@@ -12999,4 +12999,116 @@ pub(crate) mod tests {
         assert_eq!(reads.get(), 1, "the one request reads the pair index");
         drop(guard);
     }
+
+    /// A gateway takes a sessions rule on a `pd-pair` binding of a spec that
+    /// matches on a fact of the request, and a pair's later decode finds the
+    /// binding its request names. Here the short prompts' binding states a
+    /// rule, and the long prompts' binding states none. A session's first
+    /// short pair is sent on both sides, and pins its key there. Its next
+    /// one asks its decode again behind the prefill, when the other decode
+    /// holds the fewest requests: the key's pin answers the ask, and the
+    /// decode stands. A long pair of the same header runs under no rule at
+    /// both asks, and its decode moves to the decode that holds the fewest
+    /// requests.
+    #[test]
+    fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_binding() {
+        use crate::config::RouterConfig;
+
+        fn inputs_of<'a>(tokens: &'a [u32], headers: &'a HeaderMap) -> PlacementInputs<'a> {
+            PlacementInputs {
+                tokens: Some(tokens),
+                headers: Some(headers),
+                ..Default::default()
+            }
+        }
+
+        let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        document.view.headers = vec!["x-talk".to_owned()];
+        let mut long = document.bindings[0].clone();
+        let sized = serde_json::json!({"min": 8});
+        long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
+        // The rule states no cap: a session's pairs are in flight together.
+        let rule = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
+        document.bindings[0].sessions = Some(serde_json::from_str(rule).expect("a sessions rule"));
+        document.bindings.insert(0, long);
+        let policies = supplied_with(&document, true);
+        let settings = RouterConfig::default();
+        let spec = settings.hosted_policy(&document, RouterConfig::stock_stages());
+        engine_on(
+            &policies,
+            spec.expect("the gateway's check takes the rule on a pair's binding"),
+        );
+
+        let registry = pd_registry(&[
+            ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+            ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+        ]);
+        let worker = |url: &str| registry.get_by_url(url).expect("registered");
+        let (named, other) = (worker("grpc://d:1"), worker("grpc://d:2"));
+        let mut session = HeaderMap::new();
+        session.insert("x-talk", "s-1".parse().expect("a header value"));
+        let (long, short): (Vec<u32>, Vec<u32>) = ((0..8).collect(), (0..4).collect());
+        let placed = |tokens: &[u32]| {
+            let pairs = pairs_of(&registry, &policies);
+            let pair = select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                inputs_of(tokens, &session),
+                Stated::nothing,
+                None,
+            );
+            pair.expect("the engine places the pair")
+        };
+        let again = |tokens: &[u32], pair: &PlacedPair, ahead: WorkerLoadGuard| {
+            let pairs = || pairs_of(&registry, &policies);
+            decode_again(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                inputs_of(tokens, &session),
+                &pair.decode,
+                ahead,
+                false,
+            )
+        };
+
+        // The session's first pair: the second decode holds a request, so
+        // the first is picked at both asks. Each side's send pins the key.
+        other.increment_load();
+        let first = placed(&short);
+        assert_eq!(first.decode.url(), "grpc://d:1");
+        drop(first.prefill.guard(None));
+        let ahead = first.decode.ahead(None);
+        let (moved, guard) = again(&short, &first, ahead);
+        assert!(moved.is_none(), "the session's first decode stands");
+        drop(first.decode.sent(guard));
+        other.decrement_load();
+
+        for (tokens, moves) in [(&short, None), (&long, Some("grpc://d:2"))] {
+            let size = tokens.len();
+            // At the first ask the second decode holds a request. Behind
+            // the prefill the two change places.
+            other.increment_load();
+            let pair = placed(tokens);
+            assert_eq!(pair.decode.url(), "grpc://d:1", "{size} token ids");
+            drop(pair.prefill.guard(None));
+            let ahead = pair.decode.ahead(None);
+            other.decrement_load();
+            named.increment_load();
+            let (moved, guard) = again(tokens, &pair, ahead);
+            let moved_to = moved.as_ref().map(|decode| decode.url().to_owned());
+            assert_eq!(moved_to.as_deref(), moves, "{size} token ids");
+            let decode = moved.as_ref().unwrap_or(&pair.decode);
+            drop(decode.sent(guard));
+            named.decrement_load();
+        }
+    }
 }

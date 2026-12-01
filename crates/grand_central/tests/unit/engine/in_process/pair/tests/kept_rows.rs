@@ -41,7 +41,7 @@ fn on_a_thread_of_its_own<T: Send>(decide: impl FnOnce() -> T + Send) -> T {
 /// it. Another case's worker moves that word at any instant, and a decode
 /// asked again rests only where it stood since its pair's last first
 /// decision. A round that was disturbed is run again.
-fn at_rest<T>(mut round: impl FnMut() -> T) -> T {
+pub(super) fn at_rest<T>(mut round: impl FnMut() -> T) -> T {
     for _ in 0..100_000 {
         let word = smg_worker::runtime::published_word();
         let answer = round();

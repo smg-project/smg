@@ -30,8 +30,9 @@
 //!   one plan, and under the `pd-pair` plan to one decode profile and one
 //!   overload block ([`BesideAPair`]). So the first of them answers
 //!   what a pair is asked ahead of its request's facts: whether a phase is
-//!   a side of a pair, and which profile decides a decode again. A pair's
-//!   first decision is found by its request, as a single request's is.
+//!   a side of a pair, and which profile decides a decode again. Each of a
+//!   pair's decisions is found by its request, as a single request's is:
+//!   the first one, and a decode decided again.
 
 use std::cell::Cell;
 
@@ -309,7 +310,8 @@ fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
 /// ([`Self::second_holders`]).
 ///
 /// And a host asks what a pair's plan decides of a model alone, ahead of
-/// a request's facts, and a decode decided after its prefill asks no fact.
+/// a request's facts. A decode decided after its prefill may state a
+/// request that another of the model's bindings takes, or none of them.
 /// So each two that share a request at a pair's phase, a plan of several
 /// sides among them ([`Self::share`]), state those words alike
 /// ([`Engine::first_taker`]).
@@ -653,8 +655,9 @@ impl Engine {
     /// model alone where every binding the model's requests can take
     /// answers it alike. A document's check holds a model's pair bindings
     /// to that: one plan, one decode profile and one word for a pool the
-    /// overload veto empties. Their prefill profiles differ, and no
-    /// question of a prefill profile is answered here.
+    /// overload veto empties. Their prefill profiles differ, and their
+    /// sessions rules may: no question of either is answered here ahead of
+    /// a request.
     ///
     /// Under a document that states no request field it is the lookup of
     /// a model alone, instruction for instruction, as [`Self::entry_of`]
