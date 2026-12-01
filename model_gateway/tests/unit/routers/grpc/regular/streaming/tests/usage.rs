@@ -163,7 +163,7 @@ fn one_choice_overshoots(texts: &[&str], counters: Counters) -> Vec<scheduler::G
 
 /// [`scheduler_frames`] as a scripted stream of the scheduler proto, owned
 /// by a scheduler client as a worker stream that was never dispatched.
-async fn scheduler_stream(frames: Vec<scheduler::GenerateResponse>) -> Scripted {
+pub(super) async fn scheduler_stream(frames: Vec<scheduler::GenerateResponse>) -> Scripted {
     let body: Vec<Result<_, tonic::Status>> = frames
         .iter()
         .map(|frame| Ok(data_frame(frame)))
