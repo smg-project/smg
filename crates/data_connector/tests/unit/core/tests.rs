@@ -328,6 +328,41 @@ fn a_chain_is_cut_at_the_first_record_of_another_tenant() {
     assert!(visible_chain(Vec::new(), a).is_empty());
 }
 
+/// The cut is made in the list the caller hands over: a chain with nothing
+/// hidden comes back in its own buffer, and behind a hidden record the
+/// visible ones move to the front of that buffer. No second list is built.
+#[test]
+fn a_chain_is_cut_in_the_list_it_came_in() {
+    let stored = |id: &str, tenant: Option<&str>| {
+        let mut stored = StoredResponse::new(None);
+        stored.id = ResponseId::from(id);
+        stored.tenant = tenant.map(str::to_string);
+        Arc::new(stored)
+    };
+    let a = Some("header:a");
+
+    let whole = vec![
+        stored("resp_1", a),
+        stored("resp_2", None),
+        stored("resp_3", a),
+    ];
+    let buffer = whole.as_ptr();
+    let seen = visible_chain(whole, a);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.as_ptr(), buffer, "a whole chain is answered as it is");
+
+    let cut = vec![
+        stored("resp_1", Some("header:b")),
+        stored("resp_2", a),
+        stored("resp_3", a),
+    ];
+    let buffer = cut.as_ptr();
+    let seen = visible_chain(cut, a);
+    let ids: Vec<&str> = seen.iter().map(|stored| stored.id.0.as_str()).collect();
+    assert_eq!(ids, ["resp_2", "resp_3"]);
+    assert_eq!(seen.as_ptr(), buffer, "a cut chain keeps its list");
+}
+
 /// A record stored under a tenant is served to that tenant only; a record
 /// stored under none is served to every caller, as before.
 #[test]
