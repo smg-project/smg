@@ -37,7 +37,7 @@ use smg_grand_central::{
     tracking::{Outcome, Placement, Side, TransportClass},
 };
 
-use super::{conversations, handed, pair, ruled, worded, Host, Run, MODEL, RING};
+use super::{by_answer, conversations, handed, pair, ruled, worded, Host, Run, MODEL, RING};
 
 /// The prompt a request by the one call states: 1,024 token ids, the size
 /// the plain request states.
@@ -59,12 +59,19 @@ pub(super) const KEYED: &str = "place_keyed";
 /// The entry `value` names: `decide_at`, the engine's entry, `place`,
 /// `place` with a rule ([`ruled::names`]), `place` with a prompt of text
 /// ([`worded::ENTRY`]), `place` by a host that lets a request's sides go
-/// on another thread ([`handed::ENTRY`]), or `place` with a routing key
-/// ([`KEYED`]).
+/// on another thread ([`handed::ENTRY`]), `place` with a routing key
+/// ([`KEYED`]), or `place` by the answer its host holds, with none held
+/// ([`by_answer::ENTRY`]).
 pub(super) fn named(value: &str) -> String {
     let known = matches!(
         value,
-        "decide_at" | "place" | worded::ENTRY | pair::NAMED | handed::ENTRY | KEYED
+        "decide_at"
+            | "place"
+            | worded::ENTRY
+            | pair::NAMED
+            | handed::ENTRY
+            | KEYED
+            | by_answer::ENTRY
     ) || ruled::names(value);
     assert!(known, "no entry {value}");
     value.to_owned()
@@ -85,7 +92,10 @@ static KEYED_ASKED: AtomicBool = AtomicBool::new(false);
 /// [`KEYED`] on a cell that made no sessions: the keys are theirs.
 pub(super) fn asked(run: &Run, host: &Host) -> bool {
     let states_key = run.entry == KEYED;
-    let asks = matches!(&*run.entry, "place" | worded::ENTRY | handed::ENTRY) || states_key;
+    let asks = matches!(
+        &*run.entry,
+        "place" | worded::ENTRY | handed::ENTRY | by_answer::ENTRY
+    ) || states_key;
     if !(asks || ruled::names(&run.entry)) {
         return false;
     }
@@ -123,8 +133,11 @@ pub(super) fn lent(host: &Host) -> Option<&'static dyn LentRing> {
 ///
 /// Under `HANDED` the placement that owes them is moved instead, as a host
 /// that keeps a side with its send moves it, and let go on another thread
-/// ([`handed::over`]). Every other run's turn is compiled without it.
-pub(super) fn one<const HANDED: bool>(
+/// ([`handed::over`]). Under `BY` the request is placed by the call of a
+/// host that may hold a controller's answer for it, with none held
+/// ([`by_answer::placed`]). Every other run's turn is compiled without
+/// either.
+pub(super) fn one<const HANDED: bool, const BY: bool>(
     host: &Host,
     rule: bool,
     ring: Option<&'static dyn LentRing>,
@@ -141,7 +154,11 @@ pub(super) fn one<const HANDED: bool>(
         request.ring = ring;
         request
     };
-    let mut answer = host.engine.place(&request);
+    let mut answer = if BY {
+        by_answer::placed(host.engine, &request)
+    } else {
+        host.engine.place(&request)
+    };
     if HANDED {
         let placement = answer.ok()?;
         if placement.owes_events() {
@@ -234,6 +251,7 @@ pub(super) fn word() -> &'static str {
         ruled::word()
             .or_else(worded::word)
             .or_else(handed::word)
+            .or_else(by_answer::word)
             .or_else(pair::word)
             .unwrap_or(" entry=place")
     } else {

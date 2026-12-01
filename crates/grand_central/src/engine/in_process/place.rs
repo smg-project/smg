@@ -89,7 +89,9 @@
 //! request's worker, for a pair's and for an encode request's over its
 //! link, in two halves around the wait (`InProcess::place_asked`, under
 //! the feature `follower`), and this call decides the request where the
-//! controller gives no answer.
+//! controller gives no answer. Such a host places by one call whether it
+//! holds an answer or none ([`InProcess::place_by`]), which every build of
+//! this engine declares.
 
 #[cfg(feature = "follower")]
 mod asked;
@@ -107,11 +109,13 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+#[cfg(not(feature = "follower"))]
+use std::{convert::Infallible, marker::PhantomData};
 
-use smg_worker::{identity::basic::Worker, runtime::RoutingState};
+use smg_worker::{identity::basic::Worker, registry::Generation, runtime::RoutingState};
 
 #[cfg(feature = "follower")]
-pub use self::asked::{Asked, DecodeAsked, GivenUp};
+pub use self::asked::{Asked, DecodeAsked};
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
@@ -1940,6 +1944,56 @@ impl Made<'_, '_> {
     }
 }
 
+/// Why a placing call gave a controller's answer up
+/// ([`InProcess::place_by`], and `Asked::place_saying` under the feature
+/// `follower`): the answer picked, and the host's own engine decided the
+/// request all the same. More words may be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GivenUp {
+    /// The answer was held past its lease's dispatch deadline at the
+    /// call. Its lease was given up as abandoned.
+    PastDeadline,
+    /// None of the answer's targets held at the call, by the rule
+    /// `Asked::place` reads: for a pair, both its workers and what its
+    /// host states beside the lists; for an encode request, its encoders
+    /// too. None holds for an encode request whose tables turned across
+    /// the wait. A lease the answer carried was given up as a commit that
+    /// failed.
+    NoTargetHeld,
+}
+
+/// A controller's answer to one request, on a build with no client of a
+/// controller (the feature `follower` off). No call makes one there, and
+/// the type has no value: it stands so that a host writes its placing
+/// path once ([`InProcess::place_by`]). Where a client is built, this name
+/// is the answer `InProcess::place_asked` waits for, and a build with one
+/// holds everything this one declares.
+#[cfg(not(feature = "follower"))]
+pub struct Asked<'k, G> {
+    /// No value of this type exists.
+    never: Infallible,
+    /// What the built type borrows of its host.
+    borrows: PhantomData<&'k G>,
+}
+
+#[cfg(not(feature = "follower"))]
+impl<G> fmt::Debug for Asked<'_, G> {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.never {}
+    }
+}
+
+#[cfg(not(feature = "follower"))]
+impl<G: Generation> Asked<'_, G> {
+    /// Whether the controller's answer is its own refusal of the request.
+    /// Never called: no answer stands on this build.
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        match self.never {}
+    }
+}
+
 /// Why a request has no worker. The engine says why, and its caller answers
 /// its client by it: a status and its words are the caller's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3327,6 +3381,44 @@ impl InProcess {
         }
         let document = self.in_force();
         placed_under(self.under(&document), request)
+    }
+
+    /// Places `request` by the controller's answer its host holds for it,
+    /// and by this engine where it holds none: one placing call for a host
+    /// that may run under a controller.
+    ///
+    /// With an answer it is the asked call's second half with its word,
+    /// `Asked::place_saying`, to the letter: the placement by the answer,
+    /// or the engine's own where the answer is given up, and why an answer
+    /// that picked was given up ([`GivenUp`]). An answer keeps the engine
+    /// it was asked of, and that engine decides where the answer is given
+    /// up: a host asks and places by one engine. With `None` it is
+    /// [`Self::place`], and it says no word.
+    ///
+    /// The answer's type is declared on every build of this engine. Where
+    /// no client of a controller is built (the feature `follower` off) it
+    /// has no value, so a host writes its placing path once and hands
+    /// `None` there. A `None` written by hand names the answer's type,
+    /// since the call is generic over the host's lists: a host that holds
+    /// no such type calls [`Self::place`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unplaced`], as [`Self::place`] answers it, or as the asked call's
+    /// second half does where an answer is held.
+    #[inline]
+    pub fn place_by<'a, G: Generation>(
+        &'static self,
+        request: &PlaceRequest<'a>,
+        answer: Option<Asked<'_, G>>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        match answer {
+            #[cfg(feature = "follower")]
+            Some(asked) => asked.place_saying(request),
+            #[cfg(not(feature = "follower"))]
+            Some(asked) => match asked.never {},
+            None => (self.place(request), None),
+        }
     }
 }
 

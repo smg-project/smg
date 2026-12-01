@@ -73,9 +73,11 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "follower")]
-pub use in_process::place::{Asked, DecodeAsked, GivenUp};
+pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
-pub use in_process::place::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Unplaced, WorkerRule};
+pub use in_process::place::{
+    Asked, GivenUp, HeaderRead, PlaceRequest, Prompt, PromptEntry, Unplaced, WorkerRule,
+};
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]

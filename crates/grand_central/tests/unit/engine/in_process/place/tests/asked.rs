@@ -907,6 +907,74 @@ async fn the_word_of_an_answer_given_up_is_said_of_a_pick_alone() {
     assert_eq!(gave_up, None, "no session stood at the ask");
 }
 
+/// One request placed by its answer `asked`: by the one placing call
+/// ([`InProcess::place_by`]) where `by_one_call`, and by the second half
+/// with its word otherwise.
+fn placed_by<'a>(
+    host: &Host,
+    by_one_call: bool,
+    request: &PlaceRequest<'a>,
+    asked: Asked<'_, Members>,
+) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+    if by_one_call {
+        host.engine.place_by(request, Some(asked))
+    } else {
+        asked.place_saying(request)
+    }
+}
+
+/// The one placing call with an answer is the second half with its word.
+/// Each of an answer's four states is read through both calls, and both
+/// answer alike: a request the call does not ask, a controller that gave
+/// no answer, a controller's refusal, and a pick, which is given up with
+/// its word where no target of it holds and placed on the worker it names
+/// where one does.
+#[tokio::test(start_paused = true)]
+async fn the_one_placing_call_places_by_an_answer_as_the_second_half_does() {
+    for by_one_call in [false, true] {
+        let mut peer = Peer::new(4);
+        peer.read_hello().await;
+        let host = Host::new(2, &peer);
+
+        // The call's own rule asks no controller of a request over no list.
+        let no_list = PlaceRequest::of(MODEL, WorkerLists::None);
+        let own = host.engine.place(&no_list).err();
+        assert!(own.is_some(), "the engine's own refusal");
+        let asked = host.ask(&no_list).await;
+        let (placed, gave_up) = placed_by(&host, by_one_call, &no_list, asked);
+        assert_eq!((placed.err(), gave_up), (own, None), "not asked");
+
+        let busy = Answer::Busy(proto::Busy::default());
+        let (_, asked) = host.asked(&mut peer, &host.request(), busy).await;
+        let (placed, gave_up) = placed_by(&host, by_one_call, &host.request(), asked);
+        assert!(host.decided_itself(&placed.expect("a placement")));
+        assert_eq!(gave_up, None, "no answer was held");
+
+        let queue = Answer::Decision(proto::Decision {
+            outcome: Some(Told::Queue(proto::Queue::default())),
+            ..proto::Decision::default()
+        });
+        let (_, asked) = host.asked(&mut peer, &host.request(), queue).await;
+        let (placed, gave_up) = placed_by(&host, by_one_call, &host.request(), asked);
+        assert_eq!((placed.err(), gave_up), (Some(Unplaced::Queued), None));
+
+        let unheld = pick_of(&[WorkerId(999)]);
+        let (_, asked) = host.asked(&mut peer, &host.request(), unheld).await;
+        let (placed, gave_up) = placed_by(&host, by_one_call, &host.request(), asked);
+        assert!(host.decided_itself(&placed.expect("the host's own")));
+        assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+        assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+
+        let held = pick_of(&[host.rows[1]]);
+        let (_, asked) = host.asked(&mut peer, &host.request(), held).await;
+        let (placed, gave_up) = placed_by(&host, by_one_call, &host.request(), asked);
+        let placement = placed.expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        assert_eq!((placement.profile, gave_up), ("controller", None));
+        assert!(silent(&mut peer), "its lease stands");
+    }
+}
+
 /// Where the controller gives no answer, the host's engine decides the
 /// request: the controller says it is busy, no answer comes within the
 /// wait, the wait is zero, the request states items over one list or is

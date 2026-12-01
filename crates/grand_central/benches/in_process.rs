@@ -132,6 +132,8 @@
     reason = "a bench binary: it stops on a broken setup and prints its result"
 )]
 
+#[path = "in_process/by_answer.rs"]
+mod by_answer;
 #[path = "in_process/conversations.rs"]
 mod conversations;
 #[path = "../tests/common/counting_alloc.rs"]
@@ -1734,7 +1736,14 @@ fn main() {
         if handed::stated(&run) {
             measure(&run, &host, upkeep, publish, converted, |_| {
                 ask(beside);
-                place::one::<true>(&host, rule, ring)
+                place::one::<true, false>(&host, rule, ring)
+            });
+            return;
+        }
+        if by_answer::stated(&run) {
+            measure(&run, &host, upkeep, publish, converted, |_| {
+                ask(beside);
+                place::one::<false, true>(&host, rule, ring)
             });
             return;
         }
@@ -1747,7 +1756,7 @@ fn main() {
         }
         measure(&run, &host, upkeep, publish, converted, |_| {
             ask(beside);
-            place::one::<false>(&host, rule, ring)
+            place::one::<false, false>(&host, rule, ring)
         });
         return;
     }
