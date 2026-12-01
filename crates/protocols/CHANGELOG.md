@@ -252,9 +252,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   supported by this text-only backend`. The gateway's `400 unsupported_content_part` for a function
   output now names the part, as the same route's refusal of a message part does; the code and the
   status are unchanged.
-  The message reaches a client on both routes that read it: the chat-family Responses conversion
-  (`400 unsupported_content_part`) and the Harmony builder's tool message
-  (`400 harmony_build_failed`).
+  The message reaches a client on the route that reads it: the chat-family Responses conversion
+  (`400 unsupported_content_part`).
 - A Response linked to a conversation writes it as the public API does, `{"id": "conv_..."}`
   (`ResponseConversation`), where the crate wrote the bare id, and reads either shape: the crate
   refused a Response carrying the object with ``invalid type: map, expected a string``. The field

@@ -162,7 +162,7 @@ async fn a_prefill_side_retired_at_its_rendezvous_is_counted_while_draining() {
 }
 
 /// The decode side of a non-streamed request (every unary chat,
-/// completion, generate and Harmony request collects it here) that the
+/// completion and generate request collects it here) that the
 /// engine retired at its handshake is counted, as the streaming path's
 /// decode side is; a single worker's stream ending the same way is not a
 /// rendezvous failure.

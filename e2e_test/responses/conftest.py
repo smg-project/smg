@@ -3,8 +3,8 @@
 Hosts the ``image_generation`` test fixtures for the three engine lanes:
 
 * ``gateway_with_mock_mcp_cloud`` — OpenAI cloud backend (R6.2).
-* ``gateway_with_mock_mcp_grpc_sglang`` — local SGLang + gpt-oss-20b via
-  harmony (R6.3).
+* ``gateway_with_mock_mcp_grpc_sglang`` — local SGLang + gpt-oss-20b, a
+  Harmony-format model (R6.3).
 * ``gateway_with_mock_mcp_grpc_vllm`` — local vLLM + Llama-3.1-8B-Instruct
   via regular (R6.4).
 
@@ -366,8 +366,8 @@ def gateway_with_mock_mcp_grpc_vllm(
 ) -> Iterator[tuple]:
     """Launch a local vLLM gRPC gateway wired to the mock MCP server.
 
-    Uses Llama-3.1-8B-Instruct, which flows through the regular (non-
-    harmony) path (R6.4). AMD worker startup failures propagate; other
+    Uses Llama-3.1-8B-Instruct, a model of no Harmony format, on the same
+    gRPC path (R6.4). AMD worker startup failures propagate; other
     environments retain the startup skip.
     """
     gateway, client, _workers, model_path = _start_local_grpc_gateway_with_mcp(

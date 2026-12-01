@@ -45,8 +45,8 @@ RUN_DIR="${TAU2_RUN_DIR:-/tmp/tau2_ab}"
 VLLM_TOOL_PARSER="${TAU2_VLLM_TOOL_PARSER:-qwen3_xml}"
 VLLM_REASONING_PARSER="${TAU2_VLLM_REASONING_PARSER-qwen3}"
 # SMG (arm B) parser flags — SMG registry names, NOT vLLM's. Same `-` rule: an
-# explicit empty value passes through (omits the flag → SMG auto-detect, e.g.
-# harmony for gpt-oss); only an unset var defaults.
+# explicit empty value passes through (omits the flag → SMG picks the table by
+# the model, e.g. by the model card for gpt-oss); only an unset var defaults.
 SMG_TOOL_PARSER="${TAU2_SMG_TOOL_PARSER-qwen_xml}"
 SMG_REASONING_PARSER="${TAU2_SMG_REASONING_PARSER-qwen3}"
 
