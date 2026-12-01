@@ -715,6 +715,43 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
     assert_eq!(more["elements"][0]["value"], "\n");
 }
 
+/// Several required calls on the Hy V3 and Hy4 tables, whose layouts say what their templates
+/// write between two calls: the tag takes the blocks alone, back to back, with no trigger, so no
+/// free text stands after a block or between two.
+#[test]
+fn several_required_calls_on_the_hy_tables_take_their_blocks_and_no_free_text() {
+    for (table, begin, end) in [
+        ("hy_v3", "<tool_calls>", "</tool_calls>"),
+        ("hy4", "<tool_calls:opensource>", "</tool_calls:opensource>"),
+    ] {
+        let Ok(Prepared::Constraint {
+            constraint: ToolConstraint::StructuralTag(tag),
+            ..
+        }) = super::constraint(
+            ParserChoice::Symphony,
+            &names(Some(table), Some(table)),
+            Asks::Chat(&request(json!({"tool_choice": "required"}))),
+            &tools(),
+            false,
+            false,
+            symphony::GrammarStart::AfterReasoning,
+            TagVocabulary::Current,
+            &templates(),
+        )
+        else {
+            panic!("{table}: the table's tag, not the older registry's schema");
+        };
+        let format = serde_json::from_str::<Value>(&tag).expect("JSON");
+        let format = &format["format"];
+        assert_eq!(format["type"], "tags_with_separator", "{table}: {tag}");
+        assert_eq!(format["separator"], "", "{table}");
+        assert_eq!(format["triggers"], Value::Null, "{table}");
+        assert_eq!(format["at_least_one"], true, "{table}");
+        assert_eq!(format["tags"][0]["begin"], begin, "{table}");
+        assert_eq!(format["tags"][0]["end"], end, "{table}");
+    }
+}
+
 /// The model's workers name the start when they all carry the same label; none or a missing
 /// label leaves it unknown, as does a pool of workers that start after their reasoning parser
 /// beside ones that do not say, and a first-token worker beside another kind names either
