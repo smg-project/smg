@@ -8,13 +8,14 @@
 
 use std::{
     fmt,
-    future::poll_fn,
+    future::{poll_fn, Future},
     io,
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 
@@ -372,6 +373,46 @@ where
         .await
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the connection tasks of this thread asked their clock.
+    pub(super) static CLOCK_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The waker a connection's keep-alive clock is asked under: it notes that
+/// the clock woke it, then wakes the connection's task.
+struct ClockWaker {
+    woke: AtomicBool,
+    task: Waker,
+}
+
+impl ClockWaker {
+    /// Whether the clock is to be asked: at first, then once behind every
+    /// wake. The load keeps a locked write off the polls that do not ask.
+    fn takes_wake(&self) -> bool {
+        self.woke.load(Ordering::Acquire) && self.woke.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Wake for ClockWaker {
+    fn wake(self: Arc<Self>) {
+        self.woke.store(true, Ordering::Release);
+        self.task.wake_by_ref();
+    }
+}
+
+/// A clock waker over `task` whose first ask is spent, and the question its
+/// connection puts to it: whether the clock is to be asked.
+#[cfg(test)]
+pub(super) fn spent_clock_waker(task: Waker) -> (Waker, impl Fn() -> bool + Send + Sync) {
+    let clock = Arc::new(ClockWaker {
+        woke: AtomicBool::new(false),
+        task,
+    });
+    let asked = Arc::clone(&clock);
+    (Waker::from(clock), move || asked.takes_wake())
+}
+
 /// Drives one connection to its end: the socket future, with a ping every
 /// `interval` and the connection dropped when its pong is `timeout` late,
 /// which `end` records first. Dropping it fails the connection's streams
@@ -390,9 +431,41 @@ where
     let mut connection = pin!(connection);
     let mut clock = pin!(sleep(interval));
     loop {
-        tokio::select! {
-            ended = &mut connection => return ended.map_err(Into::into),
-            () = &mut clock => {}
+        // A timer takes its waker again at every poll, and this task is
+        // polled once a frame of every stream. The clock is asked under a
+        // waker of its own, and again only once that waker was woken: by
+        // the timer when it fires, or by a poll the runtime turned away.
+        let mut armed: Option<Arc<ClockWaker>> = None;
+        let ended = poll_fn(|cx| {
+            if armed
+                .as_ref()
+                .is_some_and(|waker| !waker.task.will_wake(cx.waker()))
+            {
+                armed = None;
+            }
+            let clock_waker = armed.get_or_insert_with(|| {
+                Arc::new(ClockWaker {
+                    woke: AtomicBool::new(true),
+                    task: cx.waker().clone(),
+                })
+            });
+            if clock_waker.takes_wake() {
+                #[cfg(test)]
+                CLOCK_POLLS.with(|polls| polls.set(polls.get() + 1));
+                let waker = Waker::from(Arc::clone(clock_waker));
+                if clock
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+                {
+                    return Poll::Ready(None);
+                }
+            }
+            connection.as_mut().poll(cx).map(Some)
+        })
+        .await;
+        if let Some(ended) = ended {
+            return ended.map_err(Into::into);
         }
         pings.send_ping(Ping::opaque())?;
         clock.as_mut().reset(Instant::now() + timeout);
