@@ -415,6 +415,7 @@ A binding with no block says the defaults.
 - With `enabled: false` a gateway builds its workers with no default threshold, whatever its two threshold options say.
 - A gateway whose two thresholds are both set to none has no default threshold. Its start refuses a spec whose block is on, which would switch nothing on, and takes one whose bindings switch the block off.
 - A controller refuses bindings that differ at its start, at an apply, a dry run and a rollback, and where a standby is told a spec by its leader.
+- A host that reads one shed word asks the spec. `PolicySpec::shed_word` answers the word the bindings say together, or the place and the word of the first binding that says another word than the first.
 - Where every binding says `enabled: false`, a controller's workers take no default threshold.
 - A standalone controller's decision reads the verdict its load monitor writes on the worker. Its overload series count that monitor's verdicts.
 

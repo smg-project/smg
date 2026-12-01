@@ -15,7 +15,7 @@ use crate::tracking::dispatch_credit::DispatchCredit;
 use crate::{
     document::spec::{
         tests::{doc, spec_with_score, spec_with_view},
-        AffinitySource, ScoreSpec, ScoreStage, ViewListPositions, PRESETS,
+        AffinitySource, OverloadSpec, ScoreSpec, ScoreStage, ViewListPositions, PRESETS,
     },
     engine::{Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand},
     stages::Lifecycle,
@@ -1320,6 +1320,57 @@ fn the_first_binding_that_differs_on_the_overload_switch_is_handed_by_its_place(
         assert_eq!(differ, place.is_some(), "{words:?}");
     }
     assert_eq!(OverloadSwitch::differs(&[]), None, "no binding");
+}
+
+/// The shed word a document's bindings say, taken together, is the
+/// document's own answer: the one word where they say one, and else the
+/// first binding that says another word than the first one does, by its
+/// place and its word. A binding with no block says the block's default,
+/// as a block that names no shed word does, and so does a document with
+/// no binding. The switch is not the shed word.
+#[test]
+fn a_document_says_its_bindings_shed_word_or_the_first_binding_that_differs() {
+    let heads = [
+        r#"{"match":{"model":"chat/*"},"profile":"p""#,
+        r#"{"match":{"model":"code/*"},"profile":"p""#,
+        r#"{"profile":"p""#,
+    ];
+    let document = |blocks: [&str; 3]| {
+        let bindings = heads.iter().zip(blocks).map(|(head, block)| {
+            let block = match block {
+                "" => String::new(),
+                written => format!(r#","overload":{{{written}}}"#),
+            };
+            format!("{head}{block}}}")
+        });
+        let bindings: Vec<_> = bindings.collect();
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[{}]}}"#,
+            bindings.join(",")
+        ))
+    };
+    let (sheds, steers) = (
+        r#""shed_when_all_vetoed":true"#,
+        r#""shed_when_all_vetoed":false"#,
+    );
+    let off = r#""enabled":false"#;
+    let cases = [
+        (["", "", ""], Ok(false)),
+        ([steers, "", off], Ok(false)),
+        ([sheds, sheds, sheds], Ok(true)),
+        (["", sheds, sheds], Err((1, true))),
+        ([sheds, sheds, ""], Err((2, false))),
+        ([sheds, off, ""], Err((1, false))),
+        ([steers, "", sheds], Err((2, true))),
+    ];
+    for (blocks, said) in cases {
+        let word = document(blocks).shed_word();
+        let word = word.map_err(|differs| (differs.at, differs.word));
+        assert_eq!(word, said, "{blocks:?}");
+    }
+    let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
+    let stock = OverloadSpec::default().shed_when_all_vetoed;
+    assert_eq!(unbound.shed_word(), Ok(stock), "no binding");
 }
 
 /// A validated generation carries its document's digest; the unbound

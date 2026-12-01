@@ -77,7 +77,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::Instant,
@@ -117,7 +117,7 @@ use super::{
     view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
-    document::spec::AppliedSpec,
+    document::spec::{AppliedSpec, Pairing},
     fresh_seed,
     policies::round_robin::RoundRobin,
     stages::Lifecycle,
@@ -198,6 +198,12 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
+    /// Two words of the document in force, in one byte
+    /// ([`InForce::words`]): its pairing ([`Self::pairing`]) and whether it
+    /// keeps a sample ([`Self::keeps_sample`]). Written behind the number
+    /// where a document is put in force ([`Self::apply`]), and nowhere
+    /// else: a host reads either word by one load.
+    words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
     /// that a new one is replacing. No decision takes it.
@@ -539,6 +545,7 @@ impl InProcess {
         let document = InForce::of(spec);
         Self {
             applied: AtomicU64::new(document.applied),
+            words: AtomicU8::new(document.words()),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
             epochs: AtomicU64::new(0),
@@ -812,6 +819,27 @@ impl InProcess {
     #[must_use]
     pub fn spec(&self) -> SpecHandle {
         SpecHandle(self.document.load_full())
+    }
+
+    /// The pairing of the document in force, its `plans.pd-pair.pairing`
+    /// ([`AppliedSpec::pairing`]): the mode a host derives a model's pair
+    /// classes under. One load, and no reference of the document is
+    /// counted: for a host that asks at each request.
+    ///
+    /// The word turns where a document is put in force ([`Self::apply`]),
+    /// behind the document and its number. So a decision that began ahead
+    /// of an apply can read the next word beside the document before.
+    #[must_use]
+    pub fn pairing(&self) -> Pairing {
+        document::pairing_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether the document in force keeps a sample of its decisions: its
+    /// `explain.sample` is not zero. One load, and the word turns where
+    /// [`Self::pairing`] turns.
+    #[must_use]
+    pub fn keeps_sample(&self) -> bool {
+        document::samples_of(self.words.load(Ordering::Acquire))
     }
 
     /// The number of the document in force, which no other applied
