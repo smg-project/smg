@@ -60,16 +60,16 @@ use kv_index::{
     ModelPlacements, ModelTrees, PlacementMap, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
-use smg_worker::{periodic_task::PeriodicTask, registry::event::WorkerEvent};
+use smg_worker::{
+    periodic_task::PeriodicTask,
+    registry::{event::WorkerEvent, Generation, WorkerRegistry},
+};
 use tokio::{
     runtime::Handle,
     sync::broadcast::error::{RecvError, TryRecvError},
 };
 
-use super::{
-    membership::Members,
-    overlap::{CacheIndex, CacheIndexes},
-};
+use super::overlap::{CacheIndex, CacheIndexes};
 use crate::{
     document::spec::{IndexKind, IndexSpec, PolicySpec},
     engine::view::Phase,
@@ -219,7 +219,8 @@ pub struct LentTrees<H> {
     /// models asked so far take.
     placements: Mutex<Vec<TimedPlacements>>,
     /// The host: its two passes, what it keeps of a tree or a map let go,
-    /// its key of a model and its words. Each store's timer holds it too.
+    /// its key of the unnamed model and its words. Each store's timer holds
+    /// it too.
     host: Arc<H>,
 }
 
@@ -334,11 +335,53 @@ impl<H: TreeHost> LentTrees<H> {
     /// entered no task is started, nothing takes a worker out of the trees
     /// or the placement maps, and the host is told so
     /// ([`TreeWord::NoRuntime`]).
-    pub fn lend(
+    ///
+    /// `workers` is the worker crate's registry, by its own type. Its
+    /// events close with the registry alone, so the task follows it for as
+    /// long as it stands. A registry of another type can hand a
+    /// subscription that closes while the registry stands
+    /// ([`Members`](crate::engine::Members)). Behind such a close
+    /// nothing would take a worker that leaves out of the trees, so the
+    /// maker takes no such registry, and a host of one has no maker yet.
+    ///
+    /// ```
+    /// use std::sync::{Arc, OnceLock};
+    ///
+    /// use smg_grand_central::{
+    ///     document::PolicySpec,
+    ///     engine::{LentTrees, TreeHost},
+    /// };
+    /// use smg_worker::registry::{Generation, WorkerRegistry};
+    ///
+    /// fn lent<H, G>(document: &PolicySpec, workers: &WorkerRegistry<G>) -> Arc<LentTrees<H>>
+    /// where
+    ///     H: TreeHost + Default,
+    ///     G: Generation,
+    /// {
+    ///     LentTrees::lend(&OnceLock::new(), document, 16, workers)
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use std::sync::{Arc, OnceLock};
+    ///
+    /// use smg_grand_central::{
+    ///     document::PolicySpec,
+    ///     engine::{LentTrees, Members, TreeHost},
+    /// };
+    ///
+    /// fn lent<H>(document: &PolicySpec, workers: &dyn Members) -> Arc<LentTrees<H>>
+    /// where
+    ///     H: TreeHost + Default,
+    /// {
+    ///     LentTrees::lend(&OnceLock::new(), document, 16, workers)
+    /// }
+    /// ```
+    pub fn lend<G: Generation>(
         cell: &OnceLock<Arc<Self>>,
         document: &PolicySpec,
         page: u32,
-        workers: &dyn Members,
+        workers: &WorkerRegistry<G>,
     ) -> Arc<Self>
     where
         H: Default,
@@ -365,13 +408,14 @@ impl<H: TreeHost> LentTrees<H> {
     ///
     /// An owner made here makes its host itself, by `Default`, as one made
     /// by [`Self::lend`] does. A host whose answers hold state of its own
-    /// has no public maker yet.
-    pub fn under(
+    /// has no public maker yet. `workers` is the worker crate's registry,
+    /// as there.
+    pub fn under<G: Generation>(
         cell: &OnceLock<Arc<Self>>,
         document: PolicySpec,
         reads: bool,
         page: u32,
-        workers: &dyn Members,
+        workers: &WorkerRegistry<G>,
     ) -> Option<PolicySpec>
     where
         H: Default,
@@ -768,8 +812,12 @@ impl<H: TreeHost> LentTrees<H> {
     /// The task holds the trees weakly, and of the registry its events
     /// alone. It ends with the registry, at the first event after the
     /// trees are gone, or with its runtime.
-    fn follow_removals(self: &Arc<Self>, registry: &dyn Members, runtime: &Handle) {
-        let mut events = registry.events();
+    fn follow_removals<G: Generation>(
+        self: &Arc<Self>,
+        registry: &WorkerRegistry<G>,
+        runtime: &Handle,
+    ) {
+        let mut events = registry.subscribe_events();
         let trees = Arc::downgrade(self);
         runtime.spawn(async move {
             loop {
