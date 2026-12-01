@@ -10,7 +10,10 @@
 use std::{
     cmp::Reverse,
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -82,6 +85,12 @@ pub struct PriorityScheduler {
     slot_pool: SlotPool,
     class_queues: [Arc<dyn ClassQueue>; 4],
     inflight_registry: RwLock<HashMap<RequestId, Arc<InflightHandle>>>,
+    /// Per class, the in-flight requests still counted as ahead of their
+    /// first byte. Never below the preemptible handles of that class in the
+    /// registry: a handle is counted before it is inserted and leaves the
+    /// count only once it can no longer be chosen as a victim. It lets
+    /// [`Self::find_preemption_victim`] answer "none" without a walk.
+    ahead_of_first_byte: [AtomicU32; 4],
     /// Arc so the dispatcher task can await on it without holding a strong
     /// reference to the scheduler. On scheduler `Drop` we fire `notify_one`
     /// so the dispatcher wakes, observes the failed `Weak::upgrade`, and
@@ -137,6 +146,7 @@ impl PriorityScheduler {
             slot_pool: SlotPool::new(capacity, desired),
             class_queues,
             inflight_registry: RwLock::new(HashMap::new()),
+            ahead_of_first_byte: Default::default(),
             release_notify: Arc::new(Notify::new()),
             class_config,
             reserved_floor,
@@ -164,6 +174,9 @@ impl PriorityScheduler {
     /// Caller already acquired a slot via the pool.
     fn register_inflight(self: &Arc<Self>, class: Class, request_id: RequestId) -> SchedulerPermit {
         let handle = Arc::new(InflightHandle::new(class, request_id));
+        // Counted before the registry shows it, so the count never reads
+        // below the preemptible handles a walk could find.
+        self.ahead_of_first_byte[class as usize].fetch_add(1, Ordering::AcqRel);
         self.inflight_registry
             .write()
             .insert(handle.request_id().clone(), Arc::clone(&handle));
@@ -223,6 +236,7 @@ impl PriorityScheduler {
                 // fall through to enqueue. A successful mark therefore does
                 // not guarantee this preemptor benefits.
                 if victim.try_mark_preempted() {
+                    self.leave_ahead_count(&victim);
                     info!(
                         victim_id = %victim.request_id().0,
                         victim_class = ?victim.class(),
@@ -314,8 +328,18 @@ impl PriorityScheduler {
     /// the dispatcher. Called from [`SchedulerPermit`]'s `Drop`.
     fn release_inflight(&self, handle: &InflightHandle) {
         self.inflight_registry.write().remove(handle.request_id());
+        self.leave_ahead_count(handle);
         self.slot_pool.release(handle.class());
         self.release_notify.notify_one();
+    }
+
+    /// Take `handle` out of its class's count of requests ahead of their
+    /// first byte. The first-byte mark, a preemption and the release all
+    /// call this; the handle answers `true` to the first of them alone.
+    fn leave_ahead_count(&self, handle: &InflightHandle) {
+        if handle.leave_ahead_count() {
+            self.ahead_of_first_byte[handle.class() as usize].fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Test-only in-flight count for a class. Lets sibling-module tests
@@ -340,10 +364,23 @@ impl PriorityScheduler {
     /// `class_config[class].can_preempt`, so it runs only on the
     /// contention path for a preempt-capable class — never the hot path.
     fn find_preemption_victim(&self, waiter_class: Class) -> Option<Arc<InflightHandle>> {
+        // No lower class holds a request ahead of its first byte, so the
+        // walk below could only answer `None`, one step per request in flight.
+        let any_ahead = Class::ALL
+            .iter()
+            .filter(|class| **class < waiter_class)
+            .any(|class| self.ahead_of_first_byte[*class as usize].load(Ordering::Acquire) > 0);
+        if !any_ahead {
+            return None;
+        }
         self.inflight_registry
             .read()
             .values()
-            .filter(|h| h.class() < waiter_class && h.is_preemptible())
+            .filter(|h| {
+                #[cfg(test)]
+                victim_walk::step();
+                h.class() < waiter_class && h.is_preemptible()
+            })
             .max_by_key(|h| (Reverse(h.class()), h.admitted_at()))
             .cloned()
     }
@@ -840,7 +877,11 @@ impl SchedulerPermit {
     /// elapsed in millis, clamped by the handle to `[1, u64::MAX - 1]`.
     pub fn try_mark_first_byte(&self) -> bool {
         let now_ms = self.handle.admitted_at().elapsed().as_millis() as u64;
-        self.handle.try_mark_first_byte(now_ms)
+        let marked = self.handle.try_mark_first_byte(now_ms);
+        if marked {
+            self.scheduler.leave_ahead_count(&self.handle);
+        }
+        marked
     }
 
     /// Clone of the scheduler-owned cancel token for this request. The
@@ -875,6 +916,26 @@ impl Drop for SchedulerPermit {
 impl Permit for SchedulerPermit {
     fn first_data_frame(&mut self) -> bool {
         self.try_mark_first_byte()
+    }
+}
+
+/// Counts, on the calling thread, the handles
+/// [`PriorityScheduler::find_preemption_victim`] inspects, so a test pins
+/// the cost of its walk without a clock.
+#[cfg(test)]
+mod victim_walk {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn step() {
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+    }
+
+    pub(super) fn take() -> u64 {
+        STEPS.with(|steps| steps.replace(0))
     }
 }
 
