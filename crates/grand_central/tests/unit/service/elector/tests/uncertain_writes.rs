@@ -106,9 +106,9 @@ fn a_take_that_lands_after_a_later_holders_record_went_opens_after_that_holders_
 /// A backend that lets another candidate write between this candidate's
 /// read and its write: the race a compare-and-swap exists for. A case
 /// may set the rival after the candidate's take.
-struct Interposed {
-    lease: MemoryLease,
-    rival: Arc<Mutex<Option<LeaseRecord>>>,
+pub(super) struct Interposed {
+    pub(super) lease: MemoryLease,
+    pub(super) rival: Arc<Mutex<Option<LeaseRecord>>>,
 }
 
 impl LeaseBackend for Interposed {

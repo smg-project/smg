@@ -1545,10 +1545,10 @@ impl GrandCentral for Service {
     /// to the standbys at the leave ([`Shared::hand_over_to`]).
     ///
     /// The election hands the lease to nobody. The leave's release states
-    /// a wait of one renew deadline: the named standby takes inside it by
-    /// its own step, and every other candidate takes after it. A named
-    /// standby that does not step leaves the lease to the others past
-    /// that wait.
+    /// a wait of half a renew period, which a candidate that reads no name
+    /// waits out. A standby that reads the name waits none of it: the
+    /// named one steps at once, and every other one a renew period later.
+    /// A named standby that does not step leaves the lease to the others.
     ///
     /// It answers once this replica leads that term no more, by the fence,
     /// read at each telling of the role's word. The caller's deadline

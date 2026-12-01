@@ -24,6 +24,17 @@ fn timed() -> ElectionSettings {
     }
 }
 
+/// The same period under a renew deadline of four. A step two periods
+/// behind a replica's last sight of a take held then stands well inside
+/// a word's lapse, whatever the host's timer adds.
+fn roomy() -> ElectionSettings {
+    ElectionSettings {
+        duration: PERIOD * 6,
+        renew_period: PERIOD,
+        renew_deadline: PERIOD * 4,
+    }
+}
+
 /// A leader the case steps itself: it leads under term 1 at `at`, and
 /// leaves at the case's word. A take with no holder to wait for leads
 /// one renew deadline later, and a release inside that wait hands the
@@ -45,9 +56,9 @@ impl Leads {
 
     /// The leave of a holder that leads, for a successor it names, as the
     /// election thread makes it: the word of the name, then the leave. Its
-    /// record says a wait of one renew deadline. The standby it named
-    /// waits none of it out, and every other candidate waits it out from
-    /// its own first sight.
+    /// record says a wait of half a renew period. A standby that reads the
+    /// name waits none of it out, and a candidate that reads none waits it
+    /// out from its own first sight.
     fn leaves_for_a_successor(&mut self) {
         assert!(self.elector.names_a_successor(), "its take owes nothing");
         self.releases();
@@ -119,7 +130,7 @@ fn standby(lease: Box<dyn LeaseBackend>, identity: &str, settings: ElectionSetti
 ///
 /// The take here owes no wait: it is of a holder's plain release, so it
 /// leads at once, under term 2. The release behind the word says the wait
-/// a named leave states: one renew deadline.
+/// a named leave states: half a renew period.
 #[test]
 fn a_hand_over_is_answered_behind_the_releases_write() {
     let takes = Duration::from_millis(300);
@@ -152,7 +163,11 @@ fn a_hand_over_is_answered_behind_the_releases_write() {
     let stored = lease.clone().read().expect("a read");
     let stored = stored.expect("the release");
     assert!(stored.is_released());
-    assert_eq!(stored.duration(), unhurried().renew_deadline, "{stored:?}");
+    assert_eq!(
+        stored.duration(),
+        unhurried().renew_period / 2,
+        "{stored:?}"
+    );
     running.stop();
     ended(running);
 }
@@ -251,14 +266,18 @@ fn a_hand_over_is_answered_behind_a_release_that_failed_and_dropped_where_none_w
 /// the leader released: its first step behind the name, under the next
 /// term. The settings step once a minute, so no step of the replica's own
 /// cadence stands inside the case. The leader's release states a wait of
-/// two minutes, and the named replica takes inside it: a replica that
+/// half a minute, and the named replica waits none of it: a replica that
 /// waited it out would not lead inside the case.
 fn the_named_replica_takes_at_its_first_step(lease: &dyn Fn() -> Box<dyn LeaseBackend>) {
     let mut leader = leader(lease(), unhurried());
     let mut named = standby(lease(), NAMED, unhurried());
     leader.leaves_for_a_successor();
     let stored = lease().read().expect("a read").expect("the release");
-    assert_eq!(stored.duration(), unhurried().renew_deadline, "{stored:?}");
+    assert_eq!(
+        stored.duration(),
+        unhurried().renew_period / 2,
+        "{stored:?}"
+    );
     named.stood.borrow_and_update();
     named.running.door().named(true, 1);
     until("the named replica's first step behind the name", || {
@@ -324,11 +343,12 @@ fn another_replica_holds_its_next_step_back_one_renew_period() {
 }
 
 /// The name of a replica that is gone moves no lease. The replicas that
-/// read it hold back one renew period, and each waits out the wait the
-/// leave states, one renew deadline, from its own first sight of the
-/// release. Then one of them takes by the election's rules: no sooner
-/// than three renew periods behind the name, inside five, and with no
-/// instant of two leaders. Nobody leads inside the stated wait.
+/// read it are handed the word all the same. Each makes no step inside one
+/// renew period of the name, and at that step takes the release with none
+/// of the wait it states. So one of them leads no sooner than one renew
+/// period behind the name, and inside a period and a half. No instant has
+/// two leaders. That is the time of a leave with no stated wait: one that
+/// waited the stated wait from that step's sight would lead a period later.
 #[test]
 fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
     unheld(
@@ -336,15 +356,16 @@ fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
         PERIOD / 2,
         || {
             let lease = MemoryLease::new();
-            let mut leader = leader(Box::new(lease.clone()), timed());
-            let first = standby(Box::new(lease.clone()), OTHER, timed());
-            let second = standby(Box::new(lease.clone()), THIRD, timed());
+            let mut leader = leader(Box::new(lease.clone()), roomy());
+            let first = standby(Box::new(lease.clone()), OTHER, roomy());
+            let second = standby(Box::new(lease.clone()), THIRD, roomy());
+            // The release, then the name: the order a leader's leave has.
+            leader.leaves_for_a_successor();
             let told = Instant::now();
             first.running.door().named(false, 1);
             second.running.door().named(false, 1);
-            leader.leaves_for_a_successor();
             let fences = [&*first.fence, &*second.fence];
-            wait_for("a take behind the wait", fences, || {
+            wait_for("a take behind the name", fences, || {
                 first.leads() || second.leads()
             });
             let took = told.elapsed();
@@ -357,12 +378,12 @@ fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
             second.stop();
             assert!(!(one && other), "two leaders three periods behind the take");
             assert!(
-                took >= PERIOD * 3,
-                "took {took:?} behind the name: inside the step's delay and the stated wait"
+                took >= PERIOD,
+                "took {took:?} behind the name: a step inside one renew period of it"
             );
             bound!(
-                took < PERIOD * 5,
-                "took {took:?} behind the name: more than one look past the stated wait"
+                took < PERIOD + PERIOD / 2,
+                "took {took:?} behind the name: the stated wait was waited out"
             );
             bound!(
                 one || other,
@@ -372,13 +393,12 @@ fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
     );
 }
 
-/// A replica that reads no name steps as ever: one of an earlier build,
-/// and one whose stream did not stand at the leave. Its own next step
-/// reads the release, here a quarter of a period behind it, though a
-/// replica beside it holds back for a name. It waits out the wait the
-/// leave states from that sight, as every candidate that was not named
-/// does. So it leads no sooner than one renew deadline behind the release,
-/// and inside four renew periods.
+/// A replica that reads no name steps as ever: one whose stream did not
+/// stand at the leave, or one of an earlier build. Its own next step reads
+/// the release, here a quarter of a period behind it. It waits the wait
+/// the leave states from that sight and takes at its next step: one look
+/// later than at a leave that states none. So it leads no sooner than one
+/// renew period behind the release, and inside two.
 #[test]
 fn a_replica_that_reads_no_name_waits_out_the_wait_the_leave_states() {
     unheld(
@@ -388,27 +408,21 @@ fn a_replica_that_reads_no_name_waits_out_the_wait_the_leave_states() {
             let lease = MemoryLease::new();
             let mut leader = leader(Box::new(lease.clone()), timed());
             let mut unread = standby(Box::new(lease.clone()), OTHER, timed());
-            let waits = standby(Box::new(lease.clone()), THIRD, timed());
             // A step of its own just ended: the next is one period on.
             looks(&mut unread.stood, 1);
             thread::sleep(PERIOD * 3 / 4);
-            waits.running.door().named(false, 1);
             leader.leaves_for_a_successor();
             let released = Instant::now();
-            let fences = [&*unread.fence, &*waits.fence];
-            wait_for("a take behind the stated wait", fences, || {
-                unread.leads() || waits.leads()
-            });
+            until("a take behind the stated wait", || unread.leads());
             let took = released.elapsed();
             unread.stop();
-            waits.stop();
             assert!(
-                took >= timed().renew_deadline,
-                "took {took:?} behind the release: inside the wait it states"
+                took >= PERIOD,
+                "took {took:?} behind the release: at its first sight, inside the wait it states"
             );
             bound!(
-                took < PERIOD * 4,
-                "took {took:?} behind the release: more than one look past the stated wait"
+                took < PERIOD * 2,
+                "took {took:?} behind the release: more than one look past its first sight"
             );
         },
     );

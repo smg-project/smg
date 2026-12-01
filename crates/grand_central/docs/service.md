@@ -439,10 +439,12 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The wait says that one standby held that head. It does not cover the writes of its own time, and it does not say that this standby takes the lease. A standby that acknowledged the head and left meets nothing.
 - The call answers `Ack` once the replica leads that term no more. A caller whose deadline runs out first reads `Leader`: the word to the election stays said.
 - A `successor` names a standby by its controller id, and the wait is then for that standby alone. An unmet wait is `FAILED_PRECONDITION`, by the name and by what the wait found: no stream, or not at the head. The leader then leads on.
-- A met wait names the successor: each standby's stream ends with the name, behind the release's write. That release states a wait of one renew deadline: 2 s, or 10 s under the long settings.
-- The named standby steps at once and takes inside that wait. Every other candidate waits it out from its first sight of the release, and a standby that reads another's name looks one renew period later.
-- The election still hands the lease to nobody: the named standby takes by its own step. It takes at once only the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
-- A named standby that is gone takes nothing, and one of an earlier build waits the release out as the others do. Nobody leads then for the stated wait and up to two renew periods more. `Leader` says who took.
+- A met wait names the successor: each standby's stream ends with the name, behind the release's write. That release states a wait of half a renew period: 500 ms, or 1 s under the long settings. A named `Lease` keeps whole seconds and rounds it up.
+- A standby that reads the name waits none of that wait. The named one steps at once, and every other one steps one renew period later, as before. A candidate that reads no name waits it out from its first sight of the release.
+- The election still hands the lease to nobody: each standby takes by its own step. The name is the leader's own word that it leads no more, said on every stream behind its release.
+- A standby skips the wait only for the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
+- Where the named standby is gone, a standby that read its name takes one renew period later, as before. Where nobody reads a name, the take comes one look later, or two on a named `Lease` at a one-second period. `Leader` says who took.
+- A standby of an earlier build waits the stated wait whatever it reads: it takes one look later.
 - The leader's own id as the `successor` is `INVALID_ARGUMENT`. So is a name that no standby can state: one outside letters, digits, `.`, `_` and `-`, or over 253 bytes. The refusal does not say such a name back.
 - Under one term the first name stands: a later call that names a successor adds none. A call with no name can reach the election first. The leader then leaves with no name, and both calls are acknowledged.
 - A replica that does not lead answers `FAILED_PRECONDITION` and names the leader. A replica that stops inside the call answers `ABORTED`.

@@ -32,17 +32,21 @@
 //!   duration, from the candidate's first sight of it. A hand cleared the
 //!   holder in place. Or a taker gave the lease up while its own take still
 //!   waited to lead, and says the wait that take still owed. Or a leader
-//!   left for a successor it named, and says one renew deadline. The
-//!   standby it named waits none of that out. The word binds it to the one
-//!   take it saw held last, by the take's term and acquire stamp, where
-//!   that term stood above every term the standby had counted at the
-//!   take's first sight. That take's own release says that its fence is
-//!   closed for good. The word ends at the standby's next take, and at its
-//!   sight of another take held. It lapses one renew deadline after the
-//!   standby's last sight of the bound take held, by its step's instant.
-//!   Every other release is waited out, another take's under the same term
-//!   number among them: `Elector::named_under`, a call of the controller's
-//!   build, has the rule and its limits. A take writes the
+//!   left for a successor it named, and says half a renew period: a
+//!   candidate that read no name takes one look later. A standby that
+//!   read the name at its stream's end waits none of that out, the named
+//!   one or another. The leader says the name on every stream alike,
+//!   behind its release's write, and its word asks nothing of who is
+//!   named. The word binds a standby to the one take it saw held last,
+//!   by the take's term and acquire stamp, where that term stood above
+//!   every term the standby had counted at the take's first sight. That
+//!   take's own release says that its fence is closed for good. The word
+//!   ends at the standby's next take, and at its sight of another take
+//!   held. It lapses one renew deadline after the standby's last sight of
+//!   the bound take held, by its step's instant. Every other release is
+//!   waited out, another take's under the same term number among them:
+//!   `Elector::named_under`, a call of the controller's build, has the
+//!   rule and its limits. A take writes the
 //!   next term (terms only grow, one per change of holder, and a candidate
 //!   counts from the highest term it saw, so a record that vanished under it is
 //!   taken at the term after the one it held). A term is taken once: a run that
@@ -58,8 +62,9 @@
 //!   fence, releases the lease and takes nothing for the duration its record
 //!   said: a standby takes at its next look, the replica that left takes
 //!   after that hold and answers [`TickOutcome::Waiting`] meanwhile. A leave
-//!   that names a successor says one renew deadline in its release: the
-//!   named standby takes inside it, and every other candidate after it. An
+//!   that names a successor says half a renew period in its release: a
+//!   standby that read the name waits none of it, and a candidate that
+//!   read none takes one look later. An
 //!   elector alone holds nothing back: no other candidate can take its
 //!   lease, and its release states no such wait. The
 //!   release writes the highest term its run saw, so the next holder,
@@ -531,16 +536,16 @@ pub struct Elector {
     /// ahead, and cleared by its next take.
     hold: Option<Instant>,
     /// The wait this run's release states beside what its own take owed:
-    /// one renew deadline where its leave named a successor
+    /// half a renew period where its leave named a successor
     /// ([`Elector::names_a_successor`]), and none otherwise. Kept to the
     /// run's next take, so a release that failed is written again with it.
     stated: Duration,
-    /// The take this run was named its successor by
-    /// ([`Elector::named_under`]): its term and its acquire stamp. A
-    /// release that carries both is that take's own leave, and inside the
-    /// word's lapse this run waits out no duration it states. A later word
-    /// takes its place. The run's next take ends it, and so does a sight
-    /// of another take held.
+    /// The take whose leader told this run that it left for a named
+    /// successor ([`Elector::named_under`]): its term and its acquire
+    /// stamp. A release that carries both is that take's own leave, and
+    /// inside the word's lapse this run waits out no duration it states.
+    /// A later word takes its place. The run's next take ends it, and so
+    /// does a sight of another take held.
     named: Option<(u64, u64)>,
     /// The take of the record this run saw held last, beside
     /// [`Self::last_held`]. It keeps the take's acquire stamp, whether the
@@ -641,15 +646,16 @@ impl Elector {
 
     /// Whether this run's leave names a successor, asked ahead of the
     /// leave ([`Elector::step_down`]). At a yes the release written next
-    /// states a wait of one renew deadline. Every candidate waits it out
-    /// from its first sight of the release, and the named standby alone
-    /// takes inside it ([`Elector::named_under`]).
+    /// states a wait of half a renew period. A candidate that read no
+    /// name waits it out from its first sight of the release: it takes
+    /// one look later. A standby that read the name waits none of it
+    /// ([`Elector::named_under`]).
     ///
     /// A run whose take still waits to lead answers no, and states no
-    /// wait ([`Elector::waits_to_lead`]). The named standby waits out
-    /// nothing of the release, so the release must cover no holder but
-    /// this run. Such a take covers a holder nobody saw, and its release
-    /// says what the take owed.
+    /// wait ([`Elector::waits_to_lead`]). A standby that read the name
+    /// waits out nothing of the release, so the release must cover no
+    /// holder but this run. Such a take covers a holder nobody saw, and
+    /// its release says what the take owed.
     ///
     /// The word stands to the run's next take, so a release that failed is
     /// written again with it. An elector alone states no wait: it has no
@@ -660,19 +666,23 @@ impl Elector {
     pub(crate) fn names_a_successor(&mut self) -> bool {
         let names = !self.waits_to_lead();
         if names && !self.alone {
-            self.stated = self.settings.renew_deadline;
+            self.stated = self.settings.renew_period / 2;
         }
         names
     }
 
-    /// The leader of the term `term` named this run its successor as it
-    /// left. The word binds to one take: the one this run saw held last,
-    /// where that take is under `term`. The term must have stood above
-    /// every term the run had counted at the take's first sight. A run
-    /// counts a term from a record held, from a release, from a term said
-    /// and from its own take. The bound take is the namer's: a standby
-    /// follows the leader that its own sight of the lease names, under
-    /// that sight's term.
+    /// The leader of the term `term` left for a successor it named, and
+    /// said so to this run: the named one, or another standby. It says so
+    /// at the end of each standby's stream, and only behind its election's
+    /// answer to the leave.
+    ///
+    /// The word binds to one take: the one this run saw held last, where
+    /// that take is under `term`. The term must have stood above every
+    /// term the run had counted at the take's first sight. A run counts a
+    /// term from a record held, from a release, from a term said and from
+    /// its own take. The bound take is that leader's: a standby follows
+    /// the leader that its own sight of the lease names, under that
+    /// sight's term.
     ///
     /// A run that saw no take held under `term` binds nothing. Neither
     /// does one that counted the term before the take's first sight: the
@@ -688,6 +698,12 @@ impl Elector {
     /// take held. The lapse is read by the step's instant. Past it the
     /// release is any candidate's, and this run waits what it says.
     ///
+    /// The word asks nothing of who is named, so a standby that was not
+    /// named skips the wait as safely as the named one. Two runs that take
+    /// meet in the write conditional on the record each read. The election
+    /// steps the named run at once, and every other run one renew period
+    /// later.
+    ///
     /// A release keeps its take's acquire stamp, and every take writes a
     /// new one. So another run's release under the same term number does
     /// not match. A run that never saw the term takes it again where a
@@ -696,9 +712,11 @@ impl Elector {
     /// Two limits. The stamp is a wall clock's. Across a lost record, two
     /// takes of one term carry one stamp only where the second run's clock
     /// reads, to the microsecond, what the first run's read at its take.
+    ///
     /// And no rule covers a record that a hand puts back. Inside the lapse
-    /// the bound take's own release put back is taken at once, where the
-    /// run saw no other take held since.
+    /// the bound take's own release put back is taken at once by each run
+    /// that read the name and saw no other take held since. Another
+    /// candidate's take may have stood in between.
     ///
     /// Nothing else of this run's take moves. It takes the next term by a
     /// write conditional on the record it read. It waits for a record gone
@@ -715,8 +733,8 @@ impl Elector {
         self.named = take.map(|(stamp, ..)| (term, stamp));
     }
 
-    /// Whether `record`, a release, is the leave of the take that named
-    /// this run, at a step inside the word's lapse
+    /// Whether `record`, a release, is the leave of the take this run's
+    /// word is bound to, at a step inside the word's lapse
     /// ([`Elector::named_under`]): `now` is the step's instant. While the
     /// word stands, the take seen held last is the bound one.
     fn named_leave(&self, record: &LeaseRecord, now: Instant) -> bool {
@@ -832,11 +850,11 @@ impl Elector {
     /// would have, and within two looks after: one to see the release, one
     /// past its wait.
     ///
-    /// A release behind a leave that named a successor says one renew
-    /// deadline as its duration, or what the take still owed where that is
-    /// longer. Every candidate waits it out, and the standby the leave
-    /// named takes inside it. A host of the elector alone states no such
-    /// wait and hands no name: the controller says both.
+    /// A release behind a leave that named a successor says half a renew
+    /// period as its duration, or what the take still owed where that is
+    /// longer. A candidate that read no name waits it out, and a standby
+    /// that read the name waits none of it. A host of the elector alone
+    /// states no such wait and hands no name: the controller says both.
     pub fn release(&mut self) -> Result<bool, ElectError> {
         let Some(mine) = self.held.clone() else {
             return Ok(false);
@@ -850,11 +868,11 @@ impl Elector {
         // candidate waits the release out as it waits out a cleared record.
         // It times the wait from its own sight of the release, after the
         // write, so it takes no earlier than that opening. A release
-        // behind a leave that named a successor says one renew deadline
-        // where the take owed less: the candidates it did not name wait
-        // that out, and the named one takes inside it. The term is the
-        // highest this run saw, its own unless it was told one above: the
-        // next holder leads above it, whoever it is.
+        // behind a leave that named a successor says half a renew period
+        // where the take owed less: a candidate that read no name waits
+        // that out, and a standby that read the name does not. The term
+        // is the highest this run saw, its own unless it was told one
+        // above: the next holder leads above it, whoever it is.
         let released = LeaseRecord {
             holder: String::new(),
             term: self.highest_term.max(mine.term),
@@ -1206,7 +1224,7 @@ impl Elector {
     }
 
     /// A take of this run ends the two words of a named leave: the wait
-    /// its own last leave stated, and the take its leader named it by.
+    /// its own last leave stated, and the take its word is bound to.
     /// A later leave with no name states no wait, and a word kept past the
     /// take would match no leader's release.
     fn took(&mut self) {
@@ -1281,12 +1299,12 @@ impl Elector {
             // A record whose holder another hand cleared in place
             // keeps its duration, and that holder may lead until its own
             // next step reads the lease. A leave that named a successor
-            // says one renew deadline, and the run it named waits none of
-            // it out inside its word's lapse: the release carries the term
-            // and the acquire stamp of the take that named this run, and
-            // that leader's own word says its fence for the term is closed
-            // for good. Every other release is waited out by the named run
-            // too, another take's under the same term number among them.
+            // says half a renew period, and a run that read the name waits
+            // none of it out inside its word's lapse: the release carries
+            // the term and the acquire stamp of the take its word is bound
+            // to, and that leader's own word says its fence for the term is
+            // closed for good. Every other release is waited out by such a
+            // run too, another take's under the same term number among them.
             Some(record) if record.is_released() => {
                 let since = self.observed.as_ref().map_or(now, |o| o.since);
                 let named = self.named_leave(record, now);
