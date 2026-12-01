@@ -108,10 +108,11 @@ impl<G: Generation> Objects<G> {
                 leave_whole(store, &self.leaving, id, told, || self.end(id))
             }
             (change, Some(mut row)) => {
-                if matches!(
+                let in_place = matches!(
                     change,
                     MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. }
-                ) {
+                );
+                if in_place {
                     self.keep_admitted(&mut row);
                 }
                 // A change over a row that stands is handed to the store
@@ -125,6 +126,15 @@ impl<G: Generation> Objects<G> {
                     }
                     _ => None,
                 };
+                // A row changed in place with no object under it is one the
+                // store took around the holder. The store lays the change
+                // over its own row and keeps that row's instant: the object
+                // this event lays takes it too, and states it at the row's
+                // next change.
+                let around = in_place && before.is_none();
+                if let Some(admitted) = around.then(|| store.admitted_at(row.id)).flatten() {
+                    row.admitted_at = admitted;
+                }
                 let built = self.build(&row);
                 let told = Some(row.clone());
                 // The write that takes the old life's row out is counted

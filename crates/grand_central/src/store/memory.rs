@@ -1857,6 +1857,28 @@ impl MemoryStore {
         (held.row.revision == revision).then_some(held.row.status)
     }
 
+    /// The instant the row under `id` was admitted at, as the store holds
+    /// it, and `None` where no row stands under the id. One hold of the
+    /// membership lock copies one instant, and no row.
+    ///
+    /// A holder of worker objects reads it where an event told through it
+    /// changes in place a row that has no object: a row the store took
+    /// around the holder (`Objects::follow_at`). The wire tells a row's
+    /// age and not this instant, and the store lays such a change over its
+    /// own row, whose instant stays. The object the event lays takes that
+    /// instant, so the row the holder hands at the next change states it.
+    #[cfg_attr(
+        not(any(test, feature = "follower", feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a standby and a gateway's watcher lay a row told through the holder"
+        )
+    )]
+    pub(crate) fn admitted_at(&self, id: WorkerId) -> Option<Instant> {
+        let workers = self.workers.lock();
+        workers.rows.get(&id).map(|held| held.row.admitted_at)
+    }
+
     /// Whether a row stands under `id`. One hold of the membership lock,
     /// and no row copied. A holder of worker objects asks it where a step
     /// of a removal unwound: the removal's second step is owed where the

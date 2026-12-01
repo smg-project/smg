@@ -1374,3 +1374,30 @@ fn a_follower_of_a_recovery_reads_the_new_engine_id_ahead_of_the_ready_status() 
     ];
     assert_eq!(follow_each(), told);
 }
+
+/// A row the store took around the holder gets its object at the next
+/// event that tells it. That object keeps the instant the store admitted
+/// the row at, so a second change in place hands the store that instant
+/// and the row keeps it. Each told row comes with an instant of its own,
+/// as off the wire.
+#[test]
+fn a_row_written_around_the_holder_keeps_its_instant_through_two_changes_in_place() {
+    let (leader, standby) = (Replica::new(), Replica::new());
+    leader.upsert(facts(1, "gold"));
+    let (change, row) = told(&leader);
+    let epoch = standby.store.epoch() + 1;
+    standby.store.follow(at(epoch), epoch, change, row);
+    assert!(standby.object(A).is_none(), "no object stands");
+    let admitted = standby.store.by_key(A).expect("the row stands").admitted_at;
+    for (label, by) in [("iron", 5), ("tin", 9)] {
+        leader.upsert(facts(1, label));
+        let (change, row) = told(&leader);
+        let row = row.map(|mut row| {
+            row.admitted_at += Duration::from_secs(by);
+            row
+        });
+        assert!(hand(&standby, 1, change, row), "{label}");
+        let table = standby.store.by_key(A).map(|row| row.admitted_at);
+        assert_eq!(table, Some(admitted), "{label}");
+    }
+}
