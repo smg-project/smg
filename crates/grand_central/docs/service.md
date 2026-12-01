@@ -304,7 +304,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateway presents no client certificate to a worker of the list and calls it with no key. `--client-cert-path` and `--client-key-path` reach no such worker, and `--api-key` is no such worker's key.
 - A worker of the list on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The list states no HTTP version, and the gateway probes none.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
-- Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
+- Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place". Each gateway's retry warning then says that another gateway states its name, with the name as `gateway_id`.
 
 **The reference client.**
 

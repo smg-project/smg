@@ -3,7 +3,8 @@
 //! as the build script writes it. This one holds the words a controller and
 //! its caller must hold alike: the versions a build speaks and the metadata
 //! entry a caller states its name in, the ranges of a `Decide` frame
-//! (`frame_ranges`) and the reading of a worker's row (`told_rows`).
+//! (`frame_ranges`), the reading of a worker's row (`told_rows`) and the
+//! words a replaced session ends with.
 
 // The protocol's two sides read these two files, and nothing else does: a
 // build that names `protocol` and neither side holds neither.
@@ -29,3 +30,10 @@ pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 /// The metadata entry a caller states its name in, on a listener that takes
 /// identities as told.
 pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
+
+/// The message of the `ABORTED` status a controller ends a session with
+/// where a newer session of the same gateway took its place. A gateway's
+/// link keeper reads its session's end against it: a controller answers
+/// `ABORTED` for other ends too, in other words.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
