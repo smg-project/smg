@@ -5732,6 +5732,13 @@ static OVER_WHITE: [[u8; 256]; 256] = {
 /// Writes each pixel of `pixels` composited over opaque white into `out`,
 /// three bytes a pixel: per channel one read of [`OVER_WHITE`], in the row
 /// the pixel's alpha names.
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2", not(test)),
+    expect(
+        dead_code,
+        reason = "with AVX2 on for all of the build only the tests call this loop"
+    )
+)]
 fn blend_over_white_by_table(pixels: &[[u8; 4]], out: &mut [u8]) {
     for (rgb, px) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
         let over_white = &OVER_WHITE[usize::from(px[3])];
@@ -5762,7 +5769,8 @@ fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
 /// AVX2 and without and selects the clone at the first call. With AVX2 the
 /// arithmetic takes fewer instructions than the table reads; in the narrower
 /// vectors of the clone without AVX2 it takes more, so that clone reads the
-/// table.
+/// table. A build with AVX2 on for all of its code runs the arithmetic in
+/// both clones and never reads the table.
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
