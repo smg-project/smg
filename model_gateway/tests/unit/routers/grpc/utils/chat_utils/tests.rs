@@ -3719,6 +3719,15 @@ struct RecordsRenders {
     free: parking_lot::Mutex<Vec<usize>>,
     /// Whether a render panics once its thread is recorded.
     panics: bool,
+    /// Where a render parks once it is recorded, in a case that parks it.
+    parks: Option<ParksRender>,
+}
+
+/// The two ends a parked render holds: it tells the first that it began and
+/// waits on the second, ten seconds at most.
+struct ParksRender {
+    began: mpsc::Sender<()>,
+    goes: parking_lot::Mutex<mpsc::Receiver<()>>,
 }
 
 impl RecordsRenders {
@@ -3737,6 +3746,7 @@ impl RecordsRenders {
             spans: parking_lot::Mutex::new(Vec::new()),
             free: parking_lot::Mutex::new(Vec::new()),
             panics: false,
+            parks: None,
         }
     }
 
@@ -3745,6 +3755,25 @@ impl RecordsRenders {
             panics: true,
             ..Self::new()
         }
+    }
+
+    /// A recorder whose render parks, with the two ends its case keeps: the
+    /// first hears that the render began, the second lets it go.
+    fn parking() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (began, begins) = mpsc::channel();
+        let (go, goes) = mpsc::channel();
+        let parks = ParksRender {
+            began,
+            goes: parking_lot::Mutex::new(goes),
+        };
+        (
+            Self {
+                parks: Some(parks),
+                ..Self::new()
+            },
+            begins,
+            go,
+        )
     }
 }
 
@@ -3802,6 +3831,10 @@ impl Tokenizer for RecordsRenders {
                 .map(tracing::Metadata::name),
         );
         assert!(!self.panics, "the render panics");
+        if let Some(parks) = &self.parks {
+            parks.began.send(()).ok();
+            parks.goes.lock().recv_timeout(Duration::from_secs(10)).ok();
+        }
         self.inner.apply_chat_template(messages, params)
     }
 }
@@ -4318,11 +4351,17 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
     );
 }
 
+/// Taken first by every case that takes many of the [`encode_permits`]: they
+/// are one fair semaphore for the whole process, so two such cases at once
+/// can wait for each other with no end.
+static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
 /// long as it runs: with all but one of them taken, the render reads none
 /// free from the pool.
 #[test]
 fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+    let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
@@ -4352,4 +4391,102 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
         });
     assert_ne!(recorder.seen.lock().as_slice(), [here]);
     assert_eq!(recorder.free.lock().as_slice(), [0]);
+}
+
+/// A render at the bound waits for a permit: with every permit taken no job
+/// renders it. The pool of the case has one thread, so its empty job ends
+/// behind every job handed to the pool before it.
+#[test]
+fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let taken = encode_permits()
+                .acquire_many(u32::try_from(all).unwrap())
+                .await
+                .unwrap();
+            let mut render = std::pin::pin!(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+            ));
+            for _ in 0..2 {
+                assert!(
+                    futures::poll!(render.as_mut()).is_pending(),
+                    "no job renders the prompt while every permit is taken"
+                );
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+            }
+            assert!(recorder.seen.lock().is_empty());
+            drop(taken);
+            render.await.unwrap();
+        });
+    assert_eq!(recorder.seen.lock().len(), 1);
+}
+
+/// The permit of a render rides in its job: a request dropped while the pool
+/// renders its prompt counts that render against the bound until the render
+/// ends. The bound is read behind the drop and judged once the render is let
+/// go, so a regression fails the case and parks no thread.
+#[test]
+fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_render_ends() {
+    let _alone = PERMIT_CASES.lock();
+    let (recorder, begins, go) = RecordsRenders::parking();
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(recorder);
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    block_on(async {
+        let _others = encode_permits()
+            .acquire_many(u32::try_from(all - 1).unwrap())
+            .await
+            .unwrap();
+        let began = {
+            let mut render = std::pin::pin!(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+            ));
+            // The polls take the last permit and hand the render to the
+            // blocking pool, where it parks.
+            let mut began = false;
+            for _ in 0..10_000 {
+                assert!(
+                    futures::poll!(render.as_mut()).is_pending(),
+                    "the render waits for its parked job"
+                );
+                began = begins.try_recv().is_ok();
+                if began {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            began
+        };
+        // The request is gone while its render still runs: read the bound,
+        // then let the render end.
+        let free_behind_the_drop = encode_permits().available_permits();
+        go.send(()).ok();
+        assert!(began, "the render began");
+        assert_eq!(
+            free_behind_the_drop, 0,
+            "the permit came back before the render ended"
+        );
+    });
 }
