@@ -23,7 +23,10 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
         (row.status, row.revision, told.membership_epoch),
         (proto::WorkerStatus::Pending as i32, 1, 1)
     );
-    let stored = store.row(numbered(URL, 0)).expect("the row");
+    let stored = door
+        .objects
+        .told_row(&store, numbered(URL, 0))
+        .expect("the row");
     assert_eq!(
         (stored.status, stored.revision, store.epoch()),
         (WorkerStatus::Ready, 1, 2)
@@ -55,7 +58,7 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
         &ask(unchecked(third), Mode::Upsert),
     )
     .expect("relabelled");
-    let stored = store.by_key(third).expect("the row");
+    let stored = door.objects.told_row_under(&store, third).expect("the row");
     assert_eq!(stored.status, WorkerStatus::Ready);
 }
 
@@ -68,7 +71,7 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
 fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal() {
     let (store, door, _) = lost_its_lead_at(0, &ask(unchecked(URL), Mode::Add));
     MemoryStore::set_term(store.as_ref(), TERM + 2);
-    let stood = store.by_key(URL).expect("the row");
+    let stood = door.objects.told_row_under(&store, URL).expect("the row");
     let refused = door
         .register(
             &operator(),
@@ -77,7 +80,10 @@ fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal(
         )
         .expect_err("the row stands");
     assert_eq!(refused.code(), Code::AlreadyExists);
-    assert_eq!(store.row(stood.id).as_ref(), Some(&stood));
+    assert_eq!(
+        door.objects.told_row(&store, stood.id).as_ref(),
+        Some(&stood)
+    );
     let told = door
         .register(
             &operator(),
@@ -90,7 +96,7 @@ fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal(
         Some(Event::Relabelled(super::super::worker_wire::row(&stood)))
     );
     assert_eq!(told.membership_epoch, 1);
-    let ready = store.row(stood.id).expect("the row");
+    let ready = door.objects.told_row(&store, stood.id).expect("the row");
     assert_eq!(
         (ready.status, ready.revision, store.epoch()),
         (WorkerStatus::Ready, stood.revision, 2)
@@ -117,9 +123,16 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
     let lost = lost.expect_err("the lead was lost at the second rank");
     assert_eq!(lost.code(), Code::Unavailable);
     MemoryStore::set_term(store.as_ref(), TERM + 2);
-    let first = store.by_key(&format!("{URL}@0")).expect("the first rank");
+    let first = door
+        .objects
+        .told_row_under(&store, &format!("{URL}@0"))
+        .expect("the first rank");
     assert_eq!(
-        (first.status, store.epoch(), store.all_rows().1.len()),
+        (
+            first.status,
+            store.epoch(),
+            door.objects.all_rows(&store).1.len()
+        ),
         (WorkerStatus::Pending, 1, 1)
     );
     let again = proto::RegisterWorkerRequest {
@@ -132,7 +145,10 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
         .register(&operator(), under(TERM), &again)
         .expect_err("its term ended");
     assert_eq!(ended.code(), Code::Unavailable);
-    assert_eq!(store.row(first.id).as_ref(), Some(&first));
+    assert_eq!(
+        door.objects.told_row(&store, first.id).as_ref(),
+        Some(&first)
+    );
     let told = door
         .register(&operator(), under(TERM + 2), &again)
         .expect("the same add");
@@ -147,13 +163,15 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
         ),
         "{made:?}"
     );
-    let (_, rows) = store.all_rows();
+    let (_, rows) = door.objects.all_rows(&store);
     assert_eq!(rows.len(), 3);
     for row in rows {
         assert_eq!(row.status, WorkerStatus::Ready, "{}", row.facts.key);
     }
     assert_eq!(
-        store.row(first.id).map(|row| row.revision),
+        door.objects
+            .told_row(&store, first.id)
+            .map(|row| row.revision),
         Some(first.revision)
     );
 }
@@ -178,7 +196,9 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
     let (store, door, told) = lost_its_lead_at(2, &ask(ranks(), Mode::Add));
     assert_eq!(made_of(&told.expect("both ranks registered")).len(), 2);
     let status = |rank: u32| {
-        let row = store.by_key(&format!("{URL}@{rank}"));
+        let row = door
+            .objects
+            .told_row_under(&store, &format!("{URL}@{rank}"));
         row.map(|row| row.status)
     };
     let (ready, pending) = (Some(WorkerStatus::Ready), Some(WorkerStatus::Pending));
@@ -189,7 +209,10 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
         .expect_err("the engine stands whole");
     assert_eq!(whole.code(), Code::AlreadyExists);
     assert_eq!((status(1), store.epoch()), (pending, 3));
-    let waiting = store.by_key(&format!("{URL}@1")).expect("the last rank");
+    let waiting = door
+        .objects
+        .told_row_under(&store, &format!("{URL}@1"))
+        .expect("the last rank");
     let told = door
         .register(&operator(), under(TERM + 2), &ask(ranks(), Mode::Upsert))
         .expect("unmoved");
@@ -205,7 +228,9 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
     );
     assert_eq!((status(0), status(1), store.epoch()), (ready, ready, 4));
     assert_eq!(
-        store.row(waiting.id).map(|row| row.revision),
+        door.objects
+            .told_row(&store, waiting.id)
+            .map(|row| row.revision),
         Some(waiting.revision)
     );
 }
@@ -225,7 +250,7 @@ fn a_pending_row_whose_checks_are_on_takes_no_signal_from_equal_facts() {
             .expect("unmoved");
         assert_eq!(store.epoch(), epoch);
     }
-    let (_, rows) = store.all_rows();
+    let (_, rows) = door.objects.all_rows(&store);
     assert_eq!(rows.len(), 3);
     for row in rows {
         let held = door.row(row.id).map(|row| row.status);
@@ -241,7 +266,11 @@ fn a_pending_row_whose_checks_are_on_takes_no_signal_from_equal_facts() {
 #[test]
 fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url() {
     let (store, door) = door();
-    let status = |url: &str| store.by_key(url).map(|row| row.status);
+    let status = |url: &str| {
+        door.objects
+            .told_row_under(&store, url)
+            .map(|row| row.status)
+    };
     door.register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
         .expect("registered");
     assert_eq!(status(URL), Some(WorkerStatus::Ready));

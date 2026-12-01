@@ -482,7 +482,10 @@ fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
         let registry = Arc::clone(replica.objects.registry());
         replica.objects = Arc::new(Objects::new(registry).with_overload_thresholds(defaults));
         let row = replica.write(facts(A, 1));
-        let before = replica.store.row(row).expect("the row");
+        let before = replica
+            .objects
+            .told_row(&replica.store, row)
+            .expect("the row");
         assert_eq!(before.status, WorkerStatus::Pending);
         // The driver's move, with no word to the table.
         replica.at(A).set_status(ObjectStatus::Ready);
@@ -492,7 +495,10 @@ fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
             .objects
             .state_overload_switch(store, false, &|| leads);
         assert_eq!(laid, 1);
-        let after = replica.store.row(row).expect("the row");
+        let after = replica
+            .objects
+            .told_row(&replica.store, row)
+            .expect("the row");
         let object = replica.at(A).status();
         if leads {
             assert_eq!(after.status, WorkerStatus::Ready, "the table is told");

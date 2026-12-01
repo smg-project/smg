@@ -727,7 +727,7 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     let (store, objects) = (Arc::clone(&bed.store), Arc::clone(&bed.reads.objects));
     let set = |worker: WorkerId, status: WorkerStatus| {
         if status == WorkerStatus::Draining {
-            let row = store.row(worker).expect("the row");
+            let row = objects.read_row(worker).expect("the row");
             assert!(objects.drain_row(&store, worker, row.revision));
         } else {
             stand(&objects, &store, worker, status);
@@ -948,7 +948,7 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.row(sent).expect("the row");
+    let row = bed.reads.objects.read_row(sent).expect("the row");
     (bed, sent, row.facts)
 }
 
@@ -981,7 +981,7 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.row(sent).expect("the row");
+    let row = bed.reads.objects.read_row(sent).expect("the row");
     bed.store.remove(sent, row.revision).expect("removed");
     assert_eq!(
         sent_prefixes(&bed),
@@ -1386,7 +1386,7 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
 /// removal of a worker a world listed leaves between its store's write and
 /// its object's end.
 fn row_taken_out(bed: &Bed, worker: WorkerId) {
-    let row = bed.store.row(worker).expect("the row");
+    let row = bed.reads.objects.read_row(worker).expect("the row");
     bed.store.remove(worker, row.revision).expect("removed");
     let listed = bed.store.snapshot().lists(worker);
     assert!(!listed, "the world lists it");
@@ -1397,7 +1397,7 @@ fn row_taken_out(bed: &Bed, worker: WorkerId) {
 
 /// The bed's one worker of `role`: its fleet holds one a side.
 fn side_of(bed: &Bed, role: Role) -> WorkerId {
-    let (_, rows) = bed.store.all_rows();
+    let (_, rows) = bed.reads.objects.all_rows(&bed.store);
     let row = rows.iter().find(|row| row.facts.role == role);
     row.expect("the fleet holds one worker a side").id
 }
@@ -1458,7 +1458,7 @@ fn sides_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u32)> {
 /// objects count it.
 fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     workers.map(|id| {
-        let row = bed.store.row(id).expect("the row");
+        let row = bed.reads.objects.read_row(id).expect("the row");
         let object = bed.reads.objects.registry().get_by_url(&row.facts.key);
         object.expect("its object").load()
     })

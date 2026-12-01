@@ -88,7 +88,10 @@ impl Leader {
     /// The tell behind a probe that moved the object: the table still
     /// holds the status the object left.
     fn tell(&self, leads: bool) -> HealthWrite {
-        let table = self.store.by_key(A).expect("the row stands");
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .expect("the row stands");
         let object = self.objects.registry().get(&self.id).expect("it stands");
         let moved = (status(table.status), object.status());
         self.objects
@@ -97,7 +100,10 @@ impl Leader {
 
     /// The status the table holds under the key, then its object's.
     fn statuses(&self) -> (Option<WorkerStatus>, Option<ObjectStatus>) {
-        let table = self.store.by_key(A).map(|row| row.status);
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .map(|row| row.status);
         let object = self.objects.registry().get_by_url(A);
         (table, object.map(|object| object.status()))
     }

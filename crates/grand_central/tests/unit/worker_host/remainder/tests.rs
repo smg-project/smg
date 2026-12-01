@@ -90,7 +90,7 @@ fn laid(objects: &Objects<Members>, store: &MemoryStore, facts: WorkerFacts) -> 
 /// Hold every row of `store` against the row its object and its
 /// remainder state. Return how many rows were held.
 fn read_back(store: &MemoryStore, objects: &Objects<Members>, case: &str) -> usize {
-    let (_, rows) = store.all_rows();
+    let (_, rows) = objects.all_rows(store);
     for stood in &rows {
         let object = objects.object(stood.id).expect("the row's object");
         let read = objects.row_of(&object).expect("the row read back");
@@ -306,7 +306,7 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
         laid(&objects, &store, row);
     }
     assert_eq!(read_back(&store, &objects, "windows"), 2);
-    let (_, rows) = store.all_rows();
+    let (_, rows) = objects.all_rows(&store);
     let windows = rows.iter().map(|row| {
         let id = objects.object(row.id).expect("the row's object");
         let object = objects.registry().get(&id).expect("the object itself");
@@ -343,7 +343,7 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
         read_back(&store, &objects, &format!("{status:?}"));
     }
 
-    let revision = store.row(id).expect("the row").revision;
+    let revision = objects.read_row(id).expect("the row").revision;
     let patch = WorkerPatch {
         labels: Some(BTreeMap::from([("tier".to_owned(), "gold".to_owned())])),
         priority: Some(3),
@@ -371,7 +371,7 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     assert_eq!(objects.object(id), None);
 
     let object = objects.object(next).expect("the row's object");
-    let revision = store.row(next).expect("the row").revision;
+    let revision = objects.read_row(next).expect("the row").revision;
     objects.remove(&store, next, revision).expect("a removal");
     assert_eq!(read_back(&store, &objects, "a removal"), 1);
     assert_eq!(objects.row_of(&object), None);
@@ -648,11 +648,14 @@ fn a_second_cut_keeps_the_very_object_of_each_row_of_a_varied_fleet() {
             let id = objects.object(row.id).expect("the row's object");
             registry.get(&id).expect("the object")
         };
-        let (_, table) = store.all_rows();
+        let (_, table) = objects.all_rows(&store);
         assert_eq!(table.len(), rows, "{case}: one row a key");
         let built: Vec<_> = table.iter().map(object).collect();
         for cut in ["a first cut", "a second cut"] {
-            assert!(objects.restore_from(&store, store.checkpoint()), "{case}");
+            assert!(
+                objects.restore_from(&store, objects.checkpoint(&store)),
+                "{case}"
+            );
             for (row, built) in table.iter().zip(&built) {
                 let key = &row.facts.key;
                 assert!(Arc::ptr_eq(built, &object(row)), "{case}, {cut}: {key}");

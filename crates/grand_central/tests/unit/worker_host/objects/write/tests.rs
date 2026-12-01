@@ -175,7 +175,11 @@ pub(crate) fn a_removal_unwinds(
     assert!(!objects.leaving(), "the removal is counted out");
     let told = events.try_recv();
     if behind {
-        assert_eq!(store.row(row.id), None, "the store took the row");
+        assert_eq!(
+            objects.told_row(store, row.id),
+            None,
+            "the store took the row"
+        );
         assert!(registry.get(&under).is_none(), "no object in the registry");
         assert_eq!(objects.object(row.id), None, "and none in the holder");
         let Ok(WorkerEvent::Removed { worker_id, worker }) = told else {
@@ -184,7 +188,11 @@ pub(crate) fn a_removal_unwinds(
         assert_eq!(worker_id, under, "the leave of the row's object");
         assert!(Arc::ptr_eq(&worker, &object), "the object that left");
     } else {
-        assert_eq!(store.row(row.id).as_ref(), Some(&row), "the row stands");
+        assert_eq!(
+            objects.told_row(store, row.id).as_ref(),
+            Some(&row),
+            "the row stands"
+        );
         assert_eq!(objects.object(row.id).as_ref(), Some(&under), "its entry");
         assert!(matches!(told, Err(TryRecvError::Empty)), "no event told");
     }
@@ -198,7 +206,7 @@ pub(crate) fn a_removal_unwinds(
     }
     assert_eq!(registry.len(), count, "the registry holds no other");
     assert_eq!(objects.len(), count, "an entry an object");
-    assert_eq!(store.all_rows().1.len(), count, "a row an object");
+    assert_eq!(objects.all_rows(store).1.len(), count, "a row an object");
 }
 
 /// A replica as a controller keeps one: a journaled store, and a holder
@@ -329,7 +337,10 @@ impl Replica {
     /// states, and the table takes it. A status told since is the
     /// journal's word of the row's status ([`Self::stated`]).
     pub(crate) fn one_row(&self, url: &str) -> WorkerRow {
-        let table = self.store.by_key(url).expect("the table holds the row");
+        let table = self
+            .objects
+            .told_row_under(&self.store, url)
+            .expect("the table holds the row");
         let told = self.stated(table.id);
         let object = self.object(url).expect("the object stands");
         let read = self.objects.row_of(&object).expect("the object's row");
@@ -503,7 +514,7 @@ fn a_write_of_a_row_leaves_its_object_standing_and_one_row_in_three_places() {
     // A removal: the object is out when the write returns.
     let change = objects.remove(store, second, 1);
     assert_eq!(change, Some(MembershipChange::Removed { id: second }));
-    assert_eq!((replica.object(A), store.by_key(A)), (None, None));
+    assert_eq!((replica.object(A), objects.read_row_under(A)), (None, None));
     let (told, left, took) = replica.last();
     assert_eq!(told, MembershipChange::Removed { id: second });
     assert_eq!((left, took), (None, Some(next)));
@@ -555,13 +566,16 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
     let id = replica.upsert(facts(1, "gold")).expect("registered").id();
     replica.objects.connect_row(store, id, 1);
     // In place, decided over a row that still reads pending.
-    let stale = store.by_key(A).map(|row| WorkerRow {
-        status: WorkerStatus::Pending,
-        revision: 2,
-        ..row
-    });
+    let stale = replica
+        .objects
+        .told_row_under(store, A)
+        .map(|row| WorkerRow {
+            status: WorkerStatus::Pending,
+            revision: 2,
+            ..row
+        });
     let relabelled = MembershipChange::Relabelled { id };
-    let mut before = store.by_key(A);
+    let mut before = replica.objects.read_row_under(A);
     assert!(store.follow_objects(relabelled, stale, Some(1), before.as_mut(), None));
     let status = |url: &str| store.by_key(url).map(|row| row.status);
     assert_eq!(status(A), Some(WorkerStatus::Ready));
@@ -597,11 +611,14 @@ fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
     let id = replica.upsert(facts(1, "gold")).expect("registered").id();
     replica.objects.connect_row(store, id, 1);
     // The holder's read of a row whose object drains ahead of the log.
-    let mut read = store.by_key(A).map(|row| WorkerRow {
-        status: WorkerStatus::Draining,
-        ..row
-    });
-    let stood = store.by_key(A);
+    let mut read = replica
+        .objects
+        .told_row_under(store, A)
+        .map(|row| WorkerRow {
+            status: WorkerStatus::Draining,
+            ..row
+        });
+    let stood = replica.objects.told_row_under(store, A);
     let handed = read.as_ref().map(|row| std::ptr::from_ref(row).addr());
     let removed = MembershipChange::Removed { id };
     assert!(store.follow_objects(removed, None, Some(1), read.as_mut(), None));
@@ -696,7 +713,7 @@ fn a_key_a_cut_dropped_behind_a_refresh_returns_as_the_worker_it_was() {
     let first = replica.upsert(facts(1, "gold")).expect("registered").id();
     pinned(store, 11, first);
     refresh(&replica);
-    let mut cut = store.checkpoint();
+    let mut cut = objects.checkpoint(store);
     cut.rows.clear();
     assert!(objects.watch_from(store, cut), "the cut is laid");
     assert_eq!(pin_of(store, 11), Some(first), "the pin stands on file");
@@ -909,7 +926,7 @@ fn a_write_behind_a_moved_engine_id_is_taken() {
             "a removal" => assert!(objects.remove(store, id, 1).is_some(), "{write}"),
             "a next life" => assert!(replica.upsert(facts(2, "gold")).is_some(), "{write}"),
             _ => {
-                let mut cut = store.checkpoint();
+                let mut cut = objects.checkpoint(store);
                 cut.rows.clear();
                 assert!(objects.restore_from(store, cut), "{write}");
             }
@@ -1055,7 +1072,11 @@ fn a_patch_or_a_removal_under_another_revision_writes_nothing() {
     let replica = Replica::new();
     let (store, objects) = (&replica.store, &replica.objects);
     let id = replica.upsert(facts(1, "gold")).expect("registered").id();
-    let before = (store.epoch(), replica.told.0.lock().len(), store.by_key(A));
+    let before = (
+        store.epoch(),
+        replica.told.0.lock().len(),
+        objects.read_row_under(A),
+    );
     let patch = || WorkerPatch {
         priority: Some(7),
         ..WorkerPatch::default()
@@ -1064,7 +1085,11 @@ fn a_patch_or_a_removal_under_another_revision_writes_nothing() {
         assert_eq!(objects.patch(store, id, patch(), revision), None);
         assert_eq!(objects.remove(store, id, revision), None);
     }
-    let after = (store.epoch(), replica.told.0.lock().len(), store.by_key(A));
+    let after = (
+        store.epoch(),
+        replica.told.0.lock().len(),
+        objects.read_row_under(A),
+    );
     assert_eq!(after, before);
     assert!(replica.object(A).is_some(), "the object stands");
 }
@@ -1306,7 +1331,7 @@ fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry() {
     let store = MemoryStore::new();
     let objects = faulty(&store);
     let registry = objects.registry();
-    let a = store.by_key(A).expect("a row");
+    let a = objects.read_row_under(A).expect("a row");
     let under = objects.object(a.id).expect("its object");
     let left = registry.get(&under).expect("it stands");
     let mut events = registry.subscribe_events();
@@ -1316,7 +1341,7 @@ fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry() {
     assert!(fault.is::<PublishUnwound>(), "the publish's own fault");
     assert!(!objects.turn.is_locked(), "the turn is let go");
     assert!(!objects.leaving(), "the second run returned: counted out");
-    assert_eq!(store.row(a.id), None, "the store took the row");
+    assert_eq!(objects.read_row(a.id), None, "the store took the row");
     assert_eq!(objects.object(a.id), None, "no entry of the holder");
     assert_eq!(objects.len(), 1, "the second row's entry stands");
     assert!(registry.get(&under).is_none(), "out of the registry's map");
@@ -1339,7 +1364,7 @@ fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
 
     let store = MemoryStore::journaled(Arc::new(Told::default()) as _);
     let objects = faulty(&store);
-    let a = store.by_key(A).expect("a row");
+    let a = objects.told_row_under(&store, A).expect("a row");
     on_let_go(|| panic_any(1_u8));
     PUBLISH_UNWINDS.set(true);
     DROP_UNWINDS.set(true);
@@ -1349,7 +1374,11 @@ fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
     assert!(!PUBLISH_UNWINDS.get(), "the publish unwound on the way out");
     assert_eq!(DROPS_UNWOUND.get(), 1, "and its payload's drop unwound");
     assert!(!objects.turn.is_locked(), "the turn is let go");
-    assert_eq!(store.row(a.id), None, "the store took the row");
+    assert_eq!(
+        objects.told_row(&store, a.id),
+        None,
+        "the store took the row"
+    );
     assert!(objects.object(a.id).is_some(), "the entry stands");
     // The object's end did not return: a decision goes on holding back
     // a worker that is no member.
@@ -1415,7 +1444,9 @@ fn a_bare_address_and_its_scheme_form_are_two_rows_in_either_order() {
             assert_eq!(change, Some(registered), "{order:?}");
         }
         for key in order {
-            let row = store.by_key(key).expect("the key's own row");
+            let row = objects
+                .told_row_under(store, key)
+                .expect("the key's own row");
             let object = objects.object(row.id).expect("the row's own object");
             assert_eq!(objects.row_of(&object), Some(row), "{order:?}");
         }

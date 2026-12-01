@@ -91,7 +91,11 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
         ..found_facts()
     };
     hosted.found_one(&maker, URL, &stating).expect("found");
-    let row = store.by_key(URL).expect("the found row");
+    let row = hosted
+        .door
+        .objects
+        .read_row_under(URL)
+        .expect("the found row");
     assert_eq!(row.facts.demand_facts, stated);
     assert!(row.facts.vision);
     assert_eq!(row.facts.encode, offered);
@@ -131,7 +135,11 @@ fn a_host_local_wire_names_its_gateway_at_the_controllers_door() {
     hosted
         .found_one(&maker, URL, &stated(WireModes::ZMQ, one))
         .expect("found");
-    let row = store.by_key(URL).expect("the found row");
+    let row = hosted
+        .door
+        .objects
+        .read_row_under(URL)
+        .expect("the found row");
     assert_eq!(row.facts.reachable_from, one);
 }
 
@@ -190,7 +198,7 @@ fn a_providers_write_on_a_replica_that_does_not_lead_is_refused_and_writes_nothi
     ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM))
         .found_one(&maker, URL, &|_| found_facts())
         .expect("registered");
-    let row = store.by_key(URL);
+    let row = door.objects.read_row_under(URL);
     let seen = standing(row.as_ref().expect("the registered row"));
     let by = Remover::Registrant(&maker);
     let epoch = store.epoch();
@@ -214,7 +222,7 @@ fn a_providers_write_on_a_replica_that_does_not_lead_is_refused_and_writes_nothi
     assert_eq!(hosted.drained(by, URL, seen), refused);
     assert_eq!(hosted.gone(by, URL, seen), refused);
     assert_eq!(reads.load(Ordering::Relaxed), 3);
-    assert_eq!(store.by_key(URL), row);
+    assert_eq!(hosted.door.objects.read_row_under(URL), row);
     assert_eq!(store.epoch(), epoch);
     assert_eq!(hosted.door.place(), at);
 }
@@ -224,7 +232,7 @@ fn a_providers_write_on_a_replica_that_does_not_lead_is_refused_and_writes_nothi
 /// is held, and the call holds it no more once it answers.
 #[test]
 fn a_providers_write_on_the_replica_that_leads_is_made_in_the_doors_turn() {
-    let (store, door) = door();
+    let (_, door) = door();
     let door = Arc::new(door);
     let fenced = Arc::clone(&door);
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), move || {
@@ -248,7 +256,7 @@ fn a_providers_write_on_the_replica_that_leads_is_made_in_the_doors_turn() {
         "the write asked for the facts"
     );
     assert!(!door.turn.is_locked(), "the call let the turn go");
-    assert!(store.by_key(URL).is_some(), "the row stands");
+    assert!(door.objects.read_row_under(URL).is_some(), "the row stands");
 }
 
 #[test]
@@ -258,7 +266,7 @@ fn the_two_doors_answer_one_row_alike() {
     let maker = found("pods/a");
     let hosted = ReplicaMembershipWriter::new(Arc::new(door), operator(), under(TERM));
     let lone = StoreDoor::new(Arc::clone(&local));
-    let write = |door: &dyn Rows, store: &MemoryStore| {
+    let write = |door: &dyn Rows, _store: &MemoryStore| {
         let by = Remover::Registrant(&maker);
         assert_eq!(
             door.gone(
@@ -274,7 +282,7 @@ fn the_two_doors_answer_one_row_alike() {
         let registered = door
             .found_one(&maker, URL, &|_| found_facts())
             .expect("registered");
-        let first = store.by_key(URL).expect("the first row");
+        let first = door.read_under(URL).expect("the first row");
         assert_eq!(registered, MembershipWriteOutcome::Registered(first.id));
         assert_eq!(
             door.found_one(&maker, URL, &|_| found_facts()),
@@ -288,12 +296,12 @@ fn the_two_doors_answer_one_row_alike() {
             door.found_one(&maker, URL, &|_| refresh()),
             Ok(MembershipWriteOutcome::InPlace(first.id))
         );
-        let refreshed = store.by_key(URL).expect("the refreshed row");
+        let refreshed = door.read_under(URL).expect("the refreshed row");
         let wrote = door.found_one(&maker, URL, &|_| WorkerFacts {
             role: Role::Decode,
             ..refresh()
         });
-        let fresh = store.by_key(URL).expect("the new row");
+        let fresh = door.read_under(URL).expect("the new row");
         assert_eq!(
             wrote,
             Ok(MembershipWriteOutcome::Another {
@@ -306,7 +314,7 @@ fn the_two_doors_answer_one_row_alike() {
             door.drained(by, URL, seen),
             Ok(MembershipWriteOutcome::Draining(fresh.id))
         );
-        let draining = store.by_key(URL).expect("the draining row");
+        let draining = door.read_under(URL).expect("the draining row");
         assert_eq!(
             door.drained(by, URL, seen),
             Ok(MembershipWriteOutcome::Unmoved(fresh.id))
@@ -315,7 +323,7 @@ fn the_two_doors_answer_one_row_alike() {
             door.gone(by, URL, seen),
             Ok(MembershipWriteOutcome::Removed(fresh.id))
         );
-        assert_eq!(store.by_key(URL), None);
+        assert_eq!(door.read_under(URL), None);
         [first, refreshed, fresh, draining].map(|row| {
             assert_eq!(row.id, identity(URL, row.facts.incarnation));
             (
@@ -340,7 +348,7 @@ fn the_two_doors_answer_one_row_alike() {
 #[test]
 fn a_worker_that_reports_pairing_facts_is_laid_with_no_descriptor() {
     const HTTP: &str = "http://10.0.0.6:8000";
-    let (store, door) = hosted_door();
+    let (_, door) = hosted_door();
     let built = |version: &str| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(HTTP)
             .model(ModelCard::new("m"))
@@ -356,6 +364,6 @@ fn a_worker_that_reports_pairing_facts_is_laid_with_no_descriptor() {
     );
     let wrote = door.found_built(&Registrant::Control, Precondition::Absent, &first, None);
     assert!(wrote.is_ok(), "{wrote:?}");
-    let row = store.by_key(HTTP).expect("the registered row");
+    let row = door.read_under(HTTP).expect("the registered row");
     assert_eq!(row.facts.pairing, None);
 }

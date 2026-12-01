@@ -528,7 +528,7 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
     let row = row.expect("the store takes the write").id();
     let id = objects.object(row).expect("the row's object");
     let worker = registry.get(&id).expect("a registered worker");
-    let revision = store.row(row).expect("the worker's row").revision;
+    let revision = objects.read_row(row).expect("the worker's row").revision;
     assert!(store
         .set_status(row, WorkerStatus::NotReady, revision)
         .is_some());
@@ -549,7 +549,7 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
         },
     );
     assert_eq!(
-        store.row(row).map(|row| row.status),
+        objects.told_row(&store, row).map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
     assert_eq!(
@@ -668,7 +668,7 @@ fn an_objects_entry_stands_before_the_registry_tells_of_it() {
     );
 
     assert!(objects.patch(&store, row, labels("gold"), built).is_some());
-    let replaced = store.row(row).expect("a row").revision;
+    let replaced = objects.read_row(row).expect("a row").revision;
     assert_ne!(replaced, built);
     let at_replacement = READ.take();
     assert!(!at_replacement.is_empty(), "a replacement publishes");

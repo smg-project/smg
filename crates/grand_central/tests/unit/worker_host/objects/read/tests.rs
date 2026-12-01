@@ -109,7 +109,7 @@ fn an_engines_rows_are_the_rows_that_name_it() {
         rows
     };
     let pass = |engine: &str| {
-        let (_, mut rows) = store.all_rows();
+        let (_, mut rows) = objects.all_rows(store);
         rows.retain(|row| row.facts.engine == engine);
         by_key(rows)
     };
@@ -138,7 +138,7 @@ fn a_record_carries_the_status_its_object_states() {
         [by_id, by_key, by_engine].map(|row| row.map(|row| row.status))
     };
     assert_eq!(read(), [Some(WorkerStatus::Ready); 3]);
-    let told = store.row(id).map(|row| row.status);
+    let told = objects.told_row(&store, id).map(|row| row.status);
     assert_eq!(told, Some(WorkerStatus::Ready), "the table is told");
     // A status written into the table around the object.
     store
@@ -269,4 +269,53 @@ fn the_two_holds_of_a_first_copy_measured() {
     timed("the holder's cut", &|| {
         black_box(objects.checkpoint(store));
     });
+}
+
+/// The cases' readers of a store's rows off the holder that wrote them: what no
+/// product reader says. A product reader states one row with its object's
+/// status ([`Objects::read_row`]), and the one that states the status the log
+/// told cuts every row ([`Objects::checkpoint`]).
+impl<G: Generation> Objects<G> {
+    /// The row under `id` with the status the log told of it: one row of the
+    /// holder's own cut. While the store keeps its copy of the row, the read
+    /// is held whole against it. A writer between the two reads parts them,
+    /// so a difference is read again: one that stands fails.
+    #[track_caller]
+    pub(crate) fn told_row(&self, store: &MemoryStore, id: WorkerId) -> Option<WorkerRow> {
+        let mut tries = 0;
+        loop {
+            let rows = self.checkpoint(store).rows;
+            let row = rows.into_iter().find(|row| row.id == id);
+            let table = store.row(id);
+            tries += 1;
+            if row == table || tries == 4 {
+                assert_eq!(row, table, "the holder's told row against the store's copy");
+                return row;
+            }
+        }
+    }
+
+    /// The row under the registration key `key`, as [`Self::told_row`]
+    /// reads one.
+    #[track_caller]
+    pub(crate) fn told_row_under(&self, store: &MemoryStore, key: &str) -> Option<WorkerRow> {
+        let mut tries = 0;
+        loop {
+            let rows = self.checkpoint(store).rows;
+            let row = rows.into_iter().find(|row| row.facts.key == key);
+            let table = store.by_key(key);
+            tries += 1;
+            if row == table || tries == 4 {
+                assert_eq!(row, table, "the holder's told row against the store's copy");
+                return row;
+            }
+        }
+    }
+
+    /// Every row with the epoch it stands at, by registration key: the
+    /// holder's own cut in the shape the cases' road answered.
+    pub(crate) fn all_rows(&self, store: &MemoryStore) -> (u64, Vec<WorkerRow>) {
+        let cut = self.checkpoint(store);
+        (cut.epoch, cut.rows)
+    }
 }

@@ -149,7 +149,7 @@ fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     };
     let written = objects.upsert(store, facts, Registrant::Control);
     let late = written.expect("the store takes the write").id();
-    let row = store.row(late).expect("the row");
+    let row = objects.read_row(late).expect("the row");
     objects.connect_row(store, late, row.revision);
     assert!(!older.lists(late), "the world taken before the join");
     let now = Instant::now();

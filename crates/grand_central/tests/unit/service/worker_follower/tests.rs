@@ -84,7 +84,7 @@ fn owner(
     let call = {
         let (calls, store, objects) = (Arc::clone(&calls), Arc::clone(store), Arc::clone(&objects));
         move || {
-            let (_, rows) = store.all_rows();
+            let (_, rows) = objects.all_rows(&store);
             let stand = rows.iter().all(|row| objects.object(row.id).is_some());
             let found = if stand && objects.len() == rows.len() {
                 &calls.settled

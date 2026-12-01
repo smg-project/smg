@@ -123,7 +123,7 @@ impl Replica {
     /// Move the facts of the row at `url` through the holder: one label
     /// more.
     fn relabel(&self, url: &str) {
-        let row = self.store.by_key(url).expect("a row");
+        let row = self.objects.read_row_under(url).expect("a row");
         let labels = [("tier".to_string(), "gold".to_string())];
         let patch = WorkerPatch {
             labels: Some(labels.into_iter().collect()),
@@ -142,7 +142,7 @@ impl Replica {
         before: &Arc<dyn Worker>,
         inside: impl FnOnce() -> T,
     ) -> T {
-        let row = self.store.by_key(url).expect("a row");
+        let row = self.objects.read_row_under(url).expect("a row");
         let id = self.objects.object(row.id).expect("the object's id");
         // The lay's first write: the entry names the new object.
         let written = || self.objects.standing_of(&id, before).is_none();
@@ -287,7 +287,7 @@ fn a_row_that_leaves_keeps_its_sessions_on_its_object_until_they_end() {
     replica.file_of(1, a, ONE);
     replica.file_of(2, a, TWO);
     assert_eq!(keyed(&object), (1, 1, 2));
-    let row = replica.store.by_key(A).expect("a row");
+    let row = replica.objects.read_row_under(A).expect("a row");
     assert!(replica.store.remove(row.id, row.revision).is_some());
     assert_eq!(keyed(&object), (1, 1, 2), "the store's write steps none");
     replica.end(1);
@@ -386,7 +386,7 @@ fn a_row_that_leaves_keeps_its_leases_on_its_object_until_they_end() {
     replica.file(1, a);
     replica.file(2, a);
     assert_eq!(object.load(), 2);
-    let row = replica.store.by_key(A).expect("a row");
+    let row = replica.objects.read_row_under(A).expect("a row");
     let (store, objects) = (&replica.store, &replica.objects);
     assert!(objects.remove(store, row.id, row.revision).is_some());
     assert_eq!(object.load(), 2, "the row's leaving steps none");
@@ -437,7 +437,7 @@ fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_reads_on_it() {
     let leader = Replica::new();
     let a = leader.write(A);
     let follower = Replica::new();
-    let cut = || leader.store.checkpoint();
+    let cut = || leader.objects.checkpoint(&leader.store);
     assert!(follower.objects.restore_from(&follower.store, cut()));
     let before = follower.at(A);
 
@@ -489,7 +489,7 @@ fn a_lease_booked_while_a_row_takes_another_writers_objects_place_loses_no_step(
     let registry = replica.objects.registry();
     let left: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new(A).build());
     let id = registry.register(Arc::clone(&left)).expect("a free URL");
-    let row = || replica.store.by_key(A).expect("the row").id;
+    let row = || replica.objects.row_under(A).expect("the row").id;
     let write = || {
         replica.write(A);
     };
@@ -552,7 +552,7 @@ fn a_cut_read_again_leaves_a_standing_object_its_count() {
     let leader = Replica::new();
     let a = leader.write(A);
     let follower = Replica::new();
-    let cut = || leader.store.checkpoint();
+    let cut = || leader.objects.checkpoint(&leader.store);
     assert!(follower.objects.restore_from(&follower.store, cut()));
     let object = follower.at(A);
     let held = Arc::strong_count(&object);
@@ -608,7 +608,7 @@ fn the_engine_over_worker_lists_reads_the_count_at_its_next_decision() {
     let replica = Replica::new();
     let rows = [replica.write(A), replica.write(B)];
     for url in [A, B] {
-        let row = replica.store.by_key(url).expect("a row");
+        let row = replica.objects.read_row_under(url).expect("a row");
         replica
             .objects
             .connect_row(&replica.store, row.id, row.revision);

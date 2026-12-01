@@ -578,7 +578,7 @@ async fn a_snapshot_is_paged_at_one_place_and_its_last_page_is_marked() {
     assert_eq!((first.workers.len(), first.last), (PAGE, false));
     assert_eq!((second.workers.len(), second.last), (2, true));
     // Every row of the store once, by registration key.
-    let (_, rows) = leader.store.all_rows();
+    let (_, rows) = leader.objects.all_rows(&leader.store);
     let mut keys: Vec<String> = rows.into_iter().map(|row| row.facts.key).collect();
     keys.sort();
     let paged: Vec<String> = first
@@ -682,7 +682,7 @@ async fn a_membership_entry_with_no_wire_form_is_logged_once_and_told_to_no_watc
 
     let leader = leader();
     let id = leader.register(0, 1, "model-a");
-    let row = leader.store.row(id).expect("the row");
+    let row = leader.objects.read_row(id).expect("the row");
     let mut streams = [
         leader.watch(Start::Snapshot, &[]),
         leader.watch(Start::Snapshot, &[]),

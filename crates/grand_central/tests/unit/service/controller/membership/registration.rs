@@ -13,7 +13,10 @@ fn a_registration_writes_the_row_its_caller_stated_and_answers_it_pending() {
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("registered");
     let id = numbered(URL, 0);
-    let stored = store.row(id).expect("the row is in the store");
+    let stored = door
+        .objects
+        .told_row(&store, id)
+        .expect("the row is in the store");
     assert_eq!(
         told,
         proto::WorkerEvent {
@@ -175,16 +178,25 @@ fn a_replace_wants_a_standing_row_and_makes_its_next_incarnation() {
 
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("registered");
-    let old = store.row(numbered(URL, 0)).expect("the first life");
+    let old = door
+        .objects
+        .told_row(&store, numbered(URL, 0))
+        .expect("the first life");
     door.connect_row(old.id, old.revision, TERM);
-    let old = store.row(old.id).expect("the first life, ready");
+    let old = door
+        .objects
+        .told_row(&store, old.id)
+        .expect("the first life, ready");
 
     let told = door
         .register(&operator(), under(TERM), &ask(spec(URL), Mode::Replace))
         .expect("replaced");
     // Numbered at the epoch the two writes above left.
-    let new = store.row(numbered(URL, 2)).expect("the second life");
-    assert_eq!(store.row(old.id), None);
+    let new = door
+        .objects
+        .told_row(&store, numbered(URL, 2))
+        .expect("the second life");
+    assert_eq!(door.objects.read_row(old.id), None);
     assert_eq!(
         told.event,
         Some(Event::Replaced(proto::Replaced {
@@ -225,7 +237,11 @@ fn many_short_model_ids_register_and_a_list_past_the_row_size_is_refused() {
         .expect("the ids fit");
     assert_eq!(row_of(&wrote).models, short.models);
     assert_eq!(
-        store.by_key(URL).expect("the row").facts.models,
+        door.objects
+            .read_row_under(URL)
+            .expect("the row")
+            .facts
+            .models,
         short.models
     );
 }
@@ -269,7 +285,9 @@ fn a_replacement_says_carried_only_where_the_status_came_over() {
         Some(proto::WorkerStatus::Ready as i32)
     );
     assert_eq!(
-        store.by_key(URL).map(|row| row.status),
+        door.objects
+            .told_row_under(&store, URL)
+            .map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
 }
@@ -279,7 +297,10 @@ fn an_upsert_of_equal_facts_writes_nothing_and_answers_the_row_unmoved() {
     let (store, door) = door();
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Upsert))
         .expect("registered");
-    let stood = store.row(numbered(URL, 0)).expect("the row");
+    let stood = door
+        .objects
+        .told_row(&store, numbered(URL, 0))
+        .expect("the row");
     for _ in 0..3 {
         let told = door
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Upsert))
@@ -295,7 +316,7 @@ fn an_upsert_of_equal_facts_writes_nothing_and_answers_the_row_unmoved() {
         );
     }
     assert_eq!(store.epoch(), 1);
-    assert_eq!(store.row(stood.id), Some(stood));
+    assert_eq!(door.objects.told_row(&store, stood.id), Some(stood));
 }
 
 #[test]
@@ -375,7 +396,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         ("whether it takes images", seeing.clone()),
     ];
     for (what, changed) in changes {
-        let stood = store.by_key(URL).expect("the row");
+        let stood = door.objects.read_row_under(URL).expect("the row");
         let told = door
             .register(&operator(), under(TERM), &ask(changed, Mode::Upsert))
             .expect("replaced");
@@ -383,14 +404,14 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
             panic!("a change of {what} is a replacement: {told:?}");
         };
         assert_eq!(replaced.old.map(|old| old.id), Some(stood.id.0), "{what}");
-        assert_eq!(store.row(stood.id), None, "{what}");
+        assert_eq!(door.objects.read_row(stood.id), None, "{what}");
     }
 
     // The row holds the block and the bit, and the same registration
     // again finds equal facts: it writes nothing. Neither does one that
     // states the block and leaves the bit out, since a bit left out
     // keeps the row's.
-    let stood = store.by_key(URL).expect("the row");
+    let stood = door.objects.read_row_under(URL).expect("the row");
     assert_eq!(stood.facts.demand_facts.runtime, 7);
     assert!(stood.facts.vision);
     for again in [seeing, stating] {
@@ -398,7 +419,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
             .register(&operator(), under(TERM), &ask(again, Mode::Upsert))
             .expect("answered");
         assert!(matches!(told.event, Some(Event::Relabelled(_))));
-        assert_eq!(store.by_key(URL).as_ref(), Some(&stood));
+        assert_eq!(door.objects.read_row_under(URL).as_ref(), Some(&stood));
     }
 }
 
@@ -417,7 +438,9 @@ fn an_upsert_of_the_same_models_in_another_order_is_made_in_place() {
     // Unchecked, the row is ready by its connect signal: a state to
     // carry.
     assert_eq!(
-        store.by_key(URL).map(|row| row.status),
+        door.objects
+            .told_row_under(&store, URL)
+            .map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
     // The same two in the other order, then one of them named twice:
@@ -584,7 +607,7 @@ fn a_row_past_a_bound_is_refused_by_name_and_nothing_is_written() {
         "{}",
         refused.message()
     );
-    let stands = store.row(numbered(URL, 0)).expect("the row");
+    let stands = door.objects.read_row(numbered(URL, 0)).expect("the row");
     assert_eq!(
         (stands.revision, stands.facts.labels.len(), store.epoch()),
         (1, 3, 1)
@@ -609,7 +632,9 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
     let first = row_of(&told);
     assert_eq!(port(&told), Some(8_998));
     assert_eq!(
-        store.by_key(URL).and_then(|row| row.facts.bootstrap_port),
+        door.objects
+            .read_row_under(URL)
+            .and_then(|row| row.facts.bootstrap_port),
         Some(8_998)
     );
 

@@ -349,7 +349,7 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
         // The row leaves around the holder: the object stands, and neither
         // the standing world nor the store's table lists it.
         let gone = if prefill_gone { p } else { d };
-        let row = store.row(gone).expect("the row");
+        let row = objects.read_row(gone).expect("the row");
         store.remove(gone, row.revision).expect("removed");
         assert_eq!(by_term(), [behind, ahead], "no member's");
         assert_eq!(refused(2, false), Some(LeaseRefused::NoMember));
@@ -389,7 +389,7 @@ fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
             // The row leaves around the holder while the decision holds
             // its world.
             let gone = if prefill_gone { p } else { d };
-            let row = store.row(gone).expect("the row");
+            let row = objects.read_row(gone).expect("the row");
             store.remove(gone, row.revision).expect("removed");
             assert!(!store.lists(gone), "the store lists it");
             assert!(world.lists(p) && world.lists(d), "the decision's world");
