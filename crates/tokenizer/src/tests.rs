@@ -2173,13 +2173,16 @@ fn unknown_id_run_costs_each_token_no_render() {
 }
 
 #[test]
-fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
+fn id_without_a_token_asks_the_model_only_where_a_gap_is_too_wide_for_a_set() {
     // 256 ids the vocabulary has no token for between two tokens of text,
     // special tokens skipped and kept. Where the ids have no gap the answer
     // is a compare and the model is asked nothing: an added token the model
     // does not hold counts toward the ids as the model's own do, and one it
-    // holds counts once. Where the ids have a gap the model answers for
-    // every such id. The stream's text is the decode's on each.
+    // holds counts once. Where the ids have a gap a set of the model's ids
+    // answers, read by one walk, and the model is asked nothing either;
+    // where the largest id lies too far past the count of tokens for a set,
+    // the model answers for every such id. The stream's text is the
+    // decode's on each.
     use crate::{
         huggingface::model_lookups, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
@@ -2201,6 +2204,13 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
         serde_json::json!({"type": "Fuse"}),
         &[(3, "[EOS]"), (4, "[NEW]")],
     );
+    // The same behind a model whose largest id lies more than 64 ids a
+    // token up: a gap too wide for a set.
+    let (_, sparse) = special_run_vocabulary(
+        serde_json::json!({"[UNK]": 0, "x": 1, "far": 5_000}),
+        serde_json::json!({"type": "Fuse"}),
+        &[(3, "[EOS]"), (4, "[NEW]")],
+    );
     // Two texts on one id (1) hide the gap at 2: four texts fill the ids up
     // to the largest (3), a token of the model, so the ids read as having no
     // gap. The hidden id then answers as a token and takes the full step.
@@ -2218,7 +2228,7 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
     );
     // Each vocabulary with an id it has no token for (the first past its
     // last where it has no gap, else a gap), whether the model is asked (its
-    // ids have a gap the count sees) and the id that ends the stream: the
+    // ids have a gap too wide for a set) and the id that ends the stream: the
     // largest id where it is a token of the model, whose text comes at its
     // own step.
     let vocabularies = [
@@ -2230,10 +2240,11 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
             false,
             1,
         ),
-        ("a gap", gapped, 2, true, 1),
+        ("a gap", gapped, 2, false, 1),
+        ("a gap too wide for a set", sparse, 2, true, 1),
         ("two texts on one id hide a gap", hidden, 2, false, 3),
     ];
-    for (name, tokenizer, absent, gap, last) in vocabularies {
+    for (name, tokenizer, absent, asks, last) in vocabularies {
         for unknown in [absent, 1_000] {
             for skip in [true, false] {
                 let mut ids = vec![unknown; RUN];
@@ -2267,7 +2278,7 @@ fn id_without_a_token_asks_the_model_only_where_ids_have_a_gap() {
                 // its text back, so the joined text alone does not tell.
                 let before_last = tokenizer.decode(&ids[..ids.len() - 1], skip).unwrap();
                 assert_eq!(last_step, whole[before_last.len()..], "{case}: the last id");
-                if gap {
+                if asks {
                     assert!(
                         asked >= RUN as u64,
                         "{case}: the model was asked {asked} times"

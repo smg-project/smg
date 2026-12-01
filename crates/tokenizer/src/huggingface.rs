@@ -497,6 +497,9 @@ struct EncoderCore {
     /// One past the largest id where the ids have no gap, read on first use
     /// (see `dense_end`).
     dense_end: OnceLock<Option<TokenIdType>>,
+    /// The ids the model holds, a bit an id, where the ids have a gap (see
+    /// `model_ids`).
+    model_ids: OnceLock<Option<Box<[u64]>>>,
     /// The model's largest id as the load's one-pass read of the file saw
     /// it (`ReadBpe::max_id`); `None` for a tokenizer built elsewhere.
     model_max_id: Option<TokenIdType>,
@@ -542,6 +545,7 @@ impl EncoderCore {
             matches_after_normalization: OnceLock::new(),
             max_token_id: OnceLock::new(),
             dense_end: OnceLock::new(),
+            model_ids: OnceLock::new(),
             model_max_id,
             vocabulary,
             whole: OnceLock::new(),
@@ -1811,18 +1815,57 @@ impl HuggingFaceTokenizer {
     /// does not hold: every decode drops such an id. Asked where no table
     /// reads the vocabulary, so the load built the model (a listing stands
     /// in for one only beside a piece table). The model's lookup makes the
-    /// token's text, so it is asked only where the ids have a gap: elsewhere
-    /// every id under [`Self::dense_end`] has a token and none from it on.
+    /// token's text, so it is asked only where the ids have a gap too wide
+    /// for a set of them ([`Self::model_ids`]): without a gap every id under
+    /// [`Self::dense_end`] has a token and none from it on, and a set answers
+    /// for the ids of a narrower gap.
     fn model_has_no_token(&self, id: TokenIdType) -> bool {
         debug_assert!(self.core.vocabulary.is_none(), "no table, yet no model");
         match self.dense_end() {
             Some(end) => id >= end,
-            None => {
-                #[cfg(test)]
-                count_model_lookup();
-                self.core.tokenizer.get_model().id_to_token(id).is_none()
+            None => match self.model_ids() {
+                Some(ids) => !usize::try_from(id).is_ok_and(|id| {
+                    ids.get(id / 64)
+                        .is_some_and(|word| (word >> (id % 64)) & 1 == 1)
+                }),
+                None => {
+                    #[cfg(test)]
+                    count_model_lookup();
+                    self.core.tokenizer.get_model().id_to_token(id).is_none()
+                }
+            },
+        }
+    }
+
+    /// The ids the model holds as a bit set, for a vocabulary whose ids have
+    /// a gap; read on first use. `None` where the largest id is more than 64
+    /// times the count of tokens: a set over little but gaps, whose ids ask
+    /// the model one by one instead.
+    fn model_ids(&self) -> Option<&[u64]> {
+        self.core
+            .model_ids
+            .get_or_init(|| self.walked_model_ids())
+            .as_deref()
+    }
+
+    /// [`Self::model_ids`] by one walk of the model's vocabulary: the first
+    /// stream that meets an id the added vocabulary does not hold pays it,
+    /// once a tokenizer.
+    #[cold]
+    fn walked_model_ids(&self) -> Option<Box<[u64]>> {
+        let vocabulary = self.core.tokenizer.get_model().get_vocab();
+        let largest = usize::try_from(*vocabulary.values().max()?).ok()?;
+        if largest / 64 > vocabulary.len() {
+            return None;
+        }
+        let mut ids = vec![0u64; largest / 64 + 1];
+        for &id in vocabulary.values() {
+            let id = usize::try_from(id).ok()?;
+            if let Some(word) = ids.get_mut(id / 64) {
+                *word |= 1 << (id % 64);
             }
         }
+        Some(ids.into_boxed_slice())
     }
 
     /// One past the largest id where every id up to the largest has a token,
