@@ -1337,9 +1337,14 @@ mod tests {
         })
     }
 
+    /// How long a case of `decode_all` retries or waits before it gives up:
+    /// a bound that only ends a hang, wide enough for a loaded machine, and
+    /// never what a case asserts.
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(60);
+
     #[test]
     fn decode_all_keeps_its_photos_on_its_caller_behind_a_long_queue() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let _serial = execution::POOL_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1352,7 +1357,7 @@ mod tests {
         // pool for an instant, so the call is repeated until one finds the
         // queue that short.
         let on_the_pool = while_the_pool_holds(threads, threads - 1, || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + GIVE_UP;
             std::iter::from_fn(|| (Instant::now() < deadline).then(decode_two_counted))
                 .find(|(entered, ..)| *entered == 1)
         });
@@ -1365,7 +1370,7 @@ mod tests {
         // One whole task short of two for each of the pool's threads is
         // asked ahead: the pool still takes the two photos of a call.
         let short = execution::whole_tasks_ahead(2 * threads - 1);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIVE_UP;
         let behind_a_short_queue =
             std::iter::from_fn(|| (Instant::now() < deadline).then(decode_two_counted))
                 .find(|(entered, ..)| *entered == 1);
@@ -1422,7 +1427,7 @@ mod tests {
         }
         // A call that failed left nothing counted. Other tests' calls stand
         // in the count for an instant, so it is read until it is back.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIVE_UP;
         while execution::whole_tasks_counted() > before && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
