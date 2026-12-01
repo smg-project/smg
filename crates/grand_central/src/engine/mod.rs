@@ -71,7 +71,7 @@ pub use in_process::overlap::{self, Affinity, CacheIndex, CacheIndexes, PoolAffi
 #[cfg(feature = "in-process")]
 pub use in_process::pair::{prefills_full, PairAdmission, PairLists};
 #[cfg(feature = "follower")]
-pub use in_process::place::{Asked, DecodeAsked};
+pub use in_process::place::{Asked, DecodeAsked, GivenUp};
 #[cfg(feature = "in-process")]
 pub use in_process::place::{HeaderRead, PlaceRequest, Prompt, PromptEntry, Unplaced, WorkerRule};
 #[cfg(feature = "in-process")]

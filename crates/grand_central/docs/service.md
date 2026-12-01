@@ -575,6 +575,8 @@ let placement = asked.place(&request)?;
 - It answers `None` for an answer that is held, and for a request the call does not ask.
 - It also decides where none of the answer's targets can be sent to. The answer's lease is released first.
 - It also decides where the answer's lease is past its dispatch deadline at the second half. The lease is released first, as abandoned. The deadline counts the answer's span from the instant the ask left.
+- `Asked::place_saying` is `place` with a word beside its answer for those two: `GivenUp::NoTargetHeld` and `GivenUp::PastDeadline`. A host counts or logs by it. The enum may grow.
+- The word is of an answer that picked. It is `None` for an answer placed, for a shed or a queue, and where no answer was held. A pick given up for an encode request's tables that turned says `GivenUp::NoTargetHeld`.
 - A request the host's engine decided tells the controller each side's end: a `Completed` under an id of the host's own, with no `Dispatched` ahead of it. It names the controller's row of the worker that served.
 - That tell is best effort. It goes to a session that stands and whose queue holds less than half its bound, and is dropped otherwise. It never waits, and a dropped one is counted nowhere.
 - A request tells nothing where no session stood at its ask, or none stands when it is placed. Neither does an encode side, nor a worker the host holds no row for or has since replaced, nor a side that ends with no outcome.

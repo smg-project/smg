@@ -111,7 +111,7 @@ use std::{
 use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 #[cfg(feature = "follower")]
-pub use self::asked::{Asked, DecodeAsked};
+pub use self::asked::{Asked, DecodeAsked, GivenUp};
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
