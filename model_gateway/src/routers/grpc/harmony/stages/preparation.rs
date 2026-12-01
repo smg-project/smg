@@ -358,10 +358,17 @@ impl HarmonyPreparationStage {
         for tool in tools_to_use {
             let tool_name = &tool.function.name;
             let params_schema = tool.function.parameters_schema();
-            for constrain in ["", "<|constrain|>json"] {
+            let recipient = format!(" to=functions.{tool_name}");
+            let channel_first = format!("<|channel|>commentary{recipient}");
+            for begin in [
+                format!("{channel_first}<|message|>"),
+                format!("{channel_first}<|constrain|>json<|message|>"),
+                format!("{channel_first} <|constrain|>json<|message|>"),
+                format!("{recipient}<|channel|>commentary <|constrain|>json<|message|>"),
+            ] {
                 calls.push(json!({
                     "type": "tag",
-                    "begin": format!("<|channel|>commentary to=functions.{tool_name}{constrain}<|message|>"),
+                    "begin": begin,
                     "content": {"type": "json_schema", "json_schema": params_schema},
                     // Some vLLM tokenizers handle <|call|> as a stop, so it
                     // must also be possible to complete the grammar first.
@@ -529,12 +536,16 @@ mod tests {
             "<|channel|>analysis<|message|>"
         );
         let calls = parts[2]["elements"].as_array().expect("call formats");
-        assert_eq!(calls.len(), 2);
-        for call in calls {
-            assert!(call["begin"]
-                .as_str()
-                .expect("call header")
-                .starts_with("<|channel|>commentary to=functions.b<|"));
+        let expected_headers = [
+            "<|channel|>commentary to=functions.b<|message|>",
+            "<|channel|>commentary to=functions.b<|constrain|>json<|message|>",
+            "<|channel|>commentary to=functions.b <|constrain|>json<|message|>",
+            " to=functions.b<|channel|>commentary <|constrain|>json<|message|>",
+        ];
+        assert_eq!(calls.len(), expected_headers.len());
+        for (call, header) in calls.iter().zip(expected_headers) {
+            assert_eq!(call["begin"], header);
+            assert_eq!(call["content"]["json_schema"], json!({"type": "object"}));
             assert_eq!(call["end"], json!(["<|call|>", ""]));
         }
     }
