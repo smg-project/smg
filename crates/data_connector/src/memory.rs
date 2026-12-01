@@ -668,6 +668,11 @@ struct InnerStore {
     responses: HashMap<ResponseId, Arc<StoredResponse>>,
     /// Index of response IDs by safety identifier
     identifier_index: HashMap<String, Vec<ResponseId>>,
+    /// Whether a record that had a safety identifier was stored again under
+    /// its id with another, or with none, since the store was last cleared:
+    /// the list of the old identifier may then hold an id whose record left,
+    /// so from that store on `insert` walks a list before an id joins it.
+    identifier_moved: bool,
     /// The responses in insertion order (a record replaced under its id keeps
     /// its place), for the bound.
     order: Order<ResponseId>,
@@ -943,6 +948,8 @@ impl MemoryResponseStorage {
         let mut store = self.store.write();
         store.responses.clear();
         store.identifier_index.clear();
+        // No list is left, so no list holds an id whose record left.
+        store.identifier_moved = false;
         store.order.clear();
     }
 }
@@ -968,21 +975,41 @@ impl InnerStore {
     /// Answers the record as stored.
     fn insert(&mut self, response: StoredResponse, now: DateTime<Utc>) -> Arc<StoredResponse> {
         let response_id = response.id.clone();
-        if let Some(ref safety_identifier) = response.safety_identifier {
-            let ids = self
-                .identifier_index
-                .entry(safety_identifier.clone())
-                .or_default();
-            if !ids.contains(&response_id) {
-                ids.push(response_id.clone());
+        let stored = Arc::new(response);
+        let replaced = self.responses.insert(response_id.clone(), stored.clone());
+        // A record stored again with its identifier is listed already. A new
+        // id stands in no list, since every drop takes an id out of the list
+        // of its record's identifier: only a record that had an identifier
+        // and is stored again with another, or with none, leaves its id in
+        // the old list, and from the first such store on a list is walked
+        // before an id joins it. A record that had none leaves no id behind.
+        let same_identifier = replaced
+            .as_ref()
+            .is_some_and(|old| old.safety_identifier == stored.safety_identifier);
+        let had_identifier = replaced
+            .as_ref()
+            .is_some_and(|old| old.safety_identifier.is_some());
+        if had_identifier && !same_identifier {
+            self.identifier_moved = true;
+        }
+        if !same_identifier {
+            if let Some(safety_identifier) = &stored.safety_identifier {
+                let ids = self
+                    .identifier_index
+                    .entry(safety_identifier.clone())
+                    .or_default();
+                let listed = self.identifier_moved
+                    && ids.iter().any(|id| {
+                        #[cfg(test)]
+                        count_listed_id_read();
+                        *id == response_id
+                    });
+                if !listed {
+                    ids.push(response_id.clone());
+                }
             }
         }
-        let stored = Arc::new(response);
-        if self
-            .responses
-            .insert(response_id.clone(), stored.clone())
-            .is_none()
-        {
+        if replaced.is_none() {
             self.order.push(now, response_id);
         }
         tracing::debug!(
