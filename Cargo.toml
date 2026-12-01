@@ -94,7 +94,7 @@ uuid = { version = "1.23", features = ["v7", "serde"] }
 # list decides for the builds that do not: Grand Central's. A crate that comes to make
 # such a call names the feature on its own dependency line. A wasmtime bump re-reads the
 # `default` list in its Cargo.toml and adds a new default here on purpose, not by inheritance.
-wasmtime = { version = "49.0", default-features = false, features = [
+wasmtime = { version = "51.0", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
