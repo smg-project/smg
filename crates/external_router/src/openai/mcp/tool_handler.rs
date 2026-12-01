@@ -211,11 +211,12 @@ pub(crate) struct StreamingToolHandler {
     /// (see [`Self::take_open_items`]).
     open_items: Vec<(usize, Value)>,
     /// The upstream output indices of the items other than function calls
-    /// that the upstream closed behind a hand-over. The loop keeps those
-    /// items for the final response, each at the output index the client
-    /// read for it (see [`Self::take_closed_items`]). A closed call for a
-    /// function the client runs is kept the same way, wherever in the turn
-    /// it closed: the loop does not render it.
+    /// that the upstream closed in this turn, ahead of its first hand-over
+    /// or behind one. Where a call of the turn runs or is stopped, the loop
+    /// keeps those items for the final response, each at the output index
+    /// the client read for it (see [`Self::take_closed_items`]). A closed
+    /// call for a function the client runs is kept the same way, wherever in
+    /// the turn it closed: the loop does not render it.
     closed_items: Vec<usize>,
     /// The names of the functions the client runs, where the request
     /// declares any (see [`Self::with_client_functions`]).
@@ -479,21 +480,21 @@ impl StreamingToolHandler {
                     if let Some(output_index) = done_output_index {
                         self.open_items.retain(|(open, _)| *open != output_index);
                     }
-                    // Behind a hand-over an item that is no function call
-                    // reaches the client closed: the loop keeps it for the
-                    // final response, among its own items. The accumulator
-                    // holds the item; its index is noted here.
-                    if !self.dispatched_tool_call_indices.is_empty() {
-                        if let (Some(upstream_index), Some(item)) =
-                            (done_output_index, parsed.get("item"))
-                        {
-                            let is_function_call = item
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_function_call_type);
-                            if !is_function_call {
-                                self.closed_items.push(upstream_index);
-                            }
+                    // An item that is no function call reaches the client
+                    // closed, ahead of the turn's first hand-over or behind
+                    // one: where a call of the turn runs or is stopped, the
+                    // loop keeps it for the final response, among its own
+                    // items. The accumulator holds the item; its index is
+                    // noted here.
+                    if let (Some(upstream_index), Some(item)) =
+                        (done_output_index, parsed.get("item"))
+                    {
+                        let is_function_call = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_function_call_type);
+                        if !is_function_call {
+                            self.closed_items.push(upstream_index);
                         }
                     }
                     // The closed call of a function the client runs is kept
@@ -563,9 +564,9 @@ impl StreamingToolHandler {
     }
 
     /// Takes the items other than function calls that the upstream closed
-    /// behind a hand-over, each under the output index the client read for
-    /// it and as the upstream closed it. They move out of the accumulator:
-    /// a final response built from this handler (the stop at the tool-call
+    /// in this turn, each under the output index the client read for it
+    /// and as the upstream closed it. They move out of the accumulator: a
+    /// final response built from this handler (the stop at the tool-call
     /// limit) lists each once, where the loop places it.
     pub fn take_closed_items(&mut self) -> Vec<(usize, Value)> {
         let closed_items = std::mem::take(&mut self.closed_items);

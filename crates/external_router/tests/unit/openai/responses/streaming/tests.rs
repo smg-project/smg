@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use openai_protocol::responses::ResponseInput;
+use smg_data_connector::ResponseStorage;
 
 use super::*;
 
@@ -946,6 +947,36 @@ const FAILED: &str = "event: response.failed\ndata: {\"type\":\"response.failed\
                       \"output\":[]}}";
 const ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"sequence_number\":5,\"code\":\
                      \"server_error\",\"message\":\"the upstream failed\",\"param\":null}";
+/// A message the upstream opens first in its turn, at output index 0,
+/// ahead of the turn's call.
+const FIRST_MESSAGE_ADDED: &str = "event: response.output_item.added\ndata: {\"type\":\
+                                   \"response.output_item.added\",\"sequence_number\":1,\
+                                   \"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\
+                                   \"msg_0\",\"status\":\"in_progress\",\"role\":\"assistant\",\
+                                   \"content\":[]}}";
+const FIRST_MESSAGE_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\
+                                   \"response.output_text.delta\",\"sequence_number\":2,\
+                                   \"item_id\":\"msg_0\",\"output_index\":0,\"content_index\":0,\
+                                   \"delta\":\"first\"}";
+const FIRST_MESSAGE_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"type\":\
+                                       \"response.output_item.done\",\"sequence_number\":3,\
+                                       \"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\
+                                       \"msg_0\",\"status\":\"completed\",\"role\":\"assistant\",\
+                                       \"content\":[{\"type\":\"output_text\",\"text\":\"first\",\
+                                       \"annotations\":[]}]}}";
+/// The terminal event of a turn that holds the message of
+/// [`FIRST_MESSAGE_ADDED`] and the call of [`SECOND_CALL_ADDED`]: it lists
+/// both, the way the public API lists the items of a turn.
+const COMPLETED_WITH_ITS_ITEMS: &str = "event: response.completed\ndata: {\"type\":\
+                                        \"response.completed\",\"sequence_number\":7,\
+                                        \"response\":{\"id\":\"resp_1\",\"object\":\"response\",\
+                                        \"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\
+                                        \"output\":[{\"type\":\"message\",\"id\":\"msg_0\",\
+                                        \"status\":\"completed\",\"role\":\"assistant\",\
+                                        \"content\":[{\"type\":\"output_text\",\"text\":\"first\",\
+                                        \"annotations\":[]}]},{\"type\":\"function_call\",\"id\":\
+                                        \"fc_2\",\"call_id\":\"call_2\",\"name\":\"lookup\",\
+                                        \"arguments\":\"{}\",\"status\":\"completed\"}]}}";
 
 /// A call for `app_fn`, a function the request of [`Cut::ClientCall`]
 /// declares itself, streamed whole at the output index behind the first
@@ -1058,6 +1089,15 @@ enum Cut {
     /// `function_call_arguments.done` event with no arguments and the
     /// stream breaks before its closing item.
     EmptyCallThenBreak,
+    /// No first call: the turn opens with a message, streamed whole, its
+    /// one call is streamed whole behind it and the turn ends with this
+    /// terminal event.
+    MessageAheadOfItsCall(&'static str),
+    /// No first call: the turn opens with a message, streamed whole; a
+    /// call for `app_fn`, which the request declares itself, and a later
+    /// call of the session are streamed whole behind it and the turn ends
+    /// with its terminal event.
+    MessageAheadOfAClientCall,
 }
 
 /// [`a_limited_turn_cut_behind_its_first_call`] for a request with no
@@ -1078,6 +1118,20 @@ async fn a_limited_turn_cut_behind_its_first_call(
     max_tool_calls: Option<u32>,
     client: reqwest::Client,
 ) -> (Vec<Value>, String) {
+    use smg_data_connector::MemoryResponseStorage;
+
+    let responses = Arc::new(MemoryResponseStorage::new());
+    a_limited_turn_stored_in(responses, cut, max_tool_calls, client).await
+}
+
+/// [`a_limited_turn_cut_behind_its_first_call`] for a request whose record
+/// is written to the response store given.
+async fn a_limited_turn_stored_in(
+    responses: Arc<dyn ResponseStorage>,
+    cut: Cut,
+    max_tool_calls: Option<u32>,
+    client: reqwest::Client,
+) -> (Vec<Value>, String) {
     use std::sync::{Arc, Mutex};
 
     use axum::{
@@ -1087,9 +1141,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
         Json, Router,
     };
     use futures_util::stream::{self, BoxStream};
-    use smg_data_connector::{
-        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-    };
+    use smg_data_connector::{MemoryConversationItemStorage, MemoryConversationStorage};
     use smg_mcp::McpConfig;
 
     use crate::{openai::context::StorageHandles, openai_bridge::FormatRegistry};
@@ -1204,6 +1256,32 @@ async fn a_limited_turn_cut_behind_its_first_call(
         .concat(),
         Cut::EmptyCallThenBreak => vec![CREATED, IN_PROGRESS, CALL_ADDED, EMPTY_CALL_DONE],
         Cut::Stall => first_call.to_vec(),
+        Cut::MessageAheadOfItsCall(terminal) => vec![
+            CREATED,
+            IN_PROGRESS,
+            FIRST_MESSAGE_ADDED,
+            FIRST_MESSAGE_DELTA,
+            FIRST_MESSAGE_ITEM_DONE,
+            SECOND_CALL_ADDED,
+            SECOND_CALL_DONE,
+            SECOND_CALL_ITEM_DONE,
+            terminal,
+        ],
+        Cut::MessageAheadOfAClientCall => vec![
+            CREATED,
+            IN_PROGRESS,
+            FIRST_MESSAGE_ADDED,
+            FIRST_MESSAGE_DELTA,
+            FIRST_MESSAGE_ITEM_DONE,
+            CLIENT_CALL_ADDED,
+            CLIENT_CALL_DELTA,
+            CLIENT_CALL_DONE,
+            CLIENT_CALL_ITEM_DONE,
+            LATER_CALL_ADDED,
+            LATER_CALL_DONE,
+            LATER_CALL_ITEM_DONE,
+            COMPLETED,
+        ],
     }
     .join("\n\n")
         + "\n\n";
@@ -1255,7 +1333,9 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     | Cut::ClientCallListed
                     | Cut::ClientCallListedWithoutId
                     | Cut::ClientCallThenTerminal(_)
-                    | Cut::WaitingCallThenTerminal(_) => head.boxed(),
+                    | Cut::WaitingCallThenTerminal(_)
+                    | Cut::MessageAheadOfItsCall(_)
+                    | Cut::MessageAheadOfAClientCall => head.boxed(),
                 }
             };
             async move {
@@ -1286,6 +1366,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
             | Cut::ClientCallThenTerminal(_)
             | Cut::OpenClientCallThenWholeCall
             | Cut::OpenClientCallFedBy(_)
+            | Cut::MessageAheadOfAClientCall
     ) {
         body["tools"] = json!([
             { "type": "function", "name": "app_fn", "parameters": { "type": "object" } }
@@ -1299,7 +1380,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
         previous_response_id: None,
         existing_mcp_list_tools_labels: Vec::new(),
         storage: StorageHandles {
-            response: Arc::new(MemoryResponseStorage::new()),
+            response: responses,
             conversation: Arc::new(MemoryConversationStorage::new()),
             conversation_item: Arc::new(MemoryConversationItemStorage::new()),
             request_context: None,
@@ -1878,6 +1959,132 @@ async fn a_call_closed_by_an_empty_arguments_event_is_handed_over_at_the_streams
         .map(|call| call.arguments_buffer)
         .collect();
     assert_eq!(handed, [""]);
+}
+
+/// A message the upstream closes ahead of the one call of its turn stays
+/// in the final response and in the stored record, first among the items
+/// and listed once, whether or not the turn's terminal event lists its
+/// items: where the call runs the next turn does not take it away, and
+/// where the call is stopped at the tool-call limit it stands as the
+/// client read it.
+#[tokio::test]
+async fn a_message_completed_ahead_of_a_call_stays_in_the_final_response() {
+    use smg_data_connector::{MemoryResponseStorage, ResponseId};
+
+    use crate::test_support::http_client;
+
+    let ids = |output: &Value| -> Vec<String> {
+        output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut lost = Vec::new();
+    for (lists_its_items, max_tool_calls) in [
+        (false, None),
+        (true, None),
+        (false, Some(0)),
+        (true, Some(0)),
+    ] {
+        let terminal = if lists_its_items {
+            COMPLETED_WITH_ITS_ITEMS
+        } else {
+            COMPLETED
+        };
+        let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+        let (requests, text) = a_limited_turn_stored_in(
+            Arc::clone(&responses),
+            Cut::MessageAheadOfItsCall(terminal),
+            max_tool_calls,
+            http_client(),
+        )
+        .await;
+        assert_eq!(
+            requests.len(),
+            if max_tool_calls.is_some() { 1 } else { 2 },
+            "the turn and, where its call ran, one request with the call's output: {text}"
+        );
+        let (closed, _) = closed_by_index_and_kept(&text);
+        assert_eq!(
+            closed.first().map(String::as_str),
+            Some("msg_0"),
+            "the client read the message closed, first: {text}"
+        );
+        let on_the_wire: Value = text
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("event: response.completed\ndata: "))
+            .find_map(|data| serde_json::from_str(data).ok())
+            .unwrap_or_else(|| panic!("the terminal event: {text}"));
+        let listed = ids(&on_the_wire["response"]["output"]);
+        let stored = responses
+            .get_response(&ResponseId::from("resp_1"))
+            .await
+            .expect("the storage answers")
+            .expect("the record");
+        let stored = ids(&stored.raw_response["output"]);
+        if listed != closed || stored != closed {
+            lost.push(format!(
+                "the turn's terminal event lists its items: {lists_its_items}, max_tool_calls \
+                 {max_tool_calls:?}: closed for the client {closed:?}, in the final response \
+                 {listed:?}, in the stored record {stored:?}"
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A message the upstream closes ahead of the first call its turn hands
+/// over stays first in the final response and in the stored record, listed
+/// once, where the turn also holds a call for a function the request
+/// declares itself and so is the loop's last.
+#[tokio::test]
+async fn a_message_completed_ahead_of_a_call_stays_where_a_client_call_ends_the_loop() {
+    use smg_data_connector::{MemoryResponseStorage, ResponseId};
+
+    use crate::test_support::http_client;
+
+    let ids = |output: &Value| -> Vec<String> {
+        output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+    let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+    let (requests, text) = a_limited_turn_stored_in(
+        Arc::clone(&responses),
+        Cut::MessageAheadOfAClientCall,
+        None,
+        http_client(),
+    )
+    .await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    let (closed, _) = closed_by_index_and_kept(&text);
+    assert_eq!(closed.len(), 3, "the message and both calls: {text}");
+    assert_eq!(
+        closed.first().map(String::as_str),
+        Some("msg_0"),
+        "the client read the message closed, first: {text}"
+    );
+    let on_the_wire: Value = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("event: response.completed\ndata: "))
+        .find_map(|data| serde_json::from_str(data).ok())
+        .unwrap_or_else(|| panic!("the terminal event: {text}"));
+    let listed = ids(&on_the_wire["response"]["output"]);
+    let stored = responses
+        .get_response(&ResponseId::from("resp_1"))
+        .await
+        .expect("the storage answers")
+        .expect("the record");
+    let stored = ids(&stored.raw_response["output"]);
+    assert_eq!(listed, closed, "the final response: {text}");
+    assert_eq!(stored, closed, "the stored record: {text}");
 }
 
 /// A message the upstream still holds open when the request's tool-call
