@@ -724,7 +724,9 @@ impl L1Cache {
                 .is_some_and(|last| NativeEncoder::worth_the_pool(&input[..last.end]));
         if on_pool {
             // Gathered in order first, so that the first segment that fails
-            // is the error returned, as in the loop.
+            // is the error returned, as in the loop. Every segment is encoded
+            // before an error is looked at: unlike the loop, a failure saves
+            // none of the work on the segments behind it.
             let segments = seeds
                 .par_iter()
                 .enumerate()
