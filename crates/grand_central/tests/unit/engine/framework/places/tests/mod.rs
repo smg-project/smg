@@ -24,6 +24,7 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod held_side;
 mod named_decode;
 
 /// A ready row at `position`, under an id and a stable key of its own.

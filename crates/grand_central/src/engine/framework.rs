@@ -3545,6 +3545,10 @@ fn run_side<const TOP: bool>(
 /// the fold is not asked about the side ([`side_fold`]), or its pass kept
 /// no row ([`keep_side_folded`]).
 ///
+/// A side its host holds to places has its pass out of line
+/// ([`fold_side_held`]). A side held to none is asked the one test of
+/// the places it was asked, and holds nothing more of that pass.
+///
 /// Out of line: each caller holds one call of it, and a pass whose
 /// profile folds into nothing holds nothing more of the fold.
 #[inline(never)]
@@ -3554,8 +3558,12 @@ fn fold_side(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> bool {
-    let Some((tests, classes)) = side_fold(facts, set, cx) else {
-        return false;
+    let (tests, classes) = match side_fold(facts, set, cx) {
+        SideFold::Whole(tests, classes) => (tests, classes),
+        SideFold::Held(tests, classes) => {
+            return fold_side_held(tests, facts, set.candidates, classes, cx, buf);
+        }
+        SideFold::Stages => return false,
     };
     // The fold's pass asks for every buffer's room, as the whole pass's
     // does: no pass of another kind behind it grows a list.
@@ -3563,32 +3571,71 @@ fn fold_side(
     buf.keep_side_folded(tests, facts, set.candidates, classes, cx)
 }
 
-/// The fold a side's run asks about its rows, as the decision asks it
-/// ([`RowTests::asked`]), with the classes the side is narrowed to, and
-/// none where the stages are asked at once.
+/// [`fold_side`] for a side its host holds to places: every buffer's
+/// room, as the whole side's pass asks it, and the fold's one pass over
+/// the rows at the places ([`keep_side_held`]).
 ///
-/// None for a set that carries no fold ([`Set::folded`]), and for one that
-/// does not name its classes once: by the classes a chosen prefill pairs
-/// with, or by the partnered list. A side its host holds to places is the
-/// stages' ([`places`]): the staged pass opens its set with them, and
-/// counts the number a decode side states among them. So is a set under
-/// the `epd` plan's rules. No row is read here: the fold's pass leads
-/// itself ([`keep_side_folded`]).
-#[inline(always)]
-fn side_fold<'a>(
+/// Out of line: a side held to no places holds nothing of it.
+#[inline(never)]
+fn fold_side_held(
+    tests: RowTests,
     facts: &RequestFacts<'_>,
-    set: Set<'a>,
+    candidates: &[Candidate],
+    classes: &[u32],
     cx: &Constraints<'_>,
-) -> Option<(RowTests, &'a [u32])> {
-    let tests = set.fold?;
+    buf: &mut Buffers,
+) -> bool {
+    buf.reserve(candidates.len());
+    keep_side_held(tests, facts, candidates, classes, cx, &mut buf.kept)
+}
+
+/// What a side's run asks of its profile's fold ([`side_fold`]).
+enum SideFold<'a> {
+    /// Nothing: the stages are asked at once.
+    Stages,
+    /// The fold as the decision asks it ([`RowTests::asked`]), over the
+    /// side's whole list, with the classes the side is narrowed to.
+    Whole(RowTests, &'a [u32]),
+    /// The same, over the rows at the places the side's host holds it
+    /// to ([`places`]).
+    Held(RowTests, &'a [u32]),
+}
+
+/// What a side's run asks of the profile's fold about its rows: the fold
+/// as the decision asks it ([`RowTests::asked`]) with the classes the
+/// side is narrowed to, or nothing where the stages are asked at once.
+///
+/// Nothing for a set that carries no fold ([`Set::folded`]), and for one
+/// that does not name its classes once: by the classes a chosen prefill
+/// pairs with, or by the partnered list. So for a set under the `epd`
+/// plan's rules. A side its host holds to places is asked its fold over
+/// the rows at them ([`places`], [`keep_side_held`]). One that names its
+/// decode by number beside them is the stages'
+/// ([`Constraints::target_worker`]): the staged pass counts the number
+/// among the rows it opens with, and keeps the one row it reaches. No row
+/// is read here: each pass leads itself ([`keep_side_folded`]).
+///
+/// The places are tested once, here, where the test stood: a side held
+/// to none goes on as it did.
+#[inline(always)]
+fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -> SideFold<'a> {
+    let Some(tests) = set.fold else {
+        return SideFold::Stages;
+    };
     let classes = match (set.class, set.partnered) {
         (Some(classes), None) | (None, Some(classes)) => classes,
-        _ => return None,
+        _ => return SideFold::Stages,
     };
-    if set.encode || places::stated(cx) {
-        return None;
+    if set.encode {
+        return SideFold::Stages;
     }
-    Some((tests.asked(facts, cx), classes))
+    if places::stated(cx) {
+        if cx.target_worker.is_some() {
+            return SideFold::Stages;
+        }
+        return SideFold::Held(tests.asked(facts, cx), classes);
+    }
+    SideFold::Whole(tests.asked(facts, cx), classes)
 }
 
 /// The filter half of a pass over one side of a pair by the profile's one
@@ -3616,7 +3663,8 @@ fn side_fold<'a>(
 /// that holds one class after another leads each class by its own rows.
 ///
 /// `tests` is the set as the decision asks it ([`RowTests::asked`]), and
-/// no side its host holds to places comes here ([`side_fold`]). The usual
+/// no side its host holds to places comes here ([`side_fold`]): it has a
+/// pass of its own, over the rows at them ([`keep_side_held`]). The usual
 /// side, a list of one class under no standing veto of its host, is the
 /// one loop here: each row's class is compared with the list's, as the
 /// staged pass compares it ([`only`]). Every other side is passed out of
@@ -3632,7 +3680,7 @@ fn keep_side_folded(
 ) -> bool {
     debug_assert!(
         !places::stated(cx),
-        "a side held to places is the staged pass's"
+        "a side held to places has a pass of its own"
     );
     kept.clear();
     match only(classes) {
@@ -3679,18 +3727,51 @@ fn keep_side_unusual(
     }
 }
 
+/// [`keep_side_folded`] over a side its host holds to places: the one
+/// pass over the rows at them and over no other row ([`places::held`]),
+/// in the order their host states them. A place past the list's end names
+/// no row. The lead is counted among the rows at the places: the pass
+/// ends with a no once [`FOLD_LEAD`] of them that the side's classes keep
+/// were refused and none is kept. The host's mask is asked as over a
+/// whole side ([`keep_side_unusual`]): by a row's place in the list,
+/// never by its turn among the places, and a mask as long as the list is
+/// taken to name every row of it.
+///
+/// Where it kept a row, these are the rows the staged pass leaves: that
+/// pass opens with the places, keeps the rows of the side's classes, and
+/// each stage then drops the rows its own `keep` refuses ([`filter`]). A
+/// row at the places that every filter keeps outlives every stage, so no
+/// stage empties the side and no soft filter steps aside. Where it kept
+/// none, `kept` is left empty and its caller asks the stages.
+fn keep_side_held(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    classes: &[u32],
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+) -> bool {
+    kept.clear();
+    let masked = tests.masked(cx);
+    if masked && cx.stalled.len() >= candidates.len() {
+        return false;
+    }
+    let rows = places::held(candidates, cx);
+    match only(classes) {
+        Some(one) => side_pass_over(tests, facts, rows, cx, kept, masked, |c| {
+            c.pair_class == one
+        }),
+        None => side_pass_over(tests, facts, rows, cx, kept, masked, |c| {
+            classed(classes, c.pair_class)
+        }),
+    }
+}
+
 /// One pass of a side's fold over `candidates`, the rows it keeps pushed
 /// to `kept` in the list's order: a row is asked `of_class`, then the
 /// tests, then the host's mask where `masked` says a veto stands. Says
-/// whether a row is kept; its caller emptied `kept`.
-///
-/// The pass is two loops. The first is the side's lead: it walks to the
-/// first row kept, and ends the pass with a no once [`FOLD_LEAD`] rows
-/// that `of_class` keeps were refused by the tests, or the list ends. The
-/// second keeps the rows behind that one and counts nothing. By count,
-/// written as one loop that reads the count at each refused row, a pair of
-/// the bench's `pair_round_robin` cell read 138 instructions more over 8
-/// rows a side and 1,260 more over 64.
+/// whether a row is kept; its caller emptied `kept`. Every row of the
+/// list is passed, each with its place in it ([`side_pass_over`]).
 #[inline(always)]
 fn side_pass(
     tests: RowTests,
@@ -3701,7 +3782,33 @@ fn side_pass(
     masked: bool,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
-    let mut rows = (0u32..).zip(candidates);
+    let rows = (0u32..).zip(candidates);
+    side_pass_over(tests, facts, rows, cx, kept, masked, of_class)
+}
+
+/// [`side_pass`] over `rows`, each with its place in the side's list:
+/// every row of the list, or the rows at the places the side is held to
+/// ([`places::held`]). The rows kept are pushed to `kept` by their
+/// places, in the order they come, and the host's mask is asked at a
+/// row's place.
+///
+/// The pass is two loops. The first is the side's lead: it walks to the
+/// first row kept, and ends the pass with a no once [`FOLD_LEAD`] rows
+/// that `of_class` keeps were refused by the tests, or the rows end. The
+/// second keeps the rows behind that one and counts nothing. By count,
+/// written as one loop that reads the count at each refused row, a pair of
+/// the bench's `pair_round_robin` cell read 138 instructions more over 8
+/// rows a side and 1,260 more over 64.
+#[inline(always)]
+fn side_pass_over<'r>(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    mut rows: impl Iterator<Item = (u32, &'r Candidate)>,
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+    masked: bool,
+    of_class: impl Fn(&Candidate) -> bool,
+) -> bool {
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
