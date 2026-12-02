@@ -372,3 +372,49 @@ async fn inline_search_settings_reach_the_hosted_tool_in_regular_responses() {
         mcp.stop().await;
     }
 }
+
+/// A hosted call streams the progress events of its own kind and no argument
+/// event: those go out for a server call that passes through alone.
+#[tokio::test]
+async fn a_hosted_call_streams_its_progress_events_and_no_argument_event() {
+    let mut mcp = common::mock_mcp_server::MockMCPServer::start()
+        .await
+        .unwrap();
+    let script = Script {
+        chunks: &[
+            r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#,
+        ],
+        tool_parser: Some("qwen"),
+        reasoning_parser: None,
+        hosted_server: Some(
+            serde_json::from_value(json!({
+                "name":"brave", "protocol":"streamable", "url":mcp.url(),
+                "builtin_type":"web_search_preview", "builtin_tool_name":"brave_web_search"
+            }))
+            .unwrap(),
+        ),
+        request_fields: json!({"input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"web_search_preview","search_context_size":"low"}
+            ]},
+            {"role":"user","content":"Search for the Rust release notes."}
+        ]}),
+    };
+    let (response, _, events) = answer(&script, true).await;
+    mcp.stop().await;
+    assert!(kinds(&response).contains(&"web_search_call"), "{response}");
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    for progress in ["in_progress", "searching", "completed"] {
+        let name = format!("response.web_search_call.{progress}");
+        assert!(types.contains(&name.as_str()), "{name}: {types:?}");
+    }
+    assert!(
+        !types
+            .iter()
+            .any(|kind| kind.starts_with("response.mcp_call_arguments.")),
+        "{types:?}"
+    );
+}

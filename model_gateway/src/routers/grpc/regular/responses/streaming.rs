@@ -844,7 +844,7 @@ async fn stream_mcp_call(
     emitter.send_event(&event, tx).await?;
 
     // Emit arguments events for mcp_call only (skip for builtin tools)
-    if matches!(response_format, ResponseFormat::Passthrough) {
+    if openai_bridge::descriptor(response_format).streams_arguments {
         // Emit mcp_call_arguments.delta (simulate streaming by sending full arguments)
         emitter
             .send_arguments_delta(
