@@ -274,7 +274,8 @@ pub(super) enum Decision {
 /// is content, which is the plain table for any model. Alone as the reasoning name it changes
 /// nothing here: the table reads the model whole, so what a request asks of the table (its
 /// constraint, its whole turn's grammar, the decoder's special tokens) is answered as without
-/// the name, and the assignment alone hands the thought on unread ([`thought_left_unread`]).
+/// the name, but for a JSON answer, which takes no tag ([`stands_for_the_legacy_parsers`]),
+/// and the assignment alone hands the thought on unread ([`thought_left_unread`]).
 /// Beside a reasoning name in force that a table reads the thought alone for ([`thought_alone`]:
 /// `deepseek_r1`, and `step3`, whose table answers to the tool-call name), a
 /// `passthrough` tool-call name gives that name's table without its calls for every model: the
@@ -426,22 +427,56 @@ fn thought_named(names: &ModelNames<'_>, model: &str) -> Option<Arc<Format>> {
     })
 }
 
-/// Whether `read` is the table a reasoning name set for the model reads the thought alone
-/// with ([`read_for_the_thought`]), the labels' name or the flags': the table itself, kept
-/// once per table and start, so its address tells it. It stands in the place of a legacy
-/// reasoning parser, under which no table gave a JSON answer a tag, and preparation gives
-/// such an answer none (`stages::reading::prepare`). Not the whole table of a name that
-/// gives way ([`thought_named`]), nor the table that reads a model no reasoning name is
-/// set for.
-pub(crate) fn reads_the_thought_alone(names: &ModelNames<'_>, read: &Reading) -> bool {
-    let Reading::Table(format, false) = read else {
+/// What one source's names selected while the legacy parsers read under Symphony:
+/// [`selection`], but for the names a table has read in those parsers' place since. A
+/// tool-call name no table answered to selected the legacy parsers, [`PYTHONIC`] and
+/// [`STEP3`] among them (their aliases came with the tables that took the place), and so did
+/// `passthrough`, as the tool-call name or alone as the reasoning name.
+fn selected_under_the_legacy_parsers(names: &Names) -> Selection {
+    if names_template(names) {
+        return Selection::Template;
+    }
+    let tool = names.tool.as_deref();
+    let reasoning = names.reasoning.as_deref();
+    let answered = tool
+        .or(reasoning)
+        .filter(|name| !is_named(Some(name), PYTHONIC) && !is_named(Some(name), STEP3))
+        .and_then(answering_to);
+    match answered {
+        Some(_) if tool.is_none() && reasoning.is_some_and(gives_way) => Selection::Nothing,
+        Some(table) => Selection::Table(table),
+        None if tool.is_none() && !is_passthrough(reasoning) => Selection::Nothing,
+        None => Selection::Legacy,
+    }
+}
+
+/// Whether a table reads `model` under `names` in the place of the legacy parsers: the cells
+/// in which those parsers read under Symphony, by the precedence of [`decided`] over what the
+/// names selected then ([`selected_under_the_legacy_parsers`]). A source that selected them,
+/// the labels before the flags; else, where neither source selected anything and the
+/// registry does not know `model`, a reasoning name in force that does not give way, or no
+/// reasoning name and no alias the model is served under with a table ([`by_alias`]). Never
+/// a model whose cards mark a table. No table gave a JSON answer a tag in these cells, and
+/// preparation gives such an answer none (`stages::reading::prepare`): it asks for that
+/// answer alone, by the names and not by the table that reads, so the kept variants of a
+/// table ([`asked`]) have no part in the answer.
+pub(crate) fn stands_for_the_legacy_parsers(names: &ModelNames<'_>, model: &str) -> bool {
+    if names.labels.table.is_some() {
         return false;
-    };
-    let kept = |name: Option<&str>| {
-        name.and_then(read_for_the_thought)
-            .is_some_and(|table| Arc::ptr_eq(&table, format))
-    };
-    kept(names.labels.reasoning.as_deref()) || kept(names.flags.reasoning.as_deref())
+    }
+    let labels = selected_under_the_legacy_parsers(&names.labels);
+    if !matches!(labels, Selection::Nothing) {
+        return matches!(labels, Selection::Legacy);
+    }
+    match selected_under_the_legacy_parsers(names.flags) {
+        Selection::Legacy => true,
+        Selection::Template | Selection::Table(_) => false,
+        Selection::Nothing if table_for(model).is_some() => false,
+        Selection::Nothing => match reasoning_in_force(names) {
+            Some(name) => !(gives_way(name) && answering_to(name).is_some()),
+            None => by_alias(names, model).is_none(),
+        },
+    }
 }
 
 /// What one source's names decide for `model` ahead of the registry ([`decision`]): the response

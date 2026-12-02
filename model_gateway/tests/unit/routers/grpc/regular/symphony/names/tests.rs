@@ -3488,3 +3488,119 @@ fn a_pair_under_a_reasoning_name_tells_an_opened_answer_as_the_parts_table_alone
         assert_eq!(answer(&pair, tail), opened, "the pair, {tail:?}");
     }
 }
+
+/// Where a table reads in the place of the legacy parsers, told by the names and the served
+/// name alone: a source that selected those parsers (`passthrough`, as the tool-call name or
+/// alone as the reasoning name, and a tool-call name no table answered to, `pythonic` and
+/// `step3` among them), the labels before the flags; else, over a served name the registry does
+/// not know, a reasoning name that does not give way, and no name where no alias has a table.
+/// Not where a table read beside those parsers: one the cards mark, one a name selects, the
+/// response template, the registry's, the table of a name that gives way, an alias's.
+#[test]
+fn the_names_tell_where_a_table_stands_for_the_legacy_parsers() {
+    let listed = "Qwen/Qwen3-8B";
+    let unlisted = "acme/thinker-1";
+    let part = "acme/minimax-text";
+    let served = "house-chat-01";
+    for model in [unlisted, part, served] {
+        assert_eq!(table_for(model), None);
+    }
+    let none = Names::default();
+    let stands = |labels: Names, flags: &Names, model: &str| {
+        stands_for_the_legacy_parsers(
+            &ModelNames {
+                labels,
+                flags,
+                by_alias: &[],
+            },
+            model,
+        )
+    };
+    for name in [
+        "step3",
+        "deepseek_r1",
+        "qwen3_thinking",
+        "base",
+        "glm45",
+        "nano_v3",
+        "no_such_parser",
+    ] {
+        for model in [unlisted, part] {
+            assert!(stands(pair(None, Some(name)), &none, model), "{name}");
+            assert!(
+                stands(Names::default(), &pair(None, Some(name)), model),
+                "{name}"
+            );
+        }
+        // The registry's table read a model it knows under a reasoning name alone.
+        assert!(!stands(pair(None, Some(name)), &none, listed), "{name}");
+        assert!(
+            stands(pair(Some("passthrough"), Some(name)), &none, listed),
+            "{name}"
+        );
+    }
+    for names in [
+        pair(Some("passthrough"), None),
+        pair(None, Some("passthrough")),
+        pair(Some("passthrough"), Some("passthrough")),
+        pair(Some("sarashina"), None),
+        pair(Some("pythonic"), None),
+        pair(Some("step3"), Some("deepseek_r1")),
+        pair(Some("no_such_parser"), None),
+    ] {
+        for model in [listed, unlisted] {
+            assert!(stands(names.clone(), &none, model));
+            assert!(stands(Names::default(), &names, model));
+            // A reasoning name alone in the labels selects nothing: the flags decide.
+            assert!(stands(pair(None, Some("base")), &names, model));
+        }
+    }
+    for model in [unlisted, part] {
+        assert!(stands(Names::default(), &none, model));
+    }
+
+    assert!(!stands(Names::default(), &none, listed));
+    let passthrough = pair(Some("passthrough"), None);
+    for names in [
+        pair(Some("kimik2"), None),
+        pair(Some("mistral_v13"), None),
+        pair(Some(TEMPLATE_PARSER), None),
+        Names {
+            table: Some(Table::Qwen3),
+            ..passthrough.clone()
+        },
+    ] {
+        for model in [listed, unlisted] {
+            assert!(!stands(names.clone(), &none, model));
+            // The labels decide ahead of the flags.
+            assert!(!stands(names.clone(), &passthrough, model));
+        }
+    }
+    // A reasoning name that gives way reads with its table where nothing else reads.
+    assert!(!stands(pair(None, Some("kimi")), &none, unlisted));
+    assert!(!stands(
+        Names::default(),
+        &pair(None, Some("kimi")),
+        unlisted
+    ));
+    // An alias with a table read a served name under no name; under a reasoning name the
+    // legacy parsers read it.
+    let by_alias = read_by_alias(
+        [("by-alias/Qwen3-8B", served)],
+        Some(&tool_parser::ParserFactory::new()),
+        Some(&reasoning_parser::ParserFactory::new()),
+    );
+    let aliased = ModelNames {
+        by_alias: &by_alias,
+        ..ModelNames::default()
+    };
+    assert!(!stands_for_the_legacy_parsers(&aliased, served));
+    assert!(stands_for_the_legacy_parsers(&aliased, unlisted));
+    assert!(stands_for_the_legacy_parsers(
+        &ModelNames {
+            labels: pair(None, Some("deepseek_r1")),
+            ..aliased.clone()
+        },
+        served
+    ));
+}
