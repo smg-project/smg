@@ -1021,6 +1021,24 @@ mod tests {
         assert_eq!(explicit.max_pixels, 50_000 * ppt);
     }
 
+    /// A clip's floor follows the checkpoint's video token key and leaves
+    /// the ceiling alone; a floor above the ceiling is refused.
+    #[test]
+    fn video_floor_follows_the_checkpoint_video_token_key() {
+        let ppt = 2 * 28 * 28;
+        let mut explicit = video_config();
+        explicit
+            .extra
+            .insert("min_video_tokens".into(), serde_json::json!(64));
+        let params = Params::from_config(&explicit, true).unwrap();
+        assert_eq!(params.min_pixels, 64 * ppt);
+        assert_eq!(params.max_pixels, MAX_VIDEO_TOKENS * ppt);
+
+        let above = serde_json::json!(MAX_VIDEO_TOKENS + 1);
+        explicit.extra.insert("min_video_tokens".into(), above);
+        assert!(Params::from_config(&explicit, true).is_err());
+    }
+
     #[test]
     fn geometry_matches_reference_edge_cases() {
         let params = Params::from_config(&config(MAX_VIDEO_TOKENS), true).unwrap();
