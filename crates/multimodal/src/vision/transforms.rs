@@ -350,6 +350,18 @@ pub(crate) fn extend_planes_by_table(out: &mut Vec<f32>, rgb: &[u8], table: &[[f
     out.extend(pixels.iter().map(|pixel| blue[usize::from(pixel[2])]));
 }
 
+/// Storage for the three planes of `pixels` pixels read from `raw`. Where
+/// `raw` holds exactly those pixels the deinterleave kernels write every
+/// float of the planes, so the buffer is taken as it was given back, with no
+/// fill; bytes of any other length keep the zero-filled take.
+fn planar_storage(raw: &[u8], pixels: usize) -> Vec<f32> {
+    if raw.len() == 3 * pixels {
+        scratch::take_f32_for_whole_write(3 * pixels)
+    } else {
+        scratch::take_f32(3 * pixels)
+    }
+}
+
 /// Build a [C, H, W] f32 tensor from interleaved RGB bytes with per-channel
 /// `scale` and `bias`: `output[c][i] = raw[i*3 + c] * scale[c] + bias[c]`.
 fn build_planar_tensor(
@@ -361,7 +373,7 @@ fn build_planar_tensor(
 ) -> Array3<f32> {
     let pixels = h * w;
     // Pooled: this large per-image buffer is the data plane's hottest allocation.
-    let mut data = scratch::take_f32(3 * pixels);
+    let mut data = planar_storage(raw, pixels);
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
 
@@ -383,7 +395,7 @@ fn build_planar_tensor_by_table(
     table: &[[f32; 256]; 3],
 ) -> Array3<f32> {
     let pixels = h * w;
-    let mut data = scratch::take_f32(3 * pixels);
+    let mut data = planar_storage(raw, pixels);
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
 
@@ -5328,7 +5340,9 @@ fn torch_cubic_passes(
 ) -> Array3<f32> {
     let channels = tensor.shape()[0];
     let (out_h, out_w) = (y_axis.len(), x_axis.len());
-    let mut out = scratch::take_f32(channels * out_h * out_w);
+    // Every value is written below: the planes, their rows and the values of
+    // a row are exact chunks, each zipped with an axis of its own length.
+    let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
     for (channel, plane) in out.chunks_exact_mut(out_h * out_w).enumerate() {
         let source = tensor.index_axis(ndarray::Axis(0), channel);
         for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
@@ -8293,6 +8307,165 @@ mod tests {
                 ClipBicubic::torch_aa(2, source, target).is_none(),
                 "{source:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_write_tests {
+    //! The takes without a fill: a kept buffer full of a marker is planted
+    //! ahead of each taker, and no marker may survive in what the taker
+    //! hands on.
+    use ndarray::Array3;
+
+    use super::{
+        build_planar_tensor, build_planar_tensor_by_table, planar_storage, torch_cubic_passes,
+    };
+    use crate::vision::scratch;
+
+    /// Plant ONE kept buffer on this thread: room for `cap` floats, every one
+    /// a NaN (a value no taker computes from finite input), given back at the
+    /// length `given`. Returns the address of its storage.
+    fn plant(cap: usize, given: usize) -> *const f32 {
+        // A take first: a thread keeps buffers only once it has taken one.
+        let mut buffer = scratch::take_f32(cap);
+        buffer.fill(f32::NAN);
+        buffer.truncate(given);
+        let at = buffer.as_ptr();
+        scratch::give_f32(buffer);
+        at
+    }
+
+    /// The three shapes of a kept buffer for an ask of `len` floats: at the
+    /// length of the ask, longer, and shorter with the room for it.
+    fn shapes(len: usize) -> [(usize, usize); 3] {
+        [(len, len), (len + 13, len + 13), (len, len / 2)]
+    }
+
+    fn check(what: &str, at: *const f32, marked: &Array3<f32>, clean: &Array3<f32>) {
+        assert_eq!(
+            marked.as_ptr(),
+            at,
+            "{what}: the taker took the planted buffer"
+        );
+        assert!(
+            marked.iter().all(|value| !value.is_nan()),
+            "{what}: a marker survived"
+        );
+        assert_eq!(marked.dim(), clean.dim(), "{what}");
+        assert!(
+            marked
+                .iter()
+                .zip(clean.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{what}: differs from the run on storage this thread never kept"
+        );
+    }
+
+    fn bytes(w: usize, h: usize) -> Vec<u8> {
+        (0..3 * w * h).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn the_planar_tensor_overwrites_every_float_of_a_kept_buffer() {
+        let (scale, bias) = ([1.0 / 255.0, 0.5 / 255.0, 2.0 / 255.0], [-0.5, 0.25, 0.0]);
+        for (w, h) in [(1, 1), (7, 5), (333, 221), (1031, 769)] {
+            let raw = bytes(w, h);
+            for (cap, given) in shapes(3 * w * h) {
+                let at = plant(cap, given);
+                let marked = build_planar_tensor(&raw, w, h, scale, bias);
+                let clean = build_planar_tensor(&raw, w, h, scale, bias);
+                check(&format!("{w}x{h} kept {cap}/{given}"), at, &marked, &clean);
+            }
+        }
+    }
+
+    #[test]
+    fn the_planar_tensor_by_table_overwrites_every_float_of_a_kept_buffer() {
+        let mut table = [[0.0_f32; 256]; 3];
+        for (channel, row) in table.iter_mut().enumerate() {
+            for (byte, value) in row.iter_mut().enumerate() {
+                *value = byte as f32 / 255.0 - channel as f32;
+            }
+        }
+        for (w, h) in [(1, 1), (7, 5), (333, 221), (1031, 769)] {
+            let raw = bytes(w, h);
+            for (cap, given) in shapes(3 * w * h) {
+                let at = plant(cap, given);
+                let marked = build_planar_tensor_by_table(&raw, w, h, &table);
+                let clean = build_planar_tensor_by_table(&raw, w, h, &table);
+                check(
+                    &format!("table {w}x{h} kept {cap}/{given}"),
+                    at,
+                    &marked,
+                    &clean,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_float_resize_overwrites_every_float_of_a_kept_buffer() {
+        // Four clamped taps an output position, as the cubic axis has them.
+        let axis = |source: usize, out: usize| -> Vec<([usize; 4], [f32; 4])> {
+            (0..out)
+                .map(|i| {
+                    let at = i * source / out;
+                    let tap = |k: usize| (at + k).saturating_sub(1).min(source - 1);
+                    ([tap(0), tap(1), tap(2), tap(3)], [-0.07, 0.6, 0.55, -0.08])
+                })
+                .collect()
+        };
+        for (in_w, in_h, out_w, out_h) in [
+            (4, 4, 1, 1),
+            (9, 7, 13, 5),
+            (31, 17, 67, 41),
+            (40, 30, 337, 251),
+        ] {
+            let tensor = Array3::from_shape_fn((3, in_h, in_w), |(c, y, x)| {
+                (c * 100 + y * 10 + x) as f32 / 7.0
+            });
+            let (x_axis, y_axis) = (axis(in_w, out_w), axis(in_h, out_h));
+            for (cap, given) in shapes(3 * out_w * out_h) {
+                let at = plant(cap, given);
+                let marked = torch_cubic_passes(&tensor, &x_axis, &y_axis);
+                let clean = torch_cubic_passes(&tensor, &x_axis, &y_axis);
+                check(
+                    &format!("resize to {out_w}x{out_h} kept {cap}/{given}"),
+                    at,
+                    &marked,
+                    &clean,
+                );
+            }
+        }
+    }
+
+    /// The control of the three cases above, and the guard of the planar
+    /// builders: the take hands the kept floats on as they are, so only a
+    /// taker that writes every value may use it; bytes that are not exactly
+    /// the planes keep the zero fill.
+    #[test]
+    fn the_planar_storage_fills_only_where_the_bytes_are_not_the_planes() {
+        let pixels = 35;
+        let bytes = vec![0_u8; 3 * pixels + 1];
+        let at = plant(3 * pixels, 3 * pixels);
+        let kept = planar_storage(&bytes[..3 * pixels], pixels);
+        assert_eq!(kept.as_ptr(), at);
+        assert_eq!(kept.len(), 3 * pixels);
+        assert!(
+            kept.iter().all(|value| value.is_nan()),
+            "the kept floats come through"
+        );
+        scratch::give_f32(kept);
+        for len in [3 * pixels - 1, 0, 3 * pixels + 1] {
+            plant(3 * pixels, 3 * pixels);
+            let filled = planar_storage(&bytes[..len], pixels);
+            assert_eq!(filled.len(), 3 * pixels);
+            assert!(
+                filled.iter().all(|value| *value == 0.0),
+                "{len} bytes keep the zero fill"
+            );
+            scratch::give_f32(filled);
         }
     }
 }
