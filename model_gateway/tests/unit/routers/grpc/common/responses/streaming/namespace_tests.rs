@@ -33,3 +33,42 @@ async fn namespace_stream_events_and_completed_output_agree() {
     assert_eq!(event["response"]["output"][0]["name"], "lookup");
     assert_eq!(event["response"]["output"][0]["namespace"], "weather");
 }
+
+/// Whether a name is a declared custom tool is read from the declared tools
+/// in place: the ask allocates nothing, for a top-level tool and for a
+/// namespace member alike.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn asking_whether_a_name_is_a_custom_tool_allocates_nothing() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": "run it",
+        "tools": [
+            {"type": "custom", "name": "emit_command"},
+            {"type": "namespace", "name": "shell", "description": "Shell tools", "tools": [
+                {"type": "custom", "name": "run"},
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    emitter.set_original_request(request);
+
+    let asked = ["emit_command", "shell.run", "shell.lookup", "run", "shell"];
+    let mut answers = [false; 5];
+    let bytes = bytes_allocated_during(|| {
+        for (answer, name) in answers.iter_mut().zip(asked) {
+            *answer = emitter.is_custom_tool(name);
+        }
+    });
+
+    assert_eq!(answers, [true, true, false, false, false]);
+    assert_eq!(bytes, 0, "the ask builds no name");
+}
