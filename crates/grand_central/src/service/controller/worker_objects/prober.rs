@@ -279,9 +279,13 @@ fn clock() -> Instant {
 /// counts.
 ///
 /// The grid is not the leader's schedule to the instant. A loop arms each
-/// probe from its own pass, so a term drifts off the grid by its passes'
-/// delays. A row laid again in place and a probe brought forward start a
-/// leader's count from another instant, which no other replica holds.
+/// probe from the pass that launched the last, so each probe's delay
+/// carries into the next: a term drifts off the grid for as long as it
+/// lasts. A probe at once starts a leader's count from its own instant,
+/// which no other replica holds: a row laid again in place, a row made up
+/// at a take, a probe brought forward. So a row whose leader left between
+/// its point and its late probe is taken as served: it waits for its next
+/// point, and close to two intervals pass between its probes.
 fn first_due(
     now: Instant,
     served: Instant,

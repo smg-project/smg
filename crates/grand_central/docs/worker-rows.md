@@ -72,7 +72,9 @@ The controller probes its workers while it leads.
 - A row whose point fell while no replica probed is probed at once at the take. The new leader reads that off the last frame it heard of its leader, or off the end of its own last term.
 - Under the default lease of 3 s and the default interval of 60 s, that is about one row in twenty.
 - A replica that heard no leader and led no term probes each such row one interval behind its take.
-- Two things move a leader's probes off those instants. One term's probes drift by its passes' delays. A row laid again in place, and a probe brought forward, start that leader's count at another instant.
+- Three things move a leader's probes off those instants. The first is drift: each probe is armed from the pass that launched the last, so a term's probes run later for as long as it lasts.
+- The other two are probes at once, which count from their own instant: a row laid again or made up at a take, and a probe brought forward.
+- So a row whose leader left between its point and its late probe is taken as served. It waits for its next point, and close to two intervals pass between its probes.
 - A new leader counts a row's failed probes from nothing. So a row some failed probes into its threshold is given the whole threshold again: two probes more at most under the default policy.
 - A row that is taken out or failed and passes a probe short of its threshold has its next probe brought forward, to one timeout later where that is sooner.
 - A probe that moves a row's status starts both counts in a row again, of passes and of failures.
