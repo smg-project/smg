@@ -538,6 +538,38 @@ async fn a_load_signal_is_told_of_dispatches_step_reports_and_releases() {
     told(seen).await;
 }
 
+/// A submit that waits for a full input still tells a load reader at once:
+/// its registration started the engine's silence count, which the reader
+/// must see before the send window passes, not after.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_submit_before_its_admission() {
+    let (client, _engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    client.set_send_timeout(SEND_WINDOW);
+    saturate_input(&client).await;
+    let seen = signal.version();
+    let submit = client.submit(request_for("req-blocked", 0));
+    tokio::pin!(submit);
+    tokio::select! {
+        biased;
+        result = &mut submit => panic!(
+            "the submit returned before the signal was told: {:?}",
+            result.err()
+        ),
+        () = signal.changed(seen) => {}
+    }
+    assert!(
+        client.output_silence().is_some(),
+        "the silence count runs from the registration"
+    );
+    let error = submit.await.err().expect("the input is still full");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn unpinned_requests_prefer_the_least_loaded_engine() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;

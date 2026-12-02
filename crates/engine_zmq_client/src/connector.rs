@@ -1813,6 +1813,11 @@ impl<P: EngineProtocol> Client<P> {
             request_id,
             armed: true,
         };
+        // The registration may have started the engine's silence count
+        // (`output_silence`): a load reader hears of it now, not after the
+        // wait for the engine's admission below, which a full input can hold
+        // for the whole send window.
+        self.inner.loads_moved();
         // The ranks of a group that declare different layouts are each sent
         // the form their own handshake declared: one sent its peer's may not
         // decode it.

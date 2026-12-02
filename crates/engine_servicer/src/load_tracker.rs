@@ -208,6 +208,9 @@ pub(crate) struct LoadTracker {
     signal: LoadSignal,
 }
 
+/// Test-only: a tracker whose signal no stream reads. The servicer builds its
+/// tracker on the engine link's signal ([`LoadTracker::new`]).
+#[cfg(test)]
 impl Default for LoadTracker {
     fn default() -> Self {
         Self::new(LoadSignal::default())
