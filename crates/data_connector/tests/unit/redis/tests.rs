@@ -1775,6 +1775,46 @@ async fn the_index_tells_the_place_of_a_cursor_among_the_links_of_its_score_in_b
         .expect("the index of this run leaves");
 }
 
+/// A lookup by an output item answers from a pool of one connection: the read of the
+/// item key gives its connection back before the record is read.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_lookup_by_an_output_item_holds_one_connection_at_a_time() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+
+    // A record of this run alone, with one output item.
+    let mut response = StoredResponse::new(None);
+    let item = format!("msg_{}", response.id.0);
+    response.raw_response = json!({"output": [{"type": "message", "id": item}]});
+    storage
+        .store_response(response.clone())
+        .await
+        .expect("the record is stored");
+
+    let found = storage
+        .find_response_by_output_item(&item)
+        .await
+        .expect("the lookup answers from a pool of one");
+    assert_eq!(found.map(|stored| stored.id.0), Some(response.id.0.clone()));
+
+    storage
+        .delete_response(&response.id)
+        .await
+        .expect("the record of this run leaves");
+}
+
 /// A page behind a cursor lists its count while rows follow it, also where 32 links
 /// share the score of the cursor and read before it: the first read of the index then
 /// holds one link behind the cursor, and the rows behind that link are still owed. The
