@@ -392,6 +392,29 @@ pub(crate) fn custom_tool_names(
     names
 }
 
+/// Whether `name` is a declared custom tool: a top-level one by its own name,
+/// a namespace member by the namespace and the member joined by a dot. It
+/// answers as `custom_tool_names(..).contains(name)` does, read from the
+/// declared tools in place: a namespace is compared once and no name is built.
+pub(crate) fn is_custom_tool_name(response_tools: Option<&[ResponseTool]>, name: &str) -> bool {
+    response_tools
+        .unwrap_or_default()
+        .iter()
+        .any(|tool| match tool {
+            ResponseTool::Custom(ct) => ct.name == name,
+            ResponseTool::Namespace(namespace) => {
+                name.strip_prefix(namespace.name.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|member| {
+                        namespace.tools.iter().any(
+                            |tool| matches!(tool, NamespaceTool::Custom(ct) if ct.name == member),
+                        )
+                    })
+            }
+            _ => false,
+        })
+}
+
 /// Version tag for the opaque `reasoning.encrypted_content` payload.
 const REASONING_BLOB_PREFIX: &str = "smg-reasoning-v1.";
 

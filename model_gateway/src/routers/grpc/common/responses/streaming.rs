@@ -1296,7 +1296,7 @@ impl ResponseStreamEventEmitter {
     }
 
     pub(crate) fn is_custom_tool(&self, name: &str) -> bool {
-        super::utils::custom_tool_names(self.effective_tools()).contains(name)
+        super::utils::is_custom_tool_name(self.effective_tools(), name)
     }
 
     pub(crate) fn custom_input_events(
