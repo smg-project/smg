@@ -8,7 +8,10 @@ use std::{
 };
 
 use futures::FutureExt as _;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::{
+    sync::{oneshot, Semaphore},
+    task::coop::cooperative,
+};
 use tracing::{error, info, warn};
 
 use super::port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk};
@@ -772,7 +775,10 @@ impl Rounds {
     ) -> StreamResult {
         use futures::StreamExt;
 
-        while let Some(result) = stream.next().await {
+        // A read takes one unit of its task's budget, as a read of a channel
+        // of the runtime does: a stream whose batches stand ready gives its
+        // thread back when the budget is spent.
+        while let Some(result) = cooperative(stream.next()).await {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
@@ -811,7 +817,9 @@ impl Rounds {
 
         // One line a stream, however many of its batches carry such a rank.
         let mut misfit_rank_said = false;
-        while let Some(result) = stream.next().await {
+        // The read takes one unit of the task's budget, as in
+        // `process_records`.
+        while let Some(result) = cooperative(stream.next()).await {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
@@ -2166,6 +2174,95 @@ mod tests {
                 "{before:?} {chunk:?}"
             );
             assert_eq!(open, after, "{before:?} {chunk:?}");
+        }
+    }
+
+    /// A drain gives its thread back while batches stand ready: the batches
+    /// one poll of it takes do not grow with the batches that stand ready.
+    #[tokio::test]
+    async fn the_batches_one_poll_of_a_drain_takes_do_not_grow_with_the_ready_ones() {
+        use std::{cell::Cell, future::Future};
+
+        /// Polls `drain` to the end of its stream: the most batches that
+        /// `taken` counted inside one poll.
+        async fn most_in_a_poll(
+            drain: impl Future<Output = StreamResult>,
+            taken: &Cell<u64>,
+        ) -> u64 {
+            let mut drain = std::pin::pin!(drain);
+            let mut most = 0;
+            let ended = std::future::poll_fn(|cx| {
+                let before = taken.get();
+                let polled = drain.as_mut().poll(cx);
+                most = most.max(taken.get() - before);
+                polled
+            })
+            .await;
+            assert!(matches!(ended, StreamResult::Ended), "the stream ends");
+            most
+        }
+
+        for kind in [SubscriptionKind::Events, SubscriptionKind::Loads] {
+            let mut at_the_smaller = None;
+            for batches in [1_000_u64, 8_000] {
+                let script = (1..=batches)
+                    .map(|sequence| {
+                        Ok(KvEventBatch {
+                            sequence_number: sequence,
+                            ..stored_batch(&[(1, 16)])
+                        })
+                    })
+                    .collect();
+                let (_worker, client) = connected(Script::Stream(script));
+                let (_leave, mut leaving) = oneshot::channel::<()>();
+                let Subscribed::Stream(stream) = subscribe_with_deadline(
+                    client.as_ref(),
+                    0,
+                    kind,
+                    None,
+                    &mut leaving,
+                    Duration::from_secs(5),
+                )
+                .await
+                else {
+                    panic!("{kind:?}: the server answers with a stream");
+                };
+                let taken = Cell::new(0);
+                let most = match kind {
+                    SubscriptionKind::Events => {
+                        let (sink, mut snapshot) = (Said::default(), None);
+                        let drain = Rounds::process_stream(
+                            stream,
+                            URL,
+                            &sink,
+                            7,
+                            &mut snapshot,
+                            || taken.set(taken.get() + 1),
+                            |_, _| {},
+                        );
+                        most_in_a_poll(drain, &taken).await
+                    }
+                    SubscriptionKind::Loads => {
+                        let drain = Rounds::process_records(
+                            stream,
+                            URL,
+                            |_| taken.set(taken.get() + 1),
+                            |_, _| {},
+                        );
+                        most_in_a_poll(drain, &taken).await
+                    }
+                };
+                assert_eq!(taken.get(), batches, "{kind:?}: every batch is taken");
+                assert!(
+                    most < batches,
+                    "{kind:?}: one poll took all {batches} batches"
+                );
+                assert_eq!(
+                    *at_the_smaller.get_or_insert(most),
+                    most,
+                    "{kind:?}: the batches of one poll grew with the ready ones"
+                );
+            }
         }
     }
 }
