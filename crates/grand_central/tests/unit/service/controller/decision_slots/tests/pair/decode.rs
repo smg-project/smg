@@ -510,7 +510,10 @@ async fn each_refusal_of_the_call_is_a_busy_of_its_own_reason_and_moves_nothing(
     let whole = lease(&bed.ask(pair_frame(2, false)).await);
     let store = Arc::clone(&bed.store);
     let decodes = ["d0", "d1"].map(|name| {
-        let row = store.by_key(&format!("http://{name}:8000"));
+        let row = bed
+            .reads
+            .objects
+            .read_row_under(&format!("http://{name}:8000"));
         row.expect("a decode of the fleet").id
     });
     let file = |bed: &Bed| {

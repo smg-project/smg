@@ -85,9 +85,9 @@ fn a_registration_that_moves_the_window_starts_another_life() {
 /// is another life too.
 fn check_moved_window_is_another_life(open: Open) -> Result<(), &'static str> {
     use MembershipWriteOutcome::{Another, InPlace, Registered, Unmoved};
-    let (store, door) = open();
+    let (_, door) = open();
     let maker = Registrant::Control;
-    let row = || store.by_key(URL).ok_or("the row under the URL");
+    let row = || door.read_under(URL).ok_or("the row under the URL");
     let window = |row: &WorkerRow| row.facts.demand_facts.window;
     // The worker of the first registration. A replacement names it as the
     // object it replaces: a door holds a write against no object, and
@@ -180,7 +180,7 @@ fn check_add_again_over_another_window(open: Open) -> Result<(), &'static str> {
         let first = door.found(&maker, Precondition::Absent, bare.url(), &|standing| {
             found::facts(bare.as_ref(), standing)
         });
-        let old = store.by_key(bare.url()).ok_or("rank 0's row")?;
+        let old = door.read_under(bare.url()).ok_or("rank 0's row")?;
         assert_eq!(first, Ok(Registered(old.id)));
         assert_eq!(old.facts.demand_facts.window, stood.unwrap_or(0));
         Ok::<_, &'static str>((store, door, old))
@@ -192,19 +192,19 @@ fn check_add_again_over_another_window(open: Open) -> Result<(), &'static str> {
 
     // The row states none, or another window than the cards state now.
     for (stood, cards) in [(None, 2_048), (Some(2_048), 4_096)] {
-        let (store, door, old) = cut(stood)?;
+        let (_, door, old) = cut(stood)?;
         let ranks = both(cards);
-        let before = store.all_rows();
+        let before = door.read_all();
         assert_eq!(before.1, slice::from_ref(&old));
         for _ in 0..2 {
             assert_eq!(add(&*door, &ranks), Err(MembershipWriteRefused::Stands));
-            assert_eq!(store.all_rows(), before);
+            assert_eq!(door.read_all(), before);
         }
 
         let laid = door.found_rows(&maker, Precondition::Any, &ranks, None);
         let [zero, one] = &ranks;
-        let new = store.by_key(zero.url()).ok_or("rank 0's next life")?;
-        let other = store.by_key(one.url()).ok_or("rank 1's row")?;
+        let new = door.read_under(zero.url()).ok_or("rank 0's next life")?;
+        let other = door.read_under(one.url()).ok_or("rank 1's row")?;
         let lives = Another {
             old: old.id,
             new: new.id,
@@ -216,11 +216,11 @@ fn check_add_again_over_another_window(open: Open) -> Result<(), &'static str> {
     }
 
     // The row states the cards' window: the same add, which lays the rest.
-    let (store, door, old) = cut(Some(2_048))?;
+    let (_, door, old) = cut(Some(2_048))?;
     let ranks = both(2_048);
     let wrote = add(&*door, &ranks);
     let [_, one] = &ranks;
-    let other = store.by_key(one.url()).ok_or("rank 1's row")?;
+    let other = door.read_under(one.url()).ok_or("rank 1's row")?;
     assert_eq!(wrote, Ok(vec![Unmoved(old.id), Registered(other.id)]));
     Ok(())
 }
@@ -244,9 +244,9 @@ fn check_demand_facts_weigh_at_the_bound(open: Open) {
     // What a door with no row answers the worker's registration, beside
     // the registration of the row that stands behind the answer.
     let asked = |built: &Arc<dyn Worker>| {
-        let (store, door) = open();
+        let (_, door) = open();
         let wrote = door.found_built(&Registrant::Control, Precondition::Absent, built, None);
-        (wrote, store.by_key(URL).map(|row| Registered(row.id)))
+        (wrote, door.read_under(URL).map(|row| Registered(row.id)))
     };
     let registers = |built: &Arc<dyn Worker>| {
         let (wrote, stands) = asked(built);

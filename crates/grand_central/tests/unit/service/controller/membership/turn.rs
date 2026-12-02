@@ -111,7 +111,7 @@ fn calls_at_once_take_their_turn_at_the_door() {
             [Code::AlreadyExists; CALLERS - 1],
             "round {round}: {added:?}"
         );
-        let row = store.by_key(URL).expect("the row");
+        let row = door.objects.read_row_under(URL).expect("the row");
         assert_eq!((store.epoch(), row.revision), (1, 1), "round {round}");
 
         let patch = proto::PatchWorkerRequest {
@@ -139,7 +139,7 @@ fn calls_at_once_take_their_turn_at_the_door() {
             "round {round}: {removed:?}"
         );
         assert_eq!(
-            (store.epoch(), store.by_key(URL)),
+            (store.epoch(), door.objects.read_row_under(URL)),
             (3, None),
             "round {round}"
         );

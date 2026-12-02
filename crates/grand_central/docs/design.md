@@ -4472,25 +4472,35 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    the table. The revision an event tells is the keeper's, of the write that made the record.
 
    The record before a write is handed too: the record a change in place is laid over, a
-   removal's record, and the old life that a key's next life replaces. The store reads the
-   handed record in its own record's place, and holds it to the record's key and revision. A
-   record a write takes out is told as the keeper read it back, in the status the log last
-   told of the record. A standby's applier hands the record before its applied change the
+   removal's record, and the old life that a key's next life replaces. The store keeps no
+   record of a member its keeper writes **[built]**. It reads the handed record, and holds it
+   to the member's key and revision: the key stands in the store's index, the revision in the
+   member's entry. A record a write takes out is told as the keeper read it back, in the
+   status the log last told of the record. A standby's applier hands the record before its applied change the
    same way, read back from the object.
 
-   The table still gives an event three things until step 4:
+   The table still gives an event three things:
 
    - The first is the status the log last told of a record. A handed record is told in it,
      and a status event names it as the status its record left. It is the log's own word,
-     which the table holds for the log.
+     which the member's entry holds for the log, beside the revision its record stands at.
    - The second is for a change that a host hands the store itself through
      `MemoryStore::follow`: the record before it, and the models of a status. No product
-     code calls it. A host that keeps its records hands that record with the change
-     (`MemoryStore::follow_handed`), and the table gives such a write its status alone. A
-     keeper's status that hands no models is told the table's: a keeper hands them wherever
-     a log is told.
+     code calls it. The store keeps the records that call lays, and those of a snapshot laid
+     through `MemoryStore::restore_from` or `MemoryStore::watch_from`, and reads them back. A
+     host that keeps its records hands that record with the change
+     (`MemoryStore::follow_handed`). The store keeps none of them, and gives such a write its
+     status alone.
    - The third is the record before a standby's applied change, and the models of a status
-     it applies, where that record has no object.
+     it applies, where that record has no object: a record the store kept, written around
+     the keeper.
+
+   A member that the keeper or `MemoryStore::follow_handed` wrote takes no change through
+   `MemoryStore::follow`: the store kept no record of it, and the change is not written. A
+   status of it by that call is written where the store tells no log, and not where it tells
+   one. A snapshot through the two public calls that drops it files nothing of it, and its
+   key's session pins leave at once. Where such a snapshot holds its key again under a new
+   id, the key's session pins leave as well: the store kept no record to tell the worker by.
 
    The instant a record changed in place was admitted at, and the kind of a change in place,
    are read off the record before: a resize is told where its width differs from the laid
@@ -4502,13 +4512,11 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    hold that reads the status, and a standby's applier in its turn **[built]**. A watch that a
    synced standby serves reads those entries, and so does a watch of the leader it becomes.
 
-   While the table stands, a debug build holds the handed models to the table's record's, at
-   a status the store does not refuse first. In a controller they can differ in one window: a
-   cut is laid in two steps, the store's restore and then its objects, in one turn of the
-   keeper. A keeper's own status write takes no turn, so it can fall between the two. It then
-   names the standing object's models, where the cut's record is another history's under the
-   same id and revision. A debug build stops there, by the leader's door
-   (`MemoryStore::status_told`).
+   The store keeps no record to hold the handed models against. In a controller they can
+   differ from a cut's record in one window: a cut is laid in two steps, the store's restore
+   and then its objects, in one turn of the keeper. A keeper's own status write takes no turn,
+   so it can fall between the two. It then names the standing object's models, where the
+   cut's record is another history's under the same id and revision.
 
    A second writer is the other way to such a difference: of an object's facts, as said below,
    or of the table around the keeper.
@@ -4521,7 +4529,7 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    In a controller the
    code that keeps the objects alone writes a worker object's own facts, so the record a change
    in place writes to the table is the object's record read back whole, less its status: the
-   table keeps its own, and the object's is told behind the write. A second writer of an
+   member's entry keeps the log's, and the object's is told behind the write. A second writer of an
    object's facts in a controller would break that, as a gateway's refresh of a worker's models
    is one in a gateway.
 
@@ -4541,6 +4549,9 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    record with no object waits for a cut laid whole, and its key's registration through the keeper is
    refused until then. It is one a store took as a decided change around the keeper, or one the store took and the registry did not get.
    A standby and a watcher also lay it at the next event that tells its record and that the store takes.
+   The store takes that event where it kept the record: one written around the keeper. Of one the
+   registry did not get it kept none. A change over it comes with no record and does not fit, and
+   its follower starts again from a cut.
 
    Where a removal unwinds, in the store's write or behind it, and the store holds the record no more, the
    code that keeps the objects runs the object's end, a second time where it had begun. A fault of
@@ -4569,8 +4580,11 @@ A fact leaves the remainder when the worker object gets a field that holds it as
    entries with its own cut **[built]**: the reads by a key, of all records and of one record by
    its id are deleted with that cut. A host reads a record, and cuts a first copy, off the code
    that keeps the objects. A host that keeps none reads no record of the store. Last come the
-   store's reads of the record before a write. The
-   records themselves stay for the published copy's list of members, and go with that copy.
+   store's reads of the record before a write **[built]**: of a member its keeper writes the
+   store keeps a revision and a status, and no record. A record that `MemoryStore::follow` or a
+   public snapshot call lays stays in the store, for that call's next change. No product code
+   lays one. The members' entries stay for the published copy's list of members, and go with
+   that copy.
 
    The task is deleted
    **[built]**: the calls a record is written by are public, a host of the worker objects
