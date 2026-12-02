@@ -34,6 +34,7 @@ use openai_protocol::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{sync::Semaphore, task::yield_now};
+use tokio_util::task::AbortOnDropHandle;
 use tool_parser::types::ToolCallItem;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
@@ -382,7 +383,9 @@ where
 /// Run `work` on the blocking pool behind one of `permits`. The permit rides
 /// in the blocking closure, held until the work ends whatever happens to this
 /// future: a pass ended by another input's error, or dropped by a client
-/// gone, still counts its running jobs against the bound.
+/// gone, still counts its running jobs against the bound. A job the pool has
+/// not begun when this future is dropped is taken off the pool: the pool
+/// thread that reaches it drops it, and its permit, without running it.
 async fn pool_on<T, F>(permits: &'static Semaphore, work: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
@@ -392,10 +395,10 @@ where
         .acquire()
         .await
         .map_err(|e| anyhow!("encode semaphore closed: {e}"))?;
-    tokio::task::spawn_blocking(move || {
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
-    })
+    }))
     .await
     .map_err(|e| anyhow!("tokenizer task failed: {e}"))?
 }

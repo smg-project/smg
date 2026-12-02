@@ -3225,6 +3225,62 @@ fn a_dropped_pool_call_holds_its_permit_until_the_blocking_work_ends() {
     });
 }
 
+/// A pool call dropped while its job still waits for a thread of the
+/// blocking pool takes the job off the pool: its work never runs, and its
+/// permit comes back once the pool reaches the job.
+#[test]
+fn a_pool_call_dropped_while_its_job_waits_for_a_pool_thread_runs_nothing() {
+    static PERMITS: Semaphore = Semaphore::const_new(1);
+    let (runs, ran) = mpsc::channel::<()>();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The one thread of the pool is held, so the job waits behind it.
+        let (holds, held) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            holds.send(()).ok();
+            goes.recv_timeout(Duration::from_secs(10)).ok();
+        });
+        let mut is_held = false;
+        for _ in 0..10_000 {
+            is_held = held.try_recv().is_ok();
+            if is_held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(is_held, "the thread of the pool is held");
+        {
+            let mut call = std::pin::pin!(pool_on(&PERMITS, move || {
+                runs.send(()).ok();
+                anyhow::Ok(())
+            }));
+            // One poll takes the permit and hands the job to the pool, where
+            // it waits for the held thread; the call is dropped there.
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(PERMITS.available_permits(), 0);
+        }
+        // The call is gone. The pool runs its jobs in the order they came:
+        // once a later job has ended, the pool has reached the dropped one.
+        go.send(()).ok();
+        holder.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(10), PERMITS.acquire()).await;
+        assert!(
+            permit.is_ok(),
+            "the permit of the dropped call never came back"
+        );
+    });
+    assert!(
+        ran.try_recv().is_err(),
+        "the work ran for a call that had left"
+    );
+}
+
 /// A chat request rendered through `template`, as the preparation stage
 /// renders it: the prompt's text, or why there is none.
 fn rendered(template: Option<&str>, request: Value) -> Result<String, PromptError> {
