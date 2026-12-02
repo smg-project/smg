@@ -2005,6 +2005,53 @@ fn a_completed_post_keeps_its_id_until_its_last_rank_leaves() {
 }
 
 #[test]
+fn guarded_import_keeps_the_completed_post_during_rank_turnover() {
+    let base = "http://dp:8080";
+    for raw in ["dp:8080", base] {
+        let registry = WorkerRegistry::new();
+        let post = registry.reserve_id_for_url(raw);
+        let register_rank = |rank| {
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(base).dp_config(rank, 2).build(),
+                ))
+                .unwrap()
+        };
+        let old = register_rank(0);
+        registry.finish_reservation(raw, &post);
+        let peer = remote_state("another-peer", base, true, vec![]);
+        let peer_id = WorkerId::from_string(peer.worker_id.clone());
+
+        let check_claim = || {
+            registry.transition_test_hooks.lock().on_alias_scan = Some(|order| {
+                // Both inserting and removing a rank take the read side of this lock.
+                assert!(
+                    order.try_read().is_none(),
+                    "membership can change during the alias scan"
+                );
+            });
+            registry.on_remote_worker_state_if(&peer, |_| true);
+            assert!(registry
+                .transition_test_hooks
+                .lock()
+                .on_alias_scan
+                .is_none());
+            assert!(registry.get(&peer_id).is_none());
+            assert_eq!(registry.get_url_by_id(&post).as_deref(), Some(raw));
+        };
+        check_claim();
+        let new = register_rank(1);
+        registry.remove(&old).unwrap();
+        check_claim();
+
+        registry.remove(&new).unwrap();
+        registry.on_remote_worker_state_if(&peer, |_| true);
+        assert_eq!(registry.get_id_by_url(base), Some(peer_id));
+        assert!(registry.get_url_by_id(&post).is_none());
+    }
+}
+
+#[test]
 fn test_url_lookup_returns_none_when_only_reservation_exists() {
     let registry = WorkerRegistry::new();
     registry.reserve_id_for_url("pending:8080");

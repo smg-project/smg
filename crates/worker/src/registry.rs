@@ -192,6 +192,9 @@ type RemovalCondition<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 struct TransitionTestHooks {
     before_lock: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    /// One-shot observer for the membership scan of a completed POST alias.
+    #[cfg(test)]
+    on_alias_scan: Option<fn(&parking_lot::RwLock<()>)>,
 }
 
 /// Worker registry with model-based indexing
@@ -2757,6 +2760,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // that id and the worker's published addresses have proved free.
             let mut claims = self.url_claims.write();
             let mut retired_aliases = Vec::new();
+            let mut membership = None;
             if self.url_to_id.iter().any(|entry| {
                 let same_id = *entry.value() == worker_id;
                 let same_url = Scheme::matching_worker_urls(entry.key(), url)
@@ -2771,8 +2775,17 @@ impl<G: Generation> WorkerRegistry<G> {
                 if !claims.completed_aliases.contains(entry.key()) {
                     return true;
                 }
+                // A rank can enter a shard already visited while its predecessor leaves
+                // a later shard. Keep one membership state until the claim is decided.
+                membership.get_or_insert_with(|| self.global_membership_order.write());
                 let serves = |address: &str| {
                     self.workers.iter().any(|worker| {
+                        #[cfg(test)]
+                        if let Some(observe) =
+                            self.transition_test_hooks.lock().on_alias_scan.take()
+                        {
+                            observe(&self.global_membership_order);
+                        }
                         let base = worker
                             .metadata()
                             .spec
@@ -2788,6 +2801,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 retired_aliases.push(entry.key().clone());
                 false
             }) {
+                drop(membership);
                 drop(claims);
                 drop(_guard);
                 self.forget_lock_of_missing(&worker_id, lock);
