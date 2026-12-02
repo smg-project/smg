@@ -827,6 +827,42 @@ fn the_command_line_refuses_what_it_cannot_read() {
     assert!(refuses(&["--log-level", "loud"]));
 }
 
+/// What a start sets once says the recorder's word: a worker's gauge builds
+/// its key ahead of it and keeps its handle behind it. The word is the
+/// process's, so the case runs itself again as a process of its own, and no
+/// other case of this binary runs behind the word.
+#[test]
+fn what_a_start_sets_once_says_the_recorders_word() {
+    use std::{env, process::Command};
+
+    use smg_worker::metrics::handles::keep_handles;
+
+    const NAME: &str =
+        "service::controller::run::tests::what_a_start_sets_once_says_the_recorders_word";
+    const ALONE: &str = "SMG_GRAND_CENTRAL_START_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let this = env::current_exe().expect("this executable");
+        let child = Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the start's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        // One case ran there: a name that runs none passes too.
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    assert!(!keep_handles(), "a gauge builds its key ahead of the start");
+    super::set_once(&parse(&[]));
+    assert!(keep_handles(), "the start says the recorder's word");
+}
+
 /// A blocking call that has not returned does not hold the run's end:
 /// the serve's answer is back inside five seconds, where a dropped
 /// runtime waits on the call without end.
