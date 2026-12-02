@@ -222,7 +222,7 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - Each flag beats its own variable. A key and a key file together are refused, from any source. The key never prints.
 - The key is read only when a provider is selected. A key flag with no provider is refused.
 - The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker. A gRPC call carries no key. A worker that a `RegisterWorker` call registered is called with none.
-- A registration's first call carries no key: its reach check of `/health`, as a gateway's registration sends it. An engine must answer `/health` without the key, or it is not registered.
+- A registration's first call carries the key too: its reach check of `/health`, as a gateway's registration sends it. An engine whose `/health` asks for the key is registered.
 - The key stays in the process. No row, log, watch, snapshot or replication frame holds it.
 - Start every replica with the same key. A standby builds the object of each found worker's row with the key its own start gave. So the replica that takes the lead calls those workers with it at once, and registers none again.
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls. While such a replica leads, the load polls of those workers fail and no new one is registered.

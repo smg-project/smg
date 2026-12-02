@@ -14,7 +14,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{require_host, WorkflowHost},
-    reach::{try_grpc_reachable, try_http_reachable},
+    reach::{http_reachable_with, try_grpc_reachable},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::identity::{basic::ConnectionMode, endpoint::Endpoint};
@@ -65,18 +65,21 @@ async fn probe_http<H: WorkflowHost>(
         config.http_pool.http2,
         host.registration_settings().upstream_http2,
     );
+    // The worker's key rides on the probe, as on every later request to the
+    // worker: an engine whose health route asks for it answers.
+    let key = config.api_key.as_deref();
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
             let client = cache.get(&config.http_pool, http2)?;
-            try_http_reachable(&config.url, timeout, &client).await?;
+            http_reachable_with(&config.url, timeout, &client, key).await?;
             Ok(HttpProbe { http2, client })
         }
         HttpVersionPolicy::Negotiate => {
             let h2 = cache.get(&config.http_pool, true)?;
             let h1 = cache.get(&config.http_pool, false)?;
             let (h2_result, h1_result) = tokio::join!(
-                try_http_reachable(&config.url, timeout, &h2),
-                try_http_reachable(&config.url, timeout, &h1)
+                http_reachable_with(&config.url, timeout, &h2, key),
+                http_reachable_with(&config.url, timeout, &h1, key)
             );
             match (h2_result, h1_result) {
                 (Ok(()), _) => Ok(HttpProbe {
