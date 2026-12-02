@@ -94,9 +94,9 @@ const CLASSES: usize = (LARGEST / SMALLEST).trailing_zeros() as usize + 1;
 /// The capacity the lowest class holds idle at most, beside [`BOUND`].
 const LOWEST_BOUND: usize = 64 << 20;
 
-/// Upper bound on idle buffer capacity retained by the process-wide pool.
+/// Upper bound on idle capacity in the process-wide byte pool and float shelf.
 pub const fn idle_capacity_bytes() -> usize {
-    LOWEST_BOUND + BOUND + LARGEST
+    LOWEST_BOUND + BOUND + LARGEST + scratch::SHELF_BOUND
 }
 
 /// The idle buffers, by class.
@@ -489,6 +489,13 @@ impl Drop for Recycled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Idle float storage can coexist with a full byte pool.
+    #[test]
+    fn idle_capacity_includes_the_cross_thread_float_shelf() {
+        let byte_pool = LOWEST_BOUND + BOUND + LARGEST;
+        assert_eq!(idle_capacity_bytes() - byte_pool, scratch::SHELF_BOUND);
+    }
 
     #[test]
     fn a_length_in_range_takes_its_class_and_one_outside_is_allocated_as_before() {
