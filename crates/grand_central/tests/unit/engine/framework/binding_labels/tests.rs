@@ -137,6 +137,12 @@ fn a_label_the_view_does_not_list_and_a_pair_plan_are_refused() {
 /// So the place of such a binding is not one pick's, and both answers name
 /// the labels. A place of the same document whose binding lists none is
 /// still one pick's.
+///
+/// The engine's own short path is answered apart, and its word of the
+/// place is `None`, as before. Under the crate's own rotation, a binding
+/// that asks nothing but its labels names that path the place of its mask
+/// among the document's masks, ascending: the path cuts its list to the
+/// workers that carry the labels and picks among them.
 #[test]
 fn the_place_of_a_labelled_binding_is_not_one_picks() {
     let engine = engine_of(
@@ -160,10 +166,25 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(engine.not_alone(), Some(named));
     assert_eq!(in_the_way.to_string(), "the binding's match on labels");
     assert!(engine.alone_for("gold-1", Phase::Single).is_none());
+    let labelled = |engine: &Engine, model| {
+        let place = engine.labelled_for(model, Phase::Single);
+        place.map(|(_, at)| at)
+    };
+    assert_eq!(labelled(&engine, "gold-1"), Some(0));
 
     let plain = engine.place_for("chat-1", Phase::Single);
     assert!(matches!(plain, Place::Alone(_)), "{plain:?}");
     assert!(engine.alone_for("chat-1", Phase::Single).is_some());
+    assert_eq!(labelled(&engine, "chat-1"), None);
+
+    let two = engine_of(
+        r#"{"match":{"model":"zoned-*","labels":["zone","tier=gold"]},"profile":"turns"},
+           {"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"}"#,
+    );
+    assert_eq!(two.label_masks(), [0b01, 0b11]);
+    assert_eq!(labelled(&two, "gold-1"), Some(0));
+    assert_eq!(labelled(&two, "zoned-1"), Some(1));
+    assert_eq!(labelled(&two, "chat-1"), None);
 }
 
 /// A request that states no key is one pick's at two places whose profile
