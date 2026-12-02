@@ -3,7 +3,7 @@
 //! takes the engine-native RL routes as control calls named after them, with
 //! the route's JSON body as the call's argument, on every rank it drives.
 
-use std::{fmt, time::Duration};
+use std::{collections::HashSet, fmt, time::Duration};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -44,6 +44,25 @@ pub trait RlControlCalls: Send + Sync + fmt::Debug {
     ) -> Result<Vec<RankReply>, CallFailure>;
 }
 
+/// The kept messages a reply's message is compared with by a walk of the
+/// list. A list this long has its messages in a set beside it, so that no
+/// reply walks more of them than these.
+const WALKED_MESSAGES: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the answers took to search their kept messages, one a kept
+    /// message a walk compared and one a search of the set or an entry put
+    /// into it: for a test to count.
+    static SEARCH_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One step of a message search, counted in tests alone.
+fn search_step() {
+    #[cfg(test)]
+    SEARCH_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
 /// The route's answer from its ranks' replies: `(status, body)` in the shape
 /// the engine's HTTP route answers, 200 with `success: true` when every rank
 /// succeeded, else 400 (the route's status for `success: false`) with the
@@ -51,9 +70,31 @@ pub trait RlControlCalls: Send + Sync + fmt::Debug {
 pub(crate) fn route_answer(replies: &[RankReply]) -> (u16, Value) {
     let success = replies.iter().all(|reply| reply.success);
     let mut messages: Vec<&str> = Vec::new();
+    // The kept messages as a set, made when the list is `WALKED_MESSAGES` long.
+    let mut kept: Option<HashSet<&str>> = None;
     for reply in replies.iter().filter(|reply| success || !reply.success) {
-        if !reply.message.is_empty() && !messages.contains(&reply.message.as_str()) {
-            messages.push(&reply.message);
+        let message = reply.message.as_str();
+        if message.is_empty() {
+            continue;
+        }
+        let new = if messages.len() < WALKED_MESSAGES {
+            !messages
+                .iter()
+                .inspect(|_| search_step())
+                .any(|earlier| *earlier == message)
+        } else {
+            search_step();
+            kept.get_or_insert_with(|| {
+                messages
+                    .iter()
+                    .copied()
+                    .inspect(|_| search_step())
+                    .collect()
+            })
+            .insert(message)
+        };
+        if new {
+            messages.push(message);
         }
     }
     let status = if success { 200 } else { 400 };
