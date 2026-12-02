@@ -3,8 +3,10 @@
 //! [`PairLists::decode_stalled`], [`PairLists::decode_held`]): each side
 //! reads the places stated beside its own list, and no place of the other.
 
+use std::sync::atomic::AtomicU64;
+
 use super::*;
-use crate::engine::{decision::LiftedVeto, framework::DecisionScope};
+use crate::engine::{decision::LiftedVeto, framework::DecisionScope, view::Header};
 
 /// The places a host's vetoes mask and hold, for the prefill list and then
 /// for the decode list: what [`Host::decide_vetoed`] takes.
@@ -295,10 +297,10 @@ fn a_pairs_request_that_states_a_mask_of_its_own_is_declined_under_the_places_na
 type Seen = Arc<Mutex<Vec<(u32, bool)>>>;
 
 /// A filter of a host's own build that opens a scope over its side's rows,
-/// as a plugin's stage does. It keeps every row and notes the vetoes the
-/// rows themselves carried.
+/// as a plugin's stage does. It keeps every row, notes the vetoes the rows
+/// themselves carried and counts the decisions that open its scope.
 #[derive(Debug)]
-struct Shown(Seen);
+struct Shown(Seen, Arc<AtomicU64>);
 
 impl Filter for Shown {
     fn name(&self) -> &'static str {
@@ -316,6 +318,7 @@ impl Filter for Shown {
 
 impl DecisionScope for Shown {
     fn open(&self, _: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        self.1.fetch_add(1, Ordering::Relaxed);
         let doubted = rows.iter().filter(|row| row.health.stalled);
         let bits = doubted.map(|row| (row.position, row.health.breaker_open));
         *self.0.lock() = bits.collect();
@@ -331,7 +334,9 @@ fn showing(side: &str) -> (Host, Seen) {
     let kept = Arc::clone(&seen);
     let mut catalog = StageRegistry::builtin();
     catalog
-        .filter("shown-rows", move || Box::new(Shown(Arc::clone(&kept))))
+        .filter("shown-rows", move || {
+            Box::new(Shown(Arc::clone(&kept), Arc::default()))
+        })
         .expect("a free filter name");
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = presets.expect("the pair presets");
@@ -418,4 +423,109 @@ fn a_prefill_side_that_shows_its_rows_is_handed_its_mask_in_them() {
     let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], masked);
     assert_eq!(host.picked(&again).0, 0);
     assert_eq!(shown(), []);
+}
+
+/// [`showing`] under a canary: two prefills and three decodes under the
+/// round-robin pair document, whose binding names a canary by a header.
+/// The canary's profile of `side` is the side's own with the stage that
+/// shows its rows, and the other side keeps the binding's own profile.
+/// The host's catalog says that it hands a later decode its pair's first
+/// decision. Beside the host: what the stage's scope was last shown, and
+/// the decisions that opened it.
+fn showing_under_a_canary(side: &str) -> (Host, Seen, Arc<AtomicU64>) {
+    let (seen, opened) = (Seen::default(), Arc::<AtomicU64>::default());
+    let (kept, counted) = (Arc::clone(&seen), Arc::clone(&opened));
+    let mut catalog = StageRegistry::builtin().following_first_decisions();
+    catalog
+        .filter("shown-rows", move || {
+            Box::new(Shown(Arc::clone(&kept), Arc::clone(&counted)))
+        })
+        .expect("a free filter name");
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = presets.expect("the pair presets");
+    document.generation = 3;
+    document.view.headers.insert(0, "x-canary".to_owned());
+    let mut next = document.profiles[side].clone();
+    next.filter.push("shown-rows".into());
+    document.profiles.insert("zz-next".to_owned(), next);
+    let canary = serde_json::json!({
+        "profiles": { side: "zz-next" },
+        "header": { "name": "x-canary" },
+    });
+    document.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{side}");
+    let digest = document.digest().expect("a digest");
+    let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
+    let spec = spec.expect("a valid document");
+    (Host::under((spec, Arc::default()), 2, 3), seen, opened)
+}
+
+/// A side whose canary's profile shows its rows is handed its mask in the
+/// rows, as a side whose own profile does. The engine opens the scope of
+/// the profile that decides a side, and the binding's place says that a
+/// decision of it shows its rows where its canary's profile does. So a
+/// pair the canary takes, by the header its request carries, opens that
+/// scope once over its side's list, with the side's veto in the rows, and
+/// no target names a masked worker. A pair the canary leaves opens no
+/// scope: the binding's own profiles decide it beside the mask. The decode
+/// asked again follows the header of its own request. It opens the scope
+/// of the canary's decode profile, and none of its prefill profile: that
+/// side ran. `bits` are the vetoes of `side` as its rows carry them.
+fn handed_its_mask_under_a_canary(side: &str, bits: &[(u32, bool)]) {
+    let carried = [Header {
+        name: 0,
+        value: "on",
+    }];
+    let free = Constraints::default();
+    // The first worker of each list is masked, and the third decode is
+    // under a hold.
+    let vetoes: Vetoes<'_> = [[&[0], &[]], [&[0, 2], &[2]]];
+    let (host, seen, opened) = showing_under_a_canary(side);
+    let said = || {
+        (
+            opened.swap(0, Ordering::Relaxed),
+            std::mem::take(&mut *seen.lock()),
+        )
+    };
+    let mut named_by = ([false; 2], [false; 3]);
+    for seed in 0..8 {
+        let taken = RequestFacts {
+            seed,
+            headers: &carried,
+            ..facts()
+        };
+        let first = host.decide_stated(&OPEN, (taken, None), free, [None; 2], vetoes);
+        note(&mut named_by, &first);
+        assert_eq!(said(), (1, bits.to_vec()), "seed {seed}");
+        let left = host.decide_vetoed(&OPEN, (seed, None), free, [None; 2], vetoes);
+        note(&mut named_by, &left);
+        assert_eq!(said(), (0, vec![]), "seed {seed}: its own");
+    }
+    assert_eq!(named_by, ([false, true], [false, true, false]));
+    // The decode asked again behind the second prefill, for a pair the
+    // canary takes and for one it leaves.
+    let held = prefill_alone(worker_id(host.prefills[1].as_ref()));
+    let taken = RequestFacts {
+        seed: 1,
+        headers: &carried,
+        ..facts()
+    };
+    let again = host.decide_stated(&OPEN, (taken, Some(&held)), free, [None; 2], vetoes);
+    assert_eq!(host.picked(&again), (1, 1));
+    let decode = side == "decode";
+    let shown = if decode { bits.to_vec() } else { vec![] };
+    assert_eq!(said(), (u64::from(decode), shown));
+    let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], vetoes);
+    assert_eq!(host.picked(&again), (1, 1), "its own");
+    assert_eq!(said(), (0, vec![]), "its own");
+}
+
+#[test]
+fn a_prefill_side_whose_canarys_profile_shows_its_rows_is_handed_its_mask_in_them() {
+    handed_its_mask_under_a_canary("prefill", &[(0, false)]);
+}
+
+#[test]
+fn a_decode_side_whose_canarys_profile_shows_its_rows_is_handed_its_mask_in_them() {
+    handed_its_mask_under_a_canary("decode", &[(0, false), (2, true)]);
 }

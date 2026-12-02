@@ -752,7 +752,7 @@ impl Engine {
         for (entry, asks) in self.takers(model, phase) {
             if let Some(index) = profile_index(&entry.binding, phase) {
                 let own = self.place_reads(entry, index, phase);
-                let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), own);
+                let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), phase, own);
                 let asked = asks.map_or(Needs::NONE, RequestMatch::needs);
                 reads = (reads.0.or(needs).or(asked), Marks(reads.1 .0 | marks.0));
                 named |= entry.override_allowed;

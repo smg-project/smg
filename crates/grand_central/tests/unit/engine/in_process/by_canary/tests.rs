@@ -1224,39 +1224,51 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
     assert_eq!(answer("cache_aware", &alone, "cache_aware", &alone), None);
 }
 
-/// A pair's canary profile shows its rows to no plugin yet. The validator
-/// refuses one that would by its side's path, on either side, and takes
-/// the same profile less the stage.
+/// A pair's canary profile may show its rows to a plugin, on either side.
+/// The validator takes one that does, as it takes the same profile less
+/// the stage. The binding's place then says that a decision of that side
+/// shows its rows: a pair the canary takes is decided by that profile, and
+/// its host writes the side's rows for the decision. The canary's prefill
+/// profile says so at the decode's phase too, as a canary's first profile
+/// does at every phase. Its decode profile says so at the decode's phase
+/// alone: it is shown no prefill. A canary whose profiles show nothing
+/// leaves the word unsaid.
+///
+/// A canary that names the prefill side alone leaves the decode side to
+/// the binding's own profile. Where that profile shows its rows, the
+/// prefill's phase still says nothing: such a spec is answered as it was
+/// before a canary's profile could show its rows.
 #[test]
-fn a_pairs_canary_profile_that_shows_its_rows_is_refused_by_its_sides_path() {
+fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
     let (stages, ..) = shown_stages();
     let stages = stages.following_first_decisions();
-    let answer = |side: &str, shows: bool| {
+    // The word at the prefill's phase and at the decode's, under the
+    // `least_load` pair whose canary names a copy of the profile of
+    // `side`. The profile `shows` names holds the stage that shows its rows.
+    let said = |side: &str, shows: Option<&str>| {
         let document = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = document.expect("the pair presets");
-        let mut next = document.profiles[side].clone();
-        if shows {
-            next.filter.push("shown".into());
-        }
+        let next = document.profiles[side].clone();
         document.profiles.insert("zz-next".into(), next);
+        if let Some(shows) = shows {
+            let profile = document.profiles.get_mut(shows);
+            profile.expect("a profile").filter.push("shown".into());
+        }
         let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(share).ok();
         assert!(document.bindings[0].canary.is_some());
         document.generation = 1;
-        match AppliedSpec::validate_in(&document, &stages, &[]) {
-            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
-            Ok(_) => None,
-            Err(other) => panic!("refused as {other:?}"),
-        }
+        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+        let spec = spec.unwrap_or_else(|refused| panic!("{side}: {refused}"));
+        [Phase::Prefill, Phase::Decode].map(|phase| spec.engine().reads_for(MODEL, phase).1)
     };
+    assert_eq!(said("prefill", Some("zz-next")), [true, true]);
+    assert_eq!(said("decode", Some("zz-next")), [false, true]);
     for side in ["prefill", "decode"] {
-        let refused = Some((
-            format!("bindings[0].canary.profiles.{side}"),
-            "a canary profile that shows its rows to a plugin",
-        ));
-        assert_eq!(answer(side, true), refused, "{side}");
-        assert_eq!(answer(side, false), None, "{side}");
+        assert_eq!(said(side, None), [false; 2], "{side}");
     }
+    // The binding's own decode profile shows its rows.
+    assert_eq!(said("prefill", Some("decode")), [false, true]);
 }
 
 /// Under a document that matches by a fact of the request, a request is

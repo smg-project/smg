@@ -8882,10 +8882,12 @@ impl Engine {
     /// that also pairs, the word carries the pair's decode side too, as the
     /// needs do, and for an encode decision the encode side of its `epd`
     /// pair. It carries the binding's canary profile too: a request of the
-    /// binding may be that profile's. And it carries the shadow profile
-    /// the binding names for the phase, a single's or a side's of a pair:
-    /// a shadow reads the rows its live decision read. Written rows are
-    /// the safe side.
+    /// binding may be that profile's. A pair's canary holds a profile a
+    /// side: the prefill side's word carries its prefill profile, and the
+    /// decode side's word its profile of either side. And it carries the
+    /// shadow profile the binding names for the phase, a single's or a
+    /// side's of a pair: a shadow reads the rows its live decision read.
+    /// Written rows are the safe side.
     ///
     /// The last word says whether that profile holds a stage that may
     /// refuse a request by a report of leases
@@ -8935,7 +8937,7 @@ impl Engine {
                 } else {
                     marks
                 };
-                let reads = self.with_canary_reads(entry.canary.as_ref(), (needs, marks));
+                let reads = self.with_canary_reads(entry.canary.as_ref(), phase, (needs, marks));
                 if entry.override_allowed {
                     self.with_every_profile(reads)
                 } else {
@@ -9320,7 +9322,7 @@ impl Engine {
                 marks
             };
             let reads = (needs.or(self.shadow_needs(binding, side)), marks);
-            let reads = self.with_canary_reads(entry.canary.as_ref(), reads);
+            let reads = self.with_canary_reads(entry.canary.as_ref(), side, reads);
             if entry.override_allowed && side == Phase::Decode {
                 Some(self.with_every_profile(reads))
             } else {
