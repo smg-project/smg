@@ -532,7 +532,10 @@ impl LogprobRowsText {
         // The text ends in the list's closing bracket: the rows take its place.
         self.text.truncate(self.text.len().saturating_sub(1));
         for row in rows {
-            self.push_row(row);
+            if self.text.len() > 1 {
+                self.text.extend_from_slice(b",");
+            }
+            push_json(FrameSink(&mut self.text), row);
         }
         self.text.extend_from_slice(b"]");
     }
