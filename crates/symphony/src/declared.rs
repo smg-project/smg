@@ -119,6 +119,23 @@ impl Declared {
         }
         Kind::of(root, schema)
     }
+
+    /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
+    /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
+    /// one.
+    pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
+        let Some(root) = self.schema(function) else {
+            return false;
+        };
+        let mut schema = root;
+        for segment in path {
+            match below(root, schema, segment) {
+                Some(next) => schema = next,
+                None => return false,
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +173,26 @@ mod tests {
         assert_eq!(declared.kind("count", "query"), Some(Kind::Integer));
         assert_eq!(declared.kind("count", "limit"), None);
         assert_eq!(declared.kind("missing", "query"), None);
+    }
+
+    #[test]
+    fn a_declared_value_is_found_at_its_path_whatever_its_kind() {
+        let declared = Declared::of(&[tool(
+            "f",
+            value!({
+                "flag": {"type": "boolean"},
+                "o": {"type": "object", "properties": {"k": {"type": "number"}}},
+            }),
+        )]);
+        assert!(
+            declared.declares_at("f", &["flag"]),
+            "a boolean declares no kind"
+        );
+        assert_eq!(declared.kind_at("f", &["flag"]), None);
+        assert!(declared.declares_at("f", &["o", "k"]));
+        assert!(!declared.declares_at("f", &["o", "missing"]));
+        assert!(!declared.declares_at("f", &["missing"]));
+        assert!(!declared.declares_at("g", &["flag"]));
     }
 
     #[test]

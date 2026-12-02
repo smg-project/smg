@@ -515,6 +515,49 @@ impl Assembler {
         self.after_separator = false;
     }
 
+    /// Whether an opening tag of `key` ends the innermost element where it stands, instead of
+    /// being its text: the element is a string the tool declares, its text begun; the
+    /// template's separator stands right before the tag, which the template never writes inside
+    /// a value; and `key` names a parameter the tool declares beside the string, in the object
+    /// around it, other than the string's own. Decided at the tag, so the string's bytes already
+    /// streamed stand as they are. A string with no text yet, or under a list, reads the tag as
+    /// its text as before.
+    fn at_a_siblings_tag(&self, key: &str, declared: &Declared) -> bool {
+        let Some((string, around)) = self.open.split_last() else {
+            return false;
+        };
+        let declared_string = matches!(
+            string.shape,
+            Shape::Leaf(Leaf {
+                kind: Some(Kind::String | Kind::NullableString),
+                ..
+            })
+        );
+        if !declared_string || !self.after_separator || string.key == key {
+            return false;
+        }
+        self.declares_beside(around, key, declared)
+    }
+
+    /// Whether the tools declare `key` in the object `around` stands for (the arguments object
+    /// when it is empty), the sibling of the string open below it. A schema walk, asked only of
+    /// a separator-led tag inside a declared string, so it stays out of every tag's path.
+    #[inline(never)]
+    fn declares_beside(&self, around: &[Element], key: &str, declared: &Declared) -> bool {
+        if around
+            .last()
+            .is_some_and(|parent| !matches!(parent.shape, Shape::Object))
+        {
+            return false;
+        }
+        let Some(function) = self.function.as_deref() else {
+            return false;
+        };
+        let mut path: Vec<&str> = around.iter().map(|element| element.key.as_str()).collect();
+        path.push(key);
+        declared.declares_at(function, &path)
+    }
+
     /// An opening tag: inside a leaf it is the leaf's text; under an element with no child yet
     /// it makes that element a container or a leaf, by what the tool declares there, or, with no
     /// declaration, by whether the template's separator came before it (the template writes the
@@ -524,8 +567,17 @@ impl Assembler {
     /// from its own tag to the call's end ([`Self::close`]): the prefix parser would refuse the
     /// nesting, so the fragments stop where they are still a prefix it takes, as the JSON syntax
     /// stops at the bracket it cannot take; nothing of the element's member is written, so the
-    /// containers above it close whole at the end without it.
-    fn open_tag(&mut self, key: &str, bytes: String, declared: &Declared, out: &mut Events) {
+    /// containers above it close whole at the end without it. Inside a string the tool declares,
+    /// the tag of a parameter declared beside it closes the string first
+    /// ([`Self::at_a_siblings_tag`]).
+    fn open_tag(&mut self, key: &str, mut bytes: String, declared: &Declared, out: &mut Events) {
+        if self.at_a_siblings_tag(key, declared) {
+            // The model left the string open, and the next parameter's tag closes it: the tag's
+            // bytes stand behind the closing quote, and the tag opens that parameter.
+            super::left_open(MalformedReason::OpenAtASiblingsTag, out);
+            self.close_element(&bytes, declared, out);
+            bytes.clear();
+        }
         match self.open.last().map(|element| element.shape) {
             Some(Shape::Leaf(_)) => {
                 self.leaf_text(Cow::Owned(bytes), out);

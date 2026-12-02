@@ -284,6 +284,16 @@ malformed_reasons! {
     /// JSON. The marker is the model's own end of the call, so the value's bytes are complete, as
     /// at the stop. The event carries no bytes and stands before the closing quote.
     OpenAtTheMarker => "a string value left open at the call's closing marker",
+    /// A string value of the XML syntax that the model left open at the opening tag of a
+    /// parameter the tool declares beside it, behind the template's separator: the value's
+    /// closing tag never came, the next parameter's did. The template writes the separator
+    /// before every tag of its own and never inside a value, so the tag is structure: the
+    /// string is closed there, its closing quote with the tag's bytes behind it, and the tag
+    /// opens that parameter. Every byte the model wrote is in the call, and the call stays
+    /// whole. The event carries no bytes and stands before the closing quote. The reason is its
+    /// own so that the rate of the reading can be counted: had the model meant the tag as the
+    /// string's text, the string ends early.
+    OpenAtASiblingsTag => "a string value left open at the tag of a parameter declared beside it",
 }
 
 impl std::fmt::Display for MalformedReason {
