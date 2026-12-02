@@ -2325,13 +2325,17 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// leased, and never of one that is: a leased walk pays nothing for it. A
 /// walk that takes no target owes none: nothing was sent.
 ///
+/// The decision is read in the room its call keeps it in. A walk writes it
+/// nowhere but into a lease's guard: the placement's, or the one a
+/// decision given up is released through.
+///
 /// # Errors
 ///
 /// The decision's shed or its queue ([`picked`]).
 #[inline]
 pub(super) fn walk<'a>(
     engine: Loaded<'static, '_>,
-    decided: DecideOutcome,
+    decided: &DecideOutcome,
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
@@ -2358,7 +2362,7 @@ pub(super) fn walk<'a>(
 )]
 pub(super) fn walk_naming_side<'a>(
     engine: Loaded<'static, '_>,
-    decided: DecideOutcome,
+    decided: &DecideOutcome,
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
@@ -2421,12 +2425,12 @@ pub(super) fn walk_naming_side<'a>(
 /// release hear it. A decision that is not leased owes nothing.
 pub(super) fn give_up(
     engine: &'static InProcess,
-    decided: DecideOutcome,
+    decided: &DecideOutcome,
     later: bool,
     now: Instant,
 ) {
     if decided.lease.is_some() {
-        DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now)
+        DecisionGuard::holding(engine, GatewayId::LOCAL, decided.copied(), later, now)
             .released(ReleaseReason::CommitFailed, now);
     }
 }
@@ -2957,7 +2961,7 @@ fn raise(
     decided: Result<(Option<AlonePick>, Option<Instant>), DecisionRefused>,
 ) -> ! {
     if let (Some((outcome, later)), Ok((_, dated))) = (whole, decided) {
-        give_up(engine, outcome, later, dated.unwrap_or_else(Instant::now));
+        give_up(engine, &outcome, later, dated.unwrap_or_else(Instant::now));
     }
     resume_unwind(panic)
 }
@@ -3153,8 +3157,11 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
         }
         None => {
             // The pass writes its decision ahead of every answer but a
-            // place.
-            let Some((decided, later)) = whole else {
+            // place. The walk reads it in this room: taken out of it, the
+            // decision was copied once more on every road. The walk makes
+            // the one guard of it ([`DecideOutcome::copied`]): nothing
+            // behind the walk makes another of this room.
+            let Some((decided, later)) = &whole else {
                 return Err(Unplaced::Refused(DecisionRefused::Faulted));
             };
             let (key, sent) = (made.key(), made.sent.get());
@@ -3171,7 +3178,7 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
                 }
             };
             let missed = &mut call.missed;
-            let taken = walk(engine, decided, later, now, missed, owes, |target| {
+            let taken = walk(engine, decided, *later, now, missed, owes, |target| {
                 let worker = at(target.position);
                 // The lookup's answer stands for a target it asked.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {

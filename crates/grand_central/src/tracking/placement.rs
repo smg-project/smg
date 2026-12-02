@@ -617,7 +617,8 @@ impl Placement<'_> {
     /// answered them at `now`
     /// ([`Decided::Whole`](crate::engine::Decided::Whole)), and the workers
     /// its host read at that target's positions in its lists, `decode` for
-    /// a pair.
+    /// a pair. The answer is read in the room its call keeps it in: the
+    /// one place it is written to from there is a lease's guard.
     ///
     /// A lease the answer carries is held from here, under the gateway of
     /// the engine's own process, and its dispatch names `index`
@@ -650,7 +651,7 @@ impl Placement<'_> {
     )]
     pub(crate) fn taken(
         engine: Loaded<'static, '_>,
-        decided: DecideOutcome,
+        decided: &DecideOutcome,
         later: bool,
         now: Instant,
         index: usize,
@@ -677,10 +678,20 @@ impl Placement<'_> {
         // freed there. The walk that places a request is refused nothing
         // here: it hands an index it read off the pick.
         let leased = decided.lease.is_some();
-        let mut held = Held(leased.then(|| {
+        let mut held = Held(if leased {
             let (door, gateway) = (engine.object, GatewayId::LOCAL);
-            Box::new(DecisionGuard::holding(door, gateway, decided, later, now))
-        }));
+            // The guard's room is taken first and the guard written into
+            // it, the decision out of its call's room: made as a value and
+            // boxed behind, the guard was written twice, behind the
+            // decision's own way out of that room. No closure holds the
+            // decision ahead of the test: one that stands out of line is
+            // handed it as a copy on every road.
+            let room = Box::new_uninit();
+            let guard = DecisionGuard::holding(door, gateway, decided.copied(), later, now);
+            Some(Box::write(room, guard))
+        } else {
+            None
+        });
         let (profile, target) = (profile?, target?);
         let encoders = match held.guard_mut() {
             Some(held) => {

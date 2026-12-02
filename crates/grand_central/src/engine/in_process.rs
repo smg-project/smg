@@ -1644,7 +1644,7 @@ impl Loaded<'_, '_> {
         let (loads, late) = (read.snapshot(), Some(made));
         let unmade = single::Unmade;
         let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
-        *whole = Some((single::issued_bare(self, decision, &request, now), false));
+        single::issued_bare(self, decision, &request, now, whole);
         sample::whole(self, made, &request, now, whole.as_ref(), None);
     }
 
@@ -1751,8 +1751,7 @@ impl Loaded<'_, '_> {
             // The lease states the text's two lengths: the one place a
             // plain request's text is passed over, for its characters.
             let text = (maker.prompt_chars(), maker.prompt_bytes());
-            if let Some(decided) = single::noted(self, pick, members, plain, text, now) {
-                *whole = Some((decided, false));
+            if single::noted(self, pick, members, plain, text, now, whole) {
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
             }
@@ -1779,7 +1778,12 @@ impl Loaded<'_, '_> {
                     sample::whole(self, maker, &request, now, whole.as_ref(), Some(said));
                     return Ok(None);
                 }
-                decision
+                // Issued where it stands, and written into its caller's
+                // room once: as this arm's value the decision was copied
+                // out of the arm, into its outcome and into that room.
+                single::issued_into(self, decision, &request, now, later, whole);
+                sample::whole(self, maker, &request, now, whole.as_ref(), None);
+                return Ok(None);
             }
             // A pair is decided at its prefill, over its host's two
             // lists. An encode request's three hand its pair's two: a
