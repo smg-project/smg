@@ -248,7 +248,7 @@ impl EncoderInput {
     }
 
     /// Elements in all.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.shape().iter().product()
     }
 
@@ -1219,15 +1219,6 @@ pub enum ModelSpecificValue {
 }
 
 impl ModelSpecificValue {
-    /// Create a 1D unsigned int tensor from a vector.
-    pub fn uint_1d(data: Vec<u32>) -> Self {
-        let len = data.len();
-        Self::UintTensor {
-            data,
-            shape: vec![len],
-        }
-    }
-
     /// Create a 1D int tensor from a vector.
     pub fn int_1d(data: Vec<i64>) -> Self {
         let len = data.len();

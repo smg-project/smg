@@ -595,7 +595,7 @@ pub(crate) fn to_tensor_then_normalize_table(mean: &[f64; 3], std: &[f64; 3]) ->
 /// (`12.5 -> 12`, `13.5 -> 14`), unlike Rust's `f64::round()` which rounds
 /// half away from zero.
 #[inline]
-pub fn round_half_to_even(x: f64) -> f64 {
+pub(crate) fn round_half_to_even(x: f64) -> f64 {
     let rounded = x.round();
     // Check if we're exactly at a .5 case
     if (x - x.floor() - 0.5).abs() < 1e-9 {
@@ -4302,7 +4302,11 @@ fn trails_generic(avx2_rows: bool, grey: bool, pixels: u64) -> bool {
 
 /// The torchvision `uint8` BICUBIC resize of [`resize_bicubic_torch_aa_rgb`]
 /// for a decoded image.
-pub fn resize_bicubic_torch_aa(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
+pub(crate) fn resize_bicubic_torch_aa(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
         &data,

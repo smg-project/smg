@@ -382,7 +382,7 @@ impl VideoClip {
         Self::new_rgb_with_sample_fps(rgb_video, raw_bytes, source, hash, 2.0)
     }
 
-    pub fn new_rgb_with_sample_fps(
+    pub(crate) fn new_rgb_with_sample_fps(
         rgb_video: DecodedRgbVideo,
         raw_bytes: bytes::Bytes,
         source: VideoSource,
@@ -801,7 +801,7 @@ pub struct PromptReplacement {
 }
 
 impl PromptReplacement {
-    pub fn repeated(
+    pub(crate) fn repeated(
         modality: Modality,
         placeholder_token: &str,
         token_id: TokenId,
@@ -859,7 +859,7 @@ impl PromptReplacement {
     /// placeholder and should be included in its reported range. See
     /// [`Self::structural_prefix`].
     #[must_use]
-    pub fn with_structural_prefix(mut self, n: usize) -> Self {
+    pub(crate) fn with_structural_prefix(mut self, n: usize) -> Self {
         self.structural_prefix = n;
         self
     }
