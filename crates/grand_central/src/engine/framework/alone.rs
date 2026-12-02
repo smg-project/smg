@@ -163,6 +163,14 @@ enum OnePick {
     /// the profile: no sessions rule, no shadow, no canary, no label and
     /// no fact of the request in its `match`.
     Unread(InTheWay),
+    /// Every request, among the workers that carry the binding's labels:
+    /// nothing but the labels stands in the way, and the profile's picker
+    /// is the crate's own rotation, which turns the set it is handed. The
+    /// call that places a request cuts its list to those workers first
+    /// and picks among them, ahead of the request's making. The labels
+    /// stand in the way of a caller that asks for picks of a picker alone:
+    /// its pick is made over every worker it hands.
+    Labelled(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
 }
@@ -322,6 +330,11 @@ impl Engine {
     /// asks nothing beside the profile ([`OnePick::Unread`]). The place's
     /// whole decision stays what decides it. That path makes no request
     /// for it.
+    ///
+    /// A place where the binding's labels alone stand in the way, under
+    /// the crate's own rotation ([`OnePick::Labelled`]), is answered apart
+    /// ([`Self::labelled_for`]): it reads `None` here, as before, so the
+    /// short path is the one it was.
     #[cfg(feature = "in-process")]
     pub(crate) fn alone_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, AloneAsks)> {
         let place = self.named(model, phase).ok()?;
@@ -332,8 +345,27 @@ impl Engine {
             OnePick::NoKeyByPicker(_) => Some((profile, AloneAsks::SessionKeyByPicker)),
             OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
             OnePick::Unread(_) => Some((profile, AloneAsks::Bare)),
-            OnePick::No(_) => None,
+            OnePick::Labelled(_) | OnePick::No(_) => None,
         }
+    }
+
+    /// The place of `model` and `phase` where nothing but its binding's
+    /// labels stands between it and one pick, under the crate's own
+    /// rotation ([`OnePick::Labelled`]): the place's profile, and the place
+    /// of the binding's mask among the document's masks
+    /// ([`Self::label_masks`]), the order a list keeps its cuts in. The
+    /// call that places a request takes the next turn of that cut, for a
+    /// request it states itself. `None` for any other place, and for a
+    /// mask past the 256th of a document: the request is made.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn labelled_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, u8)> {
+        let place = self.named(model, phase).ok()?;
+        let OnePick::Labelled(_) = self.one_pick(place) else {
+            return None;
+        };
+        let mask = self.labels_at(place.at);
+        let at = self.label_masks().iter().position(|&held| held == mask)?;
+        Some((AloneProfile(place.index), u8::try_from(at).ok()?))
     }
 
     /// The picker of the assignment `random`: a sessions rule of that
@@ -397,6 +429,20 @@ impl Engine {
         self.places()
             .filter(|place| place.phase == Phase::Single)
             .all(|place| self.in_the_way(place).is_none())
+    }
+
+    /// Whether one pick decides a single place the document names among
+    /// the workers that carry its binding's labels: nothing but the labels
+    /// stands in the way, under the crate's own rotation
+    /// ([`OnePick::Labelled`], [`Self::labelled_for`]). The engine of a
+    /// gateway's own process asks it once, where a document is put in
+    /// force: under a document that names no such place the call that
+    /// places a request asks no labelled pick.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn picks_labelled(&self) -> bool {
+        self.places()
+            .filter(|place| place.phase == Phase::Single)
+            .any(|place| matches!(self.one_pick(place), OnePick::Labelled(_)))
     }
 
     /// The picker of `profile`, an alone place this document answered
@@ -508,6 +554,7 @@ impl Engine {
             | OnePick::NoKeyByPicker(in_the_way)
             | OnePick::NoRingKey(in_the_way)
             | OnePick::Unread(in_the_way)
+            | OnePick::Labelled(in_the_way)
             | OnePick::No(in_the_way) => Some(in_the_way),
         }
     }
@@ -557,6 +604,14 @@ impl Engine {
     /// request of it is held to the workers that carry them as a request
     /// made, and one pick, or a decision of no request made, would step
     /// past them ([`Self::asks_more_of_a_keyless_request`]).
+    ///
+    /// A binding that asks nothing but its labels, under the crate's own
+    /// rotation, is answered apart ([`OnePick::Labelled`]). One pick of a
+    /// caller's own is still made over every worker it hands, so the
+    /// labels stand in its way. The call that places a request cuts the
+    /// list to the labelled workers first and takes the next turn of their
+    /// rotation, which a whole decision held to them turns too while it
+    /// keeps them all. A host's own maker makes its request, as before.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -607,7 +662,17 @@ impl Engine {
             return OnePick::No(InTheWay::Canary);
         }
         if self.labels_at(place.at) != 0 {
-            return OnePick::No(InTheWay::Labels);
+            // The crate's own rotation turns the set it is handed, and a
+            // whole decision held to the labelled workers turns that set
+            // too: the placing call takes the next turn of that rotation.
+            let rotation = self.set_turns.get(usize::from(place.index));
+            let turns = rotation.is_some_and(|turns| *turns);
+            let alone = binding.plan == Plan::Single && !self.asks_at(place.at);
+            return if turns && alone {
+                OnePick::Labelled(InTheWay::Labels)
+            } else {
+                OnePick::No(InTheWay::Labels)
+            };
         }
         if self.asks_at(place.at) {
             OnePick::No(InTheWay::RequestMatch)

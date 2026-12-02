@@ -403,7 +403,8 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - Each entry is a selector that `view.labels` lists, written the same way. A worker must carry every one.
 - Where no worker of the request's list carries them, the request is shed with no endpoint. The shed names `binding-labels`, and a worker that registers with the labels takes the next request.
 - A request the engine declines for a subset hint or for its wires is declined ahead of that shed. A list of no worker is shed as under any binding.
-- The engine makes a whole decision for such a binding's requests. A host that asks for one pick of a picker gets none for it.
+- The engine makes a whole decision for such a binding's requests, with one exception. A host that asks for one pick of a picker gets none for it.
+- The exception: under `round-robin`, a binding that states nothing but its labels is decided by one pick among the workers that carry them, the next turn of their rotation. The call that places a request takes it. A host's own maker, the standalone service's too, gets a whole decision.
 - A request that names its worker by a number counts every worker, the ones the labels leave out too. A number that reaches one of those is shed.
 - A binding under `pd-pair` or `epd` that lists labels is refused.
 - The standalone service takes the field. The SMG gateway does not hold labels yet: it refuses the field by its path, in a spec the service pushes too.

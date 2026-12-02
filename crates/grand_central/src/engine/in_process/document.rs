@@ -135,6 +135,17 @@ pub(in crate::engine) struct InForce {
     /// held to the workers that carry its binding's labels ahead of its
     /// decision ([`super::binding_labels::decide`]).
     pub(super) holds_labels: bool,
+    /// Whether one pick decides a labelled place of the document for a
+    /// request the engine's own call states
+    /// ([`single::labelled`](super::single::labelled)): a single place
+    /// where nothing but its binding's labels stands in the way, under the
+    /// crate's own rotation
+    /// ([`Engine::picks_labelled`](crate::engine::Engine::picks_labelled)),
+    /// and a document that takes no word on a lease and keeps no sample
+    /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
+    /// once, here: under any other document a request made pays one test
+    /// of this word.
+    pub(super) picks_labelled: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), or a binding of it holds its workers to labels
@@ -352,6 +363,7 @@ impl InForce {
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             holds_labels,
+            picks_labelled: !leases_or_samples && engine.picks_labelled(),
             asks_ahead: needs.signal_cells || holds_labels,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,

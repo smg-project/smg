@@ -215,8 +215,14 @@ A binding may list labels of the view in its match (`match.labels`). They choose
 binding takes the requests its other fields take. The engine over worker lists holds each one to
 the workers whose rows carry every label, as places of the request (`Constraints::places`), behind
 the one call the function that decides a made single request makes and ahead of every way that
-decision runs (`engine/in_process/binding_labels.rs`). Such a request is always made: no short
-answer of the engine takes it. A list asks the labels' word of a request where a binding its
+decision runs (`engine/in_process/binding_labels.rs`). Such a request is made, but for one
+place. A binding that asks nothing but its labels, under the crate's own rotation, is decided by
+one pick where the call that places a request states it (`InProcess::place`): the next turn of
+the list's cut, a rotation that a whole decision held to those workers turns too while it keeps
+them all. A turn that lands on a worker out of service is left to a pass over the cut. The pick
+keeps no record, so a document that keeps a sample or takes a word on a lease has the request
+made. A host's own maker makes its request too, as before, and so does the standalone service,
+which decides each frame whole. A list asks the labels' word of a request where a binding its
 model's requests can take lists a label, and of no other (`Engine::holds_labels_for`). A list cuts
 the places of each binding's mask once
 (`PoolRecords::carrying_among`). A request none of whose workers carries the labels is shed with

@@ -320,6 +320,10 @@ type ShadowWord = (u32, ShadowRows);
 /// ahead of that decision ([`AloneAsks`]).
 type AloneWord = (AloneProfile, AloneAsks);
 
+/// A labelled place as a list keeps it ([`PoolMembers::labelled`]): its
+/// profile, and the place of the list's cut for its binding's mask.
+type LabelledWord = (AloneProfile, u8);
+
 /// The document's word of the second profile a binding names.
 #[derive(Clone, Copy, Debug)]
 enum Second<'a> {
@@ -384,6 +388,9 @@ pub(crate) struct PoolMembers {
     /// The model of the list's first single request and what one pick
     /// decides of that model's single place ([`Self::alone`]).
     alone: OnceLock<(Box<str>, Option<AloneWord>)>,
+    /// The model of the list's first single request that asked it, and
+    /// that model's labelled place where it has one ([`Self::labelled`]).
+    labelled: OnceLock<(Box<str>, Option<LabelledWord>)>,
     /// The model of the list's first whole decision under a document that
     /// names a shadow or a canary, whose binding names no canary, and the
     /// document's word of that model's shadow ([`Self::second`]). The word
@@ -485,6 +492,24 @@ impl PoolMembers {
         let (named, alone) = self.alone.get_or_init(|| (model.into(), find()));
         if **named == *model {
             *alone
+        } else {
+            find()
+        }
+    }
+
+    /// The labelled place of a single request of `model` over this list
+    /// ([`Engine::labelled_for`]): its profile, and the place of its
+    /// binding's mask among the document's masks, which is the place of
+    /// the list's cut for it ([`PoolRecords::cut_at`]). Found once a list,
+    /// for the model of the first request that asks, as [`Self::alone`]
+    /// is. Asked under a document that names such a place alone
+    /// ([`InForce::picks_labelled`]), behind a short path that named no
+    /// pick ([`single::labelled`]).
+    fn labelled(&self, spec: &AppliedSpec, model: &str) -> Option<LabelledWord> {
+        let find = || spec.engine().labelled_for(model, Phase::Single);
+        let (named, labelled) = self.labelled.get_or_init(|| (model.into(), find()));
+        if **named == *model {
+            *labelled
         } else {
             find()
         }
@@ -894,6 +919,7 @@ impl InProcess {
             ahead: OnceLock::new(),
             wires: OnceLock::new(),
             alone: OnceLock::new(),
+            labelled: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
         }
@@ -1071,6 +1097,41 @@ impl Loaded<'_, '_> {
             Some((workers.get(place)?, at, rows.get(place)?))
         });
         among_listed(picker, listed, RoundRobin::name_of, admits)
+    }
+
+    /// One pick under `profile` among the workers of `members` at `places`,
+    /// a cut of the list, by the cut's own turn: the short path of a place
+    /// whose binding asks nothing but its labels ([`single::labelled`],
+    /// [`PoolMembers::labelled`]).
+    /// `key` names the set of the cut's every row, as the list made it
+    /// once.
+    ///
+    /// The turn is one step of that set's rotation and one read of the
+    /// worker it lands on, which is the pick where the worker passes
+    /// `admits`. No other worker of the cut is read. A turn that lands on
+    /// a worker that does not pass is left to the pass over the cut
+    /// ([`Self::pick_held`]), as a pool's own turn that lands on a refused
+    /// worker is left to the pass over the pool.
+    #[inline]
+    pub(super) fn pick_cut(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        places: &[u32],
+        key: u64,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        if places.is_empty() {
+            return None;
+        }
+        let turn = picker.pick_among(key, places.len());
+        let place = *places.get(turn)? as usize;
+        let worker = members.workers.get(place)?;
+        if admits(worker.routing_state()) {
+            return Some(place);
+        }
+        self.pick_held(profile, members, places, admits)
     }
 
     /// The draws of the assignment `random` over `members`, ahead of a
@@ -1662,7 +1723,9 @@ impl Loaded<'_, '_> {
     ///
     /// A plain request the engine's own call states (`late`) is not made
     /// where its place's whole decision reads no fact of it beside its
-    /// seed and the instant ([`Self::decide_bare`]).
+    /// seed and the instant ([`Self::decide_bare`]). Nor is it made where
+    /// its place is a labelled one that one pick decides among the workers
+    /// that carry the labels ([`single::labelled`]).
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -1696,6 +1759,23 @@ impl Loaded<'_, '_> {
                         if let Some(made) = late {
                             self.decide_bare(made, plain, members, clock, whole);
                             return Ok(None);
+                        }
+                        None
+                    }
+                    // The short path names no pick, and the place may be
+                    // a labelled one, one pick's among the workers that
+                    // carry the labels: one call, out of line, for a
+                    // request the engine's own call states. Its pick is
+                    // the whole answer: the document's word says that it
+                    // takes no word on a lease and keeps no sample. Under
+                    // a document that names no such place a request made
+                    // pays this one test. A host's own maker makes its
+                    // request, as before: its entry holds none of this
+                    // arm.
+                    single::Ahead::Made if late.is_some() && self.document.picks_labelled => {
+                        let model = maker.model();
+                        if let Some(pick) = single::labelled(self, model, plain, members) {
+                            return Ok(Some(pick));
                         }
                         None
                     }
