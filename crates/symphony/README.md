@@ -268,6 +268,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-10-26 | [otel-2.0-llm-31b-it](https://github.com/smg-project/bellwether/tree/main/fixtures/otel-2.0-llm-31b-it) | RedHatAI/OTel-2.0-LLM-31B-IT |  | `gemma4` | 28 | replaying the set | none |
 | 2026-10-24 | [d1-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/d1-2b) | LiquidAI/d1-2B |  | `qwen3`, tagged calls | 9 | replaying the set | none |
 | 2026-10-24 | [d1-omni-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/d1-omni-2b) | LiquidAI/d1-Omni-2B |  | `qwen3`, tagged calls | — | awaiting fixtures | none |
+| 2026-10-24 | [lfm3-1.7b-nvfp4](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-1.7b-nvfp4) | LiquidAI/LFM3-1.7B-NVFP4 |  | `qwen3`, tagged calls | — | awaiting fixtures | none |
 | 2026-10-24 | [nanbeige4.3-33b](https://github.com/smg-project/bellwether/tree/main/fixtures/nanbeige4.3-33b) | Nanbeige/Nanbeige4.3-33B |  | `qwen3`, tagged calls | 28 | replaying the set | none |
 | 2026-10-23 | [atria-dawn](https://github.com/smg-project/bellwether/tree/main/fixtures/atria-dawn) | internlm/Atria-Dawn |  | `glm` | 28 | replaying the set | none |
 | 2026-10-23 | [lfm3-1.7b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-1.7b) | LiquidAI/LFM3-1.7B |  | `qwen3`, tagged calls | 28 | replaying the set | none |
@@ -331,6 +332,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-09-14 | [qwen3.8-27b-w4a16-autoround-rtx3090](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3.8-27b-w4a16-autoround-rtx3090) | grevinden/qwen3.8-27b-w4a16-autoround-rtx3090 |  | `qwen3`, tagged calls | 28 | replaying the set | `qwen_xml`, `qwen3` |
 | 2026-09-11 | [atria-dawn-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/atria-dawn-preview) | internlm/Atria-Dawn-Preview | Atria-Dawn-Preview-Ascend-w8a8 | `glm` | 503,273 | replaying the set | none |
 | 2026-09-10 | [deepseek-v4.1-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/deepseek-v4.1-flash) | deepseek-ai/DeepSeek-V4.1-Flash | DeepSeek-V4.1-Flash-1017, nvidia/DeepSeek-V4.1-Flash-1017-NVFP4, nvidia/DeepSeek-V4.1-Flash-NVFP4 | `deepseek_v4.1` | 589,671 | ready | `deepseek_v41`, `deepseek_v41` |
+| 2026-09-08 | [lfm3-audio-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/lfm3-audio-2b) | LiquidAI/LFM3-Audio-2B |  | `qwen3`, tagged calls | — | awaiting fixtures | none |
 | 2026-09-08 | [qwen3-8b-djinnsdf-dolci](https://github.com/smg-project/bellwether/tree/main/fixtures/qwen3-8b-djinnsdf-dolci) | EleutherAI/qwen3-8b-djinnsdf-dolci |  | `qwen3` | 583,086 | replaying the set | `qwen`, `qwen3` |
 | 2026-09-06 | [minicpm5-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-2b) | openbmb/MiniCPM5-2B |  | `minicpm5` | 589,289 | replaying the set | none |
 | 2026-09-03 | [recon2reason-reasoning-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/recon2reason-reasoning-4b) | BAAI/Recon2Reason-Reasoning-4B |  | `qwen3` | 576,772 | replaying the set | none |
