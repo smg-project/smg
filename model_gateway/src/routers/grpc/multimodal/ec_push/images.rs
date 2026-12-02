@@ -58,10 +58,11 @@ pub(super) fn split(
     if owners.len() < 2 {
         return None;
     }
-    // The request is copied once, without its ids and items: an item carries
-    // its whole `url` (a `data:` url is the payload), so a copy a group would
-    // copy every payload once per encoder. Each group then gets the ids it
-    // keeps and its own items, moved.
+    // The request is copied once, whole: an item carries its whole `url` (a
+    // `data:` url is the payload), so a copy per group would copy every
+    // payload once per encoder. The ids and the text of that copy are dropped
+    // and its items taken out; each group then gets the ids it keeps and its
+    // own items, moved.
     let mut rest = original.clone();
     let vllm::generate_request::Input::Tokenized(rest_input) = rest.input.as_mut()? else {
         return None;
