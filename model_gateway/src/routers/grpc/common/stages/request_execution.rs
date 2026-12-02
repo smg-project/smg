@@ -70,6 +70,7 @@ use crate::{
                 stream_failure::UpstreamClass,
                 tonic_ext::{TonicResultExt, TonicStatusExt},
             },
+            zmq_client::CacheSessionHeaders,
         },
     },
 };
@@ -431,8 +432,15 @@ pub(crate) fn execute_plan<'a>(
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
                     ProtoRequest::Generate(req) => {
-                        execute_single(req, clients, workers, ledger, dispatched_at.into_std())
-                            .await
+                        execute_single(
+                            req,
+                            clients,
+                            workers,
+                            ledger,
+                            dispatched_at.into_std(),
+                            &CacheSessionHeaders::new(ctx.headers.as_ref()),
+                        )
+                        .await
                     }
                     ProtoRequest::Embed(req) => {
                         execute_embed(vec![req], clients, workers, ledger).await
@@ -491,6 +499,7 @@ pub(crate) fn execute_plan<'a>(
                         prefill_guard,
                         ledger,
                         dispatched_at.into_std(),
+                        &CacheSessionHeaders::new(ctx.headers.as_ref()),
                         &mut behind,
                         language_model_reads_grids,
                     )
@@ -1499,6 +1508,7 @@ async fn execute_batch_dispatch(
     prefill_guard: Option<PrefillAhead>,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
+    session_headers: &CacheSessionHeaders<'_>,
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
 ) -> Result<ExecutionResult, Response> {
@@ -1550,7 +1560,15 @@ async fn execute_batch_dispatch(
             async move {
                 match kind {
                     ExecutionPlanKind::Single => {
-                        execute_single(request, &mut clients, workers, ledger, dispatched_at).await
+                        execute_single(
+                            request,
+                            &mut clients,
+                            workers,
+                            ledger,
+                            dispatched_at,
+                            session_headers,
+                        )
+                        .await
                     }
                     // Completion EPD carries no encode jobs; sub-requests dispatch as PD,
                     // each with the room it was minted (no sticky prefill rank).
@@ -1743,6 +1761,7 @@ async fn execute_single(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
+    session_headers: &CacheSessionHeaders<'_>,
 ) -> Result<ExecutionResult, Response> {
     let client = clients.single_or_mismatch("execute_single")?;
 
@@ -1760,7 +1779,7 @@ async fn execute_single(
     // large part of the dispatch, and inlined in the pipeline's future it
     // put that future over the size bound.
     let result = dispatch_single_booked(
-        Box::pin(client.generate(proto_request)),
+        Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers))),
         worker,
         prompt_tokens,
         streaming,

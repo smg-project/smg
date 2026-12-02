@@ -2250,6 +2250,7 @@ dependencies = [
  "futures",
  "half",
  "llm-tokenizer",
+ "lru",
  "openai-protocol",
  "prost",
  "prost-types",

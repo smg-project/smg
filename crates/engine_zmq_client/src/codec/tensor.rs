@@ -568,8 +568,16 @@ pub fn encode_with_aux_frames<T>(payload: &T, capacity: usize) -> Result<(Vec<u8
 where
     T: Serialize + Clone + TensorFields + fmt::Debug,
 {
+    encode_with_aux_frames_by(payload, |wire| encode_msgpack_with_capacity(wire, capacity))
+}
+
+/// Split auxiliary frames before serializing the request in its negotiated form.
+pub(crate) fn encode_with_aux_frames_by<T: Clone + TensorFields>(
+    payload: &T,
+    encode: impl FnOnce(&T) -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<Bytes>)> {
     if tensor_placement(payload) == TensorPlacement::Inline {
-        return Ok((encode_msgpack_with_capacity(payload, capacity)?, Vec::new()));
+        return Ok((encode(payload)?, Vec::new()));
     }
     // Tensor storage is `Bytes`: the clone shares every buffer, and the
     // frames below share them again.
@@ -583,7 +591,7 @@ where
             }
         }
     });
-    Ok((encode_msgpack_with_capacity(&wire, capacity)?, frames))
+    Ok((encode(&wire)?, frames))
 }
 
 /// A decoded rank-2 array with its dimensions.

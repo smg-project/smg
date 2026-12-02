@@ -61,8 +61,9 @@ use crate::{
     tokenspeed::{
         constraint_ref as tokenspeed_constraint_ref, fan_out_tokenspeed_requests, loads_by_rank,
         send_answer_tag_as_schema as tokenspeed_send_answer_tag_as_schema,
-        translate_encode_request, translate_request_tokenspeed_for, EncodeRendezvous, GridTensors,
-        TokenSpeedConnection, TokenSpeedGenerateStream, TokenSpeedHandshakes,
+        session_cache::SessionCache, translate_encode_request, translate_request_tokenspeed_for,
+        EncodeRendezvous, GridTensors, TokenSpeedCacheSession, TokenSpeedConnection,
+        TokenSpeedGenerateStream, TokenSpeedHandshakes,
     },
     trtllm::{
         constraint_ref as trtllm_constraint_ref, fan_out_trtllm_requests,
@@ -261,6 +262,8 @@ pub(crate) struct ZmqConnectionMeta {
     /// ([`TokenSpeedHandshakes::declared`]): on the TokenSpeed wire, whose
     /// generate path and load report alone ask it.
     tokenspeed: TokenSpeedHandshakes,
+    /// Shared by all requests on this connection when idle-child demotion is enabled.
+    tokenspeed_session_cache: OnceLock<SessionCache>,
 }
 
 /// Bind the SMG-side ZMQ sockets and complete the handshake with the
@@ -716,7 +719,7 @@ impl ZmqEngineClient {
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
             }
-        };
+        }?;
         let backend = match dialect {
             ZmqDialect::Vllm => ZmqBackend::Vllm(Arc::new(EngineCoreClient::new(transport))),
             ZmqDialect::TokenSpeed => {
@@ -742,6 +745,7 @@ impl ZmqEngineClient {
                 request_timeout: OnceLock::new(),
                 per_image,
                 tokenspeed,
+                tokenspeed_session_cache: OnceLock::new(),
             }),
         };
         // Every wire bounds a prompt by the window the engine reported
@@ -1338,8 +1342,19 @@ impl ZmqEngineClient {
         &self,
         req: tokenspeed_proto::GenerateRequest,
     ) -> Result<ZmqGenerateStream, tonic::Status> {
+        self.generate_tokenspeed_with_session(req, None).await
+    }
+
+    /// Submit a regular TokenSpeed request with explicit session-cache ownership.
+    pub async fn generate_tokenspeed_with_session(
+        &self,
+        req: tokenspeed_proto::GenerateRequest,
+        session: Option<TokenSpeedCacheSession<'_>>,
+    ) -> Result<ZmqGenerateStream, tonic::Status> {
         let deadline = self.request_deadline();
-        let subs = self.generate_tokenspeed_streams(req).await?;
+        let subs = self
+            .tokenspeed_streams(req, self.meta.tokenspeed.grid_tensors, session)
+            .await?;
         Ok(ZmqGenerateStream::tokenspeed(subs).with_deadline(deadline))
     }
 
@@ -1366,8 +1381,17 @@ impl ZmqEngineClient {
     /// [`GridTensors`]).
     pub async fn generate_tokenspeed_streams_for_model(
         &self,
+        req: tokenspeed_proto::GenerateRequest,
+        grid_tensors: GridTensors,
+    ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
+        self.tokenspeed_streams(req, grid_tensors, None).await
+    }
+
+    async fn tokenspeed_streams(
+        &self,
         mut req: tokenspeed_proto::GenerateRequest,
         grid_tensors: GridTensors,
+        session: Option<TokenSpeedCacheSession<'_>>,
     ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "generate"));
@@ -1375,6 +1399,20 @@ impl ZmqEngineClient {
         // A disaggregated encode worker lists `encode` alone: it runs no
         // language model, so the gRPC servicer's words for its Generate.
         let declared = &self.meta.tokenspeed;
+        if session.is_some() && !declared.can_tag_sessions {
+            return Err(tonic::Status::failed_precondition(
+                "TokenSpeed worker does not declare cache_session_id",
+            ));
+        }
+        if matches!(
+            session,
+            Some(TokenSpeedCacheSession::DemoteIdleChildren { .. })
+        ) && !self.tokenspeed_wire_carries_control_calls()
+        {
+            return Err(tonic::Status::failed_precondition(
+                "TokenSpeed worker does not declare control calls",
+            ));
+        }
         if !declared.takes_generate {
             return Err(tonic::Status::failed_precondition(
                 "Generate is unavailable on TokenSpeed encode workers",
@@ -1404,8 +1442,25 @@ impl ZmqEngineClient {
         for (index, sub) in fan_out_tokenspeed_requests(req).into_iter().enumerate() {
             let request = translate_request_tokenspeed_for(sub, &connection)
                 .map_err(tonic::Status::invalid_argument)?;
-            let stream = client.submit(request).await.map_err(zmq_status)?;
-            streams.push(TokenSpeedGenerateStream::new(stream, index as u32));
+            let usage = match session {
+                Some(TokenSpeedCacheSession::DemoteIdleChildren { id, parent }) => {
+                    let cache = self
+                        .meta
+                        .tokenspeed_session_cache
+                        .get_or_init(Default::default);
+                    Some(cache.begin(id, parent, |ids| queue_idle_children(client, ids)))
+                }
+                _ => None,
+            };
+            let stream = match session {
+                Some(
+                    TokenSpeedCacheSession::Tag(id)
+                    | TokenSpeedCacheSession::DemoteIdleChildren { id, .. },
+                ) => client.submit_with_cache_session(request, id).await,
+                None => client.submit(request).await,
+            }
+            .map_err(zmq_status)?;
+            streams.push(TokenSpeedGenerateStream::new(stream, index as u32, usage));
         }
         Ok(streams)
     }
@@ -2361,6 +2416,47 @@ async fn control_on_every_rank<P: EngineProtocol>(
         .await
         .map_err(utility_status)?;
     Ok(replies.iter().map(control_outcome).collect())
+}
+
+/// Enqueue hints on the worker's input FIFO before the parent's generation.
+fn queue_idle_children(client: &TokenSpeedClient, ids: Vec<String>) {
+    let count = ids.len();
+    let args = [json_to_msgpack(
+        serde_json::json!({ "session_ids": ids, "ended": false }),
+    )];
+    for engine in client.engines() {
+        let reply = match client.queue_utility(
+            &engine.engine_id,
+            "demote_sessions",
+            &args,
+            Duration::from_secs(30),
+        ) {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!(count, %error, "TokenSpeed idle-child hint enqueue failed");
+                continue;
+            }
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "shutdown may discard the observation of an already queued cache hint"
+        )]
+        tokio::spawn(async move {
+            match reply.await {
+                Ok(value) => match control_outcome(&value) {
+                    (true, message) => {
+                        tracing::debug!(count, %message, "TokenSpeed idle-child hint applied");
+                    }
+                    (false, message) => {
+                        tracing::warn!(count, %message, "TokenSpeed idle-child hint rejected");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(count, %error, "TokenSpeed idle-child hint reply failed");
+                }
+            }
+        });
+    }
 }
 
 /// A JSON value as the msgpack value the engine's control call reads: maps

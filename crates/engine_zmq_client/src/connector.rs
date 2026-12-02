@@ -1738,6 +1738,19 @@ impl<P: EngineProtocol> Client<P> {
         extra_aux_frames: Vec<Bytes>,
         owned_queue: bool,
     ) -> Result<RequestStream<P>> {
+        self.submit_encoded(request, extra_aux_frames, owned_queue, |req, layout, _| {
+            P::encode_add(req, layout)
+        })
+        .await
+    }
+
+    async fn submit_encoded(
+        &self,
+        request: P::Request,
+        extra_aux_frames: Vec<Bytes>,
+        owned_queue: bool,
+        encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
+    ) -> Result<RequestStream<P>> {
         P::validate(&request)?;
         let request_id = P::request_id(&request).to_string();
         // Register before selecting: registration is the admission gate (it
@@ -1787,8 +1800,11 @@ impl<P: EngineProtocol> Client<P> {
         // The ranks of a group that declare different layouts are each sent
         // the form their own handshake declared: one sent its peer's may not
         // decode it.
-        let layout = &self.inner.engine_layouts[position];
-        let (payload, mut aux_frames) = match P::encode_add(&request, layout) {
+        let (payload, mut aux_frames) = match encode(
+            &request,
+            &self.inner.engine_layouts[position],
+            &self.inner.engines[position],
+        ) {
             Ok(encoded) => encoded,
             Err(error) => {
                 guard.take_back(false);
@@ -1883,6 +1899,42 @@ impl<P: EngineProtocol> Client<P> {
     }
 }
 
+impl Client<TokenSpeedProtocol> {
+    /// Submit a generation tagged with its cache owner on a worker that accepts the field.
+    pub async fn submit_with_cache_session(
+        &self,
+        request: <TokenSpeedProtocol as EngineProtocol>::Request,
+        session_id: &str,
+    ) -> Result<TokenSpeedStream> {
+        self.submit_encoded(request, Vec::new(), false, |req, _, engine| {
+            if !TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response) {
+                return Err(Error::UnsupportedField {
+                    context: "the connected TokenSpeed engine's declared request layout",
+                    field: "cache_session_id",
+                });
+            }
+            req.encode_for_session(session_id)
+        })
+        .await
+    }
+
+    /// Enqueue a control call before any subsequent submit, without waiting
+    /// for the engine on the caller's path. The returned future observes the
+    /// engine's reply; dropping it retires the registration.
+    pub fn queue_utility<'a>(
+        &self,
+        engine_id: &EngineId,
+        method: &'a str,
+        args: &[OpaqueValue],
+        timeout: Duration,
+    ) -> Result<impl std::future::Future<Output = Result<OpaqueValue>> + Send + use<'a>> {
+        let (frame, payload, pending) = self.prepare_utility(method, args)?;
+        self.inner
+            .queue_frame(engine_id, frame, payload, Vec::new(), None, None)?;
+        Ok(pending.reply(method, timeout))
+    }
+}
+
 impl Client<SglangProtocol> {
     /// Transfer a queued Add and its output registration to a native resource
     /// owner. Writer failure reaches that stream; it never manufactures native
@@ -1925,23 +1977,44 @@ impl<P: EngineProtocol> Client<P> {
         args: Vec<OpaqueValue>,
         timeout: Duration,
     ) -> Result<OpaqueValue> {
-        let call_id = self.inner.next_call_id.fetch_add(1, Ordering::Relaxed);
-        let Some((frame, payload)) = P::encode_utility(call_id, method, &args)? else {
-            return Err(Error::UtilityUnsupported {
-                method: method.to_string(),
-            });
-        };
-        let receiver = self.inner.registry.lock().register_utility(call_id)?;
-        // Retires the registration on every exit (timeout, cancellation, a
-        // failed send); a resolved call has already left the map.
-        let _pending = PendingUtilityCall {
-            inner: &self.inner,
-            call_id,
-        };
+        let (frame, payload, pending) = self.prepare_utility(method, &args)?;
         self.inner
             .send_to_engine(engine_id, frame, payload, Vec::new())
             .await?;
-        match tokio::time::timeout(timeout, receiver).await {
+        pending.reply(method, timeout).await
+    }
+
+    fn prepare_utility(
+        &self,
+        method: &str,
+        args: &[OpaqueValue],
+    ) -> Result<(Bytes, Vec<u8>, PendingUtilityCall<P>)> {
+        let call_id = self.inner.next_call_id.fetch_add(1, Ordering::Relaxed);
+        let Some((frame, payload)) = P::encode_utility(call_id, method, args)? else {
+            return Err(Error::UtilityUnsupported {
+                method: method.to_owned(),
+            });
+        };
+        let receiver = self.inner.registry.lock().register_utility(call_id)?;
+        let pending = PendingUtilityCall {
+            inner: Arc::clone(&self.inner),
+            call_id,
+            receiver,
+        };
+        Ok((frame, payload, pending))
+    }
+}
+
+/// Removes a utility call's registry entry once its caller stops waiting.
+struct PendingUtilityCall<P: EngineProtocol> {
+    inner: Arc<ClientInner<P>>,
+    call_id: i64,
+    receiver: oneshot::Receiver<Result<OpaqueValue>>,
+}
+
+impl<P: EngineProtocol> PendingUtilityCall<P> {
+    async fn reply(mut self, method: &str, timeout: Duration) -> Result<OpaqueValue> {
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
             Ok(Ok(outcome)) => outcome,
             // The registry closed and dropped the sender without an error item.
             Ok(Err(_closed)) => Err(Error::ClientClosed {
@@ -1955,13 +2028,7 @@ impl<P: EngineProtocol> Client<P> {
     }
 }
 
-/// Removes a utility call's registry entry once its caller stops waiting.
-struct PendingUtilityCall<'a, P: EngineProtocol> {
-    inner: &'a ClientInner<P>,
-    call_id: i64,
-}
-
-impl<P: EngineProtocol> Drop for PendingUtilityCall<'_, P> {
+impl<P: EngineProtocol> Drop for PendingUtilityCall<P> {
     fn drop(&mut self) {
         self.inner
             .registry
