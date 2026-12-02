@@ -456,8 +456,9 @@ fn a_group_name_is_found_in_a_bounded_number_of_steps() {
 /// The checks of a transform at the load take a bounded number of steps: the
 /// search for a placeholder reads each byte of a string once, and the paths
 /// of the placeholders are compared with their neighbours in sorted order. A
-/// string that mixes a placeholder with other text is refused, and two
-/// placeholders that share a value are found.
+/// string that mixes a placeholder with other text is refused, also where the
+/// placeholder stands behind a brace pair that is no path, and two
+/// placeholders that share a value are found, also where they are equal.
 #[test]
 fn a_transform_is_checked_in_a_bounded_number_of_steps() {
     for bits in [4_usize, 7, 10] {
@@ -471,7 +472,8 @@ fn a_transform_is_checked_in_a_bounded_number_of_steps() {
 
         let distinct: Vec<String> = (0..size).map(|i| format!("{{content.k{i}}}")).collect();
         let shared = [distinct.clone(), vec!["{content.k0.inner}".to_owned()]].concat();
-        for (paths, shares) in [(distinct, false), (shared, true)] {
+        let twice = [distinct.clone(), vec![distinct[0].clone()]].concat();
+        for (paths, shares) in [(distinct, false), (shared, true), (twice, true)] {
             TRANSFORM_STEPS.with(|steps| steps.set(0));
             let found = shares_values(&json!(paths), true, ContentParser::Json);
             let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
@@ -483,6 +485,13 @@ fn a_transform_is_checked_in_a_bounded_number_of_steps() {
             );
         }
     }
+
+    // A placeholder behind a brace pair that is no path is found all the same, and such a pair
+    // alone is no placeholder.
+    let behind = validate_transform_strings("fields.content", &json!("{two words} {content.a}"));
+    assert!(behind.is_err());
+    let alone = validate_transform_strings("fields.content", &json!("{two words}"));
+    assert!(alone.is_ok());
 }
 
 /// Parse errors name the field and what failed, never the model output:
