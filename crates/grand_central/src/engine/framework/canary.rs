@@ -27,16 +27,25 @@
 //! canary decides asks none: a shadow's kinds are an answer against one
 //! live profile. A host's own road holds that rule where it draws.
 //!
+//! **Beside a request match.** Under a document that matches by a fact of
+//! the request, several bindings take a model's requests, and a host knows
+//! no binding ahead of a request. The canary is then read off the binding
+//! the engine's own lookup finds: where a request's draw is asked
+//! ([`Engine::drawn_by_request`]) and where it is decided
+//! ([`Engine::decide_by_request`]). A canary decides for its own binding
+//! alone.
+//!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
 //! profile is handed ([`Engine::decides_a_share`]). The validator refuses
 //! every other, by the canary's path.
 
-#[cfg(feature = "in-process")]
-use super::Scratch;
 use super::{
-    placed_by, slot, Engine, HeadPlaces, HeaderAsked, Plan, ShadowRows, Tenant, CANARIES, PHASES,
+    placed_by, slot, Engine, HeadPlaces, HeaderAsked, Marks, Plan, ShadowRows, Tenant, CANARIES,
+    PHASES,
 };
+#[cfg(feature = "in-process")]
+use super::{Drawn, Scratch};
 #[cfg(feature = "in-process")]
 use crate::engine::{
     decision::Decision,
@@ -47,6 +56,19 @@ use crate::{
     engine::view::RequestFacts,
     Draw,
 };
+
+/// What a decision's entry reads of its binding's canary, as the form of
+/// the entries' body ([`Engine::decide_as`]): nothing here, and the
+/// binding's own profile decides.
+pub(super) const OWN: u8 = 0;
+/// The canary's profile decides: the entry's caller found that the canary
+/// takes the request ([`Engine::decide_by_canary`]).
+pub(super) const TAKEN: u8 = 1;
+/// The canary is asked of the request where the decision finds its
+/// binding, and decides the request it takes
+/// ([`Engine::decide_by_request`]).
+#[cfg(feature = "in-process")]
+pub(super) const ASKED: u8 = 2;
 
 /// The requests a canary decides, by the one form its document writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,10 +117,6 @@ impl Canary {
     /// that states no tenant is the binding's own profile's. By a header:
     /// the request carries the header, with one of the values where the
     /// canary names any, as a binding's `match.header` reads it.
-    #[cfg_attr(
-        not(feature = "in-process"),
-        expect(dead_code, reason = "the engine over worker lists draws")
-    )]
     #[inline]
     pub(crate) fn takes(&self, facts: &RequestFacts<'_>) -> bool {
         match &self.by {
@@ -123,11 +141,26 @@ impl Engine {
     ///
     /// The canary profile decides over what a decision of the binding's
     /// own profile is handed, so it is taken where that is what it would
-    /// be handed live. It shows its rows to no plugin. It reads the
-    /// affinity rows named for the binding's own profile, or no affinity
-    /// column, as the binding's shadow would ([`ShadowRows`]). A pool
-    /// keeps one ruling of its warming rows and one record of sent
-    /// prefixes, the binding's own profile's, and the canary reads those.
+    /// be handed live. It reads the affinity rows named for the binding's
+    /// own profile, or no affinity column, as the binding's shadow would
+    /// ([`ShadowRows`]). A pool keeps one ruling of its warming rows and
+    /// one record of sent prefixes, the binding's own profile's, and the
+    /// canary reads those. A canary profile that shows its rows to a
+    /// plugin is named no row. Where a stage of it reads the column, it
+    /// is handed the column whole: beside a profile that is named rows it
+    /// would read rows of its own. Over the column it rules its warming
+    /// rows by its own numbers, as it does as a binding's own profile.
+    /// The record of sent prefixes it reads there as the pool keeps it:
+    /// one that reads the record by another source than the binding's
+    /// own profile would read another column ([`ShadowRows::Apart`]).
+    ///
+    /// Under a document that matches by a fact of the request, a request
+    /// is named its holders by the word of its binding's own profile
+    /// ([`Self::names_holders`]). A canary profile that reads who holds
+    /// a prompt would decide over no column behind an own profile that
+    /// reads none, so it is refused there as one that reads rows of its
+    /// own.
+    ///
     /// Where rows are named, both profiles hold a naming to one test and
     /// both stand under the key's mark or neither does, as a shadow inside
     /// a lent placement map ([`Self::shadow_held_alike`]). And it reads a
@@ -158,9 +191,6 @@ impl Engine {
         };
         let (live, second) = (usize::from(binding.profile), usize::from(profile));
         let marks = |at: usize| self.marks.get(at).copied().unwrap_or_default();
-        if marks(second).scoped() {
-            return Err("a canary profile that shows its rows to a plugin");
-        }
         let mut as_shadow = binding.clone();
         as_shadow.shadow = Some(profile);
         let rows = ShadowRows::of(&as_shadow, &self.named_by, &self.profile_needs, || true);
@@ -170,9 +200,16 @@ impl Engine {
             .zip(by(second))
             .is_some_and(|(own, by)| own.held.same_test(by.held));
         let alike = held && marks(live).keyed() == marks(second).keyed();
+        // A request of a document that matches by a fact of the request is
+        // named its holders by its binding's own profile's word.
+        let holders = |at: usize| {
+            let needs = self.profile_needs.get(at);
+            needs.is_some_and(|needs| needs.affinity)
+        };
+        let unheld = self.matches_requests() && holders(second) && !holders(live);
         let unnamed = match rows {
             ShadowRows::Unnamed => true,
-            ShadowRows::Same if !named || alike => false,
+            ShadowRows::Same if !unheld && (!named || alike) => false,
             _ => return Err("a canary profile that reads affinity rows of its own"),
         };
         let reads = |at: usize| self.profile_needs.get(at).is_some_and(|needs| needs.ring);
@@ -235,6 +272,29 @@ impl Engine {
         needs
     }
 
+    /// What a decision of a binding's place reads ([`Self::reads_for`]),
+    /// with the reads of the profile of `canary`, the binding's: its
+    /// needs ([`Self::with_canary_needs`]), its word that it shows its
+    /// rows to a plugin, and its word of a stage that may refuse by a
+    /// report of leases. A decision of the place may be that profile's.
+    /// So a host that writes its rows for one profile of a place writes
+    /// them for each, and a host that applies its gateways' reports late
+    /// applies them first for every request of the binding, whichever
+    /// profile decides it. One test under a binding that names none.
+    #[inline]
+    pub(super) fn with_canary_reads(
+        &self,
+        canary: Option<&Canary>,
+        (needs, marks): (Needs, Marks),
+    ) -> (Needs, Marks) {
+        let Some(canary) = canary else {
+            return (needs, marks);
+        };
+        let own = self.marks.get(canary.at()).copied().unwrap_or_default();
+        let needs = self.with_canary_needs(Some(canary), needs);
+        (needs, marks.with_scope_of(own).with_reports_of(own))
+    }
+
     /// [`Self::decide`] for a request its binding's canary decides
     /// ([`Canary::takes`]): the same whole decision, under the canary's
     /// profile and the assignment that places by it, in the place of the
@@ -248,7 +308,11 @@ impl Engine {
     /// The decision is a live one: its host issues its lease, and the
     /// lease's words are told as every lease's are, to every stage of the
     /// document that takes them, whichever profile decided.
+    ///
+    /// In line in each caller: the decision under no veto and the one
+    /// behind a written veto each hold their own.
     #[cfg(feature = "in-process")]
+    #[inline(always)]
     pub(crate) fn decide_by_canary(
         &self,
         facts: &RequestFacts<'_>,
@@ -257,6 +321,44 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        self.decide_as::<false, true>(facts, pool, candidates, cx, scratch)
+        self.decide_as::<false, TAKEN>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::drawn_for`] for a request whose binding's canary is asked
+    /// by the request ([`Self::decide_by_request`]). The draw it names is
+    /// the binding's own profile's, so a request the canary of its binding
+    /// takes is no draw: its host writes every record and asks
+    /// [`Self::decide_by_request`]. The canary is read off the binding
+    /// this lookup finds, and asked last.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn drawn_by_request(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> Option<Drawn> {
+        self.drawn_as::<true>(facts, pool, rows)
+    }
+
+    /// [`Self::decide`] for a request whose host knows no binding of it
+    /// ahead: under a document that matches by a fact of the request, a
+    /// model's requests are taken by several bindings, and one of them
+    /// names a canary ([`Self::SECOND_BY_REQUEST`]). The decision finds the
+    /// request's binding, as [`Self::decide`] does, and asks that
+    /// binding's canary there ([`Canary::takes`]): a request the canary
+    /// takes is decided as [`Self::decide_by_canary`] decides it, and
+    /// every other as [`Self::decide`] does, a request of a binding that
+    /// names no canary among them. The canary is read off the binding the
+    /// decision's own lookup finds: no walk beside it names the binding.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_by_request(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        self.decide_as::<false, ASKED>(facts, pool, candidates, cx, scratch)
     }
 }

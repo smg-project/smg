@@ -24,6 +24,8 @@ impl PoolRecords {
     /// is written when the draw asks about the worker, as [`Self::read`]
     /// writes it. The look-ups the draw made are paid toward the
     /// conversion of the list's reports at its end ([`super::LookUps`]).
+    /// [`decide`] asks it of no request held to places: no draw answers
+    /// one, and its list is written whole.
     ///
     /// `rows` is the buffer the decision lends: it grows to the list's
     /// length here where it is shorter.
@@ -50,7 +52,7 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(&self.reported, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let decision = engine.decide_drawn(
             drawn,
@@ -99,7 +101,7 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(&self.reported, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let claimed = engine.decide_claimed(
             drawn,
@@ -130,7 +132,10 @@ impl PoolRecords {
 /// and copy the rows from there. Every other
 /// decision is handed every worker's record ([`PoolRecords::write`]), and
 /// so is a draw that kept no worker. Both give the pick the whole write
-/// gives: a stage that answers row by row reads no other row.
+/// gives: a stage that answers row by row reads no other row. A request
+/// held to places ([`Constraints::places`]) is handed every record at
+/// once, at every size of its list: the whole pass opens its set with the
+/// places, and no draw answers it.
 ///
 /// `facts` are the request's, as its host made them. The decision's instant
 /// is written into them here ([`RequestFacts::now_micros`]): the one `live`
@@ -159,9 +164,49 @@ pub fn decide(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
+    decide_as::<false>(engine, pool, workers, live, facts, cx)
+}
+
+/// [`decide`] for a request whose binding's canary is asked where the
+/// decision finds the binding: under a document that matches by a fact of
+/// the request, several bindings take a model's requests, and one of them
+/// names a canary. The records are written as [`decide`] writes them. A
+/// draw is asked of a request the canary of its binding leaves
+/// ([`Engine::drawn_by_request`]): that draw is the binding's own
+/// profile's. Every other request is written whole and put to the engine's
+/// whole decision, which asks the canary of the binding it finds
+/// ([`Engine::decide_by_request`]). The word of a caller that reads the
+/// decision's first target alone ([`Live::first_alone`]) is stated for the
+/// binding's own profile, and that decision takes it back where the canary
+/// takes the request: a canary's decision is answered up to four targets.
+pub(crate) fn decide_by_request(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    decide_as::<true>(engine, pool, workers, live, facts, cx)
+}
+
+/// The body of [`decide`], and of [`decide_by_request`] under `ASKED`. The
+/// form is a parameter of the type, so [`decide`] holds no test of it.
+#[inline(always)]
+fn decide_as<const ASKED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     facts.now_micros = live.now_micros;
     let facts = &*facts;
-    let decide = |buffers: &mut Buffers| {
+    // The closure takes its captures by value, and each is a reference. A
+    // borrow of `cx` would be the address of this body's own copy of it:
+    // one more write a decision in each entry.
+    let decide = move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
             // A caller that reads the first target alone reads no best row
@@ -207,13 +252,23 @@ pub fn decide(
                 && pool.stands(workers, published_word()))
         {
             None
+        } else if ASKED {
+            engine.drawn_by_request(facts, &unsaid, pool.len())
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            return pool.draw(
-                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-            );
+            // A request held to places is asked no draw at any size of its
+            // list: the whole pass opens its set with the places, so no
+            // draw answers it, and the draw would write every record one
+            // by one on its way there. It is written whole below, as it is
+            // under the draw's floor. The test stands here for the draw's
+            // own, which asks none ([`Engine::decide_drawn`]).
+            if cx.places.is_none() {
+                return pool.draw(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                );
+            }
         } else if let Some(decision) = drawn.and_then(|drawn| {
             // A key with no pin takes the list's turn, and the turn's
             // worker is claimed for it. Where the whole decision answers
@@ -235,7 +290,11 @@ pub fn decide(
             written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
             &written
         };
-        engine.decide(facts, &pool_facts, rows, cx, scratch)
+        if ASKED {
+            engine.decide_by_request(facts, &pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide(facts, &pool_facts, rows, cx, scratch)
+        }
     };
     with_buffers(decide)
 }
@@ -252,9 +311,11 @@ pub fn decide(
 /// to the scratch here: a canary's decision is answered up to four
 /// targets.
 ///
-/// A standing veto stated beside the records stays beside them: a canary
-/// profile shows its rows to no plugin, and the crate's own stages read
-/// the mask.
+/// A standing veto stated beside the records is written into them where
+/// a profile of the binding shows its rows to a plugin, the canary's or
+/// the binding's own, as [`decide`] writes it ([`vetoes::written`]). A
+/// canary's decision under no veto asks one test of its constraints for
+/// it, and holds nothing else of the writer.
 pub(crate) fn decide_by_canary(
     engine: &Engine,
     pool: &PoolRecords,
@@ -264,7 +325,46 @@ pub(crate) fn decide_by_canary(
     cx: &Constraints<'_>,
 ) -> Decision {
     facts.now_micros = live.now_micros;
-    with_buffers(|buffers: &mut Buffers| {
+    if cx.stalled.is_empty() {
+        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+    } else {
+        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+    }
+}
+
+/// [`decide_by_canary`] under a standing veto stated beside the records.
+/// Cold and out of line: a canary's decision under no veto never comes
+/// here.
+#[cold]
+#[inline(never)]
+fn by_canary_under_a_veto(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    by_canary_as::<true>(engine, pool, workers, live, facts, cx)
+}
+
+/// The body of [`decide_by_canary`]. `VETOED` says the request stands
+/// under a veto, which is then written into the records
+/// ([`vetoes::written`]). The word is a parameter of the type: the
+/// decision under no veto holds no test of it, and no place for the
+/// constraints a written veto leaves.
+#[inline(always)]
+fn by_canary_as<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    // The closure takes its captures by value, as [`decide`]'s does: a
+    // borrow of `cx` would be the address of this body's own copy of it.
+    with_buffers(move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
         }
@@ -273,6 +373,13 @@ pub(crate) fn decide_by_canary(
         if engine.turns_a_set() {
             buffers.scratch.whole(pool.whole_rows(rows));
         }
+        let written;
+        let cx = if VETOED {
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            &written
+        } else {
+            cx
+        };
         engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
     })
 }

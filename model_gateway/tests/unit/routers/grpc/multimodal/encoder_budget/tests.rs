@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use llm_multimodal::{
-    types::ImageSize, ImageSource, MediaErrorCode, MediaFault, PreprocessedEncoderInputs,
-    TransformError, VideoSamplingInfo,
+    types::ImageSize, ImageSource, MediaErrorCode, MediaFault, PreProcessorConfig,
+    PreprocessedEncoderInputs, TransformError, VideoSamplingInfo,
 };
 use smg_worker::identity::basic::RuntimeType;
 
@@ -236,4 +236,48 @@ fn a_batch_whose_pixels_would_not_fit_one_message_is_refused_before_preprocessin
     // No bound where the pixels travel beside the message: nothing is
     // refused here, the framing of the hop that carries them answers.
     assert!(check_image_wire_cap(&PixelCounted, &pair, Some(EncoderDtype::Float32), None).is_ok());
+}
+
+struct NoTokens;
+
+impl llm_multimodal::registry::Tokenizer for NoTokens {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
+    }
+}
+
+/// A llama4 image is held to the embedding positions its prompt takes, the
+/// unit of the budget: 672 x 672 lands on two by two tiles and the global
+/// one, five tiles of 144, where the patches of those tiles before the pixel
+/// shuffle count 2,880.
+#[test]
+fn a_llama4_image_is_held_to_the_embedding_positions_of_its_prompt() {
+    let config = serde_json::json!({"model_type": "llama4"});
+    let metadata = llm_multimodal::registry::ModelMetadata {
+        model_id: "llama4",
+        tokenizer: &NoTokens,
+        config: &config,
+    };
+    let registry = llm_multimodal::registry::ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the llama4 entry");
+    let preprocessor_config =
+        PreProcessorConfig::from_value(serde_json::json!({})).expect("config");
+    let processor = spec
+        .vision_processor(&config, &preprocessor_config, Modality::Image)
+        .expect("the image processor");
+    let images = [header_only(672, 672)];
+
+    assert!(check_image_size_feature_budget(processor.as_ref(), &images, Some(720)).is_ok());
+    let error =
+        check_image_size_feature_budget(processor.as_ref(), &images, Some(719)).unwrap_err();
+    assert_eq!(error.feature_tokens, 720);
+    assert_eq!(error.budget, 719);
 }

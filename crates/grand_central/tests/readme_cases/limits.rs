@@ -26,7 +26,7 @@ const LIMITS: [Limit; 18] = [
         "An incoming `Decide` frame, unknown fields included",
         "64 KiB",
         &[(
-            "service/controller/wire.rs",
+            "service/protocol/frame_ranges.rs",
             "pub(crate) const MAX_FRAME: usize = 64 * 1024;",
         )],
     ),
@@ -34,7 +34,7 @@ const LIMITS: [Limit; 18] = [
         "A request ID",
         "1 to 256 bytes",
         &[(
-            "service/controller/wire.rs",
+            "service/protocol/frame_ranges.rs",
             "pub(crate) const MAX_REQUEST_ID: usize = 256;",
         )],
     ),
@@ -88,7 +88,7 @@ const LIMITS: [Limit; 18] = [
         "4,096, and 8 kinds a worker",
         &[
             (
-                "service/controller/gateways.rs",
+                "service/protocol/frame_ranges.rs",
                 "pub(crate) const VETOES_MAX: usize = 4_096;",
             ),
             (

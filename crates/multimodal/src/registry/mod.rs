@@ -720,4 +720,95 @@ mod tests {
         .collect();
         assert_eq!(served, Vec::<String>::new());
     }
+
+    /// A bare `size` is the shortest edge, as its one-element list is, so it
+    /// moves each grid exactly as `{"shortest_edge": 448}` does. Of these four
+    /// families Inkling ignores a lone shortest edge; the Pixtral tower reads
+    /// it as the square box its reference image processor makes of a bare
+    /// `size`, so a picture over that box is fit into it; Qwen2-VL and
+    /// Qwen3-VL read it as their pixel floor, so a picture above the default
+    /// floor keeps its grid and a picture under it is no longer scaled up to
+    /// that floor. (The reference image processors of the other three read a
+    /// bare `size` otherwise, or refuse it at the call.)
+    #[test]
+    fn a_bare_size_moves_each_grid_as_the_shortest_edge_map_does() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let registry = ModelRegistry::new();
+        let picture = |width, height| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                width,
+                height,
+                image::Rgb([90, 120, 150]),
+            ))
+        };
+        // One picture above every pixel floor and one under both Qwen floors.
+        let (large, small) = (picture(1000, 700), picture(40, 40));
+        for (
+            model_config,
+            large_grid,
+            large_grid_with_the_edge,
+            small_grid,
+            small_grid_with_the_edge,
+        ) in [
+            // The model config, then four grids with their token counts: the
+            // large picture under the processor's own defaults and with a lone
+            // shortest edge of 448 (the same but under the Pixtral tower, which
+            // fits it into the box of 448), then the small picture under the
+            // defaults and with the edge.
+            (
+                json!({"model_type": "llava", "vision_config": {"model_type": "pixtral"}}),
+                (vec![1, 3, 704, 1008], vec![2772]),
+                (vec![1, 3, 320, 448], vec![560]),
+                (vec![1, 3, 48, 48], vec![9]),
+                (vec![1, 3, 48, 48], vec![9]),
+            ),
+            (
+                json!({"model_type": "qwen2_vl"}),
+                (vec![3600, 1176], vec![900]),
+                (vec![3600, 1176], vec![900]),
+                (vec![16, 1176], vec![4]),
+                (vec![4, 1176], vec![1]),
+            ),
+            (
+                json!({"model_type": "qwen3_vl"}),
+                (vec![2728, 1536], vec![682]),
+                (vec![2728, 1536], vec![682]),
+                (vec![256, 1536], vec![64]),
+                (vec![4, 1536], vec![1]),
+            ),
+            (
+                json!({"model_type": "inkling_mm_model"}),
+                (vec![468, 2, 40, 40, 3], vec![468]),
+                (vec![468, 2, 40, 40, 3], vec![468]),
+                (vec![2, 2, 40, 40, 3], vec![2]),
+                (vec![2, 2, 40, 40, 3], vec![2]),
+            ),
+        ] {
+            let spec = registry
+                .lookup(&metadata(&tokenizer, &model_config))
+                .expect("a vision spec");
+            let name = spec.name();
+            let grid = |image: &image::DynamicImage, config: &str| {
+                let config = PreProcessorConfig::from_json(config).expect(config);
+                let processor = spec
+                    .vision_processor(&model_config, &config, Modality::Image)
+                    .unwrap();
+                let output = processor.preprocess(&[image]).unwrap();
+                (
+                    output.encoder_input.shape().to_vec(),
+                    output.feature_token_counts,
+                )
+            };
+            for (image, unset, with_the_edge) in [
+                (&large, &large_grid, &large_grid_with_the_edge),
+                (&small, &small_grid, &small_grid_with_the_edge),
+            ] {
+                let map = grid(image, r#"{"size": {"shortest_edge": 448}}"#);
+                assert_eq!(grid(image, r#"{"size": 448}"#), map, "{name}: bare");
+                assert_eq!(grid(image, r#"{"size": [448]}"#), map, "{name}: a list");
+                assert_eq!(&map, with_the_edge, "{name}: with the edge");
+                assert_eq!(&grid(image, "{}"), unset, "{name}: the defaults");
+            }
+        }
+    }
 }

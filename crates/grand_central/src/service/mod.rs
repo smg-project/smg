@@ -5,16 +5,22 @@
 //! `worker_follower` is the task a gateway follows a controller's worker
 //! list with, and the keeper of the link a gateway asks its decisions
 //! over.
+//!
+//! `proto` is the protocol as generated, and `protocol` what its two
+//! sides write by hand over it. A build of the gateway's side (`follower`)
+//! holds both and nothing of `controller`.
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub mod client;
 #[cfg(feature = "controller")]
 pub mod controller;
 pub mod elector;
-#[cfg(feature = "controller")]
+#[cfg(feature = "protocol")]
 pub mod proto;
+#[cfg(feature = "protocol")]
+pub mod protocol;
 pub mod replication;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub mod watcher;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub mod worker_follower;

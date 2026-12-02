@@ -31,8 +31,11 @@
 //!
 //! `--entry place` asks the one call a host makes for a request instead
 //! ([`InProcess::place`]): the model, the two lists and a prompt of the
-//! plain request's size, with both dispatches and each side's end said of
-//! the placement. Such a request states no later decode, and its run
+//! plain request's size with its entry in a token tree, with both
+//! dispatches and each side's end said of the placement. Under a host
+//! that lends a tree a side each side walks its tree by that entry, and
+//! the call hashes no block of the prompt. Such a request states no later
+//! decode, and its run
 //! takes every `--refused`. Under `limit` each request is answered the
 //! wait for a prefill's room, and a turn counts that wait: where the run
 //! states a rule, the rule is asked of both lists before the call waits,
@@ -77,6 +80,7 @@
 
 use std::{
     cell::OnceCell,
+    collections::BTreeMap,
     hint::black_box,
     ops::Deref,
     sync::{
@@ -88,7 +92,7 @@ use std::{
 
 use kv_index::TokenTree;
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
+    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
@@ -486,6 +490,7 @@ impl Decodes {
     fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
+        request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
         request.demands = self.demands;
         if named {
@@ -768,14 +773,16 @@ pub(super) fn runs(run: &Run) -> bool {
         document,
         name,
         request,
+        validated,
         ..
     } = run.cell;
     if !name.starts_with("pair_") {
         return false;
     }
-    // A shadow profile decides beside a single request's decision.
-    assert!(run.shadow == Shadowed::No, "a pair's cell runs no shadow");
+    let other = run.shadow == Shadowed::Other;
+    assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
+    assert!(run.labels == 0, "a pair's cell lists no label");
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
         (0..run.workers)
@@ -813,6 +820,19 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     let mut document = document();
+    if run.shadow == Shadowed::Twin {
+        // A copy of each side's profile shadows that side. The encode side
+        // takes none.
+        let sides = document.bindings[0].profiles.clone();
+        let mut shadows = BTreeMap::new();
+        for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+            let twin = format!("{side}-twin");
+            let profile = document.profiles[&live].clone();
+            document.profiles.insert(twin.clone(), profile);
+            shadows.insert(side, twin);
+        }
+        document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+    }
     if run.refused == Refused::Overload {
         for worker in decodes.iter() {
             worker.set_overloaded(true);
@@ -826,7 +846,7 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let spec = validated(&document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.

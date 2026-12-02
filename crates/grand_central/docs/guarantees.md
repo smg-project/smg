@@ -16,7 +16,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
 - A world holds each gateway's vetoes whole, by worker. A veto holds its worker back under every model the worker serves, and under one it takes later.
 - So a veto holds on a worker that list names ahead of the world, and for a decision in flight across a write that gives the worker one more model.
-- A deciding thread of a controller remembers which of a gateway's vetoes are on a list's workers, until those vetoes change or the list does. So a request pays nothing for a veto on a worker of another list.
+- A deciding thread of a controller remembers, in a bounded table, which of a gateway's vetoes are on a list's workers, until those vetoes change or the list does. A request whose thread holds that join reads no veto on a worker of another list.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.
@@ -28,7 +28,8 @@ This page says what a decision books and what the service refuses. It also cover
 - `shed_when_all_vetoed: true` keeps overload in force and can still lift liveness alone.
 - Draining, not-ready and breaker holds stay refused by the health check.
 - In a host's own process a pair's first decision takes both halves of that fallback, over its prefills and its decodes. A decode asked again behind its prefill takes both too.
-- The encoders of an `epd` decision shed without it. Under the stock filters, for want of an open encoder they shed as saturated where the overload veto left none open under `shed_when_all_vetoed: true`. Else that shed names a missing endpoint, under `encoders` or a narrower name.
+- The encoders of an `epd` decision take the overload half alone. Where the overload veto left no encoder open, the encode profile places the items among the encoders over their thresholds. Under `shed_when_all_vetoed: true` they shed as saturated there.
+- An encoder under a liveness doubt takes no item. Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name. That holds where a hard filter listed behind the veto refuses an encoder the veto kept.
 
 **What is a shed.**
 
@@ -135,7 +136,9 @@ This page says what a decision books and what the service refuses. It also cover
 - The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
 - Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
 - The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
-- A gateway row's `leases` reads 0, and its zone reads empty where the `Hello` stated one over 256 bytes. No decision of a placed decide stream waits for the slice: a stream can at its open, and at its first request under a new term.
+- A gateway row's zone reads empty where the `Hello` stated one over 256 bytes. Its `leases` counts the gateway's leases with a side in flight on file at this replica: a pair's lease is one.
+- Each deciding thread's file keeps that count as its leases are filed and end. A call that asks the gateways reads no lease: it holds each file for one lookup a gateway it tells, 4,096 gateways a hold at most. Nothing asks the slice on a timer.
+- The count is whole whatever a file holds, and sets no `truncated`. A decision that meets a hold waits for it. A stream can also wait for the slice at its open, and at its first request under a new term.
 - The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`. With models named it sums their indexes alone, each row under its first model. The counts are read a row at a time: they are not one instant's.
 - A call that asks the summary holds the KV tables' lock for one copy of the rows' ids, then for one lookup a row. A request under a policy spec that reads a block can wait for that copy: under a millisecond as measured. Nothing asks it on a timer.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.
@@ -244,6 +247,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `apply` takes the host's spec as bytes, YAML or JSON. It checks the spec over the host's catalog and denied headers, and runs it.
 - A changed spec that leaves `generation` out runs as the next generation, by the rule of [Generation numbers](#generation-numbers). One that states a higher number runs under that number.
 - `dry_run` checks a spec and applies nothing.
+- A catalog can carry the host's own judge of a spec (`StageRegistry::judged_by`). Both calls ask it ahead of the check, and refuse in its words what it refuses. [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 - A refused apply counts once in `apply_counts`, and a dry run counts nothing.
 - `document::operator::MAX_DOCUMENT_BYTES` is the 128 KiB bound, and `Format::named` reads `yaml` or `json`.
 - `standing` reads the generation that runs, and `apply_counts` the applies. `status` can read that generation too.
@@ -359,6 +363,7 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 
 - The keep stands between two specs validated over the stock stage table. It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 - A host that builds its table anew for each spec keeps nothing.
+- A host's judge on a table (`StageRegistry::judged_by`) builds no stage. The keep stands over a judged table as over the same table with no judge.
 - A stage that a validation built for a kept profile is let go at the call.
 
 ### A replaced spec
@@ -419,3 +424,5 @@ bindings:
 ```text
 bindings[0].match.tenant: the tenant matcher is not in this build
 ```
+
+The second refusal is the validator's over a catalog whose host does not state a request's tenant. The SMG gateway is such a host. The standalone service states the tenant and takes this spec: see [the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band).

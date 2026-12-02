@@ -207,8 +207,8 @@ impl EncodeLists<'_> {
     /// pair's two ([`PairLists::prefill_places`],
     /// [`PairLists::decode_places`]) and the encoders'
     /// ([`Self::encoders_places`]). Each side of the pair is decided among
-    /// its own, numbered with the workers the engine admits for the items,
-    /// and each item's encoder is one at the encoders' places. A list
+    /// its own, of which the engine keeps the workers it admits for the
+    /// items, and each item's encoder is one at the encoders' places. A list
     /// whose places name workers and none that takes the request, though a
     /// worker outside them does, sheds it under the places' name, and no
     /// key is placed: the request is held off every worker that takes it.
@@ -429,9 +429,9 @@ impl EncodeLists<'_> {
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         // Each side reads the places and the mask its host states beside
-        // its list. The engine's pass decides the pair over the prefills
-        // and the decodes it admits for the items, and numbers both with
-        // them.
+        // its list. The engine's pass decides the pair over both lists
+        // whole, with the prefills and the decodes it admits for the items
+        // as each side's places.
         let (facts, cx) = (&request.facts, &request.constraints);
         let [prefill_cx, decode_cx] = pair.sides_of(cx);
         // The encoders read their own list's places and vetoes: the
@@ -460,6 +460,11 @@ impl EncodeLists<'_> {
             None => facts,
         };
         let decide = |buffers: &mut Buffers| {
+            // An encode request's trace names its best rows. The thread's
+            // scratch keeps the word of its last decision, which a pair's
+            // may have been ([`PairLists::decide_sides`]): this one states
+            // its own.
+            buffers.scratch.unread(false);
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -491,7 +496,7 @@ impl EncodeLists<'_> {
                     && decode_records.stands(decode_workers, word)
                     && records.stands(encode_workers, word)
             });
-            let (prefills, pool) = prefill_records.write(workers, &live, prefills);
+            let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             // The decodes' records read the key's count under their own
             // name, and the encoders' under none. A request that names no
             // count reads its three lists by the one value. Each is
@@ -503,7 +508,7 @@ impl EncodeLists<'_> {
             } else {
                 [&live; 2]
             };
-            let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
+            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
             // The host's admission was asked between the word's read and
             // this write: where a published state moved meanwhile, the
@@ -642,6 +647,8 @@ impl EncodeLists<'_> {
                     || listed(decode, decode_records),
                     &mut buffers.columns,
                     token_key,
+                    // An encode request is hashed at its making.
+                    overlap::no_list,
                     sends,
                     over_columns,
                     |_, _| {},

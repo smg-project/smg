@@ -396,7 +396,7 @@ fn inferred(text: &str) -> String {
 /// back; a half without the other is not a literal. Anything else, a bare word or an apostrophe in
 /// prose among them, is not a literal.
 pub(crate) fn python_literal(text: &str) -> Option<String> {
-    literal(text, false)
+    literal(text, DoubleQuoted::Python)
 }
 
 /// [`python_literal`] for a literal a JSON writer wrote parts of, a dict whose values a grammar
@@ -404,21 +404,41 @@ pub(crate) fn python_literal(text: &str) -> Option<String> {
 /// bytes kept, so JSON's own escapes read as JSON has them (an escaped slash is the slash). Any
 /// other string is Python's.
 pub(crate) fn literal_with_json_strings(text: &str) -> Option<String> {
-    literal(text, true)
+    literal(text, DoubleQuoted::JsonBytes)
 }
 
-fn literal(text: &str, json_strings: bool) -> Option<String> {
+/// [`python_literal`] for a literal whose values a template wrote with `tojson`: in a
+/// double-quoted string the one escape JSON has and Python does not, the escaped slash, is the
+/// slash. Every string is still decoded and written again, so a literal without that escape
+/// reads as [`python_literal`] reads it.
+pub(crate) fn literal_with_json_slashes(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::JsonSlash)
+}
+
+fn literal(text: &str, double_quoted: DoubleQuoted) -> Option<String> {
     let mut reader = Literal {
         bytes: text.as_bytes(),
         text,
         at: 0,
         out: String::with_capacity(text.len()),
         depth: 0,
-        json_strings,
+        double_quoted,
     };
     reader.value()?;
     reader.skip_space();
     (reader.at == text.len()).then_some(reader.out)
+}
+
+/// How a literal's double-quoted strings are read; a single-quoted one is always Python's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoubleQuoted {
+    /// As Python's ([`python_literal`]).
+    Python,
+    /// As Python's, but for `\/`, which is the slash ([`literal_with_json_slashes`]).
+    JsonSlash,
+    /// As a JSON string, its bytes kept, before it is read as Python's
+    /// ([`literal_with_json_strings`]).
+    JsonBytes,
 }
 
 /// A reader over one Python literal, writing its JSON as it goes.
@@ -429,9 +449,7 @@ struct Literal<'a> {
     out: String,
     /// Containers open around the value being read; past [`DEEPEST`] the literal is refused.
     depth: usize,
-    /// Whether a double-quoted string is tried as a JSON string before it is read as Python's
-    /// ([`literal_with_json_strings`]).
-    json_strings: bool,
+    double_quoted: DoubleQuoted,
 }
 
 /// The deepest nesting the reader follows: `serde_json`'s own limit, which the result has to pass
@@ -504,7 +522,7 @@ impl Literal<'_> {
 
     fn string(&mut self) -> Option<()> {
         let quote = *self.bytes.get(self.at)?;
-        if self.json_strings && quote == b'"' {
+        if self.double_quoted == DoubleQuoted::JsonBytes && quote == b'"' {
             // One JSON string, read strictly: where the text opens with one, its bytes are its
             // JSON and stand as written. A string the read refuses is read as Python's below.
             let mut strings =
@@ -582,6 +600,9 @@ impl Literal<'_> {
                     value.push(char::from_u32(code)?);
                 }
                 '\\' | '\'' | '"' => value.push(escaped),
+                '/' if self.double_quoted == DoubleQuoted::JsonSlash && quote == b'"' => {
+                    value.push('/');
+                }
                 // A backslash before a line ending is the continuation Python drops; Python reads
                 // `\r\n` and a lone `\r` as line endings too.
                 '\n' => {}

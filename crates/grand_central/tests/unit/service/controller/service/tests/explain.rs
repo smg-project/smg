@@ -172,9 +172,7 @@ fn first_header(value: &str) -> Vec<proto::Header> {
 
 /// So is a decision under a spec that matches by a header: the answer
 /// names the binding each frame's headers resolved to, and the last
-/// binding for a frame that carries none. The stock controller takes no
-/// spec that matches by a tenant or by a priority band: its catalog does
-/// not say that its callers state either one.
+/// binding for a frame that carries none.
 #[tokio::test]
 async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
     let (_elector, _standing, control) = electing(true);
@@ -218,25 +216,184 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
         assert_eq!((record.generation, record.binding), (1, binding), "{id}");
         assert_eq!(record.profile_name, profile, "{id}");
     }
+}
 
-    // A spec that matches by a tenant, or by a band, is refused at the
-    // field's own path, in the words of a build that lacks the matcher.
-    for (matcher, said) in [
-        (
-            "{tenant: acme}",
-            "bindings[0].match.tenant: the tenant matcher is not in this build",
-        ),
-        (
-            "{priority: {min: 10}}",
-            "bindings[0].match.priority: the priority matcher is not in this build",
-        ),
+/// So is a decision under a spec that matches by a tenant or by a priority
+/// band, over the catalog a controller validates a document over: the
+/// answer names the binding each frame's tenant and band resolved to, the
+/// first in the document's order that takes the frame. A tenant is found by
+/// its plain key and by its fingerprint. A frame that states no tenant, a
+/// fingerprint of zero or an empty name is of no tenant, and a frame that
+/// states no band is in band zero: each passes to the next binding that
+/// takes it. Over the stock table alone, which says neither word, the
+/// same document is refused at the first such field. A canary by tenants
+/// is refused there too, at its tenants, and taken here.
+#[tokio::test]
+async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_band() {
+    use proto::identity::Form;
+
+    let document = "apiVersion: smg.policy/v1\nprofiles:\n  \
+                    named: {filter: [healthy], score: [least-load], pick: best}\n  \
+                    raised: {filter: [healthy], pick: round-robin}\n  \
+                    shared: {filter: [healthy], pick: random}\nbindings:\n  \
+                    - match: {tenant: acme}\n    profile: named\n  \
+                    - match: {priority: {min: 100}}\n    profile: raised\n  \
+                    - profile: shared\nexplain: {sample: 1}";
+
+    let (_elector, _standing, stock) = electing(true);
+    let refused = stock
+        .shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect_err("the stock table says neither word");
+    assert_eq!(
+        refused.to_string(),
+        "bindings[0].match.tenant: the tenant matcher is not in this build"
+    );
+
+    let catalog = controller::Controller::served_catalog(StageRegistry::builtin());
+    let (_elector, _standing, control) = electing_in(true, catalog);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    control
+        .shared
+        .generations
+        .apply(document.as_bytes().to_vec(), Format::Yaml)
+        .expect("a controller takes a document that matches by a tenant and by a band");
+
+    let stated = |form: Form| Some(proto::Identity { form: Some(form) });
+    let acme = crate::engine::fingerprint(b"acme");
+    for (id, tenant, band, binding, profile) in [
+        (1, stated(Form::Plain("acme".to_owned())), 0, 0, "named"),
+        (2, stated(Form::Hash(acme)), 0, 0, "named"),
+        // The first binding that takes a frame decides it.
+        (3, stated(Form::Plain("acme".to_owned())), 200, 0, "named"),
+        (4, stated(Form::Plain("other".to_owned())), 0, 2, "shared"),
+        (5, stated(Form::Plain("other".to_owned())), 100, 1, "raised"),
+        // A frame of no tenant: none stated, a fingerprint of zero, an
+        // empty name.
+        (6, None, 0, 2, "shared"),
+        (7, stated(Form::Hash(0)), 0, 2, "shared"),
+        (8, stated(Form::Plain(String::new())), 0, 2, "shared"),
+        (9, None, 200, 1, "raised"),
+        (10, None, -100, 2, "shared"),
     ] {
-        let first = format!("  - match: {matcher}\n    profile: reserved");
-        let refused = generations
-            .apply(document(&[&first, "  - profile: shared"]), Format::Yaml)
-            .expect_err("a field its host does not state");
-        assert_eq!(refused.to_string(), said);
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.tenant = tenant;
+        facts.priority = band;
+        let decided = decide_for_explain(&control, frame).await;
+        assert!(!decided.leases.is_empty(), "{id}");
+        let record = control
+            .explain(explain_request(id))
+            .await
+            .expect("a hit")
+            .into_inner();
+        assert_eq!((record.generation, record.binding), (1, binding), "{id}");
+        assert_eq!(record.profile_name, profile, "{id}");
     }
+
+    // A canary by tenants finds the tenant's word said there too: the
+    // stock table refuses it at its tenants, and a controller takes it.
+    let canary = "apiVersion: smg.policy/v1\nprofiles:\n  named: {pick: random}\n  \
+                  next: {pick: random}\nbindings:\n  - profile: named\n    \
+                  canary: {profile: next, tenants: [acme]}";
+    let refused = stock
+        .shared
+        .generations
+        .apply(canary.as_bytes().to_vec(), Format::Yaml)
+        .expect_err("the stock table says no tenant");
+    assert_eq!(
+        refused.to_string(),
+        "bindings[0].canary.tenants: a canary by tenants is not in this build"
+    );
+    control
+        .shared
+        .generations
+        .apply(canary.as_bytes().to_vec(), Format::Yaml)
+        .expect("a controller takes a canary by tenants");
+}
+
+/// A controller takes a sessions rule beside a match on a fact of the
+/// request: its catalog says that a request is keyed by its own binding,
+/// by its clients' word. The stock table says no such word, and refuses
+/// the rule at its path. A decision takes the key its frame states and
+/// derives none. So one session's frames under two bindings go to one
+/// worker, each under the binding its prompt's size resolved to, and a
+/// frame that states no key is decided by its binding's profile.
+///
+/// Each rule states no cap. The case ends no request, so the session's
+/// frames stay in flight together: under a cap its third one would be
+/// placed again, as the rule says of a key at its cap.
+#[tokio::test]
+async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a_frame_states() {
+    use std::collections::BTreeSet;
+
+    use proto::identity::Form;
+
+    let ruled = "apiVersion: smg.policy/v1\nview: {headers: [x-talk]}\nprofiles:\n  \
+                 named: {pick: random}\nbindings:\n  \
+                 - match: {prompt_tokens: {min: 8}}\n    profile: named\n    \
+                 sessions: {sticky_header: x-talk, inflight_cap: 65535}\n  \
+                 - profile: named\n    \
+                 sessions: {sticky_header: x-talk, inflight_cap: 65535}\n\
+                 explain: {sample: 1}";
+
+    let (_elector, _standing, stock) = electing(true);
+    let refused = stock
+        .shared
+        .generations
+        .apply(ruled.as_bytes().to_vec(), Format::Yaml)
+        .expect_err("the stock table does not say the word");
+    assert_eq!(
+        refused.to_string(),
+        "bindings[0].sessions: a sessions rule in a document that matches by a fact of \
+         the request is not in this build"
+    );
+
+    let catalog = controller::Controller::served_catalog(StageRegistry::builtin());
+    let (_elector, _standing, control) = electing_in(true, catalog);
+    let _ = bed::fleet(&control.shared.store, &control.shared.objects);
+    control
+        .shared
+        .generations
+        .apply(ruled.as_bytes().to_vec(), Format::Yaml)
+        .expect("a controller takes a sessions rule beside a match");
+
+    // The worker a frame of `tokens` prompt tokens is decided, under the
+    // session key it states, with the binding its decision was kept under.
+    let decided = async |id: u8, tokens: u32, key: Option<u64>| {
+        let mut frame = bed::frame(id, u64::from(id));
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.prompt_tokens = tokens;
+        facts.session_key = key.map(|key| proto::Identity {
+            form: Some(Form::Hash(key)),
+        });
+        let decision = decide_for_explain(&control, frame).await;
+        let Some(proto::decision::Outcome::Pick(pick)) = decision.outcome else {
+            panic!("frame {id}: no pick");
+        };
+        let worker = pick.targets.first().expect("a target").id;
+        let record = control.explain(explain_request(id)).await;
+        (worker, record.expect("a hit").into_inner().binding)
+    };
+
+    // One session: long prompts under the first binding, short ones under
+    // the second, one worker.
+    let (owner, binding) = decided(1, 300, Some(7)).await;
+    assert_eq!(binding, 0);
+    for (id, tokens, under) in [(2, 4, 1), (3, 300, 0), (4, 4, 1), (5, 4, 1), (6, 300, 0)] {
+        assert_eq!(decided(id, tokens, Some(7)).await, (owner, under), "{id}");
+    }
+    // Frames that state no key take the profile's draw, under either
+    // binding: they reach more than the session's worker.
+    let mut reached = BTreeSet::new();
+    for id in 10..42 {
+        let tokens = if id % 2 == 0 { 300 } else { 4 };
+        reached.insert(decided(id, tokens, None).await.0);
+    }
+    assert!(reached.len() > 1, "{reached:?}");
+    // The session's pin stands behind them.
+    assert_eq!(decided(50, 4, Some(7)).await, (owner, 1));
 }
 
 #[tokio::test]

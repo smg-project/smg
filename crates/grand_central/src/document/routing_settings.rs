@@ -18,12 +18,13 @@ use crate::policies::power_of_two::PowerOfTwoMetric;
 use crate::{
     document::spec::{
         Assignment, IndexKind, Pairing, PlanName, PolicySpec, SpecError, MANUAL_SESSION_HEADER,
-        OVERLOAD_WAITING_REQUESTS,
+        OVERLOAD_WAITING_REQUESTS, STOCK,
     },
     policies::cache_aware::{
         DEFAULT_WARMUP_BLOCKS, DEFAULT_WARMUP_DIVERT_EVERY, DEFAULT_WARMUP_SECS,
         DEFAULT_WARMUP_SHARE, DEFAULT_WARMUP_THIN_RATIO,
     },
+    stages::StageRegistry,
 };
 
 /// A gateway's routing settings, and the policy document they mean.
@@ -124,7 +125,10 @@ use crate::{
 /// block size and the other places by a prefix ring whose depth, or a cache
 /// boundary, does not end on a whole block of that size: the size would
 /// end the ring's key at another token. Beside a size its depths end on,
-/// the ring counts its key in that size and both families are bound. The
+/// the ring counts its key in that size and both families are bound. A
+/// host that lends its ring leaves no family out for a ring's sake: that
+/// ring reads no block. Its planner is asked over the host's own catalog,
+/// which says the word ([`RoutingSettings::policy_document_in`]). The
 /// encode mode of many routers also leaves them out where the controller's
 /// check refuses the document of both families, whatever it refuses: a main
 /// prefix ring the view carries no block for and a main policy setting the
@@ -753,16 +757,17 @@ impl Tried {
 /// for a plan that is `checked`: one that binds more than the gateway's
 /// document bound before it, so the binding costs the gateway no document
 /// that was taken. Its refusal is the check's. The check is
-/// [`PolicySpec::validate`], over the stock stages and the built-in list
-/// of denied headers: a header its host alone denies is judged where the
-/// document is applied.
+/// [`PolicySpec::validate_in`], over `stages`, the catalog of the host
+/// that asks, and the built-in list of denied headers: a header its host
+/// alone denies is judged where the document is applied.
 fn taken(
     said: Result<PolicySpec, RoutingSettingsError>,
     checked: bool,
+    stages: &StageRegistry,
 ) -> Result<Result<PolicySpec, RoutingSettingsError>, RoutingSettingsError> {
     match said {
         Err(refusal @ RoutingSettingsError::UnsupportedSetting { .. }) => Err(refusal),
-        Ok(document) if checked => match document.validate() {
+        Ok(document) if checked => match document.validate_in(stages, &[]) {
             Ok(_) => Ok(Ok(document)),
             Err(refused) => Err(RoutingSettingsError::Document(refused)),
         },
@@ -817,8 +822,34 @@ impl RoutingSettings {
     /// places one of the settings' policies. The controller validates a
     /// document where it is applied, and names there a stage its build
     /// does not run yet.
+    ///
+    /// The planner is asked here as a host that lends no ring asks it, over
+    /// the stock stages. A host with a catalog of its own asks
+    /// [`Self::policy_document_in`].
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
-        self.decided(&mut None)
+        self.policy_document_in(&STOCK)
+    }
+
+    /// [`Self::policy_document`] as the host of `stages` says it. The
+    /// planner reads that catalog twice. Where it checks a plan's document,
+    /// it checks it over `stages`. And it reads the host's word that it
+    /// lends its ring to every request a ring places
+    /// ([`StageRegistry::lending_rings`]). Under that word a prefix ring is
+    /// held to no block size: the ring keys a prompt by its heads, cut in
+    /// tokens, as the gateway's own policy does. So both families are
+    /// bound beside any size another policy names, and the check takes the
+    /// ring's depth as the tokens it is. A catalog that does not say the
+    /// word answers what [`Self::policy_document`] answers.
+    ///
+    /// A host asks every call of the planner over one catalog, the one its
+    /// document is validated over. The other three calls are
+    /// [`Self::left_out_in`], [`Self::policy_document_with_labels_in`] and
+    /// [`Self::policy_document_in_force_in`].
+    pub fn policy_document_in(
+        &self,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
+        self.decided(stages, &mut None)
     }
 
     /// The settings' planner: the plans in the order they are tried, and
@@ -826,10 +857,14 @@ impl RoutingSettings {
     /// ([`Self::policy_document`]). Where `tried` is handed, it is told
     /// the families each plan binds and the refusal of each plan passed
     /// over ([`Self::left_out`]): no refusal is dropped there.
-    fn decided(&self, tried: &mut Option<&mut Tried>) -> Result<PolicySpec, RoutingSettingsError> {
+    fn decided(
+        &self,
+        stages: &StageRegistry,
+        tried: &mut Option<&mut Tried>,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
         refuse_unsupported(self)?;
         if let Some(three) = three_sided(&self.mode, &self.policy, self.enable_igw)? {
-            if let Some(said) = self.plan_tried(three, true, tried) {
+            if let Some(said) = self.plan_tried(three, true, stages, tried) {
                 return said;
             }
         }
@@ -840,7 +875,7 @@ impl RoutingSettings {
             let encode_mode = matches!(self.mode, ModeSettings::EncodePrefillDecode { .. });
             let overridden = self.routing_key_override.enabled;
             let ruled = override_lands(&self.mode, &self.policy, overridden, self.enable_igw);
-            if let Some(said) = self.plan_tried(both, encode_mode || ruled, tried) {
+            if let Some(said) = self.plan_tried(both, encode_mode || ruled, stages, tried) {
                 return said;
             }
         }
@@ -848,7 +883,7 @@ impl RoutingSettings {
         if let Some(tried) = tried {
             tried.plan(&own);
         }
-        written(self, own)
+        written(self, own, stages.lends_rings())
     }
 
     /// One plan of the planner, written: its document where the plan is
@@ -859,10 +894,12 @@ impl RoutingSettings {
         &self,
         planned: Planned<'_>,
         checked: bool,
+        stages: &StageRegistry,
         tried: &mut Option<&mut Tried>,
     ) -> Option<Result<PolicySpec, RoutingSettingsError>> {
         let binds = tried.as_deref_mut().map(|tried| tried.plan(&planned));
-        match taken(written(self, planned), checked) {
+        let said = written(self, planned, stages.lends_rings());
+        match taken(said, checked, stages) {
             Ok(said) => Some(said),
             Err(refusal) => {
                 if let (Some(tried), Some(binds)) = (tried, binds) {
@@ -904,8 +941,20 @@ impl RoutingSettings {
     ///
     /// The settings' own refusal, where they have no document at all.
     pub fn left_out(&self, document: &PolicySpec) -> Result<Vec<LeftOut>, RoutingSettingsError> {
+        self.left_out_in(document, &STOCK)
+    }
+
+    /// [`Self::left_out`] as the host of `stages` is answered. The planner
+    /// is asked again over that catalog ([`Self::policy_document_in`]), so
+    /// the families served and each plan's refusal are the ones that
+    /// host's own document was decided by.
+    pub fn left_out_in(
+        &self,
+        document: &PolicySpec,
+        stages: &StageRegistry,
+    ) -> Result<Vec<LeftOut>, RoutingSettingsError> {
         let mut tried = Tried::default();
-        self.decided(&mut Some(&mut tried))?;
+        self.decided(stages, &mut Some(&mut tried))?;
         if self.policy_spec.is_some() {
             tried.passed.clear();
         }
@@ -1012,7 +1061,19 @@ impl RoutingSettings {
         &self,
         labels: &BTreeMap<String, String>,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        let document = self.policy_document()?;
+        self.policy_document_with_labels_in(labels, &STOCK)
+    }
+
+    /// [`Self::policy_document_with_labels`] as the host of `stages` says
+    /// it ([`Self::policy_document_in`]). Under a host that lends its ring
+    /// a label's prefix ring is held to no block size either: it is taken
+    /// beside any size.
+    pub fn policy_document_with_labels_in(
+        &self,
+        labels: &BTreeMap<String, String>,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
+        let document = self.policy_document_in(stages)?;
         let labels = labelled(self, labels)?;
         if labels.is_empty() {
             return Ok(document);
@@ -1026,7 +1087,7 @@ impl RoutingSettings {
                 _ => presets(self)?,
             },
         };
-        written_with(self, plan, &labels)
+        written_with(self, plan, &labels, stages.lends_rings())
     }
 
     /// The name of the profile a labelled model runs: the label's policy, a
@@ -1089,7 +1150,19 @@ impl RoutingSettings {
         &self,
         defaults: &Self,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        let mut said = self.policy_document()?;
+        self.policy_document_in_force_in(defaults, &STOCK)
+    }
+
+    /// [`Self::policy_document_in_force`] as the host of `stages` says it
+    /// ([`Self::policy_document_in`]). The settings' own document and the
+    /// one of `defaults` are planned over that catalog, and a supplied
+    /// document's last check is made over it.
+    pub fn policy_document_in_force_in(
+        &self,
+        defaults: &Self,
+        stages: &StageRegistry,
+    ) -> Result<PolicySpec, RoutingSettingsError> {
+        let mut said = self.policy_document_in(stages)?;
         let Some(given) = &self.policy_spec else {
             return Ok(said);
         };
@@ -1120,7 +1193,7 @@ impl RoutingSettings {
             worker_overload_token_usage: self.worker_overload_token_usage,
             ..defaults.clone()
         }
-        .policy_document()?;
+        .policy_document_in(stages)?;
         if said == plain {
             return Ok(given);
         }
@@ -1141,7 +1214,7 @@ impl RoutingSettings {
 
         // A field the reader accepts to report a validation error can be
         // absent from the written form. Let the document name that error.
-        given.validate()?;
+        given.validate_in(stages, &[])?;
         Err(RoutingSettingsError::Disagreement {
             at: "document".to_owned(),
             flags: flags.to_string(),

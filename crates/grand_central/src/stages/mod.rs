@@ -21,6 +21,6 @@ pub use pickers::{Best, BestWithTemperature, CountFirst, SampledBest};
 pub use registry::{StageBuild, StageError, StageKind, StageRegistry, StageRegistryError};
 pub use retired_workers::RETIRED_WORKER_TTL;
 pub use scorers::{
-    FewestSessions, LeastCost, LeastRequests, ResidentWork, SessionAffinity,
+    score_costs, FewestSessions, LeastCost, LeastRequests, ResidentWork, SessionAffinity,
     DEFAULT_KV_PRESSURE_WEIGHT, DEFAULT_MEAN_PREFILL_TOKENS, DEFAULT_THROUGHPUT,
 };

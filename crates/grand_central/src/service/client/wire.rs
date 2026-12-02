@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{
             Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, BINDING, CONTROLLER, MAX_TARGETS, TARGET_WORKER, TRACE_TOP,
+            Trace, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS, TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -112,7 +112,8 @@ pub(crate) fn request(
         }),
         again: false,
         // A frame made here alone asks both sides at once. The placing call
-        // states a later decode over it, where its request does.
+        // and a handle's own ask state a later decode over it, where their
+        // request does and the link's frames state the word.
         decode_later: false,
         decode_of: None,
         // An encode request's frame states its items ([`encode_request`]).
@@ -240,22 +241,24 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// The stage a shed keeps off the wire. A demand's stage stays by its
 /// name, as the door in process names it, since a host answers by it: a
 /// window that holds too little is the request's fault and none of the
-/// pool's. So do the engine's two own names a host answers by, which no
-/// stage of a document bears. One is the name a request is declined under
-/// where no binding takes it ([`BINDING`]): a host answers that no retry
-/// changes it. The other is the name a request that names its worker is
-/// shed under where that worker cannot take it ([`TARGET_WORKER`]): a host
-/// answers a shed under it as a decline, whatever its reason. The engine's
-/// third public name, of a request that names its profile, reaches no
-/// shed here: no frame names a profile. Any other stage is named by the
-/// controller's own document, and reads `controller`. `wires` and `vision`
-/// also name the controller's own shed of a gateway's reach and of an
-/// encode request's media, as they do in process: a frame that states no
-/// demand reads them by name too.
+/// pool's. So do three names of the engine's own that a host answers by,
+/// which no stage of a document bears. One is the name a request is
+/// declined under where no binding takes it ([`BINDING`]): a host answers
+/// that no retry changes it. Another is the name a request that names its
+/// worker is shed under where that worker cannot take it
+/// ([`TARGET_WORKER`]): a host answers a shed under it as a decline,
+/// whatever its reason. The last is the name an encode request that states
+/// the later decode is declined under ([`DECODE_LATER`]): a host asks such
+/// a request again with no such word. The engine's third public name, of a
+/// request that names its profile, reaches no shed here: no frame names a
+/// profile. Any other stage is named by the controller's own document, and
+/// reads `controller`. `wires` and `vision` also name the controller's own
+/// shed of a gateway's reach and of an encode request's media, as they do
+/// in process: a frame that states no demand reads them by name too.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
-        .chain([BINDING, TARGET_WORKER])
+        .chain([BINDING, TARGET_WORKER, DECODE_LATER])
         .find(|kept| *kept == stage)
         .unwrap_or(CONTROLLER)
 }

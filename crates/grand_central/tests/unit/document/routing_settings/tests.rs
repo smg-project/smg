@@ -16,6 +16,7 @@ use crate::{
 mod given_document;
 mod labels;
 mod left_out;
+mod lent_rings;
 mod many_routers;
 mod overload;
 mod pair_mode;
@@ -29,6 +30,10 @@ mod short_rings;
 fn defaults() -> RoutingSettings {
     RoutingSettings::default()
 }
+
+/// The stock catalog's word, as a case hands it to the settings' writer:
+/// a host that lends no ring.
+const LENDS_NO_RING: bool = false;
 
 /// The cache-aware policy with these five settings, and every other at
 /// the value a gateway's configuration file gets where it leaves the
@@ -1169,19 +1174,19 @@ fn before_three_sides(settings: &RoutingSettings) -> Result<PolicySpec, RoutingS
         let (mode, main) = (&settings.mode, &settings.policy);
         let overridden = settings.routing_key_override.enabled;
         let checked = encode_mode || override_lands(mode, main, overridden, settings.enable_igw);
-        match written(settings, both) {
+        match written(settings, both, LENDS_NO_RING) {
             Err(RoutingSettingsError::UnsupportedSetting { .. }) => {}
             Ok(both) if checked && both.validate().is_err() => {}
             said => return said,
         }
     }
-    written(settings, presets(settings)?)
+    written(settings, presets(settings)?, LENDS_NO_RING)
 }
 
 /// The pair's own document alone, as `presets` plans it: what a pair
 /// mode says where its main policy's single binding has no document.
 fn pair_alone(config: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsError> {
-    presets(config).and_then(|planned| written(config, planned))
+    presets(config).and_then(|planned| written(config, planned, LENDS_NO_RING))
 }
 
 /// A document of two families: `pairs`, a pair's own document, bound over
@@ -1300,7 +1305,11 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
     let three = |settings: &RoutingSettings| {
         let plan = three_sided(&settings.mode, &settings.policy, settings.enable_igw);
         let plan = plan.expect("the plan's presets");
-        written(settings, plan.expect("a plan of three sides"))
+        written(
+            settings,
+            plan.expect("a plan of three sides"),
+            LENDS_NO_RING,
+        )
     };
     for settings in [&unchecked, &manual_side] {
         let checked = three(settings).expect("a written document");
@@ -1386,7 +1395,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     // The stock controller checks a document in a catalog whose leases
     // are on file. It takes each plan of three sides below: the manual
     // policy's rule tells its stages.
-    let served = StageRegistry::builtin().without_lifecycle();
+    let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
 
     // A pair mode of many routers: the document it said under two
@@ -1534,7 +1543,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
             Err(RoutingSettingsError::UnsupportedSetting {
                 setting: "routing_key_override.enabled",
                 value: "true".to_string(),
-                reason: "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                reason: "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule: run the manual policy on both sides, run consistent_hashing in its place, or switch the override off",
             }),
             "{:?}",
             settings.mode
@@ -1752,15 +1761,17 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         }
         mains.push((named, main, alone));
     }
-    // A selection temperature and an overlap decay are settings the
-    // build runs: the check takes each, as it takes a policy that sets
-    // none.
+    // A selection temperature, an overlap decay, an accounting time and
+    // the uncached credit are settings the build runs: the check takes
+    // each, as it takes a policy that sets none. The uncached credit
+    // beside a hash index is the one the build does not run.
     for (setting, alone) in [
         ("", false),
         ("overlap_decay", false),
         ("selection_temperature", false),
-        ("selection_accounting_ttl_ms", true),
-        ("balance_uncached_credit", true),
+        ("selection_accounting_ttl_ms", false),
+        ("balance_uncached_credit", false),
+        ("the credit beside a hash index", true),
     ] {
         let mut main = at_flag_defaults("cache_aware");
         if let PolicySettings::CacheAware {
@@ -1768,6 +1779,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             selection_temperature,
             selection_accounting_ttl_ms,
             balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut main
         {
@@ -1776,6 +1789,11 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                 "selection_temperature" => *selection_temperature = 0.05,
                 "selection_accounting_ttl_ms" => *selection_accounting_ttl_ms = 200,
                 "balance_uncached_credit" => *balance_uncached_credit = true,
+                "the credit beside a hash index" => {
+                    *balance_uncached_credit = true;
+                    *cache_index = IndexKind::Hash;
+                    *cache_boundaries = vec![512, 2048];
+                }
                 _ => {}
             }
         }
@@ -1839,7 +1857,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                         ..config(at_flag_defaults(main))
                     });
                     swept.routing_key_override.enabled = sticky;
-                    let alone = presets(&swept).and_then(|planned| written(&swept, planned));
+                    let alone =
+                        presets(&swept).and_then(|planned| written(&swept, planned, LENDS_NO_RING));
                     let said = swept.policy_document();
                     let (Ok(one), Ok(both)) = (&alone, &said) else {
                         assert_eq!(said, alone, "{named}");

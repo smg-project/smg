@@ -20,10 +20,12 @@
 //!   zero-depth queue, so `admit` fails the fast path and the immediate
 //!   enqueue rejects with `QueueFull`. The rejection hot path (a 429).
 //! - **preemption_victim_search** — capacity full of N pre-marked
-//!   (post-TTFT, non-preemptible) low-class inflights. A preempt-capable
-//!   admission scans the whole inflight registry looking for a victim,
-//!   finds none, and falls through to a `QueueFull` rejection. Isolates the
-//!   O(N) registry scan cost.
+//!   (post-TTFT, non-preemptible) low-class inflights; a preempt-capable
+//!   admission finds no victim and falls through to a `QueueFull`
+//!   rejection. `N` marks the first byte on the handle, so the admission
+//!   scans the whole registry (the O(N) scan cost); `permit_mark/N` marks
+//!   it through the permit, as the response body does, and the admission
+//!   answers from the per-class count without a scan.
 //! - **baseline_token_bucket** — `TokenBucket::try_acquire(1.0)` +
 //!   `return_tokens(1.0)`, the thing being replaced. Measured both
 //!   sync-direct and wrapped in `block_on`, so the per-iteration runtime
@@ -171,35 +173,54 @@ fn bench_admit_at_capacity(c: &mut Criterion) {
 }
 
 /// preemption_victim_search: with N inflight low-class requests, all marked
-/// post-TTFT (non-preemptible), a preempt-capable admission scans the full
-/// registry, finds no eligible victim, and rejects with `QueueFull`
-/// (queue_size = 0). Isolates the O(N) `find_preemption_victim` scan.
+/// post-TTFT (non-preemptible), a preempt-capable admission finds no
+/// eligible victim and rejects with `QueueFull` (queue_size = 0). Two arms
+/// per N, by where the first byte was marked:
+/// - `N` (on the handle): the requests stay in the scheduler's count of
+///   requests ahead of their first byte, so the admission scans the full
+///   registry. Isolates the O(N) `find_preemption_victim` scan.
+/// - `permit_mark/N` (through the permit, as the response body marks it):
+///   the requests leave that count and the admission answers without a scan.
 fn bench_preemption_victim_search(c: &mut Criterion) {
     let mut group = c.benchmark_group("preemption_victim_search");
 
-    for &n in &[64usize, 256, 1024] {
+    let arms = [64usize, 256, 1024]
+        .into_iter()
+        .flat_map(|n| [(n, false), (n, true)]);
+    for (n, through_permit) in arms {
         let cap = n as u16;
         let scheduler = PriorityScheduler::new(&settings(0), cap).unwrap();
 
         // Fill capacity with Bulk inflights and mark each past TTFT so it is
-        // present in the registry but NOT a valid preemption victim. The
-        // search must therefore iterate all N and reject every one.
+        // present in the registry but NOT a valid preemption victim. Marked
+        // on the handle, the search iterates all N and rejects every one;
+        // marked through the permit, it does not start.
         let mut held: Vec<SchedulerPermit> = Vec::with_capacity(n);
         for i in 0..n {
             let permit = scheduler
                 .acquire_inflight(Class::Bulk, rid(&format!("victim-{i}")))
                 .expect("under capacity");
-            // try_mark_first_byte(1) → is_preemptible() == false.
-            assert!(permit.handle().try_mark_first_byte(1));
+            // Either mark → is_preemptible() == false. Only the permit's also
+            // takes the request out of the scheduler's count.
+            if through_permit {
+                assert!(permit.try_mark_first_byte());
+            } else {
+                assert!(permit.handle().try_mark_first_byte(1));
+            }
             held.push(permit);
         }
 
         let rt = Builder::new_current_thread().enable_all().build().unwrap();
         let request_id = rid("preemptor");
-        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
+        let id = if through_permit {
+            BenchmarkId::new("permit_mark", n)
+        } else {
+            BenchmarkId::from_parameter(n)
+        };
+        group.bench_with_input(id, &n, |b, _| {
             b.iter(|| {
                 rt.block_on(async {
-                    // Interactive can_preempt = true → runs the victim scan.
+                    // Interactive can_preempt = true → looks for a victim.
                     // No victim is eligible → falls through to enqueue →
                     // QueueFull (queue_size = 0).
                     let outcome = scheduler

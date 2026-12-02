@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
     sync::{mpsc, Arc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smg_worker::{
@@ -853,42 +853,41 @@ fn a_row_a_told_change_takes_out_is_told_in_the_status_the_table_holds() {
     }
 }
 
-/// While the table stands, a debug build holds the row a standby's
-/// holder hands to the row its table held, as on a leader. Here another
-/// writer of the registry set the object's models behind its build: the
-/// told removal that hands the row read back stops.
-#[cfg(debug_assertions)]
+/// The row a standby's holder hands before a told change states the
+/// models its row stated, as on a leader. Here another writer of the
+/// registry set the object's models behind its build: the told removal
+/// and the told next life behind it hand the row the table holds, the
+/// standby's own log is told that row, and a debug build's hold of the
+/// handed row to the table's stands.
 #[test]
-#[should_panic(expected = "a row its holder read back is the row the table held")]
-fn a_told_removal_that_hands_a_row_the_table_does_not_hold_stops_a_debug_build() {
-    let (leader, standby) = (Replica::new(), Replica::new());
-    leader.upsert(facts(1, "gold"));
-    follow(&standby, &leader);
-    refresh(&standby);
-    let row = leader.one_row(A);
-    leader.objects.remove(&leader.store, row.id, row.revision);
-    follow(&standby, &leader);
-}
-
-/// The same for a told next life of a key, which hands the old life's
-/// row.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "a row its holder read back is the row the table held")]
-fn a_told_next_life_that_hands_a_row_the_table_does_not_hold_stops_a_debug_build() {
-    let (leader, standby) = (Replica::new(), Replica::new());
-    leader.upsert(facts(1, "gold"));
-    follow(&standby, &leader);
-    refresh(&standby);
-    leader.upsert(facts(2, "gold"));
-    follow(&standby, &leader);
+fn a_told_change_behind_a_refresh_hands_the_row_its_table_holds() {
+    for next_life in [false, true] {
+        let (leader, standby) = (Replica::new(), Replica::new());
+        leader.upsert(facts(1, "gold"));
+        follow(&standby, &leader);
+        refresh(&standby);
+        let stood = standby.store.by_key(A).expect("the row stands");
+        let id = standby.object(A).expect("the row's object");
+        let read = standby.objects.row_of(&id).expect("the object's row");
+        assert_ne!(read.facts.models, stood.facts.models, "the cards moved");
+        if next_life {
+            leader.upsert(facts(2, "gold"));
+        } else {
+            let row = leader.one_row(A);
+            leader.objects.remove(&leader.store, row.id, row.revision);
+        }
+        let (change, row) = told(&leader);
+        assert!(hand(&standby, 1, change, row), "a next life: {next_life}");
+        let (_, _, left) = standby.last();
+        assert_eq!(left, Some(stood), "a next life: {next_life}");
+    }
 }
 
 /// A gateway's watcher follows through the same entry, and its store
-/// tells no entry: the row its holder hands is held to nothing there.
-/// Its refresh of a worker's models sets a fact of the object behind
-/// the build, and a told next life and a told removal are taken behind
-/// it, in a debug build too.
+/// tells no entry: the row its holder hands is held to the table's there
+/// too. Its refresh of a worker's models sets a fact of the object behind
+/// the build, and the row before states the models its row stated: a told
+/// next life and a told removal are taken behind it, in a debug build too.
 #[test]
 fn a_host_that_tells_no_entry_takes_a_told_change_behind_a_refresh() {
     let (leader, watcher) = (Replica::new(), Replica::untold());
@@ -925,6 +924,35 @@ fn a_restores_rows_have_their_objects_when_it_returns() {
     assert_eq!(standby.objects.row_of(&object), leader.store.by_key(A));
     assert_eq!(standby.object(B), None, "a row the cut drops");
     assert_eq!(standby.objects.len(), 1);
+}
+
+/// A cut laid whole tells no move its rows missed, by a restore and by a
+/// watch's snapshot. So each row's status stands from the lay: one the
+/// cut tells as its object stood in it is dated anew. A told row that
+/// leaves the status as it stood keeps its time.
+#[test]
+fn a_cut_laid_whole_dates_each_rows_status_anew() {
+    for (name, lay) in LAYS {
+        let (leader, standby) = (Replica::new(), Replica::new());
+        leader.upsert(facts(1, "gold"));
+        follow(&standby, &leader);
+        let row = standby.one_row(A).id;
+        let since = || {
+            let read = standby.objects.read_object(row, |_, dated| dated);
+            let dated = read.flatten();
+            dated.expect("the status the object stands in is dated").1
+        };
+        let followed = since();
+        leader.upsert(facts(1, "iron"));
+        follow(&standby, &leader);
+        assert_eq!(since(), followed, "{name}: a row told in place");
+        // A lay that kept the time would read an instant ahead of this wait.
+        thread::sleep(Duration::from_millis(2));
+        let lays = Instant::now();
+        let cut = leader.store.checkpoint();
+        assert!(lay(&standby.objects, &standby.store, cut), "{name}");
+        assert!(lays <= since(), "{name}: dated at the lay");
+    }
 }
 
 /// A row holds one object. A cut that names a standing row's id under

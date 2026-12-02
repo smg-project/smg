@@ -1,3 +1,7 @@
+//! These cases follow a controller they start: a build that holds the
+//! controller runs them.
+#![cfg(feature = "controller")]
+
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
@@ -12,19 +16,19 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use smg_worker::registry::WorkerRegistry;
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot, Notify},
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time,
 };
 use tonic::{
     service::Routes,
     transport::{server::TcpIncoming, Certificate, Channel, Identity, Server, ServerTlsConfig},
-    Request,
+    Request, Status,
 };
 
 use super::{
-    named_leader, next_delay, with_sources, ClientIdentity, DialError, Error, LinkKeeper, PemFile,
-    Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
+    named_leader, next_delay, replaced, with_sources, ClientIdentity, DialError, Error, LinkKeeper,
+    PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
 };
 use crate::{
     document::operator::test_support::Logged,
@@ -36,12 +40,16 @@ use crate::{
             PRINCIPAL_ENTRY,
         },
         proto::{self, grand_central_client::GrandCentralClient, worker_event::Event},
+        protocol::SESSION_REPLACED,
     },
     store::{MemoryStore, WorkerStatus},
     worker_host::{Members, Objects},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
+
+mod reads_pushes;
+mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
     WorkerFollowerSettings {
@@ -51,7 +59,7 @@ fn settings(address: SocketAddr) -> WorkerFollowerSettings {
     }
 }
 
-/// What a follower's owner found at its calls: the calls that found
+/// What a keeper's owner found at its calls: the calls that found
 /// the worker objects standing, one object for each row the store
 /// holds and no other, and the calls that did not.
 #[derive(Default)]
@@ -87,17 +95,6 @@ fn owner(
         }
     };
     (objects, call, calls)
-}
-
-/// A follower of `settings` over `store` and a holder of its own, and
-/// what its owner found at each call.
-fn following(
-    settings: WorkerFollowerSettings,
-    store: &Arc<MemoryStore>,
-) -> (WorkerFollower, Arc<Calls>) {
-    let (objects, call, calls) = owner(store);
-    let follower = WorkerFollower::start(settings, Arc::clone(store), objects, call);
-    (follower, calls)
 }
 
 /// A keeper of `settings` over `store` and a holder of its own, and what
@@ -161,20 +158,28 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 struct Serving {
     address: SocketAddr,
     control: GrandCentralClient<Channel>,
-    store: Arc<MemoryStore>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Serving {
     async fn start() -> Self {
+        Self::running(None).await
+    }
+
+    /// [`Self::start`], with the controller running the policy document of
+    /// the file at `spec`, where one is named: it pushes that document to
+    /// each session.
+    async fn running(spec: Option<&std::path::Path>) -> Self {
         time::timeout(WAIT, async {
             let mut controller = Controller::bind(valid()).await.unwrap();
             controller.identity_as_told("gateway").unwrap();
             controller.identity_as_told("control").unwrap();
+            if let Some(file) = spec {
+                controller.spec_file(file).await.unwrap();
+            }
             let address = controller.addresses().of(Scope::Gateway).unwrap();
             let control = controller.addresses().of(Scope::Control).unwrap();
-            let store = controller.store();
             let mut readiness = controller.readiness();
             let (stop, stopped) = oneshot::channel();
             #[expect(
@@ -196,7 +201,6 @@ impl Serving {
             Self {
                 address,
                 control,
-                store,
                 stop,
                 task,
             }
@@ -209,53 +213,6 @@ impl Serving {
         self.stop.send(()).unwrap();
         time::timeout(WAIT, self.task).await.unwrap().unwrap();
     }
-}
-
-#[tokio::test]
-async fn an_unreachable_controller_leaves_nothing_and_the_follower_stops() {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket
-        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .unwrap();
-    let store = Arc::new(MemoryStore::new());
-    let (follower, calls) = following(settings(socket.local_addr().unwrap()), &store);
-    let progress = follower.first_snapshot.clone();
-    time::sleep(Duration::from_millis(300)).await;
-    assert!(!follower.has_first_snapshot());
-    assert!(rows(&store).is_empty());
-    let called = calls.settled.load(Relaxed) + calls.missed.load(Relaxed);
-    assert_eq!(called, 0, "no call at all");
-    time::timeout(Duration::from_secs(1), follower.stop())
-        .await
-        .unwrap();
-    assert!(progress.has_changed().is_err());
-}
-
-/// The store keeps the fleet of a controller that stopped, and the
-/// follower still reports it. The owner was called before the fleet was
-/// reported, and found the fleet's worker objects standing: it lays
-/// none itself.
-#[tokio::test]
-async fn a_stopped_controller_leaves_its_last_rows_and_fleet_state() {
-    let mut controller = Serving::start().await;
-    let row = time::timeout(WAIT, register(&mut controller.control, 31001))
-        .await
-        .unwrap();
-    let expected = rows(&controller.store);
-    let store = Arc::new(MemoryStore::new());
-    let (follower, calls) = following(settings(controller.address), &store);
-    until("the first snapshot", || follower.has_first_snapshot()).await;
-    assert!(calls.settled.load(Relaxed) > 0);
-    assert!(store.row(WorkerId(row.id)).is_some());
-
-    controller.stop().await;
-    time::sleep(Duration::from_millis(300)).await;
-    assert!(follower.has_first_snapshot());
-    assert_eq!(rows(&store), expected);
-    time::timeout(Duration::from_secs(1), follower.stop())
-        .await
-        .unwrap();
-    assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
 }
 
 /// A leader a replica names is dialed at once, and so is the leader that
@@ -274,6 +231,21 @@ fn a_named_leader_is_followed_at_once_twice_and_then_waited_for() {
         "a replica that names none"
     );
     assert_eq!(named_leader(&DialError::from(Error::NoCredit), 0), None);
+}
+
+/// The end of a session that a newer one under the gateway's name replaced
+/// is the controller's `ABORTED` in the controller's own words, as a dial
+/// answers it and as a link kept it. `ABORTED` in other words, those words
+/// under another code and an end that is no status are other ends.
+#[test]
+fn a_replaced_session_is_told_by_the_controllers_code_and_its_words() {
+    let ended = |status: Status| DialError::from(Error::Status(Box::new(status)));
+    assert!(replaced(&ended(Status::aborted(SESSION_REPLACED))));
+    let kept = Error::Status(Box::new(Status::aborted(SESSION_REPLACED)));
+    assert!(replaced(&DialError::Session(Arc::new(kept))), "as kept");
+    assert!(!replaced(&ended(Status::aborted("the term ended"))));
+    assert!(!replaced(&ended(Status::unavailable(SESSION_REPLACED))));
+    assert!(!replaced(&DialError::from(Error::LinkEnded)));
 }
 
 #[test]
@@ -302,7 +274,7 @@ async fn a_file_that_cannot_be_read_is_reported_under_its_setting() {
         }),
         ..settings(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)))
     };
-    let Err(error) = settings.connect(&settings.address).await else {
+    let Err(error) = settings.endpoint(&settings.address).await else {
         panic!("the dial read a file that is not there");
     };
     let line = with_sources(&error);
@@ -339,8 +311,11 @@ impl Authority {
     }
 }
 
+/// A keeper dials under the TLS files of its settings: the controller's
+/// authority, and the gateway's own certificate and key. Its session and
+/// its watch stand over mutual TLS.
 #[tokio::test]
-async fn the_follower_authenticates_with_the_configured_tls_files() {
+async fn a_keeper_authenticates_with_the_configured_tls_files() {
     time::timeout(WAIT, async {
         install_crypto_provider();
         let paths = tempfile::tempdir().unwrap();
@@ -355,7 +330,10 @@ async fn the_follower_authenticates_with_the_configured_tls_files() {
         let authority = Authority::mint("controller-ca");
         let (server, server_key) = authority.issue("controller");
         let (client, client_key) = authority.issue("test-gateway");
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tls = ServerTlsConfig::new()
+            .identity(Identity::from_pem(server, server_key))
+            .client_ca_root(Certificate::from_pem(&authority.pem));
+        let mut leader = Leading::under(Some(tls), |_| grpc([snapshot(1, true)], "")).await;
         let settings = WorkerFollowerSettings {
             tls: Some(Tls {
                 ca_cert: file("--tls-ca-cert", "ca.pem", &authority.pem),
@@ -364,45 +342,20 @@ async fn the_follower_authenticates_with_the_configured_tls_files() {
                     key: file("--tls-key", "gateway-key.pem", &client_key),
                 }),
             }),
-            ..settings(socket.local_addr().unwrap())
+            ..settings(leader.address)
         };
-        let tls = ServerTlsConfig::new()
-            .identity(Identity::from_pem(server, server_key))
-            .client_ca_root(Certificate::from_pem(&authority.pem));
-        let routes = Router::new().fallback(|request: HttpRequest| async move {
-            let path = request.uri().path();
-            if path.ends_with("/Leader") {
-                grpc(
-                    [proto::LeaderInfo {
-                        term: 1,
-                        ..Default::default()
-                    }],
-                    "0",
-                )
-            } else if path.ends_with("/Session") {
-                grpc([welcome()], "0")
-            } else {
-                assert!(path.ends_with("/WatchWorkers"));
-                grpc([snapshot(1, true)], "")
-            }
-        });
-        let mut serving = JoinSet::new();
-        serving.spawn(
-            Server::builder()
-                .tls_config(tls)
-                .unwrap()
-                .add_routes(Routes::from(routes))
-                .serve_with_incoming(TcpIncoming::from(socket)),
-        );
-        let (follower, _) = following(settings, &Arc::new(MemoryStore::new()));
+        let (keeper, _) = keeping(settings, &Arc::new(MemoryStore::new()));
         until("the first snapshot over mutual TLS", || {
-            follower.has_first_snapshot()
+            keeper.has_first_snapshot()
         })
         .await;
-        follower.stop().await;
+        let _session = leader.session().await;
+        let link = keeper.link();
+        assert!(link.stands(), "the session ended: {:?}", link.ended());
+        keeper.stop().await;
     })
     .await
-    .expect("the follower takes a snapshot over mutual TLS within five seconds");
+    .expect("the keeper takes a snapshot over mutual TLS within five seconds");
 }
 
 fn grpc<T: prost::Message>(
@@ -474,172 +427,6 @@ fn welcome() -> proto::ControllerFrame {
     }
 }
 
-#[tokio::test]
-async fn the_follower_reopens_a_watch_and_redials_after_a_stream_error() {
-    use axum::body::to_bytes;
-    use prost::Message as _;
-
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-
-    time::timeout(WAIT, async {
-        let lead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let leader_address = lead.local_addr().unwrap().to_string();
-        let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let seed_address = seed.local_addr().unwrap();
-        let seeds = Arc::new(AtomicUsize::new(0));
-        let seed_routes = Router::new().fallback({
-            let seeds = seeds.clone();
-            move |request: HttpRequest| {
-                let leader_address = leader_address.clone();
-                let seeds = seeds.clone();
-                async move {
-                    if request.uri().path().ends_with("/Leader") {
-                        return grpc(
-                            [proto::LeaderInfo {
-                                term: 1,
-                                ..Default::default()
-                            }],
-                            "0",
-                        );
-                    }
-                    assert!(request.uri().path().ends_with("/Session"));
-                    let attempt = seeds.fetch_add(1, Relaxed);
-                    grpc(
-                        [proto::ControllerFrame {
-                            term: 1,
-                            frame: Some(proto::controller_frame::Frame::NotLeader(
-                                proto::NotLeader {
-                                    leader_address: if matches!(attempt, 0 | 2) {
-                                        String::new()
-                                    } else {
-                                        leader_address
-                                    },
-                                    ..Default::default()
-                                },
-                            )),
-                            ..Default::default()
-                        }],
-                        "0",
-                    )
-                }
-            }
-        });
-        let (told, mut calls) = mpsc::channel(8);
-        let next = Arc::new(Notify::new());
-        let leader_routes = Router::new().fallback({
-            let next = next.clone();
-            let sessions = Arc::new(AtomicUsize::new(0));
-            let watches = Arc::new(AtomicUsize::new(0));
-            move |request: HttpRequest| {
-                let (sessions, watches, told, next) = (
-                    sessions.clone(),
-                    watches.clone(),
-                    told.clone(),
-                    next.clone(),
-                );
-                async move {
-                    let path = request.uri().path();
-                    if path.ends_with("/Leader") {
-                        return grpc(
-                            [proto::LeaderInfo {
-                                term: 1,
-                                ..Default::default()
-                            }],
-                            "0",
-                        );
-                    }
-                    if path.ends_with("/Session") {
-                        sessions.fetch_add(1, Relaxed);
-                        return grpc([welcome()], "0");
-                    }
-                    assert!(path.ends_with("/WatchWorkers"));
-                    let body = to_bytes(request.into_body(), 4096).await.unwrap();
-                    let watch = proto::WatchWorkersRequest::decode(&body[5..]).unwrap();
-                    let turn = watches.fetch_add(1, Relaxed);
-                    told.send((watch.resume_seq, watch.resume_term, sessions.load(Relaxed)))
-                        .await
-                        .unwrap();
-                    match turn {
-                        0 => grpc([snapshot(1, false)], "0"),
-                        1 => {
-                            next.notified().await;
-                            grpc([snapshot(2, true)], "0")
-                        }
-                        2 => grpc(
-                            [
-                                proto::WorkerEvent {
-                                    event: Some(Event::SnapshotRequired(
-                                        proto::SnapshotRequired::default(),
-                                    )),
-                                    ..Default::default()
-                                },
-                                snapshot(9, true),
-                            ],
-                            "",
-                        ),
-                        3 => {
-                            next.notified().await;
-                            grpc([snapshot(3, true)], "14")
-                        }
-                        _ => std::future::pending().await,
-                    }
-                }
-            }
-        });
-        let mut servers = JoinSet::new();
-        for (socket, routes) in [(seed, seed_routes), (lead, leader_routes)] {
-            servers.spawn(
-                Server::builder()
-                    .add_routes(Routes::from(routes))
-                    .serve_with_incoming(TcpIncoming::from(socket)),
-            );
-        }
-        let (follower, _) = following(settings(seed_address), &Arc::new(MemoryStore::new()));
-        let mut progress = follower.first_snapshot.clone();
-        assert_eq!(calls.recv().await, Some((0, 0, 1)));
-        assert_eq!(calls.recv().await, Some((0, 0, 1)));
-        assert!(!follower.has_first_snapshot());
-        next.notify_one();
-        assert_eq!(calls.recv().await, Some((2, 1, 1)));
-        assert_eq!(calls.recv().await, Some((0, 0, 1)));
-        assert!(*progress.borrow_and_update());
-        let retried = time::Instant::now();
-        next.notify_one();
-        assert_eq!(calls.recv().await, Some((3, 1, 2)));
-        assert!(!progress.has_changed().unwrap());
-        assert!(retried.elapsed() >= Duration::from_millis(750));
-        assert_eq!(seeds.load(Relaxed), 4);
-        follower.stop().await;
-    })
-    .await
-    .expect("the watch reopens and reconnects within five seconds");
-
-    let kept = lines.0.lock();
-    let text = String::from_utf8_lossy(&kept);
-    assert!(text.contains("Lost the controller's worker watch position"));
-    let retries: Vec<_> = text
-        .lines()
-        .filter(|line| line.contains("Retrying the controller's worker watch"))
-        .collect();
-    assert!(
-        retries.len() == 3
-            && retries[0].contains("delay=250ms")
-            && retries[1].contains("delay=250ms")
-            && retries[2].contains("delay=500ms")
-            && retries.iter().all(|line| !line.contains("address=\"\"")),
-        "unexpected retries: {retries:?}"
-    );
-}
-
 /// A keeper's link is there ahead of any session: with no controller to
 /// dial it states no welcome and no end, and leaves an ask to its host.
 #[tokio::test]
@@ -651,8 +438,10 @@ async fn a_keepers_link_is_there_ahead_of_a_session_and_leaves_an_ask_to_its_hos
     let store = Arc::new(MemoryStore::new());
     let (keeper, calls) = keeping(settings(socket.local_addr().unwrap()), &store);
     let link = keeper.link().clone();
+    let progress = keeper.first_snapshot.clone();
     time::sleep(Duration::from_millis(300)).await;
     assert!(!keeper.has_first_snapshot());
+    assert!(rows(&store).is_empty());
     assert!(!link.stands());
     assert!(link.ended().is_none(), "a dial that fails writes no cause");
     assert_eq!(*link.welcome(), proto::Welcome::default());
@@ -666,6 +455,7 @@ async fn a_keepers_link_is_there_ahead_of_a_session_and_leaves_an_ask_to_its_hos
     time::timeout(Duration::from_secs(1), keeper.stop())
         .await
         .unwrap();
+    assert!(progress.has_changed().is_err(), "the task is gone");
 }
 
 /// An ask of the model the fixtures register.
@@ -683,7 +473,10 @@ fn ask() -> proto::DecideRequest {
 /// Under a served controller the keeper's link and its watch are one
 /// session of the gateway's name. The watch's snapshot and a later change
 /// reach the store while that session stands, and the controller answers
-/// an ask on the link. A stopped controller leaves the fleet as it was.
+/// an ask on the link. The owner was called before the fleet was reported,
+/// and found the fleet's worker objects standing: it lays none itself. A
+/// stopped controller leaves the fleet as it was, and the keeper still
+/// reports it.
 #[tokio::test]
 async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     let mut controller = Serving::start().await;
@@ -694,6 +487,7 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     let (keeper, calls) = keeping(settings(controller.address), &store);
     let link = keeper.link().clone();
     until("the first snapshot", || keeper.has_first_snapshot()).await;
+    assert!(calls.settled.load(Relaxed) > 0);
     assert!(store.row(WorkerId(first.id)).is_some());
     assert!(link.stands());
 
@@ -722,6 +516,35 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
         .await
         .unwrap();
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
+}
+
+/// A follower is a keeper under its older name. It takes the keeper's
+/// arguments, follows a served controller's worker list into its store,
+/// tells its first snapshot, and its stop returns. Its owner found the
+/// fleet's worker objects standing at each call.
+#[tokio::test]
+async fn a_follower_is_a_keeper_under_its_older_name() {
+    let mut controller = Serving::start().await;
+    let first = time::timeout(WAIT, register(&mut controller.control, 31013))
+        .await
+        .unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let (objects, call, calls) = owner(&store);
+    let follower = WorkerFollower::start(
+        settings(controller.address),
+        Arc::clone(&store),
+        objects,
+        call,
+    );
+    until("the first snapshot", || follower.has_first_snapshot()).await;
+    assert!(calls.settled.load(Relaxed) > 0);
+    assert!(store.row(WorkerId(first.id)).is_some());
+
+    time::timeout(WAIT, follower.stop())
+        .await
+        .expect("the stop returns");
+    assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
+    controller.stop().await;
 }
 
 /// The frames of a response the test keeps open: what it sends follows the
@@ -784,6 +607,14 @@ struct Leading {
 impl Leading {
     /// Serves until it is dropped. `watch` answers the watch of each turn.
     async fn start(watch: fn(usize) -> axum::response::Response) -> Self {
+        Self::under(None, watch).await
+    }
+
+    /// [`Self::start`], under `tls` where one is given.
+    async fn under(
+        tls: Option<ServerTlsConfig>,
+        watch: fn(usize) -> axum::response::Response,
+    ) -> Self {
         use axum::body::to_bytes;
         use prost::Message as _;
 
@@ -818,11 +649,18 @@ impl Leading {
                 watch(turns.fetch_add(1, Relaxed))
             }
         });
+        let mut server = Server::builder();
+        if let Some(tls) = tls {
+            server = server.tls_config(tls).unwrap();
+        }
         let mut served = JoinSet::new();
         served.spawn(
-            Server::builder()
+            server
                 .add_routes(Routes::from(routes))
-                .serve_with_incoming(TcpIncoming::from(socket)),
+                // No delay, as a server that binds its own socket sets it:
+                // a small frame the test sends is not held until the one
+                // before is acknowledged.
+                .serve_with_incoming(TcpIncoming::from(socket).with_nodelay(Some(true))),
         );
         Self {
             address,
@@ -965,4 +803,157 @@ async fn a_failed_watch_opens_again_on_the_session_that_stands() {
     let _session = leader.session().await;
     assert!(leader.sessions.try_recv().is_err(), "one hello alone");
     keeper.stop().await;
+}
+
+/// A watch that ends with no error opens again on the session that stands,
+/// from the place the watcher reached. A stream that brought it to no
+/// place opens again behind the wait, from the start. One that did opens
+/// again after its place. A place the controller holds no more is lost,
+/// and the watch starts over. A replica that names no leader is waited for
+/// and dialed again, and the retry's line names the address it dials.
+#[tokio::test]
+async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // A second subscriber stays registered beside it: with one alone a
+    // line is on or off by the thread that reaches it first.
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+
+    time::timeout(WAIT, async {
+        let mut leader = Leading::start(|turn| match turn {
+            // Half a snapshot, then the stream's clean end.
+            0 => grpc([snapshot(1, false)], "0"),
+            // A whole snapshot, then the stream's clean end.
+            1 => grpc([snapshot(2, true)], "0"),
+            // The place is gone: the controller asks for a snapshot.
+            2 => grpc(
+                [proto::WorkerEvent {
+                    event: Some(Event::SnapshotRequired(proto::SnapshotRequired::default())),
+                    ..Default::default()
+                }],
+                "",
+            ),
+            _ => quiet(),
+        })
+        .await;
+        // The configured replica names no leader at its first hello, and
+        // the leader at each later one.
+        let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let seed_address = seed.local_addr().unwrap();
+        let seeds = Arc::new(AtomicUsize::new(0));
+        let leader_address = leader.address;
+        let seed_routes = Router::new().fallback({
+            let seeds = seeds.clone();
+            move |request: HttpRequest| {
+                let seeds = seeds.clone();
+                async move {
+                    if request.uri().path().ends_with("/Leader") {
+                        return grpc([leads()], "0");
+                    }
+                    assert!(request.uri().path().ends_with("/Session"));
+                    let mut word = not_leader(leader_address);
+                    if seeds.fetch_add(1, Relaxed) == 0 {
+                        if let Some(proto::controller_frame::Frame::NotLeader(told)) =
+                            &mut word.frame
+                        {
+                            told.leader_address.clear();
+                        }
+                    }
+                    grpc([word], "0")
+                }
+            }
+        });
+        let mut served = Served::new();
+        served.spawn(
+            Server::builder()
+                .add_routes(Routes::from(seed_routes))
+                .serve_with_incoming(TcpIncoming::from(seed)),
+        );
+
+        let started = time::Instant::now();
+        let (keeper, _) = keeping(settings(seed_address), &Arc::new(MemoryStore::new()));
+        assert_eq!(leader.watch().await, (0, 0, 1), "a snapshot is asked");
+        assert!(
+            started.elapsed() >= FIRST_RETRY,
+            "the replica that named no leader was waited for"
+        );
+        assert_eq!(seeds.load(Relaxed), 2);
+        assert_eq!(leader.watch().await, (0, 0, 1), "no place: the start again");
+        assert!(
+            started.elapsed() >= FIRST_RETRY * 3,
+            "250 ms, then 500 ms behind the stream that reached no place"
+        );
+        assert_eq!(leader.watch().await, (2, 1, 1), "the tail of its place");
+        assert!(keeper.has_first_snapshot());
+        assert_eq!(leader.watch().await, (0, 0, 1), "a lost place: the start");
+        let link = keeper.link();
+        assert!(link.stands(), "the session ended: {:?}", link.ended());
+        let _session = leader.session().await;
+        assert!(leader.sessions.try_recv().is_err(), "one hello alone");
+        keeper.stop().await;
+    })
+    .await
+    .expect("the watch opens again within five seconds");
+
+    let kept = lines.0.lock();
+    let text = String::from_utf8_lossy(&kept);
+    assert!(text.contains("Lost the controller's worker watch position"));
+    let retries: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("Retrying the controller's worker watch"))
+        .collect();
+    assert!(
+        retries.len() == 1
+            && retries[0].contains("delay=250ms")
+            && !retries[0].contains("address=\"\""),
+        "unexpected retries: {retries:?}"
+    );
+}
+
+/// Two keepers state one name to a served controller. Each hello takes the
+/// place of the session before it, which the controller ends in its own
+/// words, and the keeper whose session ended says in its retry's warning
+/// that another gateway states its name: the standing line's words first,
+/// then the cause, with the name. A keeper alone under its name says no
+/// such line.
+#[tokio::test]
+async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // A second subscriber stays registered beside it, as above.
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+    // The warnings so far that name another gateway.
+    let said = || {
+        let kept = lines.0.lock();
+        let text = String::from_utf8_lossy(&kept);
+        let named = text
+            .lines()
+            .filter(|line| line.contains("another gateway states this gateway's name"));
+        named.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let serving = Serving::start().await;
+    let (first, _) = keeping(settings(serving.address), &Arc::new(MemoryStore::new()));
+    until("the first keeper's snapshot", || first.has_first_snapshot()).await;
+    assert!(said().is_empty(), "one keeper under its name");
+    let (second, _) = keeping(settings(serving.address), &Arc::new(MemoryStore::new()));
+    until("a replaced keeper's warning", || !said().is_empty()).await;
+    let line = said().remove(0);
+    let standing = "Retrying the controller's worker watch: another gateway";
+    assert!(line.contains(standing), "{line}");
+    assert!(line.contains("gateway_id=test-gateway"), "{line}");
+    assert!(line.contains(SESSION_REPLACED), "{line}");
+    first.stop().await;
+    second.stop().await;
+    serving.stop().await;
 }

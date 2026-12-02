@@ -1622,11 +1622,12 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
-/// One call of `get_weather` for each registry table with one tag a call whose layout says what
-/// its template writes between two calls, the Qwen3 tables aside: the table's name, that text,
-/// and the call as the acceptor above reads its tag. That is the call as the tag writes it but
-/// for `glm` and `iquest`, whose tags write the arguments in the `glm_xml` style where the
-/// acceptor reads a schema's leaf as one JSON value.
+/// One call of `get_weather` for each registry table whose layout says what its template writes
+/// between two calls and whose tag is built from its markers (the tags of Kimi K2 and Muse Spark
+/// are written from the layout), the Qwen3 tables and the block tables below aside: the table's
+/// name, that text, and the call as the acceptor above reads its tag. That is the call as the
+/// tag writes it but for `glm` and `iquest`, whose tags write the arguments in the `glm_xml`
+/// style where the acceptor reads a schema's leaf as one JSON value.
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1687,9 +1688,64 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The same for each such table whose template writes the calls of a turn in one block: the
+/// table's name, the text between two calls, and the block's opening, one call and the block's
+/// close. The text between two calls is written inside the block, and two blocks stand back to
+/// back.
+const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
+    (
+        "deepseek_v3.1",
+        "",
+        [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+        ],
+    ),
+    (
+        "deepseek_v3",
+        "\n",
+        [
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}```<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+        ],
+    ),
+    (
+        "hy_v3",
+        "\n",
+        [
+            "<tool_calls>\n",
+            "<tool_call>get_weather<tool_sep>\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+            "\n</tool_calls>",
+        ],
+    ),
+    (
+        "hy4",
+        "",
+        [
+            "<tool_calls:opensource>",
+            "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>",
+            "</tool_calls:opensource>",
+        ],
+    ),
+    (
+        "k2_horizon",
+        "\n",
+        [
+            "<ifm|tool_calls>\n",
+            "<ifm|tool_call>get_weather\n<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Paris</ifm|arg_value>\n</ifm|tool_call>",
+            "\n</ifm|tool_calls>",
+        ],
+    ),
+];
+
 /// Each of those tables, by the acceptor above: its layout says the text of the list between two
 /// calls, and the tag of a required turn that may hold several calls takes one call, two with
-/// that text between them, and no words after a call.
+/// that text between them, and no words after a call. A block table's tag takes the two calls
+/// in one block, two blocks back to back, and no words after a block. Where the tag of one call
+/// takes the thought's close (`</think>`) before its block, this tag takes it before the first
+/// block; no tag takes it behind a call.
 #[test]
 fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
@@ -1705,16 +1761,21 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
     }))
     .expect("a tool")];
     let mut wrong = Vec::new();
-    for (name, between, call) in ONE_CALL_OF {
+    // A table with no block is a row whose call nothing opens or closes.
+    let rows = ONE_CALL_OF
+        .iter()
+        .map(|&(name, between, call)| (name, between, ["", call, ""]))
+        .chain(ONE_BLOCK_OF.iter().copied());
+    for (name, between, [open, call, close]) in rows {
         let format = symphony::formats::Table::ALL
             .iter()
-            .find(|table| table.name() == *name)
+            .find(|table| table.name() == name)
             .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
             .format();
         let says = format
             .layout()
             .and_then(|layout| layout.between_calls.as_deref());
-        if says != Some(*between) {
+        if says != Some(between) {
             wrong.push(format!(
                 "{name}: its layout says {says:?} between two calls, the list {between:?}"
             ));
@@ -1728,10 +1789,41 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
                 },
             )
             .unwrap_or_else(|| panic!("{name}: no tag"));
+        // What stands between two tags: the layout's text, which a block holds inside itself.
+        let apart = if open.is_empty() { between } else { "" };
+        let one = format!("{open}{call}{close}");
+        // Whether the thought's close may stand before a block of this table: read from the tag
+        // of one call, which holds one tag a way into the block.
+        let closed_first = !open.is_empty()
+            && format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        one_call: true,
+                        ..Options::default()
+                    },
+                )
+                .is_some_and(|one_call| accepts(&one_call, &format!("</think>{one}")));
         for (text, taken, what) in [
-            (call.to_string(), true, "one call"),
-            (format!("{call}{between}{call}"), true, "two calls"),
-            (format!("{call}{between}Done."), false, "words after a call"),
+            (one.clone(), true, "one call"),
+            (
+                format!("{open}{call}{between}{call}{close}"),
+                true,
+                "two calls",
+            ),
+            (format!("{one}{apart}{one}"), true, "two tags"),
+            (format!("{one}{apart}Done."), false, "words after a call"),
+            (
+                format!("</think>{one}{one}"),
+                closed_first,
+                "the thought's close, then two blocks",
+            ),
+            (
+                format!("{one}</think>{one}"),
+                false,
+                "the thought's close behind a call",
+            ),
         ] {
             if accepts(&required, &text) != taken {
                 let read = if taken { "refused" } else { "taken" };
@@ -1739,6 +1831,80 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each block table, by the acceptor above, on a prompt that left the thought open and for an
+/// engine that runs the grammar from the first token: the lead of the tag takes the thought and
+/// its close (`</think>`), and the block a request owes opens behind it at once. The close stands
+/// once: the tag of such a turn takes it no second time before the block, whether the turn may
+/// hold several calls or one.
+#[test]
+fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    let mut led = Vec::new();
+    for &(name, _, [open, call, close]) in ONE_BLOCK_OF {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let one = format!("{open}{call}{close}");
+        for one_call in [false, true] {
+            let tag = format
+                .grammar_for(
+                    &tools,
+                    Options {
+                        at_least_one: true,
+                        one_call,
+                        reasoning_open: true,
+                        start: GrammarStart::FirstToken,
+                        ..Options::default()
+                    },
+                )
+                .unwrap_or_else(|| panic!("{name}: no tag"));
+            // The texts here spell the close as `</think>`: a table whose lead does not take it
+            // (hy4 closes its thought by its own marker) is left out.
+            if !accepts(&tag, &format!("I think.</think>{one}")) {
+                continue;
+            }
+            led.push(name);
+            for (text, taken, what) in [
+                (format!("</think>{one}"), true, "an empty thought's close"),
+                (
+                    format!("I think.</think></think>{one}"),
+                    false,
+                    "the close twice",
+                ),
+                (
+                    format!("</think></think>{one}"),
+                    false,
+                    "an empty thought's close twice",
+                ),
+            ] {
+                if accepts(&tag, &text) != taken {
+                    let read = if taken { "refused" } else { "taken" };
+                    wrong.push(format!("{name} (one call: {one_call}): {what}: {read}"));
+                }
+            }
+        }
+    }
+    // A table the skip above drops fails here by its name: each table whose lead takes that
+    // close stands twice, for several calls and for one.
+    let twice = ["deepseek_v3.1", "deepseek_v3", "hy_v3"].map(|name| [name, name]);
+    assert_eq!(led, twice.concat(), "the tables whose lead takes </think>");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

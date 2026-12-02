@@ -150,7 +150,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 rustc-hash = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 openssl = "0.10.81"
-openai-harmony = "0.0.8"
 arc-swap = "1.9.1"
 once_cell = "1.21.4"
 sha2 = "0.11"
@@ -337,11 +336,11 @@ tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
 # Linux and macOS. Those two take it, and a controller's address is refused
 # at the start elsewhere.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-smg-grand-central = { workspace = true, features = ["client"] }
+smg-grand-central = { workspace = true, features = ["follower"] }
 
 # The crate's controller, for this crate's own test targets on those two
 # targets: the cases of a gateway under a controller serve one for the
-# follower to dial. `client` turns it on already: this line names the
-# cases' own need, for the day `client` stops bringing it.
+# follower to dial. `follower` builds no part of it: this line names the
+# cases' own need.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 smg-grand-central = { workspace = true, features = ["controller"] }

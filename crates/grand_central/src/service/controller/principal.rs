@@ -15,18 +15,17 @@
 
 use tonic::{Request, Status};
 
+// The entry stands in `service::protocol`: the reference client states
+// its name in it, in a build that holds no controller.
+pub use crate::service::protocol::PRINCIPAL_ENTRY as ENTRY;
 use crate::{
     engine::view,
     service::proto::principal::Method,
     store::{token, GatewayId},
 };
 
-/// The metadata entry a caller states its name in, on a listener that takes
-/// identities as told.
-pub const ENTRY: &str = "x-smg-principal";
-
 /// The longest name a caller states: a DNS name's bound.
-const NAME_MAX: usize = 253;
+pub(crate) const NAME_MAX: usize = 253;
 
 /// How a listener's calls come by a principal: its one layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

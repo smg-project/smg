@@ -936,13 +936,14 @@ mod tests {
                 "stop_after_first": true,
             }})
         );
-        // Any number of calls: one or more in the block.
+        // Any number of calls: one or more in the block, behind the close a way in begins with.
         let many = payload(&format, &[lookup()], options(true, false)).expect("a tag");
+        let blocks = &many["format"]["elements"][1];
         assert_eq!(
-            many["format"]["tags"][0]["content"],
+            blocks["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [call(&lookup())]}})
         );
-        assert_eq!(many["format"]["stop_after_first"], Value::Null);
+        assert_eq!(blocks["stop_after_first"], Value::Null);
         // A template that writes one call in a turn holds one in every tag.
         let mut single = format.layout().cloned().expect("a layout");
         single.between_calls = None;
@@ -960,8 +961,9 @@ mod tests {
             options(true, false),
         )
         .expect("a tag");
-        assert_eq!(got["format"]["type"], "tags_with_separator");
-        let calls = &got["format"]["tags"][0]["content"]["content"]["elements"];
+        let blocks = &got["format"]["elements"][1];
+        assert_eq!(blocks["type"], "tags_with_separator");
+        let calls = &blocks["tags"][0]["content"]["content"]["elements"];
         assert_eq!(calls[0]["elements"][0]["value"], "@lookup\n<cf.lookup:");
         assert_eq!(calls[1]["elements"][0]["value"], "@ping\n<cf.ping:");
         // A layout with a parameter does not fit JSON arguments, and gives no tag.

@@ -4,6 +4,8 @@
 //! file of its subject, which reads this file's helpers:
 //!
 //! - `single`: a single request's frame, and a frame that stands alone;
+//! - `canary`: a single request's frame under a binding that names a
+//!   canary;
 //! - `pair`: a pair's frame at its prefill;
 //! - `decode_call`: a decode call behind a pair, under no sessions rule;
 //! - `sessions`: a pair's frame and a decode call under a sessions rule;
@@ -12,7 +14,9 @@
 //! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
-//!   worker's models.
+//!   worker's models;
+//! - `wildcard`: a frame that states the worker crate's wildcard for its
+//!   model, and one that states a name nobody serves.
 
 use std::{
     collections::BTreeSet,
@@ -77,16 +81,19 @@ use crate::{
     worker_host::{tests::stand, Members, Objects},
 };
 
+mod canary;
 mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod labelled;
 mod leaving;
 mod named;
 mod pair;
 mod sessions;
 mod single;
 mod vetoes;
+mod wildcard;
 
 /// A gateway that is not the cases' own.
 const OTHER: GatewayId = GatewayId(12);

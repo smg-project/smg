@@ -100,6 +100,10 @@ with no word.
 `feed` takes one piece and returns how many of its bytes the object took: all of them before the
 close, and up to the closing brace in the piece that carries it, so the format routes whatever
 follows the object (a closing marker, more text) itself. Bytes fed after the close are not taken.
+An object that ends where its outline stopped (text where a member should be, for example) may take
+less of a long piece than all of it: it reads a long piece in parts, stops at the end of the part
+in which its outline stopped, and hands back what it took past the stop, so the rest of the piece
+stays with the caller.
 
 What the assembler does not decide: the call's index and id (the format mints them and passes them
 to `Assembler::new`), whether the name is a declared tool, and whether a string-valued arguments
@@ -720,7 +724,9 @@ the stream arrives, at the value's extent.
   no index, and the list goes on.
 - **The arguments nest as deep as on every table.** The crate's JSON judge (`json::Prefix`)
   reads the arguments' bytes alone, so their own object is the first of the containers it
-  allows and the dict around them takes none; a dict whose arguments nest deeper is text too.
+  allows and the dict around them takes none; a dict whose arguments nest deeper is text too,
+  `Malformed { InvalidArguments }` where it names its call: its arguments were refused, not
+  its name.
 - **Text ends the calls.** Text where the next dict or the `]` should stand, and text after the
   calls, is the model's prose from there on (`Malformed { TextAfterTheList }`); the list reader
   of JSON calls goes on to the next object instead.

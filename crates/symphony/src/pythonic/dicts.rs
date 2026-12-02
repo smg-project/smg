@@ -15,8 +15,9 @@
 //!   `tool_name`, and `arguments`, `parameters` or `args`, the first of each, and the
 //!   arguments are the literal's own bytes as JSON, every digit of a number as written, nested
 //!   no deeper than the crate's JSON reader lets a call's arguments nest, their own object the
-//!   first container; any other dict, one whose arguments nest deeper included, is
-//!   `Malformed { CallWithoutName }` and spends no index. The hold is one
+//!   first container; any other dict is malformed text and spends no index: `Malformed {
+//!   InvalidArguments }` where it names its call and its arguments nest deeper, `Malformed {
+//!   CallWithoutName }` where it is no literal or names none. The hold is one
 //!   call's bytes, which the output's own length bounds. The whitespace before the calls, the
 //!   `[`, the commas and the whitespace between two dicts and the `]` are the template's and
 //!   come back as `Dropped { Wrapper }`.
@@ -231,7 +232,8 @@ impl Assembler {
         }
     }
 
-    /// The held dict, whole: the call it is, or the bytes of a dict that names none.
+    /// The held dict, whole: the call it is, or the bytes of a dict that is none, under the
+    /// reason it is none.
     fn end_dict(&mut self, out: &mut Events) {
         let source = std::mem::take(&mut self.carried);
         self.stage = if self.listed {
@@ -245,13 +247,20 @@ impl Assembler {
         // again would round. Their nesting is judged on those bytes alone, by the judge every
         // table's arguments pass (`json::Prefix`), so the arguments object is the first of the
         // containers it allows and the dict around it takes none. Arguments with no more
-        // brackets than the bound cannot pass it: they cost one scan, never the judge.
+        // brackets than the bound cannot pass it: they cost one scan, never the judge. A dict
+        // the judge refuses names its call, so its reason is the one every table gives arguments
+        // that did not parse; a dict with no name is asked nothing more.
         let call = literal_with_json_strings(&source)
             .filter(|json| serde_json::from_str::<Value>(json).is_ok())
+            .ok_or(MalformedReason::CallWithoutName)
             .and_then(|json| {
                 let mut scanner = Scanner::default();
                 scanner.advance(&json);
                 let outline = scanner.found();
+                let name = outline
+                    .name
+                    .clone()
+                    .ok_or(MalformedReason::CallWithoutName)?;
                 let arguments = outline.arguments.as_ref().map(|span| span.text(&json));
                 let nested_past_the_bound = arguments.is_some_and(|arguments| {
                     arguments
@@ -262,16 +271,19 @@ impl Assembler {
                         && Prefix::default().feed(arguments).is_some()
                 });
                 if nested_past_the_bound {
-                    return None;
+                    return Err(MalformedReason::InvalidArguments);
                 }
-                Some((outline.name.clone()?, arguments.map(str::to_string)))
+                Ok((name, arguments.map(str::to_string)))
             });
-        let Some((name, arguments)) = call else {
-            out.push(Event::Malformed {
-                text: Text::uncounted(source),
-                why: MalformedReason::CallWithoutName,
-            });
-            return;
+        let (name, arguments) = match call {
+            Ok(call) => call,
+            Err(why) => {
+                out.push(Event::Malformed {
+                    text: Text::uncounted(source),
+                    why,
+                });
+                return;
+            }
         };
         let index = self.next_index;
         self.next_index += 1;

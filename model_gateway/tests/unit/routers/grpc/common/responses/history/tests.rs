@@ -136,7 +136,7 @@ fn part_types(item: &ResponseInputOutputItem) -> Vec<String> {
 }
 
 /// A stored `developer` turn whose message carried an `input_image` with
-/// a URL replays without it on the chat path too: the developer turn
+/// a URL replays without it: the developer turn
 /// folded into the system text when it was answered, and the fold refuses
 /// such a part now, so a continuation refused on a turn the client cannot
 /// edit would end the conversation. The request's own developer item keeps
@@ -165,52 +165,50 @@ async fn a_stored_developer_image_is_left_out_of_the_replay() {
         )
         .await;
 
-    for into in [ReplayInto::Chat, ReplayInto::Harmony] {
-        for continuation in [
-            ResponsesRequest {
-                input: ResponseInput::Items(vec![developer_turn.clone()]),
-                previous_response_id: Some("resp_1".to_string()),
-                ..Default::default()
-            },
-            ResponsesRequest {
-                input: ResponseInput::Items(vec![developer_turn.clone()]),
-                conversation: Some(ConversationRef::Id("conv_1".to_string())),
-                ..Default::default()
-            },
-        ] {
-            let loaded = load_history(stores.history(), &continuation, None, into)
-                .await
-                .expect("the history loads");
-            let ResponseInput::Items(items) = &loaded.input else {
-                panic!("the loaded input is an item list");
-            };
-            assert_eq!(
-                shape(items),
-                [
-                    "message:developer",
-                    "message:assistant",
-                    "message:developer"
-                ]
-            );
-            assert_eq!(
-                part_types(&items[0]),
-                ["input_text"],
-                "{into:?}: the stored developer turn replays its text alone"
-            );
-            assert_eq!(
-                part_types(&items[2]),
-                ["input_text", "input_image"],
-                "{into:?}: the request's own input keeps every part"
-            );
-        }
+    for continuation in [
+        ResponsesRequest {
+            input: ResponseInput::Items(vec![developer_turn.clone()]),
+            previous_response_id: Some("resp_1".to_string()),
+            ..Default::default()
+        },
+        ResponsesRequest {
+            input: ResponseInput::Items(vec![developer_turn.clone()]),
+            conversation: Some(ConversationRef::Id("conv_1".to_string())),
+            ..Default::default()
+        },
+    ] {
+        let loaded = load_history(stores.history(), &continuation, None)
+            .await
+            .expect("the history loads");
+        let ResponseInput::Items(items) = &loaded.input else {
+            panic!("the loaded input is an item list");
+        };
+        assert_eq!(
+            shape(items),
+            [
+                "message:developer",
+                "message:assistant",
+                "message:developer"
+            ]
+        );
+        assert_eq!(
+            part_types(&items[0]),
+            ["input_text"],
+            "the stored developer turn replays its text alone"
+        );
+        assert_eq!(
+            part_types(&items[2]),
+            ["input_text", "input_image"],
+            "the request's own input keeps every part"
+        );
     }
 }
 
-/// A stored turn whose message carried a part the pipeline never took
-/// (an `input_file`; an `input_image` without a URL; on the Harmony path
-/// any `input_image`) replays without that part, on the chain and in the
-/// conversation alike: the turn was answered without it, and a chain
-/// cannot be edited. The request's own input is not filtered.
+/// A stored turn whose message carried a part the chat conversion never took
+/// (an `input_file`; an `input_image` without a URL) replays without that
+/// part, on the chain and in the conversation alike: the turn was answered
+/// without it, and a chain cannot be edited. The request's own input is not
+/// filtered.
 #[tokio::test]
 async fn a_stored_part_the_pipeline_never_carried_is_left_out_of_the_replay() {
     let stores = Stores::with_conversation().await;
@@ -237,39 +235,38 @@ async fn a_stored_part_the_pipeline_never_carried_is_left_out_of_the_replay() {
         )
         .await;
 
-    for (into, replayed) in [
-        (ReplayInto::Chat, vec!["input_text", "input_image"]),
-        (ReplayInto::Harmony, vec!["input_text"]),
+    for continuation in [
+        ResponsesRequest {
+            input: ResponseInput::Items(vec![user_turn.clone()]),
+            previous_response_id: Some("resp_1".to_string()),
+            ..Default::default()
+        },
+        ResponsesRequest {
+            input: ResponseInput::Items(vec![user_turn.clone()]),
+            conversation: Some(ConversationRef::Id("conv_1".to_string())),
+            ..Default::default()
+        },
     ] {
-        for continuation in [
-            ResponsesRequest {
-                input: ResponseInput::Items(vec![user_turn.clone()]),
-                previous_response_id: Some("resp_1".to_string()),
-                ..Default::default()
-            },
-            ResponsesRequest {
-                input: ResponseInput::Items(vec![user_turn.clone()]),
-                conversation: Some(ConversationRef::Id("conv_1".to_string())),
-                ..Default::default()
-            },
-        ] {
-            let loaded = load_history(stores.history(), &continuation, None, into)
-                .await
-                .expect("the history loads");
-            let ResponseInput::Items(items) = &loaded.input else {
-                panic!("the loaded input is an item list");
-            };
-            assert_eq!(
-                shape(items),
-                ["message:user", "message:assistant", "message:user"]
-            );
-            assert_eq!(part_types(&items[0]), replayed, "{into:?}: the stored turn");
-            assert_eq!(
-                part_types(&items[2]),
-                ["input_text", "input_file", "input_image", "input_image"],
-                "{into:?}: the request's own input keeps every part"
-            );
-        }
+        let loaded = load_history(stores.history(), &continuation, None)
+            .await
+            .expect("the history loads");
+        let ResponseInput::Items(items) = &loaded.input else {
+            panic!("the loaded input is an item list");
+        };
+        assert_eq!(
+            shape(items),
+            ["message:user", "message:assistant", "message:user"]
+        );
+        assert_eq!(
+            part_types(&items[0]),
+            ["input_text", "input_image"],
+            "the stored turn"
+        );
+        assert_eq!(
+            part_types(&items[2]),
+            ["input_text", "input_file", "input_image", "input_image"],
+            "the request's own input keeps every part"
+        );
     }
 }
 
@@ -293,7 +290,7 @@ async fn a_conversation_reload_keeps_the_stored_turns_function_call_and_the_outp
         ..Default::default()
     };
 
-    let loaded = load_history(stores.history(), &turn_2, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_2, None)
         .await
         .expect("the conversation loads");
 
@@ -369,7 +366,7 @@ async fn stored_kinds_no_conversion_replays_are_left_out_of_the_history() {
         conversation: Some(ConversationRef::Id("conv_1".to_string())),
         ..Default::default()
     };
-    let loaded = load_history(stores.history(), &turn_3, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_3, None)
         .await
         .expect("the conversation loads past the rows it does not replay");
     let ResponseInput::Items(items) = &loaded.input else {
@@ -382,7 +379,7 @@ async fn stored_kinds_no_conversion_replays_are_left_out_of_the_history() {
         previous_response_id: Some("resp_2".to_string()),
         ..Default::default()
     };
-    let loaded = load_history(stores.history(), &turn_3, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_3, None)
         .await
         .expect("the chain loads past the items it does not replay");
     let ResponseInput::Items(items) = &loaded.input else {
@@ -446,7 +443,7 @@ async fn a_previous_response_reload_keeps_the_stored_turns_function_call_and_the
         ..Default::default()
     };
 
-    let loaded = load_history(stores.history(), &turn_2, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &turn_2, None)
         .await
         .expect("the chain loads");
 
@@ -508,7 +505,7 @@ async fn a_stored_function_call_output_reloads_after_its_call() {
             ..Default::default()
         },
     ] {
-        let loaded = load_history(stores.history(), &turn_3, None, ReplayInto::Chat)
+        let loaded = load_history(stores.history(), &turn_3, None)
             .await
             .expect("the history loads");
         let ResponseInput::Items(items) = &loaded.input else {
@@ -610,7 +607,7 @@ async fn replayed_items(stores: &Stores, text: &str) -> Vec<ResponseInputOutputI
         conversation: Some(ConversationRef::Id("conv_1".to_string())),
         ..Default::default()
     };
-    let loaded = load_history(stores.history(), &request, None, ReplayInto::Chat)
+    let loaded = load_history(stores.history(), &request, None)
         .await
         .expect("the conversation loads");
     let ResponseInput::Items(items) = loaded.input else {
@@ -1261,7 +1258,7 @@ async fn continuations_preserve_inline_additional_tools() {
         let mut turn_2: ResponsesRequest = serde_json::from_value(body).unwrap();
 
         turn_2.normalize();
-        let loaded = load_history(stores.history(), &turn_2, None, ReplayInto::Chat)
+        let loaded = load_history(stores.history(), &turn_2, None)
             .await
             .expect("turn 2 reloads turn 1 history");
         assert_eq!(serde_json::to_value(&loaded.tool_choice).unwrap(), "auto");

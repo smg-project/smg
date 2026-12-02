@@ -26,6 +26,36 @@ fn a_whole_passs_lease_states_the_requests_three_sizes() {
     assert_eq!((lease.prompt_size(), size), (200, 200));
 }
 
+/// A whole pass answers its decision beside the later decode its request
+/// states ([`Decided::Whole`]): yes for a request that states one and no
+/// for one that states none. Under a document that takes a word on a
+/// lease and under one that takes none: the pass writes the two into its
+/// caller's room together on both roads.
+#[test]
+fn a_whole_pass_answers_the_later_decode_its_request_states() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    // The stock sessions rule takes a word on a keyed request's lease,
+    // and `round_robin` takes none.
+    for (name, leased) in [("manual", true), ("round_robin", false)] {
+        let engine = preset(name);
+        for later in [true, false] {
+            // A keyed request at its second attempt is decided whole
+            // under either document, whatever else it states.
+            let mut stated = request();
+            stated.facts.session_key = Identity::hashed(9);
+            stated.facts.attempt = 1;
+            stated.constraints.decode_later = later;
+            let asks = Asks::of(stated, Some(&members));
+            let answer = answered(&engine, &asks).whole();
+            let (decided, said) = answer.expect("a whole decision");
+            assert!(decided.decision.pick().is_some(), "{name}: a pick");
+            assert_eq!(decided.lease.is_some(), leased, "{name}: its lease");
+            assert_eq!(said, later, "{name}: the later decode as stated");
+        }
+    }
+}
+
 /// Under `bucket` no stage orders a single request's rows, so the
 /// request's place is one pick's. The preset takes the issue of a lease,
 /// so the pick is noted: its lease states the request's size and names
@@ -496,12 +526,13 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
         let worker = Arc::clone(&list[taken.map_or(0, |taken| taken.position as usize)]);
         let placement = crate::tracking::Placement::taken(
             engine.loaded(),
-            decided,
+            &decided,
             later,
             now,
             index,
             worker,
             None,
+            |_| Default::default(),
         );
         (placement, taken)
     };
@@ -677,12 +708,13 @@ fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
         let now = Instant::now();
         let placement = crate::tracking::Placement::taken(
             engine.loaded(),
-            decided,
+            &decided,
             later,
             now,
             0,
             worker,
             None,
+            |_| Default::default(),
         );
         let mut placement = placement.expect("a placement");
         assert_eq!(words(), [("issued", first.id, 0)]);
@@ -729,8 +761,16 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
     let first = first.expect("a target");
     let worker = Arc::clone(&list[first.position as usize]);
     let now = Instant::now();
-    let placement =
-        crate::tracking::Placement::taken(engine.loaded(), decided, later, now, 0, worker, None);
+    let placement = crate::tracking::Placement::taken(
+        engine.loaded(),
+        &decided,
+        later,
+        now,
+        0,
+        worker,
+        None,
+        |_| Default::default(),
+    );
     let mut placement = placement.expect("a placement");
     let ended = |side: Side| Outcome {
         side,
@@ -827,12 +867,13 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     let now = Instant::now();
     let placement = crate::tracking::Placement::taken(
         engine.loaded(),
-        decided,
+        &decided,
         later,
         now,
         0,
         Arc::clone(worker),
         None,
+        |_| Default::default(),
     );
     let mut placement = placement.expect("a placement");
     assert!(!placement.owes_events());
@@ -914,12 +955,13 @@ fn a_placements_dispatch_counts_from_the_decisions_instant() {
     let decided_at = decided_at.expect("an earlier instant");
     let placement = crate::tracking::Placement::taken(
         engine.loaded(),
-        decided,
+        &decided,
         later,
         decided_at,
         0,
         worker,
         None,
+        |_| Default::default(),
     );
     let mut placement = placement.expect("a placement");
     placement.sent(Side::Single);
@@ -945,8 +987,16 @@ fn a_placement_ends_under_an_outcome_that_names_no_worker() {
     let first = *picked.targets.first().expect("a target");
     let worker = Arc::clone(&list[first.position as usize]);
     let now = Instant::now();
-    let placement =
-        crate::tracking::Placement::taken(engine.loaded(), decided, later, now, 0, worker, None);
+    let placement = crate::tracking::Placement::taken(
+        engine.loaded(),
+        &decided,
+        later,
+        now,
+        0,
+        worker,
+        None,
+        |_| Default::default(),
+    );
     let mut placement = placement.expect("a placement");
     let measured = Outcome {
         tokens_out: 34,

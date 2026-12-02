@@ -40,9 +40,11 @@ const ENTRIES: &[(&str, EntryReplication)] = &[
         "watch_from",
         Rebuilt("a follower takes the worker rows from a watch snapshot"),
     ),
-    // The two doors for a followed write, one a kind of the leader's
-    // events: each is the standby's side of a journaled write.
+    // The doors for a followed write, one a kind of the leader's
+    // events: each is the standby's side of a journaled write. A
+    // membership event has two, one that is handed the row before.
     ("follow", Journaled),
+    ("follow_handed", Journaled),
     ("follow_term", Journaled),
     // The generation's number is journaled, one of the watched kinds. The
     // document it runs from is its door's to hold: whoever sends the event

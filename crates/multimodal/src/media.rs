@@ -34,8 +34,8 @@ use crate::{
     buffer_pool,
     data_url::{base64_payload, data_url_payload},
     fetch_policy::{MediaHostPolicy, MediaHostResolver},
-    hasher::{hash_audio, hash_image_with_transparency, hash_video_with_sampling},
-    jpeg_turbo::{decode_jpeg_rgb, end_is_served, is_jpeg},
+    hasher::{hash_audio, hash_image_with_transparency, hash_video_with_config},
+    jpeg_turbo::{decode_jpeg_rgb, end_is_served, header_part, is_jpeg},
     types::{ImageSize, TransparencyPolicy},
     video_seek::{FrameTable, SeekPlan, SeekSegment},
     vision::{orientation::oriented, transforms::resize_catmull_rom_rgb},
@@ -190,7 +190,10 @@ pub enum FrameSampling {
     /// Every frame of a clip with at most `max_frames`; a longer clip gives
     /// `max_frames` spread evenly from the first frame to the last
     /// (`numpy.linspace(0, n - 1, max_frames)` truncated to integers), the
-    /// way vLLM's default video loader samples. The rate is not a factor.
+    /// way vLLM's default video loader samples. The sampling rate is not a
+    /// factor; a rate stated for the loader
+    /// ([`VideoFetchConfig::loader_fps`]) lowers the budget of a clip to
+    /// `floor(duration x rate)` frames, one at least.
     UpTo { max_frames: usize },
     /// [`Self::UpTo`], then, when that kept every frame of the clip, the
     /// GLM-5-Next reference video processor's own `sample_frames` at the
@@ -307,6 +310,13 @@ pub struct VideoFetchConfig {
     /// MiniMax-M3 extension: cap each decoded frame's long side.
     pub max_long_side_pixel: Option<u32>,
     pub sampling: FrameSampling,
+    /// The rate stated for the engine's default video loader, which takes
+    /// the smaller of its frame count and `floor(duration x rate)`, and one
+    /// frame at least: read by [`FrameSampling::UpTo`] alone, where it lowers
+    /// the frame budget and never raises it. `None`, the default, keeps the
+    /// budget alone, and so does a rate of zero or below, which the loader
+    /// does not read.
+    pub loader_fps: Option<f64>,
 }
 
 impl Default for VideoFetchConfig {
@@ -317,6 +327,7 @@ impl Default for VideoFetchConfig {
             sample_fps: 2.0,
             max_long_side_pixel: None,
             sampling: FrameSampling::Even,
+            loader_fps: None,
         }
     }
 }
@@ -1041,14 +1052,10 @@ impl MediaConnector {
             ));
         }
 
-        // The sampling rate and the per-frame cap both change the decoded
-        // frames, so they belong in the identity the caches key off.
-        let hash = hash_video_with_sampling(
-            &bytes,
-            cfg.sample_fps,
-            cfg.max_long_side_pixel,
-            cfg.sampling,
-        );
+        // The sampling rate, the per-frame cap and a rate stated for the
+        // loader change the decoded frames, so they belong in the identity
+        // the caches key off.
+        let hash = hash_video_with_config(&bytes, &cfg);
         let decoded = decode_video_frames(bytes.clone(), cfg).await?;
         // Cap here rather than in the ffmpeg filter chain: the rawvideo decoder
         // frames stdout using ffprobe's *pre-scale* dimensions and has no
@@ -2013,7 +2020,10 @@ fn adaptive_decoder_threads(available_cpus: usize, active_decodes: usize) -> i32
 /// takes.
 pub fn sampled_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> Vec<usize> {
     match cfg.sampling {
-        FrameSampling::UpTo { max_frames } => up_to_frame_indices(total_frames, max_frames),
+        FrameSampling::UpTo { max_frames } => up_to_frame_indices(
+            total_frames,
+            rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
+        ),
         FrameSampling::UpToThenRate { max_frames, .. } => resampled_after_loader(
             up_to_frame_indices(total_frames, max_frames),
             total_frames,
@@ -2058,6 +2068,10 @@ pub fn sampled_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfi
     }
 }
 
+/// The source rate the reference processors of the temporal groups and of the
+/// rounded even spread assume for a clip whose container states none.
+const ASSUMED_FPS: f64 = 24.0;
+
 /// The Muse Spark family's reference video processor sampling at `sample_fps`:
 /// `trunc(total x rate / fps)` frames (the reference's `int(total * fps /
 /// video_fps)`, evaluated in that order), at most `max_frames` and the clip's
@@ -2072,7 +2086,6 @@ fn temporal_group_frame_indices(
     frame_factor: usize,
     max_frames: usize,
 ) -> Vec<usize> {
-    const ASSUMED_FPS: f64 = 24.0;
     let factor = frame_factor.max(1);
     let fps = if fps.is_finite() && fps > 0.0 {
         fps
@@ -2162,6 +2175,36 @@ fn up_to_frame_indices(total_frames: usize, max_frames: usize) -> Vec<usize> {
     spread_evenly(total_frames, total_frames.min(max_frames.max(1)))
 }
 
+/// The frame budget of [`FrameSampling::UpTo`] for a clip of `total_frames`
+/// at `fps` under the rate stated for the engine's loader
+/// ([`VideoFetchConfig::loader_fps`]): `floor(duration x rate)` where that is
+/// under `max_frames`, as the loader takes the smaller of its count and its
+/// rate; `max_frames` where no rate above zero is stated (the loader reads
+/// no other). The loader reads a clip whose own rate is unknown as zero
+/// seconds long: under a stated rate its budget is zero, which the pick's
+/// one frame at least makes its first frame.
+fn rate_bounded_budget(
+    max_frames: usize,
+    total_frames: usize,
+    fps: f64,
+    loader_fps: Option<f64>,
+) -> usize {
+    let Some(rate) = loader_fps.filter(|rate| rate.is_finite() && *rate > 0.0) else {
+        return max_frames;
+    };
+    let duration = if fps.is_finite() && fps > 0.0 {
+        total_frames as f64 / fps
+    } else {
+        0.0
+    };
+    let by_rate = (duration * rate).floor();
+    if by_rate < max_frames as f64 {
+        by_rate as usize
+    } else {
+        max_frames
+    }
+}
+
 /// The length the engine's loader works with for a container claiming
 /// `claimed` frames of which `visible` can be read: a claim at least two
 /// frames too long gives way to the visible count (vLLM's end-of-stream
@@ -2234,14 +2277,17 @@ fn loader_frames(
             claimed,
             visible,
         ),
-        FrameSampling::UpTo { max_frames } | FrameSampling::UpToThenRate { max_frames, .. } => {
-            resampled_after_loader(
-                loader_frame_indices(claimed, visible, max_frames),
-                total_frames,
-                fps,
-                cfg,
-            )
-        }
+        FrameSampling::UpTo { max_frames } => loader_frame_indices(
+            claimed,
+            visible,
+            rate_bounded_budget(max_frames, total_frames, fps, cfg.loader_fps),
+        ),
+        FrameSampling::UpToThenRate { max_frames, .. } => resampled_after_loader(
+            loader_frame_indices(claimed, visible, max_frames),
+            total_frames,
+            fps,
+            cfg,
+        ),
         FrameSampling::EvenRounded => read_before_the_end(
             sampled_frame_indices(total_frames, fps, cfg),
             claimed,
@@ -2469,15 +2515,17 @@ fn spread_evenly(total_frames: usize, count: usize) -> Vec<usize> {
 
 /// The Qwen3-VL family's reference video processor sampling at `cfg.sample_fps`:
 /// `trunc(duration x rate)` frames, at least `min_frames`, at most `max_frames`
-/// and never more than the clip has; a clip whose rate is unknown gets
-/// `max_frames`. The reference then repeats its last pick up to a whole
-/// temporal group, which the processor's own temporal padding does here.
+/// and never more than the clip has; a clip whose rate is unknown is taken at
+/// 24 fps, as the reference assumes. The reference then repeats its last pick
+/// up to a whole temporal group, which the processor's own temporal padding
+/// does here.
 fn even_rounded_frame_indices(total_frames: usize, fps: f64, cfg: VideoFetchConfig) -> Vec<usize> {
-    let target_frames = if fps.is_finite() && fps > 0.0 {
-        (total_frames as f64 / fps * cfg.sample_fps).trunc() as usize
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
     } else {
-        cfg.max_frames
+        ASSUMED_FPS
     };
+    let target_frames = (total_frames as f64 / fps * cfg.sample_fps).trunc() as usize;
     let count = target_frames
         .max(cfg.min_frames)
         .min(cfg.max_frames)
@@ -2780,12 +2828,62 @@ async fn decode_video_with_ffmpeg(
         }
         None => None,
     };
-    let Some((mut probed, selection)) = metadata.and_then(|probed| {
+    let Some((probed, selection)) = metadata.and_then(|probed| {
         FrameSelection::from_metadata(probed, cfg).map(|selection| (probed, selection))
     }) else {
-        return decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, metadata, None)
-            .await;
+        return Box::pin(decode_video_with_ffmpeg_runners(
+            input_path,
+            input_bytes,
+            cfg,
+            metadata,
+            None,
+        ))
+        .await;
     };
+    // Boxed, as the decode above: the two decodes are this driver's weight,
+    // and every caller above carries the driver's future in its own.
+    Box::pin(decode_selected_video(
+        input_path,
+        input_bytes,
+        cfg,
+        probed,
+        selection,
+    ))
+    .await
+}
+
+/// What a budget that refuses a selection leaves of the clip. Where the
+/// selection's rate was assumed, the decode without a selection, which reads
+/// the stream as it comes; it runs once, for its own refusal does not come
+/// back here. For a stated rate the refusal stands, and a refused reservation
+/// ends the decode by rule.
+async fn refused_by_a_budget(
+    refusal: MediaConnectorError,
+    selection: &FrameSelection,
+    input_path: &Path,
+    input_bytes: usize,
+    cfg: VideoFetchConfig,
+    probed: VideoMetadata,
+) -> Result<DecodedVideoFrames, MediaConnectorError> {
+    if !selection.rate_assumed || !is_video_budget_error(&refusal) || is_out_of_memory(&refusal) {
+        return Err(refusal);
+    }
+    info!(
+        error = %refusal,
+        "a budget refused the selection at the assumed frame rate; the clip is decoded without one"
+    );
+    decode_video_with_ffmpeg_runners(input_path, input_bytes, cfg, Some(probed), None).await
+}
+
+/// The decode of the frames of `selection`: by seeks where that is a clear
+/// win, else in one sequential pass, with the recoveries after it.
+async fn decode_selected_video(
+    input_path: &Path,
+    input_bytes: usize,
+    cfg: VideoFetchConfig,
+    mut probed: VideoMetadata,
+    selection: FrameSelection,
+) -> Result<DecodedVideoFrames, MediaConnectorError> {
     // A long clip sampled sparsely is decoded by seeking to its picks where
     // that is a clear win over running the stream to the last pick. Each run
     // ends right after its last pick, so a seek that lands elsewhere costs
@@ -2803,13 +2901,29 @@ async fn decode_video_with_ffmpeg(
     if probed.is_unsized() {
         // No seeks.
     } else if let Some(plan) = seek_plan_for(input_path, &selection).await {
-        probed = decode_work_limit_on_the_decoders_size(
+        // Bound first: a future in the place a match reads lives to the end
+        // of that match, across the decode an arm starts.
+        let sized = decode_work_limit_on_the_decoders_size(
             plan.decoded_frames(),
             &selection,
             probed,
             input_path,
         )
-        .await?;
+        .await;
+        probed = match sized {
+            Ok(sized) => sized,
+            Err(refusal) => {
+                return refused_by_a_budget(
+                    refusal,
+                    &selection,
+                    input_path,
+                    input_bytes,
+                    cfg,
+                    probed,
+                )
+                .await;
+            }
+        };
         let started = Instant::now();
         match decode_video_with_ffmpeg_seek(input_path, probed, &selection, &plan).await {
             Ok(video) => {
@@ -2835,12 +2949,17 @@ async fn decode_video_with_ffmpeg(
                     Some(&error),
                 );
                 if is_video_command_timeout(&error) {
-                    return Err(decode_budget_exceeded(
-                        error,
+                    let refusal =
+                        decode_budget_exceeded(error, &selection, probed, plan.decoded_frames());
+                    return refused_by_a_budget(
+                        refusal,
                         &selection,
+                        input_path,
+                        input_bytes,
+                        cfg,
                         probed,
-                        plan.decoded_frames(),
-                    ));
+                    )
+                    .await;
                 }
                 if is_out_of_memory(&error) {
                     return Err(error);
@@ -2848,13 +2967,20 @@ async fn decode_video_with_ffmpeg(
             }
         }
     }
-    probed = decode_work_limit_on_the_decoders_size(
+    let sized = decode_work_limit_on_the_decoders_size(
         selection.sequential_frames(),
         &selection,
         probed,
         input_path,
     )
-    .await?;
+    .await;
+    probed = match sized {
+        Ok(sized) => sized,
+        Err(refusal) => {
+            return refused_by_a_budget(refusal, &selection, input_path, input_bytes, cfg, probed)
+                .await;
+        }
+    };
     let selected_error = match decode_video_with_ffmpeg_runners(
         input_path,
         input_bytes,
@@ -2870,15 +2996,25 @@ async fn decode_video_with_ffmpeg(
     // A decode refused for its size or ended for its time ends here: the
     // resampling fallback decodes the same stream to as many frames.
     if is_video_command_timeout(&selected_error) {
-        return Err(decode_budget_exceeded(
+        let refusal = decode_budget_exceeded(
             selected_error,
             &selection,
             probed,
             selection.sequential_frames(),
-        ));
+        );
+        return refused_by_a_budget(refusal, &selection, input_path, input_bytes, cfg, probed)
+            .await;
     }
     if is_video_budget_error(&selected_error) {
-        return Err(selected_error);
+        return refused_by_a_budget(
+            selected_error,
+            &selection,
+            input_path,
+            input_bytes,
+            cfg,
+            probed,
+        )
+        .await;
     }
     // A container claiming more frames than its stream holds leaves the
     // selection short. The engine's loader then sizes the clip by the frames
@@ -2959,6 +3095,25 @@ async fn decode_video_with_ffmpeg(
         })
 }
 
+/// Test switches: on this thread the passes of the runners without a
+/// selection are counted, and such a pass answers with a stated refusal
+/// instead of running.
+#[cfg(test)]
+mod unselected_switch {
+    use std::cell::Cell;
+
+    use super::MediaConnectorError;
+
+    thread_local! {
+        /// The passes without a selection on this thread.
+        pub(super) static PASSES: Cell<usize> = const { Cell::new(0) };
+        /// What a pass without a selection answers on this thread, in place
+        /// of running.
+        pub(super) static REFUSAL: Cell<Option<fn() -> MediaConnectorError>> =
+            const { Cell::new(None) };
+    }
+}
+
 /// One pass over the ppm, raw and png runners; `selection` pins the exact source frames.
 async fn decode_video_with_ffmpeg_runners(
     input_path: &Path,
@@ -2967,6 +3122,15 @@ async fn decode_video_with_ffmpeg_runners(
     metadata: Option<VideoMetadata>,
     selection: Option<&FrameSelection>,
 ) -> Result<DecodedVideoFrames, MediaConnectorError> {
+    #[cfg(test)]
+    {
+        if selection.is_none() {
+            unselected_switch::PASSES.with(|passes| passes.set(passes.get() + 1));
+            if let Some(refusal) = unselected_switch::REFUSAL.with(|refusal| refusal.get()) {
+                return Err(refusal());
+            }
+        }
+    }
     let sampling = selection.map(FrameSelection::sampling_info);
     if let Some(mut metadata) = metadata {
         // A probe that states no size frames nothing for the headed and raw
@@ -4346,6 +4510,11 @@ struct FrameSelection {
     /// picks ([`interval_walk_rate`]): the filter can then state the walk
     /// itself instead of listing them.
     interval_rate: Option<f64>,
+    /// `true` where the container states no rate and the rounded even spread
+    /// assumes one ([`ASSUMED_FPS`]): where a budget refuses the decode of
+    /// such a selection, the clip is decoded without one
+    /// ([`decode_video_with_ffmpeg`]).
+    rate_assumed: bool,
 }
 
 impl FrameSelection {
@@ -4355,9 +4524,20 @@ impl FrameSelection {
     /// own length where the container runs longer, and, for the generic
     /// loader, the first frame alone when the container claims none; `None`
     /// as well when the rate walk picks nothing, which its decode refuses
-    /// beforehand ([`refused_by_the_familys_rule`]).
+    /// beforehand ([`refused_by_the_familys_rule`]). The generic loader's
+    /// budget rule ([`FrameSampling::UpTo`]) needs no rate either: it reads a
+    /// clip that states none as that loader does, zero seconds long
+    /// ([`rate_bounded_budget`]). Nor does the rounded even spread
+    /// ([`FrameSampling::EvenRounded`]) where the container states a frame
+    /// count: its loader reads such a clip at 24 frames a second
+    /// ([`ASSUMED_FPS`]), for the picks and for the times of the prompt.
     fn from_metadata(metadata: VideoMetadata, cfg: VideoFetchConfig) -> Option<Self> {
-        let source_fps = metadata.source_fps?;
+        let unknown_rate = match cfg.sampling {
+            FrameSampling::UpTo { .. } => Some(0.0),
+            FrameSampling::EvenRounded if metadata.container_frames.is_some() => Some(ASSUMED_FPS),
+            _ => None,
+        };
+        let source_fps = metadata.source_fps.or(unknown_rate)?;
         let claimed = metadata.container_frames.unwrap_or(0);
         let (total_frames, frame_indices) = if cfg.sampling.follows_the_loader() {
             let visible = metadata.total_frames.unwrap_or(claimed);
@@ -4374,6 +4554,8 @@ impl FrameSelection {
         }
         let mut selection = Self::new(source_fps, claimed, total_frames, frame_indices);
         selection.interval_rate = interval_walk_rate(source_fps, cfg);
+        selection.rate_assumed =
+            metadata.source_fps.is_none() && matches!(cfg.sampling, FrameSampling::EvenRounded);
         Some(selection)
     }
 
@@ -4391,6 +4573,7 @@ impl FrameSelection {
             frame_indices,
             unique_frames,
             interval_rate: None,
+            rate_assumed: false,
         }
     }
 
@@ -5682,13 +5865,70 @@ static OVER_WHITE: [[u8; 256]; 256] = {
     table
 };
 
-/// Composite straight-alpha RGBA over opaque white: per channel one read of
-/// [`OVER_WHITE`], in the row the pixel's alpha names. The row of a full
-/// alpha returns the value it is given, so the leading blocks in which every
-/// pixel is opaque keep their stored colour without those reads, and the
-/// table takes the image from the first block that holds a transparent pixel.
-/// The output is a buffer of the pool, and every pixel of the image writes
-/// its three bytes.
+/// Writes each pixel of `pixels` composited over opaque white into `out`,
+/// three bytes a pixel: per channel one read of [`OVER_WHITE`], in the row
+/// the pixel's alpha names.
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2", not(test)),
+    expect(
+        dead_code,
+        reason = "with AVX2 on for all of the build only the tests call this loop"
+    )
+)]
+fn blend_over_white_by_table(pixels: &[[u8; 4]], out: &mut [u8]) {
+    for (rgb, px) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let over_white = &OVER_WHITE[usize::from(px[3])];
+        *rgb = [px[0], px[1], px[2]].map(|value| over_white[usize::from(value)]);
+    }
+}
+
+/// The bytes of [`blend_over_white_by_table`] without the table: the sum
+/// `value * alpha + 255 * (255 - alpha) + 127` is at most 65,152, so it fits
+/// sixteen bits, and for such a sum `(sum + 1 + (sum >> 8)) >> 8` is its
+/// quotient by 255. Every step stays in sixteen-bit lanes, which compile to
+/// vector code. Inlined into its caller so that the lanes compile to the
+/// caller's instruction set.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
+    for (rgb, px) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let alpha = u16::from(px[3]);
+        let white = 255 * (255 - alpha) + 127;
+        *rgb = [px[0], px[1], px[2]].map(|value| {
+            let sum = u16::from(value) * alpha + white;
+            ((sum + 1 + (sum >> 8)) >> 8) as u8
+        });
+    }
+}
+
+/// The blend of [`composite_over_white`]. `multiversion` compiles it with
+/// AVX2 and without and selects the clone at the first call. With AVX2 the
+/// arithmetic takes fewer instructions than the table reads; in the narrower
+/// vectors of the clone without AVX2 it takes more, so that clone reads the
+/// table. A build with AVX2 on for all of its code runs the arithmetic in
+/// both clones and never reads the table.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
+    multiversion::target::match_target! {
+        "x86_64+avx2" => blend_over_white_by_arithmetic(pixels, out),
+        _ => blend_over_white_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`composite_over_white`] on an architecture where the
+/// arithmetic has no measured vector form: the table.
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
+    blend_over_white_by_table(pixels, out);
+}
+
+/// Composite straight-alpha RGBA over opaque white with the reference's
+/// integer blend ([`blend_over_white`]). A full alpha blends to the value it
+/// is given, so the leading blocks in which every pixel is opaque keep their
+/// stored colour without that blend, and the blend takes the image from the
+/// first block that holds a transparent pixel. The output is a buffer of the
+/// pool, and every pixel of the image writes its three bytes.
 fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let (width, height) = rgba.dimensions();
     let (pixels, _) = rgba.as_raw()[..4 * width as usize * height as usize].as_chunks::<4>();
@@ -5696,10 +5936,7 @@ fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let lead = opaque_lead(pixels, &mut out);
     let (_, blended) = pixels.split_at(lead);
     let (_, rest) = out.split_at_mut(3 * lead);
-    for (rgb, px) in rest.as_chunks_mut::<3>().0.iter_mut().zip(blended) {
-        let over_white = &OVER_WHITE[usize::from(px[3])];
-        *rgb = [px[0], px[1], px[2]].map(|value| over_white[usize::from(value)]);
-    }
+    blend_over_white(blended, rest);
     #[expect(
         clippy::expect_used,
         reason = "out holds exactly width * height * 3 bytes by construction"
@@ -5761,14 +5998,15 @@ pub(crate) fn encoded_image_size(
 ) -> Result<(ImageSize, image::metadata::Orientation), MediaConnectorError> {
     // The same entry the decode reads, so the two agree on an icon.
     let bytes = ico_png_entry(bytes).unwrap_or(bytes);
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(MediaConnectorError::Io)?
-        .into_decoder()?;
-    let (width, height) = decoder.dimensions();
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    // The JPEG decoder copies all it is handed before it reads the header,
+    // so it is handed the part before the first scan, which holds the size
+    // and the orientation tag. Where that part does not read, the whole file
+    // is read and its answer stands, a refusal too.
+    let header = header_part(bytes).and_then(|part| header_of(part).ok());
+    let ((width, height), orientation) = match header {
+        Some(header) => header,
+        None => header_of(bytes)?,
+    };
     let (width, height) = if orientation_swaps_axes(orientation) {
         (height, width)
     } else {
@@ -5780,12 +6018,327 @@ pub(crate) fn encoded_image_size(
     Ok((ImageSize::new(width, height), orientation))
 }
 
+/// The dimensions and the orientation tag the header of `bytes` states, as
+/// the `image` crate's decoder of its format reads them (`NoTransforms` where
+/// it reads no tag).
+fn header_of(
+    bytes: &[u8],
+) -> Result<((u32, u32), image::metadata::Orientation), MediaConnectorError> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(MediaConnectorError::Io)?;
+    // A JPEG's header is walked first. Where every segment of it keeps the
+    // rules its decoder parses by, the walk states what that decoder would
+    // and the decoder is not built: it copies what it is handed and builds a
+    // lookup table for each Huffman definition, which no decode here reads.
+    let walked = if reader.format() == Some(image::ImageFormat::Jpeg) {
+        walked_jpeg_header(bytes)
+    } else {
+        None
+    };
+    if let Some(WalkedJpegHeader {
+        size: Some(size),
+        orientation,
+    }) = walked
+    {
+        return Ok((size, orientation));
+    }
+    let mut decoder = reader.into_decoder()?;
+    // The decoder has parsed a JPEG's header by now; its own orientation call
+    // would parse every table of it a second time.
+    let orientation = walked
+        .map(|header| header.orientation)
+        .or_else(|| decoder.orientation().ok())
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok((decoder.dimensions(), orientation))
+}
+
 /// The EXIF orientation of a JPEG, from its header alone; absent or
 /// unreadable metadata means no transform.
 fn jpeg_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    let walked = walked_jpeg_header(bytes);
+    if let Some(WalkedJpegHeader {
+        size: Some(_),
+        orientation,
+    }) = walked
+    {
+        // The decoder would parse this header: the tag stands without it.
+        return orientation;
+    }
     JpegDecoder::new(std::io::Cursor::new(bytes))
-        .and_then(|mut decoder| decoder.orientation())
+        .ok()
+        .and_then(|mut decoder| {
+            walked
+                .map(|header| header.orientation)
+                .or_else(|| decoder.orientation().ok())
+        })
         .unwrap_or(image::metadata::Orientation::NoTransforms)
+}
+
+/// What [`walked_jpeg_header`] reads of a JPEG's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkedJpegHeader {
+    /// The EXIF orientation tag, as the `image` crate's decoder reads it
+    /// behind a header parse that succeeded.
+    orientation: image::metadata::Orientation,
+    /// The frame's width and height where every segment up to the scan header
+    /// keeps the rules that decoder's header parse refuses by, so the parse
+    /// would succeed and state this size. `None` where a segment breaks a
+    /// rule or stands outside what the walk judges: the decoder answers for
+    /// such a header, a refusal too.
+    size: Option<(u32, u32)>,
+}
+
+/// The orientation tag and the frame size of a JPEG, read by a walk of its
+/// header without the `image` crate's decoder, whose parse of a header builds
+/// a table for every Huffman definition and whose orientation call parses
+/// every table again to reach the EXIF payload.
+///
+/// The walk follows the rule of that parse, so it reads the payload the parse
+/// keeps. Markers are found by a byte scan that passes stray bytes and runs of
+/// fill (`FF`) and zero bytes, a marker standing only where such a run ends in
+/// `FF`. Every segment before the scan header carries a length that is stepped
+/// over, a restart marker and a second SOI among them. The payload is that of
+/// the last `APP1` segment whose body begins with `Exif\0\0` and goes on
+/// behind it; nothing behind the first scan header is read.
+///
+/// `None` where the walk does not reach a scan header, and at an `APP0`
+/// segment whose length is 6, where that parse reads one byte past the segment
+/// and so loses the marker behind it: the caller asks the decoder then. The
+/// tag stands only with a size or behind a header parse that succeeded: the
+/// parse refuses segments this walk steps over, and each of them takes the
+/// size away ([`jpeg_segment_parses`]).
+fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
+    use image::metadata::Orientation;
+    let mut exif = None;
+    // Whether the parse would take the header so far, and the frame it read.
+    let mut parses = bytes.starts_with(&[0xFF, 0xD8]);
+    let mut frame: Option<JpegFrame> = None;
+    let mut last = 0;
+    // The two bytes of the SOI are behind.
+    let mut at = 2;
+    loop {
+        let mut byte = *bytes.get(at)?;
+        at += 1;
+        if last == 0xFF {
+            // The last byte of a run of fill and zero bytes decides whether
+            // the byte behind the run is a marker.
+            while byte == 0xFF || byte == 0x00 {
+                last = byte;
+                byte = *bytes.get(at)?;
+                at += 1;
+            }
+        }
+        if last == 0xFF {
+            if byte == 0xDA {
+                let scan = bytes.get(at..).unwrap_or_default();
+                return Some(WalkedJpegHeader {
+                    orientation: exif
+                        .and_then(Orientation::from_exif_chunk)
+                        .unwrap_or(Orientation::NoTransforms),
+                    size: frame
+                        .filter(|frame| parses && frame.takes_scan(scan))
+                        .map(|frame| frame.size),
+                });
+            }
+            // The length counts its own two bytes.
+            let length = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+            // That parse reads five bytes of an `APP0` body once the length
+            // passes five, so at a length of 6 it reads one byte past the
+            // segment: the decoder answers for such a header.
+            if byte == 0xE0 && length == 6 {
+                return None;
+            }
+            let body = bytes.get(at + 2..at + length)?;
+            if byte == 0xE1 {
+                if let Some(payload) = body.strip_prefix(b"Exif\0\0") {
+                    if !payload.is_empty() {
+                        exif = Some(payload);
+                    }
+                }
+            }
+            parses = parses && jpeg_segment_parses(byte, body, &mut frame);
+            at += length;
+        }
+        last = byte;
+    }
+}
+
+/// A JPEG's frame header, as far as the walk of the header reads it.
+#[derive(Clone, Copy)]
+struct JpegFrame {
+    /// Width and height.
+    size: (u32, u32),
+    /// The identifiers of its components, `count` of the four.
+    components: [u8; 4],
+    count: usize,
+}
+
+impl JpegFrame {
+    /// The frame of `body`, the bytes behind a frame header's length word,
+    /// where the `image` crate's decoder parses it: eight bits a sample, no
+    /// empty side, one to four components that fill the segment, each with a
+    /// horizontal factor of 1, 2 or 4, a vertical factor of 1 to 4 and a
+    /// quantization table of 0 to 3.
+    fn read(body: &[u8]) -> Option<Self> {
+        let (&[precision, h0, h1, w0, w1, count], components) = body.split_first_chunk::<6>()?;
+        let (width, height) = (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
+        let count = usize::from(count);
+        if precision != 8
+            || width == 0
+            || height == 0
+            || !(1..=4).contains(&count)
+            || components.len() != 3 * count
+        {
+            return None;
+        }
+        let mut identifiers = [0; 4];
+        let components = components.as_chunks::<3>().0;
+        for (identifier, &[id, sampling, table]) in identifiers.iter_mut().zip(components) {
+            let (horizontal, vertical) = (sampling >> 4, sampling & 0x0F);
+            if !matches!(horizontal, 1 | 2 | 4) || !(1..=4).contains(&vertical) || table > 3 {
+                return None;
+            }
+            *identifier = id;
+        }
+        Some(Self {
+            size: (u32::from(width), u32::from(height)),
+            components: identifiers,
+            count,
+        })
+    }
+
+    /// Whether that decoder parses the scan header whose bytes behind the
+    /// marker are `scan`: a length that fits its one to four components, each
+    /// named once and a component of this frame, a spectral selection within
+    /// 0 to 63 and both approximation bit positions within 0 to 13.
+    fn takes_scan(&self, scan: &[u8]) -> bool {
+        let Some((&[l0, l1, count], rest)) = scan.split_first_chunk::<3>() else {
+            return false;
+        };
+        let count = usize::from(count);
+        if usize::from(u16::from_be_bytes([l0, l1])) != 6 + 2 * count || !(1..=4).contains(&count) {
+            return false;
+        }
+        let Some((components, rest)) = rest.split_at_checked(2 * count) else {
+            return false;
+        };
+        let Some(&[start, end, approximation]) = rest.first_chunk::<3>() else {
+            return false;
+        };
+        let named = || components.as_chunks::<2>().0.iter().map(|&[id, _]| id);
+        let own = |id: u8| {
+            self.components
+                .iter()
+                .take(self.count)
+                .any(|&component| component == id)
+        };
+        named()
+            .enumerate()
+            .all(|(index, id)| own(id) && named().take(index).all(|earlier| earlier != id))
+            && start <= 63
+            && end <= 63
+            && approximation >> 4 <= 13
+            && approximation & 0x0F <= 13
+    }
+}
+
+/// Whether the header parse of the `image` crate's JPEG decoder takes the
+/// segment of `marker` whose bytes behind the length word are `body`, all of
+/// them present. What it refuses: a second frame header or one
+/// [`JpegFrame::read`] does not take; a quantization table or a Huffman
+/// definition out of its rules; a restart interval that is not two bytes; an
+/// end of image, an arithmetic conditioning or a line count segment before
+/// the scan; an Adobe segment cut short or with a transform above 2. An
+/// extended XMP segment, which that parse refuses when short and keeps to
+/// reassemble, is left to it. Every other segment is stepped over there as
+/// here. A frame header it takes is written to `frame`.
+///
+/// The rules were read from `zune-jpeg` 0.5.15, the decoder the `image` crate
+/// builds for a JPEG: read them again when that version moves.
+fn jpeg_segment_parses(marker: u8, body: &[u8], frame: &mut Option<JpegFrame>) -> bool {
+    match marker {
+        // Baseline, extended and progressive: the frames that parse reads.
+        0xC0..=0xC2 => {
+            if frame.is_some() {
+                return false;
+            }
+            *frame = JpegFrame::read(body);
+            frame.is_some()
+        }
+        0xC4 => huffman_definitions_parse(body),
+        0xDB => quantization_tables_parse(body),
+        0xDD => body.len() == 2,
+        0xD9 | 0xCC | 0xDC => false,
+        0xE1 => !body.starts_with(b"http://ns.adobe.com/xmp/extension/\0"),
+        // That parse compares the five bytes behind the length word with the
+        // tag wherever the segment ends, so a shorter body is left to it.
+        0xEE => body.first_chunk::<5>().is_some_and(|tag| {
+            tag != b"Adobe" || body.get(11).is_some_and(|&transform| transform <= 2)
+        }),
+        _ => true,
+    }
+}
+
+/// Whether that parse takes the Huffman definitions of `body`: each is a byte
+/// of class (0 or 1) and index (0 to 3), sixteen counts of codes by length and
+/// one symbol a code, at most 256; the codes up to each length leave a code
+/// of that length free; a symbol of a DC table (class 0) is at most 15; and
+/// the definitions fill the segment. The parse finds the code rule and the DC
+/// rule by building a lookup table, which this does not; the fill it checks
+/// itself.
+fn huffman_definitions_parse(mut body: &[u8]) -> bool {
+    while body.len() > 16 {
+        let Some((&info, rest)) = body.split_first() else {
+            return false;
+        };
+        let Some((counts, rest)) = rest.split_first_chunk::<16>() else {
+            return false;
+        };
+        let total: usize = counts.iter().map(|&count| usize::from(count)).sum();
+        let Some((symbols, rest)) = rest.split_at_checked(total) else {
+            return false;
+        };
+        if info & 0x0F > 3 || info >> 4 > 1 || total > 256 {
+            return false;
+        }
+        // The next free code at each length, as the canonical assignment
+        // counts on from the shorter codes.
+        let mut code = 0_u32;
+        for (length, &count) in (1_u32..).zip(counts) {
+            code += u32::from(count);
+            if code >= 1 << length {
+                return false;
+            }
+            code <<= 1;
+        }
+        if info >> 4 == 0 && symbols.iter().any(|&symbol| symbol > 15) {
+            return false;
+        }
+        body = rest;
+    }
+    body.is_empty()
+}
+
+/// Whether that parse takes the quantization tables of `body`: each is a byte
+/// of precision (0 or 1) and index (0 to 3) and 64 values of one or two bytes
+/// by the precision, and the tables fill the segment.
+fn quantization_tables_parse(mut body: &[u8]) -> bool {
+    while let Some((&info, rest)) = body.split_first() {
+        let values = match info >> 4 {
+            0 => 64,
+            1 => 128,
+            _ => return false,
+        };
+        let Some(rest) = rest.get(values..) else {
+            return false;
+        };
+        if info & 0x0F > 3 {
+            return false;
+        }
+        body = rest;
+    }
+    true
 }
 
 /// The orientation tag of a WebP file, from its metadata chunk, as the

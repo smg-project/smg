@@ -87,7 +87,15 @@ fn a_document_stands_whole_exactly_where_each_of_its_bindings_does() {
     }
     assert!(refused.iter().all(|name| name.starts_with("manual, ")));
     assert_eq!((counted, refused.len()), (1_010, 100), "{refused:?}");
-    assert_eq!(whole, ["random", "round_robin", "passthrough", "manual"]);
+    let rest = [
+        "random",
+        "round_robin",
+        "passthrough",
+        "consistent_hashing",
+        "manual",
+        "bucket",
+    ];
+    assert_eq!(whole, rest);
 }
 
 /// The engine's word of its bindings has three values. Every binding
@@ -222,4 +230,161 @@ fn a_binding_answers_for_its_own_rule() {
     assert_eq!(ruled([(random, none), (random, 2)]), [false, false]);
     let by_keys = Assignment::MinGroup;
     assert_eq!(ruled([(random, none), (by_keys, none)]), [false, false]);
+}
+
+/// The hash ring with no load bound reads no count, under the picker of
+/// the best score: a pair binding under it answers yes for itself beside
+/// a binding that scores. The ring bounded by load reads every
+/// survivor's count: the pair of `prefix_hash` answers no, and so does
+/// the plain ring's pair once its spec states a bound. On an encode side
+/// the ring's profile reads a count too: an encode request's pass holds
+/// a key to the encoders under a load bound of its own. So under the
+/// ring on all three sides a pair rests and an encode request does not.
+#[test]
+fn a_binding_under_the_ring_with_no_load_bound_rests() {
+    let (ringed, words) = built(&beside("consistent_hashing", "least_load"));
+    assert_eq!(words, (false, [true; 2]));
+    assert!(ringed.rows_stand_under(MINE, || false));
+    assert!(!ringed.rows_stand_under(OTHER, || false));
+    let (bounded, words) = built(&beside("prefix_hash", "round_robin"));
+    assert_eq!(words, (false, [true; 2]));
+    assert!(
+        !bounded.rows_stand_under(MINE, || false),
+        "its bound reads the count"
+    );
+    assert!(bounded.rows_stand_under(OTHER, || false));
+    let mut document = beside("consistent_hashing", "round_robin");
+    for name in ["prefill", "decode"] {
+        let ring = spec::ConsistentHashParams {
+            bounded_load: Some(spec::BoundedLoadParams::default()),
+            ..spec::ConsistentHashParams::default()
+        };
+        let profile = document.profiles.get_mut(name).expect("the side's profile");
+        profile.score = vec![spec::ScoreStage::ConsistentHash(ring).into()];
+    }
+    let (stated, _) = built(&document);
+    assert!(
+        !stated.rows_stand_under(MINE, || false),
+        "a stated bound reads the count"
+    );
+    assert!(stated.rows_stand_under(OTHER, || false));
+    let ring = "consistent_hashing";
+    let three = PolicySpec::epd_presets(ring, ring, ring);
+    let (three, words) = built(&three.expect("the presets"));
+    assert_eq!(words, (false, [true, false]));
+    assert!(three.rows_stand_under(MINE, || false), "the pair's lists");
+    assert!(!three.rows_stand_under(MINE, || true), "its encoders too");
+}
+
+/// `bucket` reads no count that a worker object holds, under the picker
+/// of the best score: a pair binding under it answers yes for itself
+/// beside a binding that scores, and so does a pair of `bucket` and a
+/// side that reads no count. A second scorer beside it reads the count,
+/// and so does a picker that compares counts under it. On an encode side
+/// a `bucket` profile is held to a read, as the ring's is: under `bucket`
+/// on all three sides a pair rests and an encode request does not. Under
+/// an encode side that reads no count the encode request rests too.
+#[test]
+fn a_binding_under_bucket_rests() {
+    let (bucketed, words) = built(&beside("bucket", "least_load"));
+    assert_eq!(words, (false, [true; 2]));
+    assert!(bucketed.rows_stand_under(MINE, || false));
+    assert!(!bucketed.rows_stand_under(OTHER, || false));
+    for other in ["random", "round_robin", "passthrough", "consistent_hashing"] {
+        for (prefill, decode) in [("bucket", other), (other, "bucket")] {
+            let pair = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
+            let (mixed, _) = built(&joined(pair, "least_load"));
+            assert!(
+                mixed.rows_stand_under(MINE, || false),
+                "{prefill}, {decode}"
+            );
+        }
+    }
+    // Both sides of the pair restaged.
+    let restaged = |restage: &dyn Fn(&mut spec::ProfileSpec)| {
+        let mut document = beside("bucket", "round_robin");
+        for name in ["prefill", "decode"] {
+            restage(document.profiles.get_mut(name).expect("the side's profile"));
+        }
+        built(&document).0
+    };
+    let scored = restaged(&|profile| profile.score.push("least-requests".into()));
+    assert!(
+        !scored.rows_stand_under(MINE, || false),
+        "a second scorer reads the count"
+    );
+    assert!(scored.rows_stand_under(OTHER, || false));
+    let compared = restaged(&|profile| profile.pick = "count-first".into());
+    assert!(
+        !compared.rows_stand_under(MINE, || false),
+        "count-first: it reads the count"
+    );
+    assert!(compared.rows_stand_under(OTHER, || false));
+    let three = PolicySpec::epd_presets("bucket", "bucket", "bucket");
+    let (three, words) = built(&three.expect("the presets"));
+    assert_eq!(words, (false, [true, false]));
+    assert!(three.rows_stand_under(MINE, || false), "the pair's lists");
+    assert!(!three.rows_stand_under(MINE, || true), "its encoders too");
+    let drawn = PolicySpec::epd_presets("round_robin", "bucket", "bucket");
+    let (drawn, _) = built(&drawn.expect("the presets"));
+    assert!(
+        drawn.rows_stand_under(MINE, || true),
+        "an encode side that draws"
+    );
+}
+
+/// A picker of a host's own that leaves the placement to its binding's
+/// rule, under the name of a stock picker that reads no count.
+#[derive(Debug)]
+struct ByItsRule;
+
+impl Lifecycle for ByItsRule {}
+
+impl Picker for ByItsRule {
+    fn name(&self) -> &'static str {
+        "random"
+    }
+
+    fn by_assignment(&self) -> bool {
+        true
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        if let Some(&row) = kept.first() {
+            out.push(target_of(&candidates[row as usize]));
+        }
+    }
+}
+
+/// A picker that leaves the placement to its binding's rule is placed by
+/// the fewest requests in flight under `delegate` and under no rule,
+/// whatever name it answers: its document's rows are read. An engine
+/// built in code may hold such a picker of its host's under a stock
+/// name, and the stock picker of that name rests its rows.
+#[test]
+fn a_picker_of_any_name_placed_by_its_rule_holds_its_document_to_a_read() {
+    let under = |picker: Box<dyn Picker>| {
+        let profile = Profile {
+            name: "own".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: Vec::new(),
+            picker,
+        };
+        let binding = Binding {
+            model: "m".into(),
+            profile: 0,
+            ..single_binding()
+        };
+        Engine::new(vec![profile], vec![binding], 1, Needs::default()).rows_stand
+    };
+    assert!(under(Box::new(Random)), "the stock picker reads no count");
+    assert!(!under(Box::new(ByItsRule)), "placed by the fewest requests");
 }

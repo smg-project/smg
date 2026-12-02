@@ -843,10 +843,13 @@ impl StreamedTurn {
             return;
         }
         self.carry.extend_from_slice(data);
-        while let Some(end) = event_end(&self.carry, self.carry_scanned) {
+        // The events are read in place and leave `carry` together: a drain
+        // per event would move all that follows it once per event.
+        let mut read = 0;
+        while let Some(end) = event_end(&self.carry[read..], self.carry_scanned) {
             self.carry_scanned = 0;
-            let parsed = parse_event(&self.carry[..end]);
-            self.carry.drain(..end);
+            let parsed = parse_event(&self.carry[read..read + end]);
+            read += end;
             match parsed {
                 Ok(Some(event)) => self.apply(event, end),
                 Ok(None) => {}
@@ -854,8 +857,14 @@ impl StreamedTurn {
             }
             if self.place.is_none() {
                 self.carry.clear();
+                read = 0;
                 break;
             }
+        }
+        if read > 0 {
+            #[cfg(test)]
+            tests::MOVED_BYTES.with(|cell| cell.set(cell.get() + self.carry.len() - read));
+            self.carry.drain(..read);
         }
         self.carry_scanned = self.carry.len();
         if self.place.is_some() && self.carry.len() > EVENT_LIMIT {

@@ -756,7 +756,7 @@
           ]
         },
         "accounting_ttl_ms": {
-          "description": "How long an optimistic dispatch booking lives before the engine\nreports it, in milliseconds (default 0, off).",
+          "description": "How long a request the profile sent names its worker as a holder\nof the request's prefix before the engine reports the blocks, in\nmilliseconds (default 0, off). Read under `source: merged` and a\ntree index, for a model whose index of cache events holds a block.",
           "type": [
             "integer",
             "null"
@@ -792,7 +792,7 @@
           "const": "predictor"
         },
         {
-          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map can be named by that map alone. Of the\nothers, a request hashed by its text can read the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block can be read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.\nUnder an index of the kind `tree`, the in-process engine reads its\nown record of sent prefixes for a single request only where the\nrequest's profile is handed a whole column. Where it names any\nother single request its rows, it names sent prefixes only from a\ntree its host lends, by the entry the host names for the request:\nwith no tree lent, or no entry named, it names none.",
+          "description": "Each worker by what is held of it: its cache events where the\nmodel's index holds a block for it, and the prefixes sent to it\nwhere the index holds none. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map can be named by that map alone. Of the\nothers, a request hashed by its text can read the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block can be read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.\nUnder an index of the kind `tree`, the in-process engine reads its\nown record of sent prefixes for a single request only where the\nrequest's profile is handed a whole column. Where it names any\nother single request its rows, it names sent prefixes only from a\ntree its host lends, by the entry the host names for the request:\nwith no tree lent, or no entry named, it names none. A side of a\npair is read worker by worker, as the first sentence says, unless\nit is decided inside a token tree its host lends for the side's\nphase: that tree then names the side's holders, and the record of\nsent prefixes is neither read nor written for the side.",
           "type": "string",
           "const": "merged"
         }
@@ -830,7 +830,7 @@
           "minimum": 0
         },
         "uncached_credit": {
-          "description": "Credit a hit with its uncached remainder only (default false).",
+          "description": "Count a send to a worker that holds the request's head at the\nprompt it has left to prefill (default false). The profile's tally\nof sends counts the send's tokens less the tokens its decision says\nthe worker holds, never under the mean prefill of the profile's\n`least-load` and never over the whole prompt. A decode's send, a\nsend that states no size and a send whose decision states no\nholding count whole.",
           "type": [
             "boolean",
             "null"
@@ -995,7 +995,7 @@
           "exclusiveMinimum": 0
         },
         "prefix_tokens": {
-          "description": "The depth in tokens at which a request with no routing key is keyed\nby its prefix through the last whole block at or under the depth, so at\nleast one block of the view's block size and at most the blocks a\nrequest carries. Under the view's `boundaries` a request that reaches\none is keyed there instead, at the deepest it reaches. The depth is\nchecked in the view's token blocks and read in the blocks a request\nwas hashed by. A host that hashes a text request by windows of the\nblock size times four bytes gives it the checked depth in windows,\nas a token request has it in blocks. Under a block size\nan engine published above the depth a request has no key. Where\nthe request's caller lends its ring no block is read: the request\nis keyed at the token, at each boundary it reaches or else at the\ndepth, a shorter request whole, and a text at four characters a\ntoken. A routing key the request's own id handed (a `rid` source)\nleads no prompt under this form: it names the session alone, and\nthe request is keyed by its prefix as one with no routing key. A\ngateway's frame states to a controller where the key came from.\nThe frame of a host older than that field states nothing, and\nunder it the id's key places as any other. Absent, a request with\nno routing key has none.",
+          "description": "The depth in tokens at which a request with no routing key is keyed\nby its prefix through the last whole block at or under the depth, so at\nleast one block of the view's block size and at most the blocks a\nrequest carries. Under the view's `boundaries` a request that reaches\none is keyed there instead, at the deepest it reaches. The depth is\nchecked in the view's token blocks and read in the blocks a request\nwas hashed by. A host that hashes a text request by windows of the\nblock size times four bytes gives it the checked depth in windows,\nas a token request has it in blocks. Under a block size\nan engine published above the depth a request has no key. Where\nthe request's caller lends its ring no block is read: the request\nis keyed at the token, at each boundary it reaches or else at the\ndepth, a shorter request whole, and a text at four characters a\ntoken. The check of a host whose catalog says it lends its ring\nholds the depth and each of the view's boundaries under such a ring\nto no block where that ring places the profile: every ring of the\nprofile is cut at this one depth, and no binding names the profile as\na shadow. A routing key the request's own id handed (a `rid` source)\nleads no prompt under this form: it names the session alone, and\nthe request is keyed by its prefix as one with no routing key. A\ngateway's frame states to a controller where the key came from.\nThe frame of a host older than that field states nothing, and\nunder it the id's key places as any other. Absent, a request with\nno routing key has none.",
           "type": [
             "integer",
             "null"
@@ -1461,7 +1461,7 @@
           ]
         },
         "override": {
-          "description": "Whether a request may name the profile that decides it (default\n`locked`). `allowed` is the `single` plan's.",
+          "description": "Whether a request may name the profile that decides it (default\n`locked`). One name speaks for both sides of a pair.",
           "$ref": "#/$defs/Override"
         },
         "admission": {
@@ -1922,7 +1922,7 @@
       "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
       "oneOf": [
         {
-          "description": "A request that names a profile of the document is decided by it.\nUnder the `single` plan alone.",
+          "description": "A request that names a profile of the document is decided by it:\non both sides of a pair, whose encode side stays the binding's.",
           "type": "string",
           "const": "allowed"
         },

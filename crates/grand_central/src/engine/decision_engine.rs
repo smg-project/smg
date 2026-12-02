@@ -55,6 +55,13 @@ use crate::{
 /// sources of its routing key for one ([`AppliedSpec::key_sources_for`]),
 /// is then of the same generation as the engine that decides.
 ///
+/// Under a document that matches by a fact of the request, a maker asks
+/// [`AppliedSpec::key_sources_of`] with the request's facts:
+/// [`AppliedSpec::key_sources_for`] answers none there for a model whose
+/// first binding asks such a fact. A host whose maker asks so says it on
+/// its catalog
+/// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
+///
 /// A request its host stated ahead is its own maker ([`Request`]).
 ///
 /// The wire contract's `SnapshotRequest` is another thing: the operator's
@@ -123,7 +130,11 @@ pub trait RequestMaker {
     /// A request held to places of its list
     /// ([`Constraints::places`](super::view::Constraints::places)) is not
     /// plain: that pick reads no constraint. A maker that states places
-    /// answers `None` here.
+    /// answers `None` here. A retry is not plain either, by its number
+    /// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)) or
+    /// by a worker it names as tried: a pick that takes turns takes the
+    /// list's turn there, and a retry takes none. A maker answers `None`
+    /// for one.
     fn plain(&self) -> Option<Plain> {
         None
     }
@@ -136,9 +147,10 @@ pub trait RequestMaker {
     /// An engine that decides over its host's lists asks this ahead of
     /// [`RequestMaker::make`], with the document, for a plain single
     /// request of a place whose sessions rule's assignment decides a
-    /// request with no key by one pick. It asks it of a place whose one
-    /// scorer is the hash ring keyed by a key's own text too
-    /// ([`RequestMaker::states_client_key`]), and nowhere else. A request
+    /// request with no key by one pick, and of a place one pick decides
+    /// under a rule that places no request without a key. It asks it of a
+    /// place whose one scorer is the hash ring keyed by a key's own text
+    /// too ([`RequestMaker::states_client_key`]), and nowhere else. A request
     /// that states no key is then decided by that pick where the pick
     /// finds its worker, with none made, as a plain request of a place one
     /// pick of a picker decides is: a pick that finds none leaves the
@@ -378,7 +390,11 @@ impl RequestMaker for Request<'_> {
 
     fn plain(&self) -> Option<Plain> {
         let (facts, cx) = (&self.facts, &self.constraints);
-        let plain = facts.tried.is_empty()
+        // A first attempt by each of a retry's two signs: its number, and
+        // the workers it names as tried. A retry whose tried worker left
+        // its list names none and states its number alone.
+        let plain = facts.attempt == 0
+            && facts.tried.is_empty()
             && cx.excluded.is_empty()
             && cx.subset_hint.is_none()
             && cx.demands.is_none()
@@ -420,9 +436,13 @@ impl RequestMaker for Request<'_> {
 /// which reads no fact of a request still needs of it.
 ///
 /// A request is plain where it is a first attempt that asks nothing beyond
-/// a worker of its list: it names no worker tried or just missed, states no
-/// subset hint, no hard demand, no later decode and no places of its list,
-/// lifts no veto, and no standing veto of its host masks a row.
+/// a worker of its list: it states no attempt past its first
+/// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)), names
+/// no worker tried or just missed, states no subset hint, no hard demand,
+/// no later decode and no places of its list, lifts no veto, and no
+/// standing veto of its host masks a row. A retry is not plain by either
+/// of its signs, its number or a worker it names as tried: a pick that
+/// takes turns gives a retry no turn of its list.
 ///
 /// A lease issued for a plain request that was never made states no
 /// session: a place one pick decides has no sessions rule, or its request
@@ -893,6 +913,26 @@ impl DecideOutcome {
         self.lease
             .is_some_and(|leased| leased.lease.side == Side::Prefill)
     }
+
+    /// The outcome again, part by part: each of the three is a plain copy.
+    /// For a caller that reads the outcome in the room its call keeps and
+    /// holds it elsewhere: the value is then written once, into the place
+    /// that holds it.
+    ///
+    /// The copy carries the same lease. One guard at most is made of an
+    /// outcome: taken by value an outcome had one owner, and a second
+    /// guard of it did not compile. The room a guard was made from is read
+    /// as a value alone from then on: a second guard of it would say the
+    /// lease's words twice.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn copied(&self) -> Self {
+        Self {
+            decision: self.decision,
+            lease: self.lease,
+            decode_session: self.decode_session,
+        }
+    }
 }
 
 /// A pick's lease as its host receives it, with its dispatch deadline.
@@ -931,7 +971,9 @@ pub enum DecisionRefused {
 pub enum DecodeRefused {
     /// No lease of the gateway under that id.
     NoLease,
-    /// The lease was filed without a chosen decode side.
+    /// The lease was filed without a chosen decode side. The engine's own
+    /// call on a handle held over a link is refused by this name too, past
+    /// the names a file of leases would refuse it by.
     NotChosen,
     /// The prefill side is waiting for dispatch or has ended.
     PrefillNotHeld,

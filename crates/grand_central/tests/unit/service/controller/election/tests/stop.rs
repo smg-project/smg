@@ -260,7 +260,7 @@ fn a_stop_queued_behind_a_hand_over_and_a_said_term_ends_the_loop_with_no_furthe
     let store = Arc::new(MemoryStore::new());
     let elector = Elector::alone(name, unhurried()).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let ahead = vec![Word::HandOver(1), Word::StepDown(Some(7)), Word::Stop];
+    let ahead = vec![Word::HandOver(1, None), Word::StepDown(Some(7)), Word::Stop];
     let looping = looping_behind(elector, Arc::clone(&store), standing, ahead);
     let text = looping.ended();
     assert_eq!(store.term(), 1, "{text}");
@@ -289,7 +289,7 @@ fn a_channel_closed_behind_a_hand_over_ends_the_loop_with_no_further_take() {
     let store = Arc::new(MemoryStore::new());
     let elector = Elector::alone(name, unhurried()).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let ahead = vec![Word::HandOver(1)];
+    let ahead = vec![Word::HandOver(1, None)];
     let looping = looping_on(elector, Arc::clone(&store), standing, ahead, true);
     let text = looping.ended();
     assert_eq!(store.term(), 1, "{text}");

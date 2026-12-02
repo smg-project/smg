@@ -103,8 +103,7 @@ impl SamplingDefaultsMask {
             }),
             // Transcription builds its mask from the synthesized chat request
             // via `from_chat_request`, not this path.
-            RequestType::Responses(_)
-            | RequestType::Embedding(_)
+            RequestType::Embedding(_)
             | RequestType::Classify(_)
             | RequestType::Decisions(_)
             | RequestType::Transcription { .. } => None,
@@ -485,6 +484,14 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
     /// engine's own, serialized only when a request takes it; `None` where
     /// no tag leaves the request unconstrained (the `auto` tag).
     fn schema(&self) -> Option<&serde_json::Value>;
+
+    /// Whether the tag starts at the first generated token whatever the
+    /// worker's start: a JSON answer's on a prompt that opened the answer
+    /// itself, where no thought's close comes for an engine's reasoning
+    /// parser to hand over at. `false` where the start decides.
+    fn starts_at_once(&self) -> bool {
+        false
+    }
 }
 
 /// A request's tool constraint as each attempt's worker must take it. Request
@@ -623,7 +630,8 @@ impl ToolConstraintStamp {
                 let shaped = tag
                     .tag_for(decoding.start, decoding.vocabulary)
                     .map_err(failed)?;
-                let first_token = shaped.is_some() && decoding.start == GrammarStart::FirstToken;
+                let first_token = tag.starts_at_once()
+                    || (shaped.is_some() && decoding.start == GrammarStart::FirstToken);
                 match (shaped, tag.schema()) {
                     // A JSON answer's: the tag, or the request's own schema
                     // where the table gives this worker none, the one in the
@@ -1059,6 +1067,46 @@ pub(crate) async fn assemble_prompt_media(
     )
     .await?;
     Ok(Some(data))
+}
+
+/// The ids of the stop tokens a table sends the engine (`Format::engine_stops`
+/// of the Symphony crate), for the built request to carry ahead of its finalize
+/// step: for each, the id the tokenizer the worker serves holds its text under.
+/// Where that tokenizer holds the text as no single token, a model that itself
+/// marks the table (`marked_by_the_model`: by its cards or by its name in the
+/// registry, `regular::symphony::marked_by_the_model`) is sent the id the table
+/// names, the one of the format's own encoding; a model a parser name of the
+/// labels or the flags gives the table is sent no id for that stop, since the
+/// format's own id is some other token of its vocabulary. Empty for a table
+/// that names none and under `ignore_eos`, which asks the engine to run past
+/// its end.
+pub(crate) fn table_stop_ids(
+    ctx: &RequestContext,
+    stops: &[(String, u32)],
+    marked_by_the_model: bool,
+    ignore_eos: bool,
+) -> Vec<u32> {
+    let mut ids = Vec::new();
+    if ignore_eos {
+        return ids;
+    }
+    for (text, own_id) in stops {
+        let mut held = Vec::new();
+        encode_single_token_stops(
+            std::slice::from_ref(text),
+            &mut held,
+            ctx.tokenizer_arc().as_ref(),
+        );
+        let id = match held.first() {
+            Some(id) => *id,
+            None if marked_by_the_model => *own_id,
+            None => continue,
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// What a built generate request gets before it is planned, in the order the

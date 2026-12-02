@@ -21,6 +21,13 @@
 //! ([`decide_decode`]), and its pick is issued under the pair's own lease
 //! ([`issue_decode`]).
 //!
+//! A frame's model is read as the worker crate's registry reads a
+//! request's ([`generation_of`]). The wildcard a host states for a request
+//! that names no model, or whose body it does not read, names every
+//! worker: a single request's frame, a pair's and a decode call's are
+//! decided over the registry's lists of them all. Any other name is read
+//! as written, and a name nobody serves has no list.
+//!
 //! A decision runs on the store's one engine, under the document of the
 //! world it read ([`StoreSnapshot::front`]). The list's value it asks, the
 //! lease it files, the stages told that issue and its shadow's count are
@@ -70,7 +77,7 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MODEL_ID};
 use tracing::error;
 
 use super::{
@@ -273,7 +280,7 @@ fn decide_at(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, phase);
+    let by_reports = spec.engine().refuses_by_reports(model, phase);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
@@ -289,7 +296,7 @@ fn decide_at(
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
-    let generation = objects.registry().model_generation(model);
+    let generation = generation_of(objects, model);
     let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
@@ -343,6 +350,21 @@ fn decide_at(
         None => front.decide_without_lease(&over_none(), now)?,
     };
     Ok(booked(decision, said, frame, &read, true))
+}
+
+/// The generation of the workers a frame's `model` names, read as the
+/// worker crate's registry reads a request's model. A host states that
+/// crate's wildcard ([`UNKNOWN_MODEL_ID`]) for a request that names no
+/// model, and for one whose body it does not read. The wildcard names
+/// every worker, so its decision is made over the registry's lists of them
+/// all. Any other name is read as written, an alias with it, and a name
+/// nobody serves reads as none: its decision is one over no list.
+fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
+    let registry = objects.registry();
+    if model == UNKNOWN_MODEL_ID {
+        return Some(registry.global_generation());
+    }
+    registry.model_generation(model)
 }
 
 /// Counts in `own` the workers the asking gateway's wires took at the last
@@ -780,7 +802,7 @@ fn decide_sides(
     }
     // The decode phase's word carries the pair's decode side, and the
     // encode phase's the encode side of an encode request's pair.
-    let refuses = |phase| spec.engine().reads_for(model, phase).2;
+    let refuses = |phase| spec.engine().refuses_by_reports(model, phase);
     let by_reports = [Phase::Prefill, Phase::Decode].into_iter().any(refuses)
         || (items.is_some() && refuses(Phase::Encode));
     if let Some(place) = place.filter(|_| by_reports) {
@@ -802,7 +824,7 @@ fn decide_sides(
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
-    let generation = objects.registry().model_generation(model);
+    let generation = generation_of(objects, model);
     let (decision, _) = match generation.as_ref() {
         Some(generation) => {
             // One side as the decision reads it: the list its role lends,
@@ -1511,7 +1533,7 @@ pub(crate) fn decide_decode(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, Phase::Decode);
+    let by_reports = spec.engine().refuses_by_reports(model, Phase::Decode);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
@@ -1544,7 +1566,7 @@ pub(crate) fn decide_decode(
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
-    let generation = objects.registry().model_generation(model);
+    let generation = generation_of(objects, model);
     // The decodes as the decision reads them: the list their role lends,
     // and its records.
     let listed = generation.as_ref().map(|generation| {

@@ -107,12 +107,14 @@ impl WholeDecision for WithShadow<'_> {
         // not known to be held to that test is owed rows named by its
         // own, which no caller builds: it is not run, and its decision is
         // counted as skipped. The head is the one the engine's own lookup
-        // named: rows the request's host named came by no such test.
+        // named: rows the request's host named came by no such test. One
+        // that shows those rows to a plugin reads them by the same word
+        // and is held to the same: its scope is not opened.
         let (at, rows, lends) = self.binding;
         let named = if self.host_named { None } else { facts.named };
         let head = named.and_then(|named| named.tree);
         let rows = match rows {
-            ShadowRows::Same
+            ShadowRows::Same | ShadowRows::SameShown
                 if head.is_some_and(|head| head.counted) && !engine.shadow_held_alike(at) =>
             {
                 ShadowRows::Own
@@ -225,6 +227,12 @@ impl InProcess {
 /// of its prompt where another does. A request of any other model never
 /// asks.
 ///
+/// A second such word stands for a model one of whose bindings names a
+/// canary ([`Engine::SECOND_BY_REQUEST`]): its request is decided here
+/// alone too, and the canary of the binding the engine finds takes it
+/// there or leaves it ([`single::SecondByRequest`]). No shadow stands
+/// beside a binding that matches by the request.
+///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
 #[expect(
@@ -242,8 +250,21 @@ pub(super) fn decide(
     binding: (u32, ShadowRows),
 ) -> (Decision, Option<Shadowed>) {
     let spec = &own.document.spec;
-    if binding.0 == Engine::BY_REQUEST.0 {
-        let whole = single::ByRequest(spec.engine().names_holders(&request.facts));
+    // One test tells both words of a model whose requests ask by the
+    // request from a binding's position: a shadowed request pays what it
+    // paid under the one word.
+    if binding.0 >= Engine::SECOND_BY_REQUEST.0 {
+        let engine = spec.engine();
+        // Each word returns its own decision: one value of both would be
+        // copied into the answer.
+        if binding.0 == Engine::BY_REQUEST.0 {
+            // The word says a binding of the phase reads holders: the
+            // request's own profile is all that is asked.
+            let whole = single::ByRequest(engine.reads_holders_itself(&request.facts));
+            let decision = single::decide(own, request, members, maker, late, loads, now, whole);
+            return (decision, None);
+        }
+        let whole = single::SecondByRequest(engine.names_holders(&request.facts));
         let decision = single::decide(own, request, members, maker, late, loads, now, whole);
         return (decision, None);
     }

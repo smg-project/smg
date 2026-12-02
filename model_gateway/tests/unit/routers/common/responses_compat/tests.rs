@@ -582,3 +582,353 @@ async fn rejects_invalid_discovered_tools_with_their_input_path() {
             .contains("input[1].tools[1]"));
     }
 }
+
+fn declared_function(name: &str, description: &str) -> Value {
+    json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": {"type": "object"}
+    })
+}
+
+/// Lowering a request whose input items declare many tools reads the standing
+/// tools a number of times that grows with the declarations, not with their
+/// square: the top-level tools once, and the members of a namespace once
+/// where it is declared again. It leaves what a search from the head of the
+/// list for every declaration leaves.
+#[test]
+fn inline_tool_declarations_read_the_standing_tools_once() {
+    const DECLARED: usize = 1_024;
+    // The 1,024 top-level tools once, and the 1,024 members of the namespace
+    // once, at its second declaration.
+    const READS: u64 = 2 * 1_024;
+    // One input item: 1,024 tools, a namespace of 1,024 members, and the name
+    // of the first top-level tool again.
+    fn declarations(description: &str) -> Vec<Value> {
+        let mut tools: Vec<Value> = (0..DECLARED)
+            .map(|index| declared_function(&format!("inline_{index:04}"), description))
+            .collect();
+        let members: Vec<Value> = (0..DECLARED)
+            .map(|index| declared_function(&format!("member_{index:04}"), description))
+            .collect();
+        tools.push(json!({
+            "type": "namespace",
+            "name": "pack",
+            "description": "",
+            "tools": members
+        }));
+        tools.push(declared_function("top_0000", description));
+        tools
+    }
+    let top: Vec<Value> = (0..DECLARED)
+        .map(|index| declared_function(&format!("top_{index:04}"), "top"))
+        .collect();
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "tools": top,
+        "input": [
+            {"type": "additional_tools", "role": "developer", "tools": declarations("first")},
+            {"type": "additional_tools", "role": "developer", "tools": declarations("second")},
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    let before = tools_read();
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+    let read = tools_read() - before;
+
+    assert!(
+        read <= READS,
+        "{read} standing tools and members read for {DECLARED} top-level tools and two input \
+         items of {DECLARED} tools and {DECLARED} members each"
+    );
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2 * DECLARED + 1);
+    // The top-level tools keep their places. The one declared again inline
+    // holds its latest declaration.
+    for (index, tool) in tools.iter().take(DECLARED).enumerate() {
+        assert_eq!(tool["name"], format!("top_{index:04}"));
+        let description = if index == 0 { "second" } else { "top" };
+        assert_eq!(tool["description"], description);
+    }
+    // The inline tools follow in the order of their first declaration, each
+    // with its latest declaration.
+    for (index, tool) in tools.iter().skip(DECLARED).take(DECLARED).enumerate() {
+        assert_eq!(tool["name"], format!("inline_{index:04}"));
+        assert_eq!(tool["description"], "second");
+    }
+    let pack = &tools[2 * DECLARED];
+    assert_eq!(pack["name"], "pack");
+    let members = pack["tools"].as_array().unwrap();
+    assert_eq!(members.len(), DECLARED);
+    for (index, member) in members.iter().enumerate() {
+        assert_eq!(member["name"], format!("member_{index:04}"));
+        assert_eq!(member["description"], "second");
+    }
+}
+
+/// A declaration finds the entry it replaces in the record of the list and by
+/// no search of the list. Each list here holds a name twice and its record
+/// names the second, as no record this module builds does: the declaration
+/// lands on the second, where a search from the head of the list meets the
+/// first. So it is for a namespace, for a member of a namespace declared again
+/// and for a callable tool.
+#[test]
+fn a_declaration_lands_on_the_entry_its_record_names() {
+    fn tool(declaration: Value) -> ResponseTool {
+        serde_json::from_value(declaration).expect("tool should deserialize")
+    }
+    fn namespace(description: &str, members: &[Value]) -> ResponseTool {
+        tool(json!({
+            "type": "namespace",
+            "name": "box",
+            "description": description,
+            "tools": members
+        }))
+    }
+    fn descriptions(tools: &Value) -> Vec<Value> {
+        let tools = tools.as_array().unwrap();
+        tools
+            .iter()
+            .map(|entry| entry["description"].clone())
+            .collect()
+    }
+
+    // A namespace: the record names the second of two namespaces of one name.
+    let mut namespaces = vec![namespace("", &[]), namespace("", &[])];
+    let mut positions = ToolPositions::default();
+    positions.namespaces.insert("box".to_owned(), 1);
+    push_or_replace_tool(&mut namespaces, &mut positions, namespace("inline", &[]));
+
+    // A member: the record of its namespace names the second of two members
+    // of one name.
+    let twice = [
+        declared_function("a", "first"),
+        declared_function("a", "second"),
+    ];
+    let mut members = vec![namespace("", &twice)];
+    let mut positions = ToolPositions::default();
+    positions.namespaces.insert("box".to_owned(), 0);
+    positions
+        .members
+        .insert(0, HashMap::from([("a".to_owned(), 1)]));
+    let inline = [declared_function("a", "inline")];
+    push_or_replace_tool(&mut members, &mut positions, namespace("", &inline));
+
+    // A callable tool: the record names the second of two tools of one name.
+    let mut callable = vec![
+        tool(declared_function("a", "first")),
+        tool(declared_function("a", "second")),
+    ];
+    let mut positions = ToolPositions::default();
+    positions.callable.insert("a".to_owned(), 1);
+    push_or_replace_tool(
+        &mut callable,
+        &mut positions,
+        tool(declared_function("a", "inline")),
+    );
+
+    let namespaces = serde_json::to_value(&namespaces).unwrap();
+    let members = serde_json::to_value(&members).unwrap();
+    let callable = serde_json::to_value(&callable).unwrap();
+    assert_eq!(
+        json!({
+            "namespace": descriptions(&namespaces),
+            "member": descriptions(&members[0]["tools"]),
+            "callable": descriptions(&callable)
+        }),
+        json!({
+            "namespace": ["", "inline"],
+            "member": ["first", "inline"],
+            "callable": ["first", "inline"]
+        }),
+        "the descriptions of each list behind a declaration described as inline"
+    );
+}
+
+/// Where the top-level tools hold a name twice, an inline declaration of that
+/// name meets the first and leaves the second, for a callable tool and for a
+/// namespace alike.
+#[test]
+fn an_inline_declaration_meets_the_first_standing_tool_of_its_name() {
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "tools": [
+            declared_function("twice", "first"),
+            declared_function("twice", "second"),
+            {
+                "type": "namespace",
+                "name": "box",
+                "description": "",
+                "tools": [declared_function("a", "first")]
+            },
+            {
+                "type": "namespace",
+                "name": "box",
+                "description": "",
+                "tools": [declared_function("a", "second")]
+            }
+        ],
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    declared_function("twice", "inline"),
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [
+                            declared_function("a", "inline"),
+                            declared_function("b", "inline")
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(tools[0]["description"], "inline");
+    assert_eq!(tools[1]["description"], "second");
+    let first_box = tools[2]["tools"].as_array().unwrap();
+    assert_eq!(first_box.len(), 2);
+    assert_eq!(first_box[0]["description"], "inline");
+    assert_eq!(first_box[1]["name"], "b");
+    let second_box = tools[3]["tools"].as_array().unwrap();
+    assert_eq!(second_box.len(), 1);
+    assert_eq!(second_box[0]["description"], "second");
+}
+
+/// Where a standing namespace holds a member name twice, an inline member of
+/// that name meets the first and leaves the second.
+#[test]
+fn an_inline_member_meets_the_first_standing_member_of_its_name() {
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "box",
+                "description": "",
+                "tools": [
+                    declared_function("a", "first"),
+                    declared_function("a", "second")
+                ]
+            }
+        ],
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "inline")]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    let members = tools[0]["tools"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["description"], "inline");
+    assert_eq!(members[1]["description"], "second");
+}
+
+/// Where an inline declaration adds a member to a namespace declared before
+/// it, a later inline declaration of that member meets the added one: the
+/// namespace keeps one member of that name.
+#[test]
+fn a_later_inline_member_meets_the_member_an_earlier_one_added() {
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("b", "kept")]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "first")]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "second")]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    let members = tools[0]["tools"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["description"], "kept");
+    assert_eq!(members[1]["description"], "second");
+}

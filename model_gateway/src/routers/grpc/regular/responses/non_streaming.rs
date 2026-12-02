@@ -19,8 +19,8 @@ use super::{
     common::{
         build_next_request, convert_mcp_tools_to_chat_tools, dispatch_arguments,
         extract_all_tool_calls_from_chat, has_unfinished_mcp_call, partition_tool_calls,
-        prepare_tool_choice, record_mcp_call, McpToolCallLimit, ResponsesCallContext,
-        ToolLoopState,
+        prepare_tool_choice, record_mcp_call, thought_key_beside_calls, McpToolCallLimit,
+        ResponsesCallContext, ToolLoopState,
     },
     conversions,
 };
@@ -37,7 +37,7 @@ use crate::{
         grpc::{
             common::responses::{
                 collect_user_function_names, ensure_mcp_connection, load_history,
-                persist_response_if_needed, NotStored, ReplayInto, ResponsesContext,
+                persist_response_if_needed, NotStored, ResponsesContext,
             },
             utils,
         },
@@ -64,13 +64,7 @@ pub(super) async fn route_responses_internal(
     // 1. Load conversation history (as the caller's tenant may see it) and
     //    build modified request
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let modified_request = load_history(
-        ctx.history_stores(),
-        &request,
-        tenant.as_deref(),
-        ReplayInto::Chat,
-    )
-    .await?;
+    let modified_request = load_history(ctx.history_stores(), &request, tenant.as_deref()).await?;
 
     // 2. Check MCP connection and get whether MCP tools are present
     let (has_mcp_tools, mcp_servers) = ensure_mcp_connection(
@@ -250,6 +244,12 @@ pub(super) async fn execute_tool_loop(
         }?;
 
         state.record_usage(chat_response.usage.as_ref());
+
+        // The turn's thought rides ahead of the first call recorded below,
+        // where the model's table names a key for it.
+        state.keep_turn_thought(&chat_response, || {
+            thought_key_beside_calls(&ctx.components, params, &current_request.model)
+        });
 
         // Check for function calls (extract all for parallel execution)
         let tool_calls = extract_all_tool_calls_from_chat(&chat_response);

@@ -1,7 +1,13 @@
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
 use llm_tokenizer::mock::MockTokenizer;
 use smg_grpc_client::{trtllm_proto as trtllm, vllm_proto as vllm};
 
 use super::*;
+use crate::routers::grpc::utils::DECODE_CHUNK_TOKENS;
 
 /// Two tokens; the engine reports the chosen token and one runner-up as
 /// alternatives for each, whether or not alternatives were requested.
@@ -366,4 +372,164 @@ fn completion_candidates_always_hold_the_sampled_token() {
         none.top_logprobs,
         vec![Some(pairs(&[("t1", -0.1)])), Some(pairs(&[("t2", -0.2)]))]
     );
+}
+
+/// `count` scored positions on the column layout, three candidates each, the
+/// sampled token the first of them.
+fn long_proto(count: u16) -> vllm::OutputLogProbs {
+    let ids = || (0..count).map(u32::from);
+    vllm::OutputLogProbs {
+        token_logprobs: (0..count).map(|nth| -f32::from(nth % 13) / 8.0).collect(),
+        token_ids: ids().map(|id| id % 97).collect(),
+        top_logprobs: ids()
+            .map(|id| vllm::TopLogProbs {
+                values: vec![-0.5, -1.5, -2.5],
+                token_ids: vec![id % 97, (id + 1) % 89, (id + 2) % 83],
+            })
+            .collect(),
+    }
+}
+
+/// Four chunks of positions and one more.
+const LONG: u16 = 4 * DECODE_CHUNK_TOKENS as u16 + 1;
+
+/// A whole answer's rows built a chunk at a time are the rows one call
+/// builds: the tokens, their logprobs, each position's candidates and the
+/// offsets, as fields and as the answer's JSON, and the offset ends where
+/// the one call leaves it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_whole_answers_rows_in_chunks_are_the_rows_of_one_call() {
+    let proto = long_proto(LONG);
+    let view = ProtoOutputLogProbs::Vllm(&proto);
+    let decode = |id: u32| format!("t{id}");
+    let (mut one_offset, mut chunked_offset) = (5, 5);
+    let one = completion_logprobs(view, 2, &mut one_offset, decode);
+    let chunked = completion_logprobs_in_chunks(view, 2, &mut chunked_offset, decode).await;
+    assert_eq!(chunked.tokens.len(), usize::from(LONG));
+    assert_eq!(
+        (
+            &chunked.tokens,
+            &chunked.token_logprobs,
+            &chunked.top_logprobs,
+            &chunked.text_offset,
+            chunked_offset
+        ),
+        (
+            &one.tokens,
+            &one.token_logprobs,
+            &one.top_logprobs,
+            &one.text_offset,
+            one_offset
+        ),
+    );
+    let json = serde_json::to_value(&chunked).ok();
+    assert!(json.is_some() && json == serde_json::to_value(&one).ok());
+}
+
+/// Another task of the runtime that counts its own turns until the case
+/// aborts it.
+fn counted_turns() -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&turns);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            counted.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    (turns, other)
+}
+
+/// On a runtime of one thread another task has a turn between two chunks of
+/// a whole answer's rows: at most a chunk of rows is built between two
+/// yields, none before the first, and an answer of one chunk never yields.
+/// Built in one call, all the rows fall in one stretch.
+#[tokio::test(flavor = "current_thread")]
+async fn at_most_a_chunk_of_rows_is_built_between_two_yields() {
+    let (turns, other) = counted_turns();
+    let proto = long_proto(LONG);
+    // `logprobs: 0` decodes the sampled token alone: one decode a row, each
+    // noted with the other task's turns so far.
+    let rows = RefCell::new(Vec::new());
+    let decode = |id: u32| {
+        rows.borrow_mut().push(turns.load(Ordering::Relaxed));
+        format!("t{id}")
+    };
+    let view = ProtoOutputLogProbs::Vllm(&proto);
+    let logprobs = completion_logprobs_in_chunks(view, 0, &mut 0, decode).await;
+    assert_eq!(logprobs.tokens.len(), usize::from(LONG));
+    let rows = rows.into_inner();
+    let built: Vec<usize> = rows.chunk_by(|a, b| a == b).map(<[usize]>::len).collect();
+    let mut expected = vec![DECODE_CHUNK_TOKENS; 4];
+    expected.push(1);
+    assert_eq!(built, expected, "the rows built between two yields");
+    assert_eq!(rows[0], 0, "nothing awaits before the first chunk");
+
+    // An answer of one chunk never yields: no turn of the other task in it.
+    let before = turns.load(Ordering::Relaxed);
+    let short = long_proto(DECODE_CHUNK_TOKENS as u16);
+    let view = ProtoOutputLogProbs::Vllm(&short);
+    let logprobs = completion_logprobs_in_chunks(view, 0, &mut 0, |id| format!("t{id}")).await;
+    assert_eq!(
+        (logprobs.tokens.len(), turns.load(Ordering::Relaxed)),
+        (DECODE_CHUNK_TOKENS, before)
+    );
+    other.abort();
+}
+
+/// A whole chat answer's rows built a chunk at a time are the rows one call
+/// builds, one a position, as the answer's JSON.
+#[tokio::test(flavor = "current_thread")]
+async fn a_whole_chat_answers_rows_in_chunks_are_the_rows_of_one_call() {
+    let proto = long_proto(LONG);
+    let view = ProtoOutputLogProbs::Vllm(&proto);
+    let decode = |id: u32| format!("t{id}");
+    let one = serde_json::to_value(convert_proto_logprobs(view, Some(2), decode)).ok();
+    let chunked = chat_logprobs_in_chunks(view, Some(2), decode).await;
+    let ChatLogProbs::Detailed {
+        content: Some(rows),
+        ..
+    } = &chunked
+    else {
+        panic!("the rows of the chat answer");
+    };
+    assert_eq!(rows.len(), usize::from(LONG));
+    let json = serde_json::to_value(&chunked).ok();
+    assert!(json.is_some() && json == one);
+}
+
+/// The same turns for a whole chat answer's rows: at most a chunk of them is
+/// built between two yields, none before the first, and an answer of one
+/// chunk never yields. Built in one call, all the rows fall in one stretch.
+#[tokio::test(flavor = "current_thread")]
+async fn at_most_a_chunk_of_chat_rows_is_built_between_two_yields() {
+    let (turns, other) = counted_turns();
+    let proto = long_proto(LONG);
+    // No candidate is asked for: one decode a row, each noted with the other
+    // task's turns so far.
+    let rows = RefCell::new(Vec::new());
+    let decode = |id: u32| {
+        rows.borrow_mut().push(turns.load(Ordering::Relaxed));
+        format!("t{id}")
+    };
+    let view = ProtoOutputLogProbs::Vllm(&proto);
+    chat_logprobs_in_chunks(view, Some(0), decode).await;
+    let rows = rows.into_inner();
+    let built: Vec<usize> = rows.chunk_by(|a, b| a == b).map(<[usize]>::len).collect();
+    let mut expected = vec![DECODE_CHUNK_TOKENS; 4];
+    expected.push(1);
+    assert_eq!(built, expected, "the chat rows built between two yields");
+    assert_eq!(rows[0], 0, "nothing awaits before the first chunk");
+
+    // An answer of one chunk never yields: no turn of the other task in it.
+    let before = turns.load(Ordering::Relaxed);
+    let short = long_proto(DECODE_CHUNK_TOKENS as u16);
+    let view = ProtoOutputLogProbs::Vllm(&short);
+    chat_logprobs_in_chunks(view, Some(0), |id| format!("t{id}")).await;
+    assert_eq!(turns.load(Ordering::Relaxed), before);
+    other.abort();
 }

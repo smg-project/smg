@@ -39,7 +39,7 @@ use crate::{
             spec::{ChatResponseSpec, CompletionResponseSpec, MessagesResponseSpec},
             utils::{
                 self,
-                isolation::{isolated, isolated_sync, Panicked, READER_PANICKED_CODE},
+                isolation::{isolated, Panicked, READER_PANICKED_CODE},
             },
         },
     },
@@ -111,7 +111,8 @@ impl ResponseProcessor {
                 model,
                 tokenizer,
                 stop_decoder,
-            );
+            )
+            .await;
         }
         let Decoded {
             text: final_text,
@@ -124,13 +125,15 @@ impl ResponseProcessor {
             request_id,
             index as u32,
         )
+        .await
         .map_err(|e| e.to_string())?
         .with_eager_token_ends(
             original_request.separate_reasoning && reasoning_parser_available,
             tokenizer,
             complete.output_ids(),
             stop_decoder.skip_special_tokens(),
-        );
+        )
+        .await;
 
         // Steps 1 and 2: the reasoning split out, then the tool calls parsed
         // from the content (shared with the Messages reader).
@@ -198,13 +201,17 @@ impl ResponseProcessor {
         // token are in the list like the content: a client reads the
         // model's margin at every position of the output, and the list's
         // length is the completion's token count on both sides.
-        let logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        let logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
         // Step 6: Build ChatChoice
         let choice = ChatChoice {
@@ -224,7 +231,7 @@ impl ResponseProcessor {
     /// The matched stop is set as on the older path, and the logprobs are the
     /// engine's, one entry per generated token, as the older path's are.
     #[expect(clippy::too_many_arguments)]
-    fn read_with_symphony(
+    async fn read_with_symphony(
         request_id: &str,
         assignment: &Assignment,
         complete: &ProtoGenerateComplete,
@@ -242,7 +249,9 @@ impl ResponseProcessor {
         let mut events = Events::new();
         let mut reader = Reader::new(assignment, tools, &mut events)?
             .first_call_only(original_request.first_tool_call_only);
-        let stopped = reader.read(stop_decoder, complete.output_ids(), &mut delta, &mut events)?;
+        let stopped = reader
+            .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)
+            .await?;
         // Complete token decoding, including bytes and a partial stop match, as
         // on the older path; the text it releases is the last token's.
         let tail = stop_decoder
@@ -267,13 +276,17 @@ impl ResponseProcessor {
         choice.matched_stop = matched_stop_value(stop_decoder, complete);
         // The output's logprobs as the engine reports them, one entry per generated token, as
         // on the older path: a message without content keeps them like any other.
-        choice.logprobs = complete.output_logprobs().map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                tokenizer,
-                original_request.top_logprobs,
-            )
-        });
+        choice.logprobs = match complete.output_logprobs() {
+            Some(proto_logprobs) => Some(
+                utils::chat_logprobs_in_chunks(
+                    proto_logprobs,
+                    Some(utils::requested_alternatives(original_request.top_logprobs)),
+                    utils::token_decoder(tokenizer),
+                )
+                .await,
+            ),
+            None => None,
+        };
         Ok((choice, reasoning_tokens))
     }
 
@@ -287,7 +300,7 @@ impl ResponseProcessor {
     /// the caller counts the refusal under the table ([`telemetry::record_refused`]). A call whose
     /// arguments are a whole value of another kind than an object (a double-encoded or bare string,
     /// an array) carries `{}` with a word in the log ([`object_input`]), as on the older path.
-    fn read_messages_with_symphony(
+    async fn read_messages_with_symphony(
         dispatch: &DispatchMetadata,
         assignment: &Assignment,
         complete: &ProtoGenerateComplete,
@@ -300,7 +313,9 @@ impl ResponseProcessor {
         let mut reader = Reader::new(assignment, Arc::clone(&request.chat_tools), &mut events)?
             .first_call_only(request.first_tool_call_only);
         stop_decoder.reset();
-        let stopped = reader.read(stop_decoder, complete.output_ids(), &mut delta, &mut events)?;
+        let stopped = reader
+            .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)
+            .await?;
         let tail = stop_decoder
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
@@ -714,6 +729,7 @@ impl ResponseProcessor {
         for complete in all_responses {
             let decoded =
                 decode_complete(stop_decoder, complete.output_ids(), &dispatch.request_id, 0)
+                    .await
                     .map_err(|e| error::internal_error("process_tokens_failed", e.to_string()))?;
             let decoded_text = decoded.text;
 
@@ -868,15 +884,14 @@ impl ResponseProcessor {
         if let Some(assignment) = &messages_request.symphony {
             // The reading, isolated: a panic in it is this request's 500,
             // not the connection's end (see `utils::isolation`).
-            let read = isolated_sync(|| {
-                Self::read_messages_with_symphony(
-                    &dispatch,
-                    assignment,
-                    &complete,
-                    &messages_request,
-                    stop_decoder,
-                )
-            });
+            let read = isolated(Self::read_messages_with_symphony(
+                &dispatch,
+                assignment,
+                &complete,
+                &messages_request,
+                stop_decoder,
+            ))
+            .await;
             return match read {
                 Ok(Ok(message)) => {
                     record();
@@ -990,6 +1005,7 @@ impl ResponseProcessor {
             stopped,
             held: _,
         } = decode_complete(stop_decoder, complete.output_ids(), &dispatch.request_id, 0)
+            .await
             .map_err(|e| {
                 if let DecodeFailure::Process(_) = e {
                     error!(function = "process_non_streaming_messages_response", error = %e.detail(), "Failed to process tokens");
@@ -1001,7 +1017,8 @@ impl ResponseProcessor {
                 tokenizer,
                 complete.output_ids(),
                 stop_decoder.skip_special_tokens(),
-            );
+            )
+            .await;
 
         // Steps 1 and 2: the reasoning split out, then the tool calls parsed
         // from the content (shared with the chat reader); the Messages tool
@@ -1207,6 +1224,7 @@ impl ResponseProcessor {
                     &dispatch.request_id,
                     index_offset + i as u32,
                 )
+                .await
                 .map_err(|e| error::internal_error("process_tokens_failed", e.to_string()))?;
                 let decoded_text = decoded.text;
                 let stopped = decoded.stopped;
@@ -1245,16 +1263,23 @@ impl ResponseProcessor {
                 } else {
                     0
                 };
-                let logprobs = completion_req.logprobs.and_then(|top_logprobs| {
-                    complete.output_logprobs().map(|proto_logprobs| {
-                        utils::convert_proto_to_completion_logprobs(
+                let scored = completion_req.logprobs.and_then(|top_logprobs| {
+                    complete
+                        .output_logprobs()
+                        .map(|proto_logprobs| (top_logprobs, proto_logprobs))
+                });
+                let logprobs = match scored {
+                    Some((top_logprobs, proto_logprobs)) => Some(
+                        utils::completion_logprobs_in_chunks(
                             proto_logprobs,
-                            tokenizer,
                             top_logprobs,
                             &mut text_offset,
+                            utils::token_decoder(tokenizer),
                         )
-                    })
-                });
+                        .await,
+                    ),
+                    None => None,
+                };
 
                 choices.push(CompletionChoice {
                     text,
@@ -1407,7 +1432,7 @@ impl Decoded {
     /// The token ends as the tokenizer's eager boundaries when byte buffering
     /// released several tokens at once (see `eager_token_ends`); `wanted` is
     /// the caller's rule for when the spans matter at all.
-    fn with_eager_token_ends(
+    async fn with_eager_token_ends(
         mut self,
         wanted: bool,
         tokenizer: &Arc<dyn Tokenizer>,
@@ -1420,7 +1445,9 @@ impl Decoded {
                 &output_ids[..self.token_ends.len()],
                 skip_special_tokens,
                 &self.text,
-            ) {
+            )
+            .await
+            {
                 self.token_ends = ends;
             }
         }
@@ -1457,8 +1484,9 @@ impl std::fmt::Display for DecodeFailure {
 /// run the tokens with an early break on a stop, finish the decoding (bytes
 /// and a partial stop match; the tail is the last token's), warn about
 /// detokenize recoveries, and note a stop the decoder found at any token or
-/// in the tail.
-fn decode_complete(
+/// in the tail. The tokens run a chunk at a time, the runtime worker handed
+/// back between two chunks ([`utils::decode_in_chunks`]).
+async fn decode_complete(
     stop_decoder: &mut StopSequenceDecoder,
     output_ids: &[u32],
     request_id: &str,
@@ -1466,22 +1494,22 @@ fn decode_complete(
 ) -> Result<Decoded, DecodeFailure> {
     stop_decoder.reset();
     let mut text = String::new();
-    let mut stopped = false;
     let mut held = false;
     let mut token_ends = Vec::with_capacity(output_ids.len());
-    for &token_id in output_ids {
-        match stop_decoder
-            .process_token_into(token_id, &mut text)
-            .map_err(|e| DecodeFailure::Process(e.to_string()))?
-        {
-            SequenceDecoderStep::Held => held = true,
-            step => stopped |= step.stopped(),
+    let mut stopped = utils::decode_in_chunks(output_ids, |chunk| {
+        for &token_id in chunk {
+            let step = stop_decoder
+                .process_token_into(token_id, &mut text)
+                .map_err(|e| DecodeFailure::Process(e.to_string()))?;
+            held |= matches!(step, SequenceDecoderStep::Held);
+            token_ends.push(text.len());
+            if step.stopped() {
+                return Ok(true);
+            }
         }
-        token_ends.push(text.len());
-        if stopped {
-            break;
-        }
-    }
+        Ok(false)
+    })
+    .await?;
 
     let tail = stop_decoder
         .finish_into(&mut text)
@@ -1543,7 +1571,9 @@ fn matched_stop_string(
 // Byte buffering can release several tokens at once. Observe their original
 // eager boundaries only for accounting; canonical text and stops stay with the
 // stable decoder. A mismatched observation keeps the existing span estimate.
-fn eager_token_ends(
+// The tokens are replayed a chunk at a time, the runtime worker handed back
+// between two chunks ([`utils::decode_in_chunks`]).
+async fn eager_token_ends(
     tokenizer: &Arc<dyn Tokenizer>,
     token_ids: &[u32],
     skip_special_tokens: bool,
@@ -1554,21 +1584,23 @@ fn eager_token_ends(
     let mut prefix_index = 0;
     let mut observed = String::new();
     let mut ends = Vec::with_capacity(token_ids.len());
-    for &token_id in token_ids {
-        if let Some(delta) = tokenizer
-            .decode_step_eager(
+    utils::decode_in_chunks(token_ids, |chunk| {
+        for &token_id in chunk {
+            if let Some(delta) = tokenizer.decode_step_eager(
                 token_id,
                 &mut ids,
                 &mut prefix,
                 &mut prefix_index,
                 skip_special_tokens,
-            )
-            .ok()?
-        {
-            observed.push_str(&delta);
+            )? {
+                observed.push_str(&delta);
+            }
+            ends.push(observed.len().min(text.len()));
         }
-        ends.push(observed.len().min(text.len()));
-    }
+        anyhow::Ok(false)
+    })
+    .await
+    .ok()?;
     observed.starts_with(text).then_some(ends)
 }
 

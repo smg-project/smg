@@ -163,6 +163,30 @@ fn a_registration_in_place_silent_of_the_engine_id_keeps_the_rows() {
     assert_eq!(ids(&store, &objects), (None, None));
 }
 
+/// A registration in place that is silent of the engine's id leaves a row
+/// that states the id in force. So the object laid of it shares the
+/// standing object's state: a re-read still owed stays owed, and what a
+/// probe of the standing object reads behind the lay reaches it.
+#[test]
+fn a_registration_in_place_silent_of_the_engine_id_shares_its_objects_state() {
+    let (store, objects, door) = held();
+    let id = store_id(registers(&door, &labelled(&[("tier", "gold")])));
+    engine_reports(&store, &objects, "engine-1");
+    let stood = object(&objects);
+    stood.set_kv_engine_id_confirmed(false);
+
+    let silver = labelled(&[("tier", "silver")]);
+    assert_eq!(
+        registers(&door, &silver),
+        Ok(MembershipWriteOutcome::InPlace(id))
+    );
+    assert!(!object(&objects).kv_engine_id_confirmed(), "still owed");
+    let read = Some("engine-2".to_owned());
+    assert!(stood.refresh_kv_engine_id(read.clone()), "where it stood");
+    let told = Some("engine-1".to_owned());
+    assert_eq!(ids(&store, &objects), (told, read), "the row, the object");
+}
+
 /// A registration that states the label is of record: another value is
 /// written, and so is an empty one, which names no id. A registration
 /// that is silent of the label then keeps the empty one: a registrant

@@ -1,7 +1,10 @@
 mod admission;
 mod ahead;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod asked;
+mod bare;
+mod binding_labels;
+mod by_answer;
 mod encode;
 mod first_ask;
 mod kept_names;
@@ -15,6 +18,7 @@ mod request;
 mod request_match;
 mod ring_owner;
 mod target;
+mod unleased;
 
 use std::{
     cell::{Cell, RefCell},
@@ -506,7 +510,8 @@ fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
 /// under a profile that draws first and beside a shadow profile too. A
 /// caller that is handed a decision reads them, right behind such a
 /// placement too, and so do a stage that takes the issue and the record of
-/// a document that keeps a sample.
+/// a document that keeps a sample. A placement that holds no lease keeps
+/// no decision, and its debug text names no trace.
 #[test]
 fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     // The smallest pool a profile that draws first draws over.
@@ -518,7 +523,9 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     };
     // The debug text of a placement prints the decision its lease keeps.
     // Each preset here takes a word of a lease: `least_load` and
-    // `power_of_two` the dispatch alone, `bucket` the issue too.
+    // `power_of_two` the dispatch alone, `bucket` the issue too. Under
+    // `power_of_two` a count of sends alone takes it, so a plain request
+    // holds no lease there, and a second attempt holds one.
     let kept =
         |engine: &'static InProcess| format!("{:?}", engine.place(&request).expect("a placement"));
     // The best rows of a decision its caller is handed.
@@ -534,7 +541,14 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
     assert!(kept(scores).contains("top_len: 0"), "nobody reads them");
     assert_eq!(handed(scores), 3, "a caller reads them");
     let draws = hosted(preset("power_of_two"));
-    assert!(kept(draws).contains("top_len: 0"), "nor behind a draw");
+    assert!(!kept(draws).contains("top_len"), "no decision is kept");
+    let again = PlaceRequest {
+        attempt: 1,
+        explain_id: Some("host-1"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let again = format!("{:?}", draws.place(&again).expect("a placement"));
+    assert!(again.contains("top_len: 0"), "nor behind a draw");
     // Beside a shadow profile the front of the two decisions states that
     // nobody reads them, for that placement alone.
     let mut document = PolicySpec::preset("least_load").expect("a built-in preset");

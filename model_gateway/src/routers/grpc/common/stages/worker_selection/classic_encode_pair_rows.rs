@@ -457,6 +457,8 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         // No row of the recorder's sheet carries per-item hints, so none
         // records this refusal. It has its name all the same.
         EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
+        // No row of the sheet carries a cache partition field.
+        EpdSelectionFailure::CachePartitionUnsupported(_) => named("cache_partition_not_supported"),
         EpdSelectionFailure::Placement(failure) => Answer::Refused {
             name: "placement",
             role: Some(format!("{:?}", failure.role).to_lowercase()),
@@ -799,6 +801,7 @@ impl Bed {
                 },
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );

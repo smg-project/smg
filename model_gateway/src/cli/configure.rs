@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
-use smg_grand_central::stages::StageRegistry;
 use smg_mesh::{MTLSConfig, MeshServerConfig};
 use smg_service_discovery::RuntimeDiscoveryConfig;
 use smg_worker::identity::{
@@ -1606,6 +1605,15 @@ impl CliArgs {
     /// answers this document as the stock table does. The routing part of
     /// the line is read alone ([`Self::routing_config`]). Nothing is bound
     /// or spawned.
+    ///
+    /// The stock stages are this gateway's own table of them
+    /// (`RouterConfig::stock_stages`), which says that a gateway lends its
+    /// ring: the print is the document a gateway's own process runs. A
+    /// standalone controller keeps its own ring and counts it in blocks.
+    /// Its check refuses a prefix ring whose depth holds no whole block of
+    /// the document's size, as under `--block-size 512`. It keys short a
+    /// ring whose depth ends on none, as under `--block-size 100`. A depth
+    /// of whole blocks suits both.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1625,7 +1633,7 @@ impl CliArgs {
         };
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, &StageRegistry::builtin()) {
+        match config.hosted_policy(&document, RouterConfig::stock_stages()) {
             Ok(_) => PolicySpecPrint::Document(yaml),
             Err(refusal) => PolicySpecPrint::DocumentRefused {
                 document: yaml,

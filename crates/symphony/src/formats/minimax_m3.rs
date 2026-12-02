@@ -438,6 +438,34 @@ mod tests {
         }
     }
 
+    /// An element's first text is held while it is whitespace alone. Each piece of it is asked
+    /// once whether substance came: the bytes asked are the bytes of that text, however many
+    /// deltas bring it.
+    #[test]
+    fn each_piece_of_an_elements_first_text_is_asked_once_whether_substance_came() {
+        use crate::tagged::xml::ASKED;
+
+        let asked: Vec<usize> = [250, 2_000, 16_000]
+            .into_iter()
+            .map(|deltas| {
+                let mut pieces = vec!["</mm:think><tool_call>\n<invoke name=\"alert\"><note>"];
+                pieces.resize(1 + deltas, "\n");
+                pieces.extend(["x", "</note></invoke>\n</tool_call>"]);
+                let whole = pieces.concat();
+                let said = arguments_of(&run("", &[whole.as_str()]), 0);
+                ASKED.with(|asked| asked.set(0));
+                let events = run("", &pieces);
+                assert_eq!(arguments_of(&events, 0), said, "{deltas} deltas");
+                ASKED.with(|asked| asked.get())
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [251, 2_001, 16_001],
+            "whitespace a byte a delta, then x"
+        );
+    }
+
     #[test]
     fn the_thought_is_the_models_to_write_or_to_close_empty() {
         let events = run("", &["<mm:think>A plan.</mm:think>Hello."]);

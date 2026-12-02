@@ -13,6 +13,8 @@ use smg_data_connector::{
     StorageFactoryConfig,
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use smg_grand_central::service::worker_follower::LinkKeeper;
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
@@ -106,12 +108,44 @@ impl std::fmt::Display for AppContextBuildError {
 
 impl std::error::Error for AppContextBuildError {}
 
-/// The task that follows a controller's worker list, where the gateway is
-/// under a controller. The Grand Central crate's client builds on Linux and
-/// macOS (the manifest says why). On any other target no such task exists,
-/// and the validator refuses a controller's address there.
+/// A gateway's side of its controller, where the gateway is under one: the
+/// Grand Central crate's keeper of the gateway's one link, whose task
+/// follows the controller's worker list on that link's channel, and which
+/// keeps the reader of the policy specs the controller pushes over it
+/// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
+/// without a wait. The crate's client builds on Linux and macOS (the
+/// manifest says why). On any other target no such thing exists, and the
+/// validator refuses a controller's address there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use smg_grand_central::service::worker_follower::WorkerFollower as ListFollower;
+pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ListFollower {
+    /// Ends the gateway's side of its controller and waits for it
+    /// ([`LinkKeeper::stop`]): the cell the gateway's requests ask through
+    /// is emptied first, then the reader of the pushed specs ends, on its
+    /// blocking thread, then the keeper's task. The link's last clone goes
+    /// with them, so the session ends here, and the controller reads its
+    /// end. The start's exit calls this behind the drain: the worker list
+    /// is followed while the requests in flight end. A second call finds
+    /// nothing to stop.
+    pub(crate) async fn stop(&self) {
+        let Some(keeper) = self.0.lock().take() else {
+            return;
+        };
+        keeper.stop().await;
+    }
+
+    /// Whether the keeper has taken a first snapshot of its controller's
+    /// worker list ([`LinkKeeper::has_first_snapshot`]): what the gateway's
+    /// readiness waits for. A follower that left its controller answers no,
+    /// as one that went with its context does: the gateway is stopping.
+    pub(crate) fn has_first_snapshot(&self) -> bool {
+        let keeper = self.0.lock();
+        keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) type ListFollower = std::convert::Infallible;
 
@@ -147,9 +181,10 @@ pub struct AppContext {
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
     pub tool_parser_factory: Option<ToolParserFactory>,
     pub worker_registry: Arc<WorkerRegistry>,
-    /// The follower of a controller's worker list, where the gateway is
-    /// under a controller (`grand_central_address`). Its task writes the
-    /// controller's workers into `worker_registry`, and ends when the last
+    /// The gateway's side of its controller, where the gateway is under one
+    /// (`grand_central_address`): the keeper of its one link, whose task
+    /// writes the controller's workers into `worker_registry`, and the
+    /// reader of the specs the controller pushes. Both end when the last
     /// clone of this context is dropped.
     pub(crate) worker_follower: Option<Arc<ListFollower>>,
     engine_connector: Arc<dyn EngineConnector>,
@@ -816,19 +851,29 @@ impl AppContextBuilder {
         // host registered: ahead of the stores, the storage hooks and every
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
-        // checked here.
+        // checked here. A host's table is made the gateway's first, with
+        // the word that this process lends its ring
+        // (`RouterConfig::hosted_stages`).
+        let policy_stages = policy_stages.map(|own| RouterConfig::hosted_stages(Some(own)));
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
         // A gateway under a controller is handed none: its workers and their
         // labels are the controller's, and a label there builds no document
-        // of this gateway's own.
-        let respec = (policy.is_some() && router_config.grand_central_address.is_none())
-            .then(|| Self::respec(&router_config, policy_stages));
+        // of this gateway's own. Its later specs are the ones its controller
+        // pushes, and each is checked over that same table.
+        let under_controller = router_config.grand_central_address.is_some();
+        let (respec, pushed_stages) = match (policy.is_some(), under_controller) {
+            (true, false) => (Some(Self::respec(&router_config, policy_stages)), None),
+            (_, true) => (None, policy_stages),
+            (false, false) => (None, None),
+        };
         // The overload veto's two words are read once below, where the
         // registration settings are made and the registry's shed word is set.
         // A supplied document this gateway refuses for them ends the start
-        // here, behind the document's own check and in the same form.
+        // here, behind the document's own check and in the same form. Under
+        // a controller each pushed spec sets the shed word again, and the
+        // pairing word with it (`PolicyRegistry::put_pushed`).
         router_config
             .supplied_overload_words()
             .map_err(|refused| format!("Grand Central: {refused}"))?;
@@ -862,8 +907,8 @@ impl AppContextBuilder {
             .await?
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
-            .with_engine(policy, respec)?
-            .with_worker_follower(&router_config)?
+            .with_engine(policy, respec, under_controller)?
+            .with_worker_follower(&router_config, pushed_stages)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
             )
@@ -1124,8 +1169,10 @@ impl AppContextBuilder {
     /// force, which is the one the routing settings mean or a supplied one,
     /// validated against `stages`. A host's table holds the stock stages and
     /// the host's own, so a supplied document may name both. With no table
-    /// the document is validated against the stock one. `None` where the
-    /// configuration leaves the classic policies in place.
+    /// the document is validated against the stock one. Either table is one
+    /// `RouterConfig::hosted_stages` made, and the routing settings are
+    /// asked over the same table. `None` where the configuration leaves the
+    /// classic policies in place.
     ///
     /// A document that is refused ends the start with the refusal's own
     /// words, before a store is opened and before the gateway listens.
@@ -1177,13 +1224,13 @@ impl AppContextBuilder {
             );
             return Ok(None);
         }
+        // One table for the settings' planner and for the check: the one
+        // this start was handed, or the stock one of this process.
+        let stages = stages.unwrap_or_else(|| RouterConfig::stock_stages());
         let document = config
-            .policy_document_in_force()
+            .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
-        let checked = match stages {
-            Some(stages) => config.hosted_policy(&document, stages),
-            None => config.hosted_policy(&document, &StageRegistry::builtin()),
-        };
+        let checked = config.hosted_policy(&document, stages);
         let spec = checked.map_err(|refused| format!("Grand Central: {refused}"))?;
         // A hash entry keys a pair's side at the view's boundaries by the
         // request's blocks, and no request carries a block past the view's
@@ -1213,7 +1260,7 @@ impl AppContextBuilder {
         // answered this document's own call above, so it refuses nothing
         // here that it took there.
         let left = config
-            .left_out(&document)
+            .left_out(&document, stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !left.is_empty() {
             tracing::warn!("Grand Central: {}", left_out_line(&left));
@@ -1227,11 +1274,14 @@ impl AppContextBuilder {
     /// so the engine is handed where this process keeps its workers' data,
     /// each once: the worker registry, the load monitor's channel, and the
     /// cache-event monitor with the trees the engine is lent
-    /// ([`Self::engine_caches`]).
+    /// ([`Self::engine_caches`]). `pushed` says that a controller can push
+    /// this gateway a later spec: such a spec can bring the trees too, as
+    /// one a label builds can.
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
         respec: Option<crate::policies::Respec>,
+        pushed: bool,
     ) -> Result<Self, String> {
         let Some((document, spec)) = policy else {
             return Ok(self);
@@ -1254,7 +1304,7 @@ impl AppContextBuilder {
             .as_ref()
             .ok_or_else(|| unset("kv_event_monitor"))?;
         let events = Some(cache_events);
-        let later = respec.is_some();
+        let later = respec.is_some() || pushed;
         let data = WorkerData::of(
             Arc::clone(registry) as Arc<dyn Members>,
             Some(monitor.subscribe()),
@@ -1269,7 +1319,8 @@ impl AppContextBuilder {
     /// worker's `policy` label. It is checked as the start checks its own
     /// (`RouterConfig::hosted_policy_with_labels`). The maker owns a copy of
     /// the settings and `stages`, the table the start was handed, or the
-    /// stock one where it was handed none.
+    /// stock one where it was handed none, as `RouterConfig::hosted_stages`
+    /// makes either.
     ///
     /// The registry is handed it with the engine and puts each spec it makes
     /// in force on that engine. It hands the spec's document with the
@@ -1277,7 +1328,7 @@ impl AppContextBuilder {
     /// document.
     fn respec(config: &RouterConfig, stages: Option<StageRegistry>) -> crate::policies::Respec {
         let config = config.clone();
-        let stages = stages.unwrap_or_else(StageRegistry::builtin);
+        let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
         Box::new(move |labels, generation| {
             config.hosted_policy_with_labels(labels, generation, &stages)
         })
@@ -1301,11 +1352,13 @@ impl AppContextBuilder {
     ///
     /// The object reads the trees through their cell, which a later spec
     /// can fill. Where the start's spec reads no sent prefix, the first
-    /// spec a worker's `policy` label puts in force that reads them lends
-    /// the trees. A classic registry builds that model's trees at its
-    /// registration. So the engine is handed the object wherever the
-    /// registry holds a maker of later specs (`later`). `None` where the
-    /// process keeps neither a monitor nor trees and no later spec can
+    /// later spec that reads them lends the trees: one a worker's `policy`
+    /// label puts in force, or one a controller pushes. A classic registry
+    /// builds that model's trees at its registration. So the engine is
+    /// handed the object wherever a later spec can come (`later`): the
+    /// registry holds a maker of specs for the workers' labels, or the
+    /// gateway is under a controller, which holds no maker. `None` where
+    /// the process keeps neither a monitor nor trees and no later spec can
     /// bring them.
     fn engine_caches(
         document: &PolicySpec,
@@ -1360,13 +1413,30 @@ impl AppContextBuilder {
 
     /// Puts the gateway under the controller its configuration names
     /// (`grand_central_address`), behind the engine's start: the Grand
-    /// Central crate's worker follower writes the controller's worker list
-    /// into this process's own registry, through the crate's holder of
-    /// worker objects over that registry. Each object is handed this
-    /// context's connector, as a worker this gateway registers is. The
-    /// engine decides over that list as over one this gateway registered.
+    /// Central crate's keeper dials the gateway's one link, and its watch
+    /// writes the controller's worker list into this process's own
+    /// registry, through the crate's holder of worker objects over that
+    /// registry. Each object is handed this context's connector, as a
+    /// worker this gateway registers is, and its card the gateway's model
+    /// aliases. The engine decides over that list as over one this gateway
+    /// registered, and under the spec the controller pushes over the link.
     ///
-    /// The follower dials for the life of the context, and waits and dials
+    /// An object that dials over HTTP takes its client from a cache made
+    /// here of this gateway's settings, as a worker this gateway registers
+    /// takes one of the gateway's own cache. That cache holds no client
+    /// certificate ([`RouterConfig::followed_worker_http_client_settings`]),
+    /// and no object is handed the gateway's key for its workers.
+    ///
+    /// The keeper reads those pushes too ([`LinkKeeper::read_pushes`]),
+    /// over `stages`, the table the start was handed, or the stock one, and
+    /// the header names this gateway denies a spec's view. A spec its pass
+    /// takes is put in force on the gateway's own engine, under that
+    /// engine's next number ([`PolicyRegistry::put_pushed`]), and the
+    /// controller is answered. A refused one is answered in the pass's
+    /// words, and the spec in force stays. Until the first push the gateway
+    /// decides under the spec its own flags mean.
+    ///
+    /// The keeper dials for the life of the context, and waits and dials
     /// again while the controller is away: the start waits for no list. The
     /// dial is plain. The address is held to the validator's refusals here
     /// too, for a configuration that was never validated. Nothing is
@@ -1379,7 +1449,11 @@ impl AppContextBuilder {
             reason = "no follower builds on this target, where the validator refuses an address"
         )
     )]
-    fn with_worker_follower(mut self, config: &RouterConfig) -> Result<Self, String> {
+    fn with_worker_follower(
+        mut self,
+        config: &RouterConfig,
+        stages: Option<StageRegistry>,
+    ) -> Result<Self, String> {
         let Some(address) = &config.grand_central_address else {
             return Ok(self);
         };
@@ -1392,23 +1466,50 @@ impl AppContextBuilder {
                 worker_host::Objects,
             };
 
+            let unset = |field: &str| format!("{field} must be set before the worker follower");
             let registry = self
                 .worker_registry
                 .as_ref()
-                .ok_or("worker_registry must be set before the worker follower")?;
+                .ok_or_else(|| unset("worker_registry"))?;
+            let policies = self
+                .policy_registry
+                .as_ref()
+                .ok_or_else(|| unset("policy_registry"))?;
+            // The gateway's own names for models reach each followed worker's
+            // card, as its registration settings reach a registered one's.
+            // A followed worker that dials over HTTP takes its client from a
+            // cache of this gateway's settings, less its client certificate.
             let objects = Objects::new(Arc::clone(registry))
-                .with_connector(Arc::clone(&self.engine_connector));
+                .with_connector(Arc::clone(&self.engine_connector))
+                .with_model_aliases(config.model_aliases.clone())
+                .with_http_clients(Arc::new(WorkerHttpClientCache::new(
+                    config.followed_worker_http_client_settings(),
+                )));
+            let objects = Arc::new(objects);
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             info!(
                 "Grand Central: gateway {name} follows the workers of the controller at {address}"
             );
             let settings = WorkerFollowerSettings::of(address.clone(), None, name);
-            self.worker_follower = Some(Arc::new(ListFollower::start(
-                settings,
-                Arc::new(MemoryStore::new()),
-                Arc::new(objects),
-                || {},
-            )));
+            let store = Arc::new(MemoryStore::new());
+            let engine = policies.engine().ok_or(
+                "Grand Central must be started before the reader of its controller's specs",
+            )?;
+            let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+            // A pushed spec is checked over a table the gateway's maker
+            // made, as the start's own spec is.
+            let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
+            let denied = config.denied_view_headers().map(str::to_owned);
+            // The registry's cell is the keeper's: a request's ask of the
+            // controller goes through the link, and names each worker by
+            // the holder's record. The keeper empties it where it stops.
+            policies.set_controller(keeper.under_controller(objects));
+            let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
+            keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
+                policies.put_pushed(engine, &workers, document, spec)
+            });
+            let follower = ListFollower(parking_lot::Mutex::new(Some(keeper)));
+            self.worker_follower = Some(Arc::new(follower));
         }
         Ok(self)
     }
@@ -1417,8 +1518,10 @@ impl AppContextBuilder {
     /// by field, where no builder step of this file runs: the start's own
     /// two steps, in their order and with nothing added (`policy_in_force`,
     /// then `start_engine`). It is not a second start. `stages` is
-    /// the table a host would bring, where the test brings one, and a
-    /// configuration that leaves Grand Central off starts nothing.
+    /// the table a host would bring, where the test brings one. It is read
+    /// as the test made it: the gateway's own word is in it only where the
+    /// test made it by `RouterConfig::hosted_stages`. A configuration that
+    /// leaves Grand Central off starts nothing.
     /// The engine is handed the test's worker registry and its load
     /// monitor's channel. Such a context keeps no cache-event monitor, so
     /// the engine is handed none, and the trees it is lent where its
@@ -2059,27 +2162,47 @@ mod tests {
     }
 
     /// Under Grand Central a `cache_aware` policy with a selection
-    /// temperature, or with an overlap decay, starts its engine and places
-    /// its requests. The settings write each on the stage that reads a
-    /// prompt's holders. That stage draws among them, and decays each by
-    /// its backlog: a conversation's next turns go back to the one worker
-    /// its first turn was sent to, which is drawn among nobody and stands
-    /// at its own floor.
+    /// temperature, with an overlap decay, or with an accounting time
+    /// starts its engine and places its requests. The settings write each
+    /// on the stage that reads a prompt's holders. That stage draws among
+    /// them, and decays each by its backlog: a conversation's next turns
+    /// go back to the one worker its first turn was sent to, which is
+    /// drawn among nobody and stands at its own floor. No worker of the
+    /// case reports a cache event, so the accounting time reads nothing.
     ///
     /// The classic policy draws among the holders of a prefix the same way
     /// (`model_gateway/src/policies/cost/default.rs`, `AffinityGroupPicker`)
     /// and decays them so (`model_gateway/src/policies/cache_aware.rs`,
-    /// `apply_overlap_decay`).
+    /// `apply_overlap_decay`). It books a dispatch for its accounting time
+    /// beside its index of cache events alone (`resolve_selection`).
     #[tokio::test]
-    async fn the_start_under_a_temperature_or_a_decay_runs_its_engine_and_places_requests() {
-        for decay in [false, true] {
-            a_start_places_a_conversation(decay).await;
+    async fn the_start_under_a_temperature_a_decay_or_an_accounting_time_places_requests() {
+        for setting in [
+            "selection_temperature",
+            "overlap_decay",
+            "selection_accounting_ttl_ms",
+        ] {
+            a_start_places_a_conversation(setting).await;
         }
     }
 
-    /// One start of the case above: under an overlap decay where `decay`,
-    /// else under a selection temperature.
-    async fn a_start_places_a_conversation(decay: bool) {
+    /// Under Grand Central a `cache_aware` policy with the uncached credit
+    /// starts its engine and places its requests. The settings write it on
+    /// the stage that reads a prompt's holders: a send to a worker that
+    /// holds the request's head then counts the prompt left to prefill. A
+    /// conversation's next turns go back to the worker its first turn was
+    /// sent to.
+    ///
+    /// The classic policy books that remainder for the holder it picks
+    /// (`model_gateway/src/policies/cache_aware.rs`,
+    /// `select_final_from_affinity`).
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_places_requests() {
+        a_start_places_a_conversation("balance_uncached_credit").await;
+    }
+
+    /// One start of the two cases above, under the setting named.
+    async fn a_start_places_a_conversation(setting: &str) {
         use openai_protocol::worker::RuntimeType;
 
         use crate::routers::common::{
@@ -2091,13 +2214,16 @@ mod tests {
         if let PolicyConfig::CacheAware {
             selection_temperature,
             overlap_decay,
+            selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut policy
         {
-            if decay {
-                *overlap_decay = 0.5;
-            } else {
-                *selection_temperature = 0.05;
+            match setting {
+                "selection_temperature" => *selection_temperature = 0.05,
+                "overlap_decay" => *overlap_decay = 0.5,
+                "balance_uncached_credit" => *balance_uncached_credit = true,
+                _ => *selection_accounting_ttl_ms = 200,
             }
         }
         let mut config = config_with_policy(policy);
@@ -2645,14 +2771,15 @@ mod tests {
         assert!(matches!(step(&supplied), Ok(Some(_))));
         assert!(!logs.contain(LINE), "a step of the start said it");
         // A setting the check refuses: the settings translate, and the start
-        // ends by the refusal alone.
+        // ends by the refusal alone. The uncached credit beside a hash index
+        // is not in this build.
         let mut refused = hashed.clone();
         if let PolicyConfig::CacheAware {
-            selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut refused.policy
         {
-            *selection_accounting_ttl_ms = 200;
+            *balance_uncached_credit = true;
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2660,7 +2787,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses an accounting time"
+            "the check refuses the uncached credit beside a hash index"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 
@@ -2783,7 +2910,8 @@ mod tests {
         let left_out = |config: &RouterConfig| {
             let document = config.policy_document_in_force();
             let document = document.expect("the settings' document");
-            config.left_out(&document).expect("the planner's answer")
+            let left = config.left_out(&document, RouterConfig::stock_stages());
+            left.expect("the planner's answer")
         };
         // The override's headers leave the routing key header out. The
         // settings pass their three sides and their two families over for
@@ -3274,6 +3402,37 @@ pub(crate) mod testing {
             .set(WorkflowEngines::new(&context.router_config))
             .ok();
         context
+    }
+
+    /// The follower of a case that needs no context: on the two targets
+    /// that build one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod follower {
+        use std::sync::Arc;
+
+        use smg_grand_central::{
+            service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
+            store::MemoryStore,
+            worker_host::Objects,
+        };
+
+        use crate::{app_context::ListFollower, routers::common::snapshot::ModelWorkerSnapshot};
+
+        impl ListFollower {
+            /// A follower that keeps the link and reads no pushed spec,
+            /// started as the crate's worker follower is: for a case that
+            /// follows a controller's list over a bare registry, where no
+            /// engine stands to put a spec in force on.
+            pub(crate) fn start(
+                settings: WorkerFollowerSettings,
+                store: Arc<MemoryStore>,
+                objects: Arc<Objects<ModelWorkerSnapshot>>,
+                after_event: impl Fn() + Send + Sync + 'static,
+            ) -> Self {
+                let keeper = LinkKeeper::start(settings, store, objects, after_event);
+                Self(parking_lot::Mutex::new(Some(keeper)))
+            }
+        }
     }
 }
 

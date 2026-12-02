@@ -75,7 +75,6 @@ use super::{
     floor::{unbelieved, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     gateways::{
         over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
-        VETOES_MAX,
     },
     principal::Principal,
     service::{LeaseHand, Shared},
@@ -84,7 +83,10 @@ use super::{
 };
 use crate::{
     engine::view::WorkerId,
-    service::proto::{self, controller_frame, gateway_frame::Frame},
+    service::{
+        proto::{self, controller_frame, gateway_frame::Frame},
+        protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED},
+    },
     tracking::lease::DISPATCH_TTL,
 };
 
@@ -500,7 +502,7 @@ async fn session(
                     Ok(None) => break None,
                     Err(status) => break Some(unread("a Session frame", status)),
                 };
-                if let Some(status) = judge(shared, &principal.subject, &hand, term, &seat, &frame, answers).await {
+                if let Some(status) = judge(shared, &principal.subject, &mut hand, term, &seat, &frame, answers).await {
                     break Some(status);
                 }
             }
@@ -598,7 +600,7 @@ fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status
 
 /// The end of a session a newer one of its gateway replaced.
 fn replaced() -> Status {
-    Status::aborted("a newer session of this gateway took this one's place")
+    Status::aborted(SESSION_REPLACED)
 }
 
 /// The protocol version a session speaks: the newest that a `Hello`'s range
@@ -690,12 +692,33 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
     }
 }
 
+/// The `Completed` arm: the frame goes to the session's hand
+/// ([`LeaseHand::completed`]). One line is written the first time a failed
+/// end of a request the gateway placed itself meets the session's bound,
+/// with the gateway and the worker: a bound that bites in silence would
+/// hide the fault it bounds. Such an end has no answer in the stream, and
+/// each later one writes a `debug!` line alone.
+fn completed(subject: &str, hand: &mut LeaseHand, frame: &proto::Completed) -> Option<Status> {
+    match hand.completed(frame) {
+        Ok(None) => None,
+        Ok(Some(worker)) => {
+            warn!(
+                gateway = %subject,
+                worker = worker.0,
+                "a gateway's failed ends under its own ids met their bound for a worker: the next are not recorded"
+            );
+            None
+        }
+        Err(status) => Some(status),
+    }
+}
+
 /// One frame after the `Welcome`: the seat, the fence, the floor, then its
 /// kind's arm. `Some` ends the session; the frame is then not applied.
 async fn judge(
     shared: &Shared,
     subject: &str,
-    hand: &LeaseHand,
+    hand: &mut LeaseHand,
     term: u64,
     seat: &SessionPlace,
     frame: &proto::GatewayFrame,
@@ -722,7 +745,7 @@ async fn judge(
             "a session stands on this stream: a second Hello needs a new stream",
         )),
         Some(Frame::Dispatched(dispatched)) => hand.dispatched(dispatched, now).err(),
-        Some(Frame::Completed(completed)) => hand.completed(completed).err(),
+        Some(Frame::Completed(ended)) => completed(subject, hand, ended),
         Some(Frame::Released(released)) => hand.released(released).err(),
         Some(Frame::Veto(veto)) => vetoed(seat, veto, now),
         Some(Frame::SpecAck(ack)) => {

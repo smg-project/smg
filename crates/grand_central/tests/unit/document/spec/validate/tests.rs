@@ -47,7 +47,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     }
     let untold = r#"{"sticky_header":"x-session-id","inflight_cap":65535,"rule_placed":"untold"}"#;
     assert_eq!(under("pd-pair", pair, untold), None);
-    let some = StageRegistry::builtin().without_lifecycle();
+    let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
         spec_with_binding(&format!(
             r#"{{"plan":"pd-pair","profiles":{pair},"sessions":{sessions}}}"#

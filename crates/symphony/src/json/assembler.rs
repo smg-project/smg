@@ -26,6 +26,10 @@ use crate::{
     },
 };
 
+/// A delta of at most this many bytes goes to an object whole; a longer one goes in pieces, each
+/// at most as long as the larger of this and what the object then holds ([`Assembler::feed`]).
+const FIRST_PIECE: usize = 1024;
+
 /// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
 pub struct Assembler {
@@ -134,22 +138,45 @@ impl Assembler {
 
     /// Append the next bytes of the object, push the events they complete, and return how many of
     /// the bytes the object took: all of them before the close, up to the closing brace in the
-    /// piece that carries it, none after it. An argument fragment that lies within `bytes`
-    /// borrows them (`'d`, the delta's life, as the events of a text delta borrow it).
+    /// piece that carries it, none after it. An object that ends where its outline stopped
+    /// ([`Self::ending_where_refused`]) takes a long delta up to the end of the piece in which it
+    /// stopped. An argument fragment that lies within `bytes` borrows them (`'d`, the delta's
+    /// life, as the events of a text delta borrow it).
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if self.done {
             return 0;
         }
         let before = self.text.len();
-        self.text.push_str(bytes);
-        self.scanner.advance(&self.text);
+        let mut fed = bytes.len();
+        if bytes.len() <= FIRST_PIECE {
+            self.text.push_str(bytes);
+            self.scanner.advance(&self.text);
+        } else {
+            // A long delta goes in a piece at a time, each at most as long as the larger of
+            // `FIRST_PIECE` and what the object holds, until the object closes: what stands
+            // behind the close is the caller's, and the copy runs past the close by less than
+            // one such piece. Appending the whole delta copied the rest of it once for every
+            // object of a run.
+            fed = 0;
+            while fed < bytes.len() && self.scanner.found().close.is_none() {
+                let end = bytes.floor_char_boundary(fed + self.text.len().max(FIRST_PIECE));
+                self.text.push_str(&bytes[fed..end]);
+                self.scanner.advance(&self.text);
+                fed = end;
+                if self.stopped_at().is_some() {
+                    // The outline stopped short of the close: the bytes from there on go back
+                    // to the caller, so the rest of the delta stays with it.
+                    break;
+                }
+            }
+        }
         let taken = match self.scanner.found().close {
             Some(close) => {
                 // The scanner stopped at the brace; what follows it is not the object's.
                 self.text.truncate(close);
                 close - before
             }
-            None => bytes.len(),
+            None => fed,
         };
         let arrived = Arrived {
             at: before,
@@ -1541,6 +1568,30 @@ mod tests {
         assert!(
             elapsed.as_secs() < 10,
             "a character at a time took {elapsed:?}; the cost is not linear"
+        );
+    }
+
+    #[test]
+    fn an_object_that_ends_where_refused_takes_a_piece_of_a_long_delta_past_its_stop() {
+        // One object refused at its 25th byte, with 200 KB behind it in the same delta: what
+        // it took past the stop goes back to the caller, so it takes a piece of it, not all.
+        let behind = "x".repeat(200_000);
+        let text = format!(r#"{{"arguments": {{"a": 1}}, x</f>{behind}"#);
+        let mut assembler = Assembler::new(0, "call_0").ending_where_refused();
+        let mut out = Events::new();
+        let taken = assembler.feed(&text, &mut out);
+        assert!(assembler.done());
+        let (tail, before) = assembler.refused_tail().expect("it ended where refused");
+        assert_eq!(before, Some(' '));
+        assert_eq!(
+            format!("{tail}{}", &text[taken..]),
+            format!("x</f>{behind}")
+        );
+        assert!(
+            taken <= 2 * FIRST_PIECE && tail.len() <= 2 * FIRST_PIECE,
+            "of {} bytes the object took {taken} and handed {} back",
+            text.len(),
+            tail.len()
         );
     }
 

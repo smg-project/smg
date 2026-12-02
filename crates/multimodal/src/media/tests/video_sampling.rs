@@ -8,6 +8,7 @@ fn cfg() -> VideoFetchConfig {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     }
 }
 
@@ -522,6 +523,210 @@ fn up_to_cfg(max_frames: usize) -> VideoFetchConfig {
     }
 }
 
+/// A rate stated for the engine's loader bounds the budget sampler: the
+/// loader takes the smaller of its count and `floor(duration x rate)`, one
+/// frame at least, and spreads them as it spreads the budget.
+#[test]
+fn a_stated_loader_rate_bounds_the_budget_sampler() {
+    let cfg = VideoFetchConfig {
+        loader_fps: Some(1.0),
+        ..up_to_cfg(32)
+    };
+    // 300 frames at 30 a second are 10 seconds: 10 frames, not the 32 of the
+    // budget.
+    let ten = vec![0, 33, 66, 99, 132, 166, 199, 232, 265, 299];
+    assert_eq!(sampled_frame_indices(300, 30.0, cfg), ten);
+    assert_eq!(loader_frames(300, 300, 30.0, cfg), (300, ten));
+    // The rate never raises the budget: 60 seconds keep its 32 frames.
+    assert_eq!(sampled_frame_indices(1800, 30.0, cfg).len(), 32);
+    // Half a second is under one frame of the rate: the loader takes one.
+    assert_eq!(sampled_frame_indices(15, 30.0, cfg), vec![0]);
+    // No rate stated: the budget alone.
+    assert_eq!(sampled_frame_indices(300, 30.0, up_to_cfg(32)).len(), 32);
+}
+
+/// The loader reads a clip whose own rate is unknown as zero seconds long:
+/// under a stated rate it takes one frame, the first; with no rate stated
+/// the budget stands.
+#[test]
+fn a_stated_loader_rate_leaves_a_clip_of_unknown_rate_its_first_frame() {
+    let stated = VideoFetchConfig {
+        loader_fps: Some(1.0),
+        ..up_to_cfg(32)
+    };
+    let budget = sampled_frame_indices(300, 30.0, up_to_cfg(32));
+    for unknown in [0.0, -1.0, f64::NAN] {
+        assert_eq!(
+            sampled_frame_indices(300, unknown, stated),
+            vec![0],
+            "{unknown}"
+        );
+        assert_eq!(
+            loader_frames(300, 300, unknown, stated),
+            (300, vec![0]),
+            "{unknown}"
+        );
+        assert_eq!(
+            sampled_frame_indices(300, unknown, up_to_cfg(32)),
+            budget,
+            "{unknown}"
+        );
+    }
+}
+
+/// A probe that states no frame rate: the budget rule reads the clip as the
+/// engine's loader does, zero seconds long, so a stated loader rate leaves
+/// its first frame alone and the bare budget spreads as over a clip that
+/// states a rate; every other rule but the rounded even spread builds no
+/// selection of it, the other loader rules included, and the clip takes the
+/// generic filter as before.
+#[test]
+fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
+    let no_rate = metadata(None, Some(300));
+    let stated = VideoFetchConfig {
+        loader_fps: Some(1.0),
+        ..up_to_cfg(32)
+    };
+    let first = FrameSelection::from_metadata(no_rate, stated)
+        .expect("the budget rule reads a clip of unknown rate");
+    assert_eq!(first.frame_indices, vec![0]);
+    let spread = FrameSelection::from_metadata(no_rate, up_to_cfg(32))
+        .expect("the budget rule reads a clip of unknown rate");
+    assert_eq!(
+        spread.frame_indices,
+        loader_frames(300, 300, 30.0, up_to_cfg(32)).1
+    );
+    assert_eq!(spread.frame_indices.len(), 32);
+    for sampling in [
+        FrameSampling::UpToThenRate {
+            max_frames: 32,
+            rate_max_frames: 32,
+        },
+        FrameSampling::RateWalk {
+            max_frames: 32,
+            temporal_patch_size: 2,
+        },
+        FrameSampling::SteppedGroups {
+            temporal_patch_size: 2,
+            max_frames: 32,
+        },
+        FrameSampling::TemporalGroups {
+            frame_factor: 2,
+            max_frames: 32,
+        },
+        FrameSampling::Interval,
+        FrameSampling::Even,
+    ] {
+        let cfg = VideoFetchConfig {
+            sampling,
+            ..VideoFetchConfig::default()
+        };
+        assert_eq!(
+            FrameSelection::from_metadata(no_rate, cfg),
+            None,
+            "{sampling:?}"
+        );
+    }
+}
+
+/// A probe that states a frame count and no rate under the rounded even
+/// spread: the family's loader reads such a clip at 24 frames a second, so
+/// the selection is the one of a clip that states 24, picks and rate of the
+/// prompt's times alike; a probe that states neither builds no selection and
+/// the clip takes the generic filter as before.
+#[test]
+fn a_counted_clip_of_unknown_rate_is_spread_at_24_frames_a_second() {
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..VideoFetchConfig::default()
+    };
+    let no_rate = FrameSelection::from_metadata(metadata(None, Some(240)), cfg)
+        .expect("the rounded spread reads a counted clip of unknown rate");
+    let at_24 = FrameSelection::from_metadata(metadata(Some(24.0), Some(240)), cfg)
+        .expect("a stated rate builds a selection");
+    assert_eq!(no_rate.frame_indices.len(), 20);
+    assert_eq!(no_rate.sampling_info(), at_24.sampling_info());
+    assert_eq!(
+        FrameSelection::from_metadata(metadata(None, None), cfg),
+        None
+    );
+}
+
+/// The loader reads a rate only above zero: a rate of zero or below, or one
+/// that is no number, states none and the budget stands alone.
+#[test]
+fn a_loader_rate_of_zero_or_below_states_none() {
+    let budget = sampled_frame_indices(300, 30.0, up_to_cfg(32));
+    for rate in [0.0, -1.0, f64::NAN] {
+        let cfg = VideoFetchConfig {
+            loader_fps: Some(rate),
+            ..up_to_cfg(32)
+        };
+        assert_eq!(sampled_frame_indices(300, 30.0, cfg), budget, "{rate}");
+        assert_eq!(
+            loader_frames(300, 300, 30.0, cfg),
+            (300, budget.clone()),
+            "{rate}"
+        );
+    }
+}
+
+/// The loader holds a stated rate to no range: one outside the range a part's
+/// own rate is held to counts frames all the same, `floor(duration x rate)`
+/// under the budget. A clip of 60 seconds and 1,800 frames at a rate of 0.1
+/// gives 6 frames, and one of 2 seconds and 60 frames at a rate of 10 gives
+/// 20, each spread as the budget rule spreads that count.
+#[test]
+fn a_loader_rate_outside_a_parts_range_counts_frames_all_the_same() {
+    for (total, rate, count) in [(1800, 0.1, 6), (60, 10.0, 20)] {
+        let cfg = VideoFetchConfig {
+            loader_fps: Some(rate),
+            ..up_to_cfg(32)
+        };
+        // No loader rate: the budget alone, the 32 frames such a request got before.
+        let bare = sampled_frame_indices(total, 30.0, up_to_cfg(32));
+        assert_eq!(bare.len(), 32, "{rate}");
+        let picks = sampled_frame_indices(total, 30.0, cfg);
+        assert_eq!(picks.len(), count, "{rate}");
+        assert_eq!(
+            picks,
+            sampled_frame_indices(total, 30.0, up_to_cfg(count)),
+            "{rate}"
+        );
+        assert_eq!(
+            loader_frames(total, total, 30.0, cfg),
+            (total, picks),
+            "{rate}"
+        );
+    }
+    let slow = VideoFetchConfig {
+        loader_fps: Some(0.1),
+        ..up_to_cfg(32)
+    };
+    assert_eq!(
+        sampled_frame_indices(1800, 30.0, slow),
+        vec![0, 359, 719, 1079, 1439, 1799]
+    );
+}
+
+/// The loader's rate is the budget sampler's word alone: the placement that
+/// resamples behind the loader keeps its picks under it.
+#[test]
+fn a_loader_rate_leaves_the_resampling_placement_alone() {
+    let stated = VideoFetchConfig {
+        loader_fps: Some(1.0),
+        ..up_to_then_rate_cfg(2.0)
+    };
+    assert_eq!(
+        sampled_frame_indices(300, 30.0, stated),
+        sampled_frame_indices(300, 30.0, up_to_then_rate_cfg(2.0)),
+    );
+    assert_eq!(
+        loader_frames(300, 300, 30.0, stated),
+        loader_frames(300, 300, 30.0, up_to_then_rate_cfg(2.0)),
+    );
+}
+
 /// `numpy.linspace(0, n - 1, min(n, 32), dtype=int)`, the engine's default
 /// video loader; the min/max frame counts and the rate play no part.
 #[test]
@@ -737,9 +942,15 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
             frame_indices: vec![0],
         }
     );
+    // No frame rate either, and still no frame claimed: no loader rate stands here, so
+    // the length is never read; the pick over no frames is the loader's one frame at
+    // least, the first, as above. The prompt side is handed the rate as zero.
     assert_eq!(
-        FrameSelection::from_metadata(metadata(None, None), cfg),
-        None
+        FrameSelection::from_metadata(metadata(None, None), cfg).map(|bare| bare.sampling_info()),
+        Some(VideoSamplingInfo {
+            source_fps: 0.0,
+            frame_indices: vec![0],
+        })
     );
     // The container runs longer than the stream (an audio tail): sized by the stream.
     let selection = FrameSelection::from_metadata(
@@ -1957,6 +2168,152 @@ async fn unsized_clip_decodes(probed_frames: usize, expected: usize) {
         "the selection's frames, not every source frame"
     );
     assert_eq!((frames[0].width(), frames[0].height()), (64, 48));
+}
+
+/// A clip that states a frame count and no rate, under the rounded even
+/// spread, whose selection a budget refuses: the probe states the small
+/// clip's size and length and `claimed` frames. With a stated rate of 24 the
+/// budget `refused` tells ends the decode before a decoder starts, which
+/// needs no tools and no clip. With no rate the same picks are an
+/// assumption: the driver then decodes the clip without a selection and
+/// answers with those frames, four of them at this length. That decode is
+/// skipped where the tools are not installed.
+async fn a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
+    claimed: usize,
+    cfg: VideoFetchConfig,
+    refused: fn(&MediaConnectorError) -> bool,
+) {
+    let stated = |source_fps| ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps,
+        total_frames: Some(claimed),
+        container_frames: Some(claimed),
+    };
+    let probed = video_metadata_from(stated(None), false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, cfg).is_some(),
+        "the rounded spread reads a counted clip of unknown rate"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated(Some(24.0)))));
+    let refusal = decode_video_with_ffmpeg(&dir.path().join("counted.avi"), 0, cfg).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    let Err(refusal) = refusal else {
+        panic!("the budget refuses the selection of a stated rate");
+    };
+    assert!(refused(&refusal), "{refusal}");
+
+    // Not an MP4 whose tables are read: the probe answers for the clip.
+    let Some(path) = small_clip(dir.path(), "counted.avi") else {
+        return;
+    };
+    let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated(None))));
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    let (frames, sampling) =
+        frames_and_sampling(decoded.expect("the clip is decoded without a selection"));
+    let unselected = decode_video_with_ffmpeg_runners(&path, input_bytes, cfg, Some(probed), None)
+        .await
+        .expect("the decode without a selection");
+    let (unselected, no_sampling) = frames_and_sampling(unselected);
+    assert_eq!(sampling, None);
+    assert_eq!(no_sampling, None);
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames, unselected);
+}
+
+/// The work cap refuses, before a decoder starts, the selection of a clip
+/// that states no rate and more frames than the cap lets a decode run
+/// through; the clip is then decoded without a selection.
+#[tokio::test]
+async fn a_counted_clip_of_unknown_rate_over_the_work_cap_is_decoded_without_a_selection() {
+    // A quarter more frames of 64x48 than the cap holds (406,901,040 at the
+    // default of 10^12 pixels); the last of the eight picks ends the clip.
+    let claimed = (video_max_decode_pixels() / (64 * 48)) as usize / 4 * 5;
+    a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
+        claimed,
+        VideoFetchConfig {
+            sampling: FrameSampling::EvenRounded,
+            ..cfg()
+        },
+        |refusal| {
+            matches!(refusal, MediaConnectorError::VideoDecode(message)
+                if message.contains(VIDEO_MAX_DECODE_PIXELS_KNOB))
+        },
+    )
+    .await;
+}
+
+/// The decoded bytes refuse the selection of a clip that states no rate and
+/// frames for more picks at 24 frames a second than the cap holds; the clip
+/// is then decoded without a selection, whose count follows its length.
+#[tokio::test]
+async fn a_counted_clip_of_unknown_rate_over_the_decoded_bytes_is_decoded_without_a_selection() {
+    // One 64x48 frame more than the cap holds (116,509 at the default of
+    // 1 GiB), a pick every twelfth frame.
+    let picks = video_max_decoded_bytes() / (64 * 48 * 3) + 1;
+    a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
+        picks * 12,
+        VideoFetchConfig {
+            max_frames: picks,
+            sampling: FrameSampling::EvenRounded,
+            ..cfg()
+        },
+        |refusal| matches!(refusal, MediaConnectorError::DecodedTooLarge { .. }),
+    )
+    .await;
+}
+
+/// A clip that states a frame count and no rate, whose selection fails for no
+/// budget and whose decode without a selection a budget then refuses: that
+/// decode ran once, and its refusal ends the clip. The clip is not there, so
+/// the selection fails with or without the tools; the pass without a
+/// selection answers by the switch.
+#[tokio::test]
+async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_after_one_pass() {
+    let stated = ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps: None,
+        total_frames: Some(24),
+        container_frames: Some(24),
+    };
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..cfg()
+    };
+    let probed = video_metadata_from(stated, false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, cfg).is_some_and(|selection| selection.rate_assumed),
+        "the rounded spread reads the clip at an assumed rate"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    unselected_switch::PASSES.with(|passes| passes.set(0));
+    unselected_switch::REFUSAL.with(|refusal| {
+        refusal.set(Some(|| MediaConnectorError::DecodedTooLarge {
+            media: "video RGB",
+            bytes: 2,
+            limit: 1,
+            knob: VIDEO_DECODED_BYTES_KNOB,
+        }));
+    });
+    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    unselected_switch::REFUSAL.with(|refusal| refusal.set(None));
+    let passes = unselected_switch::PASSES.with(|passes| passes.get());
+    let Err(refusal) = decoded else {
+        panic!("the budget refuses the decode without a selection");
+    };
+    assert!(
+        matches!(refusal, MediaConnectorError::DecodedTooLarge { .. }),
+        "{refusal}"
+    );
+    assert_eq!(passes, 1, "the passes without a selection");
 }
 
 /// Skipped when ffmpeg or ffprobe is not on PATH.

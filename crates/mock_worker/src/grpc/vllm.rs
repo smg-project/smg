@@ -165,7 +165,7 @@ impl VllmEngine for MockScheduler {
         request: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let mut req = request.into_inner();
-        let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
+        let asked = script::recorded().then(|| asked(&req));
         // An encode worker answers the encoder's completion alone: nothing
         // reaches the core and no script is read, but the realistic engine's
         // fault and admission hooks apply as to the prefill role, and the
@@ -286,7 +286,7 @@ impl VllmEngine for MockScheduler {
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
-                ask,
+                asked,
             })
             .await?;
         Ok(Response::new(Box::pin(

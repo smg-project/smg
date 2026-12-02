@@ -6,11 +6,10 @@
 //! as saturated over a list of its pair, a rule the request states is
 //! asked of the pair's two lists once, and the call's later decisions are
 //! held to the workers it takes on each, as a pair's are and by the
-//! pair's own routine ([`pair::again`]). A request the encode pass is not
-//! laid for states no item and holds its decode to no images. Its rule is
-//! asked behind a shed with no endpoint for a side of its pair too, where
-//! it states no hard demand and a prefill of the lists pairs with a
-//! decode. The rule is asked of no encoder there either, and no item is
+//! pair's own routine ([`pair::again`]). The rule is asked behind a shed
+//! with no endpoint for a side of its pair too, where the request states
+//! no hard demand and a prefill of the lists pairs with a decode. The
+//! rule is asked of no encoder there either, and no item is
 //! held to places of the rule's. So a shed made for the encoders stands,
 //! and no rule is asked behind it.
 //! One as saturated is told by the decision's word of the list it shed
@@ -104,8 +103,7 @@ thread_local! {
 /// default takes a prefill at that limit, under a profile that lists it
 /// as a hard filter. Behind a call's first ask that answers so, a rule
 /// the request states is asked before the call waits, where the request
-/// names no worker and the encode pass is not laid for it
-/// ([`pair::goes_to_the_rule`]).
+/// names no worker ([`pair::goes_to_the_rule`]).
 pub(super) fn ask<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -190,7 +188,9 @@ fn asked<'a>(
     // Whether a target's two sides could be sent to and an encoder could
     // not: the call's word of an ask given up for an encoder alone.
     let past_encoder = Cell::new(false);
-    let mut taken = walk(engine, decided, later, now, &mut call.missed, |target| {
+    // An encode request's pick is always leased: no send is owed apart.
+    let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
+    let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
         let (_, down) = read.get_or_init(&encoders);
         let sides = sides(request, &lists.pair, target, &kept)?;
         if down.is_empty() {
@@ -232,9 +232,9 @@ fn asked<'a>(
 /// What an ask answers, and [`Unplaced::NoWorkers`] where the call's last
 /// ask takes no placement. A rule that takes no worker of one of the
 /// pair's two lists sheds the request with no endpoint, under `admits`
-/// ([`super::hold_to_rule`]), leaves it its first decision's shed, or,
-/// where no pass is laid for it, sheds it by one decision more over the
-/// rule's prefills ([`pair::again`]).
+/// ([`super::hold_to_rule`]), leaves it its first decision's shed, or
+/// sheds it by one decision more over the rule's prefills
+/// ([`pair::again`]).
 pub(super) fn place<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -263,11 +263,9 @@ pub(super) fn place<'a>(
 /// the request's sides are decided under. A first ask's shed with no
 /// endpoint goes there under a rule where it names a side of the pair
 /// and a prefill of the pair's lists pairs with a decode, for a request
-/// that states no hard demand and that the pass is not laid for: one
-/// with no item whose decode is held to no images, which is its pair's
-/// alone. One the pass is laid for keeps such a shed, as it did before a
-/// pair's decision asked its one question, and so does one that states a
-/// hard demand. One made for the encoders names no side.
+/// that states no hard demand. One that states a hard demand keeps such
+/// a shed, as it did before a pair's decision asked its one question.
+/// One made for the encoders names no side.
 ///
 /// The call of a request that names its worker asks so too, lent the
 /// three lists with its pair held to the places its number reached

@@ -523,7 +523,7 @@ impl Session {
     }
 
     /// A session from the scoped value a lease carries on the wire.
-    #[cfg(any(test, feature = "client"))]
+    #[cfg(any(test, feature = "follower"))]
     pub(crate) const fn from_raw(value: u64) -> Self {
         Self(value)
     }
@@ -1539,14 +1539,16 @@ pub struct Constraints<'a> {
     /// not: its host says so here.
     pub overload_lifted: bool,
     /// This pair's decode is sent after its prefill has run. Default: false.
-    /// A door in process reads it. Over a link the placing call's frame
-    /// carries it, over a session of protocol 2 or later
-    /// (`InProcess::place_asked`): the controller issues the prefill alone.
-    /// A handle asked over a link sends the field as false, and the
+    /// A door in process reads it. Over a link a frame carries it over a
+    /// session of protocol 2 or later, the placing call's
+    /// (`InProcess::place_asked`) and a handle's own ask
+    /// (`DecisionGuard::asked`): the controller issues the prefill alone.
+    /// Over a session of protocol 1 the frame states none, and the
     /// controller issues both sides at the first ask. The decode is asked
-    /// again over the link in two halves (`Placement::decode_asked`, then
-    /// `decode_placed`): the engine's own call on a linked handle answers
-    /// that the side was not chosen.
+    /// again over the link by a call that waits: the placing call's two
+    /// halves (`Placement::decode_asked`, then `decode_placed`), or a
+    /// handle's own call (`DecisionGuard::asked_decode`). The engine's own
+    /// call on a linked handle answers that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that

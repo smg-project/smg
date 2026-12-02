@@ -141,8 +141,11 @@ service GrandCentral {
   // Gateway scope, server stream: a snapshot then the tail, resumable by seq
   // and term. The stream ends ABORTED when its replica stops leading, and
   // with no error when its watcher takes nothing for 30 s: the watcher
-  // resumes after the last event it took. A principal holds at most 4
-  // watches open at a replica: one more is refused RESOURCE_EXHAUSTED.
+  // resumes after the last event it took. A standby's stream ends
+  // UNAVAILABLE, with the leader that standby knows, when the standby is
+  // no longer synced with its leader's log: the watcher resumes the same
+  // way. A principal holds at most 4 watches open at a replica: one more
+  // is refused RESOURCE_EXHAUSTED.
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WorkerEvent);
   // Control scope, unary. An answer says the row as written, and the write
   // is in force for decisions at its answer: a registration, its refresh, a
@@ -404,6 +407,12 @@ message ModelHashing {
 // An empty address means fenced, no leader known: re-resolve through Leader.
 message NotLeader {
   string leader_address = 1;
+  // Set at the end of a standby's Replicate stream alone, where the leader
+  // left for the successor a StepDown named: that replica's controller
+  // id. A standby that reads it waits out none of the wait that its
+  // leader's release states. The named standby steps for the lease at
+  // once, and a standby that reads another's id one renew period later.
+  // Empty everywhere else: no other refusal names a successor.
   string successor_id = 2;
 }
 
@@ -682,7 +691,8 @@ message WatchWorkersRequest {
   // answers one SnapshotRequired and ends the stream, never a silent skip or
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
-  // as it applies. Each run of a controller starts its log at a place drawn
+  // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // Each run of a controller starts its log at a place drawn
   // below 2^48. A later run can take a term again, at each start where the
   // lease is not shared and where a shared lease's record was lost, and the
   // draw keeps a position of another run outside the positions this run
@@ -1303,13 +1313,22 @@ message HealthRow {
   // HealthFlag bits, the plugin view's layout, as a decision reads the
   // worker at the snapshot.
   uint32 health = 2;
-  // Zero: the controller tells no count of a worker's failed probes.
+  // The worker's failed probes in a row at this replica. A passed probe
+  // sets the count to 0, and so does a health verdict: a ready worker
+  // reads under its failure threshold. The verdict on a ready worker and
+  // on a not ready one stands on this count. A pending worker's verdict
+  // counts all of its probes, not this run. A failed worker's count grows
+  // until a probe passes. A replica that never probed the worker reads 0.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;
   // Zero: the controller keeps no count of a gateway's Completed reports.
   uint32 reporting_ok = 5;
-  // Zero: the controller keeps no instant at which a worker's health began.
+  // How long the worker's status has stood at this replica, at least: the
+  // time since the replica wrote that status or laid its leader's word of
+  // it. It is the status's age alone: the other bits of `health` carry no
+  // time. 0 while the status moves. The field's largest value for a longer
+  // time.
   uint32 since_ms = 6;
 }
 
@@ -1448,7 +1467,12 @@ message GatewayRow {
   uint64 acknowledged_generation = 2;
   // The decide streams the gateway holds open at this replica.
   uint32 decide_streams = 3;
-  // Not told: it reads 0. The leases slice names each lease's gateway.
+  // The gateway's leases on file at this replica with a side in flight:
+  // issued or dispatched. A pair's lease counts one here, and the leases
+  // slice tells it as two rows of one id. The count is kept as leases are
+  // filed and end, and no lease is read for it: it is whole whatever the
+  // files hold, and sets no `truncated`. Each file of leases is read at
+  // its own instant, where its number is exact.
   uint32 leases = 4;
   // The zone the latest session's Hello stated. Empty where it stated
   // none, and where it stated one over 256 bytes.
@@ -1612,12 +1636,22 @@ message GroupLeader {
 }
 
 message StepDownRequest {
-  // A named successor is not served by this build: UNIMPLEMENTED.
+  // A standby's controller id: the wait below is for that standby alone,
+  // and the leader names it to the standbys as it leaves. The leave's
+  // release states a wait of half a renew period: a candidate that reads
+  // no name waits it out, and a standby that reads the name does not.
+  // The election hands the lease to nobody: the named standby steps at
+  // once, and every other standby one renew period later. The leader's own
+  // id is INVALID_ARGUMENT, by this field's name. So is a name that no
+  // standby can state: one outside a controller id's letters, digits,
+  // '.', '_' and '-', or over 253 bytes. Empty names nobody.
   string successor = 1;
-  // Bounded wait for a synced successor; then the lease is released anyway.
-  // The wait is met by one standby that holds the leader's head as the call
-  // read it at its start. 30,000 at most: INVALID_ARGUMENT, by this field's
-  // name, above it.
+  // Bounded wait for a synced successor. The wait is met by one standby
+  // that holds the leader's head as the call read it at its start. With no
+  // successor named the lease is released when the wait ends, met or not.
+  // With one named an unmet wait is FAILED_PRECONDITION, by the name and by
+  // what the wait found, and the leader leads on. 30,000 at most:
+  // INVALID_ARGUMENT, by this field's name, above it.
   uint32 wait_ms = 2;
 }
 

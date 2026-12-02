@@ -275,7 +275,8 @@ What the table says beyond the DSML ones:
 
 - **A forced call's tag is the block around the calls the table reads.** `Format::grammar` writes
   the block's ways in (`<｜tool▁calls▁begin｜>` from the turn's own state, or `</think>` first from
-  the thought; the first alone behind a lead that writes that close itself, `docs/grammar.md`)
+  the thought; the first alone behind a lead that writes that close itself; where blocks stand
+  back to back, that close once, before the first block alone; `docs/grammar.md`)
   around one or more calls, each `<｜tool▁call▁begin｜>`, the tool's name,
   `<｜tool▁sep｜>`, the arguments the tool's schema accepts and `<｜tool▁call▁end｜>`, with nothing
   between the calls, and the block's close: the same rows the table reads a call by, written from
@@ -333,7 +334,8 @@ is the terminal that leaves the call. Beyond that:
   the arguments the tool's schema accepts, then the fence's close with `<｜tool▁call▁end｜>` right
   after the object (the template puts a newline between them, which the table drops as wrapping
   either way), between the block's ways in and its close, with the template's newline before
-  every call after the first (`CallSyntax::NamedArguments::between_calls`). The fence is ordinary
+  every call after the first (`CallSyntax::NamedArguments::between_calls`). Where blocks stand
+  back to back, `</think>` stands once, before the first block alone. The fence is ordinary
   text, so the free text before the calls (a thought the prompt opened) may still hold a fenced
   draft of the arguments: only the table's terminals are kept out of it. Not yet read live on an
   engine.
@@ -1209,8 +1211,8 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   the table does not name are dropped; the body of an unnamed channel is content.
 - **A preamble and the model's own tools are the thought.** A commentary message with no recipient,
   a message to `python`, `browser` or `container` on any channel, and an analysis or commentary
-  message to any other recipient that is no function read as reasoning, as the gateway's Harmony
-  pipeline reads them; every thought of a turn is kept, in order.
+  message to any other recipient that is no function read as reasoning, as the gateway's former
+  Harmony pipeline read them; every thought of a turn is kept, in order.
 - **The stop closes the last call.** `<|call|>` and `<|return|>` are stop tokens the stop decoder
   hides; a `<|start|>` inside a call's body ends the call where it stands.
 - **The tag keeps the exits of a call out of its JSON** (`Format::keeps_exits_out_of_json`): the
@@ -1220,7 +1222,7 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   list: it writes the node without it and says so in its notes. A turn written with no tag still
   ends the call at such a spelling, as the reader of `kimi_k2` does (its section records that
   cut, and its tag excludes nothing).
-- **The tag of a forced call writes what the gateway's Harmony pipeline holds that call to**
+- **The tag of a forced call writes what the gateway's former Harmony pipeline held that call to**
   (`Format::with_layout`): the commentary message to the tool,
   `<|channel|>commentary to=functions.NAME<|constrain|>json<|message|>` and the arguments as one
   JSON value, closed by the turn's stop; a thought before it closes with `<|end|>` and the next
@@ -1247,15 +1249,14 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   keeps the table's calls there, where every other table goes without them
   (`Format::without_calls`).
 
-What it leaves open: the forced header is the pipeline's spelling, with no space before
+What it leaves open: the forced header is the former pipeline's spelling, with no space before
 `<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
 as every recorded case of this crate has it); the table reads both, and whether the tags take the
-written spelling is decided when the table takes the pipeline's place, with the tag of a request
-that owes no call. A JSON answer has no layout of its own. The registry lists the table under no
+written spelling is still open, with the tag of a request that owes no call.
+A JSON answer has no layout of its own. The registry lists the table under no
 repository name: its name selects it, and so does a model card whose architecture, model type or
-id its row names (`formats::table_for_card`). Under `--parser symphony` the gateway reads the
-family with it on the Messages route and on the chat requests its Harmony pipeline does not take;
-that pipeline still serves the chat and Responses requests it takes.
+id its row names (`formats::table_for_card`). The gateway reads the family with it on the chat,
+Responses and Messages routes, under either `--parser` choice: no legacy parser reads the format.
 
 ## Kimi K2 (`kimi_k2`)
 
@@ -1322,7 +1323,8 @@ wrapper state for the block, an arguments state per call):
   and nothing around it), `<|tool_call_end|>` as the call's close, nothing between two calls, and
   the thought closed by `</think>` with nothing after it. The calls sit in the table's block, so
   the tag is the block's ways in (from the turn's own state, or `</think>` first) around one or
-  more calls and the block's close, as the tagged syntaxes' tags are. On an engine whose grammar
+  more calls and the block's close, as the tagged syntaxes' tags are; where blocks stand back to
+  back, `</think>` stands once, before the first block alone. On an engine whose grammar
   starts after its reasoning parser has seen `</think>`, a K2 Thinking answer keeps its thought
   and the forced call follows it in the model's own syntax; a prompt that opens the thought (K2.5,
   K2.6, K2.7-Code) takes the thought closed first from an engine that starts at the first token.

@@ -406,8 +406,9 @@ async fn a_handle_over_a_link_ends_a_lease_its_alternate_served() {
             assert_eq!(harness.leases(GATEWAY), 1, "the controller filed the lease");
             let sent = Instant::now();
             handle.dispatched(sent);
+            // The worker answers: the wait has room for a loaded host.
             let (class, frames) = harness
-                .serve_request(served, id.to_owned())
+                .serve_request(served, id.to_owned(), ROOM)
                 .await
                 .expect("the worker answers");
             assert_eq!(class, Class::Ok);

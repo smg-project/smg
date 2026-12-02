@@ -1065,10 +1065,16 @@ impl WorkerMediaPipeline {
         }
         if let (Some(cap), Some(size)) = (self.max_item_bytes, data_url_payload_bytes(&item.url)) {
             if size > cap {
-                return Err(WorkerMediaError::Invalid(format!(
-                    "media_refs[{index}]: inline payload is {size} bytes, above the {cap}-byte cap \
-                     (the worker's --mm-max-item-bytes)"
-                )));
+                // The request's own media, under the code the pipeline answers
+                // for a payload over a size cap.
+                return Err(WorkerMediaError::Media {
+                    fault: WorkerMediaFault::Client,
+                    code: MediaErrorCode::TooLarge,
+                    message: format!(
+                        "media_refs[{index}]: inline payload is {size} bytes, above the \
+                         {cap}-byte cap (the worker's --mm-max-item-bytes)"
+                    ),
+                });
             }
         }
         let hints = item.hints;
@@ -2147,7 +2153,8 @@ mod tests {
     /// The inline payload cap sizes a `data:` URL by the shared rule: the
     /// scheme's case does not matter, so an uppercase scheme cannot slip a
     /// payload past `--mm-max-item-bytes` that the router and the servicer
-    /// refuse; the refusal names the worker as the flag's owner.
+    /// refuse; the refusal names the worker as the flag's owner and is the
+    /// request's own media, under the size code.
     #[tokio::test]
     async fn pipeline_caps_an_inline_payload_whatever_the_scheme_case() {
         let dir = std::env::temp_dir().join(format!(
@@ -2182,11 +2189,14 @@ mod tests {
             assert!(
                 matches!(
                     &error,
-                    WorkerMediaError::Invalid(message)
-                        if message.contains("inline payload is 6 bytes")
-                            && message.contains("(the worker's --mm-max-item-bytes)")
+                    WorkerMediaError::Media {
+                        fault: WorkerMediaFault::Client,
+                        code: MediaErrorCode::TooLarge,
+                        message,
+                    } if message.contains("inline payload is 6 bytes")
+                        && message.contains("(the worker's --mm-max-item-bytes)")
                 ),
-                "{url}: {error}"
+                "{url}: {error:?}"
             );
         }
         std::fs::remove_file(config).unwrap();

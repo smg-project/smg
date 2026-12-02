@@ -811,6 +811,27 @@ fn the_classic_prefix_hash_rows_replay_through_the_one_call_with_no_place_stated
     }
 }
 
+/// The sticky override's rows that hold a request with no key, through
+/// the one call a gateway asks, over worker objects. The call reads the
+/// key off the document's header, so a request with no key under a policy
+/// one pick decides is answered by that pick ahead of its making. It goes
+/// where the gateway's own policy sent it, with no key derived and no
+/// event owed. Round robin's row holds the one rotation: a request with no
+/// key and a key seen first take its turns in one order, and a request
+/// that follows its pin takes none.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_classic_sticky_override_rows_with_no_key_replay_through_the_one_call() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
+    let sheet =
+        fs::read_to_string(dir.join("sticky_override.json")).expect("the sheet is readable");
+    for (text, rows) in [(classic::sticky_override::INLINE, 5), (sheet.as_str(), 6)] {
+        let (replayed, defects) = classic::sticky_override::through_the_one_call::replay(text);
+        assert_eq!(replayed, rows, "the rows replayed through the one call");
+        assert!(defects.is_empty(), "{defects:#?}");
+    }
+}
+
 #[test]
 fn the_classic_sticky_override_rows_replay_pick_for_pick_and_share_for_share() {
     let (rows, defects) = replay_sheet(classic::sticky_override::INLINE, "the inline rows");

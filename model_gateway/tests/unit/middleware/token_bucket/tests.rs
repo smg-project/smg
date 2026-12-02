@@ -332,3 +332,71 @@ async fn test_no_lost_wakeup_under_tight_release_acquire_loop() {
     }
     assert_eq!(bucket.available_tokens(), 1.0);
 }
+
+/// An admission and a release write their log lines with the bucket
+/// unlocked, each line carrying the values read under the lock: a
+/// subscriber that tries the lock at every event finds it free.
+#[tokio::test(start_paused = true)]
+async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
+    struct Message<'a>(&'a mut String);
+    impl tracing::field::Visit for Message<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                *self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    // Keeps the text of every event and counts those that found the
+    // bucket locked.
+    struct LockProbe {
+        bucket: Arc<TokenBucket>,
+        lines: Arc<Mutex<Vec<String>>>,
+        locked: Arc<AtomicUsize>,
+    }
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LockProbe {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if self.bucket.inner.try_lock().is_none() {
+                self.locked.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut text = String::new();
+            event.record(&mut Message(&mut text));
+            self.lines.lock().push(text);
+        }
+    }
+
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let locked = Arc::new(AtomicUsize::new(0));
+    let probe = LockProbe {
+        bucket: Arc::clone(&bucket),
+        lines: Arc::clone(&lines),
+        locked: Arc::clone(&locked),
+    };
+    let _subscriber = test_subscriber(probe);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    bucket.return_tokens_sync(1.0);
+
+    assert_eq!(
+        *lines.lock(),
+        [
+            "Token bucket: 1 tokens available, requesting 1",
+            "Token bucket: acquired 1 tokens, 0 remaining",
+            "Token bucket: returned 1 tokens, 1 available",
+        ]
+    );
+    assert_eq!(
+        locked.load(Ordering::Relaxed),
+        0,
+        "log lines written with the bucket locked"
+    );
+}

@@ -441,7 +441,8 @@ pub async fn list_conversation_items(
     // A page of the rows the caller may read: a row the item's own rule
     // refuses is read past, a further page of the store at a time, so the
     // paging fields below describe the rows in `data`. The store says with
-    // each read whether its list ended behind it.
+    // each read whether its list ended behind it, and the walk reads no
+    // further page of a list that ended.
     let mut after = after.map(String::from);
     let mut visible = Vec::new();
     let mut read = limit;
@@ -458,7 +459,7 @@ pub async fn list_conversation_items(
         let last_page = page.len() < read;
         after = page.last().map(|item| item.id.0.clone());
         visible.extend(page.into_iter().filter(|item| item.is_visible_to(tenant)));
-        if last_page || visible.len() >= limit {
+        if last_page || ended || visible.len() >= limit {
             // Nothing follows the page where the store's list ended behind
             // this read and the page holds every row of it the caller may read.
             let ended = ended && visible.len() <= limit;
@@ -1752,9 +1753,10 @@ mod tests {
         (conversations, store, conv, ids)
     }
 
-    /// A walk past refused rows ends at its short read and makes no read
-    /// behind it, so a delete that would stand before such a read meets none;
-    /// the store reads are counted. A walk whose cursor row is deleted between
+    /// A walk past refused rows ends at its short read, or at the read the
+    /// store said its list ended behind, and makes no read behind it, so a
+    /// delete that would stand before such a read meets none; the store reads
+    /// are counted. A walk whose cursor row is deleted between
     /// its two reads lists from the head of the store again and repeats a
     /// row: no read is added to tell it.
     #[tokio::test]
@@ -1771,6 +1773,8 @@ mod tests {
         let mut more: Vec<Option<&str>> = vec![Some("v1")];
         more.extend(refused(5));
         more.extend([Some("t1"), Some("t2"), Some("t3"), None]);
+        // A full first page that holds a refused row and the whole list.
+        let whole = [Some("v1"), None, Some("t1")];
         // The layout, the limit, the row of the caller's cursor, the reads a
         // delete stands before, then the rows listed, whether rows follow
         // and the store reads.
@@ -1783,7 +1787,7 @@ mod tests {
             bool,
             usize,
         );
-        let cases: [Case; 6] = [
+        let cases: [Case; 7] = [
             // A page the walk fills with the last rows the caller may read.
             (&short, 3, None, &[], &["v1", "t1", "t2"], false, 2),
             (&deep, 5, Some(101), &[3], &["u1", "u2", "u3"], false, 2),
@@ -1799,6 +1803,8 @@ mod tests {
             (&short, 5, None, &[], &["v1", "t1", "t2"], false, 2),
             (&short, 5, None, &[2], &["v1", "v1", "t1", "t2"], false, 2),
             (&more, 2, None, &[], &["v1", "t1"], true, 2),
+            // The store said its list ended behind the first read: no second.
+            (&whole, 3, None, &[], &["v1", "t1"], false, 1),
         ];
         for (layout, limit, own, at, texts, follows, reads) in cases {
             let (conversations, store, conv, ids) = a_conversation_laid_as(layout).await;

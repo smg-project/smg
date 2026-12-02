@@ -265,12 +265,15 @@ pub(super) fn written_from((planned, bindings): &Planned<'_>, document: &PolicyS
 /// policy into its profile, what the sides of a binding share into that
 /// binding, and what every side shares into the places the document holds
 /// once. The overload block lands on every binding, so one switch and one
-/// shed word stand for the pools of each family.
+/// shed word stand for the pools of each family. `lends_rings` is the
+/// host's word that it lends its ring to every request a ring places
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
 pub(super) fn written<'a>(
     config: &'a RoutingSettings,
     planned: Planned<'a>,
+    lends_rings: bool,
 ) -> Result<PolicySpec, RoutingSettingsError> {
-    written_with(config, planned, &[])
+    written_with(config, planned, &[], lends_rings)
 }
 
 /// A label's refusal, from the builder's own for its side or its binding: a
@@ -416,10 +419,17 @@ fn label_binding(
 /// under every gateway: no document of a label's stood before it. A label
 /// of the main policy is the exception: it writes the settings' own side
 /// again, and keeps what that side keeps.
+///
+/// A host that lends its ring (`lends_rings`) holds no ring to a block
+/// size, a label's neither. Its ring keys a prompt by its heads, cut in
+/// tokens, and reads no block: a key ends where the gateway's own policy
+/// ends it, beside any size another policy names. So no ring's depths are
+/// asked ([`rings_keep_their_depths`]), and both families are bound.
 pub(super) fn written_with<'a>(
     config: &'a RoutingSettings,
     (mut document, bindings): Planned<'a>,
     labels: &'a [Labelled<'a>],
+    lends_rings: bool,
 ) -> Result<PolicySpec, RoutingSettingsError> {
     // A plan of several sides runs the pair: the pairing mode is its rule.
     if bindings.iter().any(|sides| sides.len() > 1) {
@@ -483,9 +493,11 @@ pub(super) fn written_with<'a>(
     // too, so the single binding costs it no document that was taken. The
     // sticky override changes none of this: its rule reads no block, so
     // the plan of three sides keeps under it the size it has without it,
-    // and so does the plan of two families where that one stands.
+    // and so does the plan of two families where that one stands. A host
+    // that lends its ring is asked nothing: no key of its rings ends on a
+    // block.
     let encode_mode = matches!(config.mode, ModeSettings::EncodePrefillDecode { .. });
-    if !config.enable_igw || encode_mode {
+    if !lends_rings && (!config.enable_igw || encode_mode) {
         rings_keep_their_depths(&shared, &document.view, &bound)?;
     }
     // The binding of every model's single requests: the last plan of one
@@ -505,8 +517,9 @@ pub(super) fn written_with<'a>(
                 label_side(model, policy, config, &mut document, &mut shared).map_err(refused)?;
             let side = (1, side);
             // A label of the main policy writes the settings' own side
-            // again: what the settings' sides keep, it keeps.
-            if policy.name() != config.policy.name() {
+            // again: what the settings' sides keep, it keeps. A host that
+            // lends its ring holds a label's ring to no size either.
+            if !lends_rings && policy.name() != config.policy.name() {
                 rings_keep_their_depths(&shared, &document.view, std::slice::from_ref(&side))
                     .map_err(refused)?;
             }
@@ -612,6 +625,9 @@ fn common_divisor(left: u32, right: u32) -> u32 {
 /// and the document plans the mode's own family alone.
 /// Sides of one binding that name a size beside a ring say one document
 /// together, as they did.
+///
+/// The rule is a ring's that counts in blocks. A host that lends its ring
+/// is not asked ([`written_with`]): its ring reads none.
 fn rings_keep_their_depths(
     shared: &Shared<'_>,
     view: &ViewSpec,
@@ -1186,7 +1202,7 @@ impl Bound {
                 return Err(unsupported(
                     "routing_key_override.enabled",
                     true,
-                    "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                    "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule: run the manual policy on both sides, run consistent_hashing in its place, or switch the override off",
                 ));
             }
             let named = self.manual_sides.iter().map(|&side| side.to_owned());

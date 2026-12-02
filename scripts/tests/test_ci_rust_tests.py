@@ -534,7 +534,9 @@ class ShardTableTests(unittest.TestCase):
         gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
         self.assertEqual([row["shard"] for row in gateway], ["gateway-unit", "gateway-integration"])
         self.assertEqual(script("packages", "gateway-integration").split(), ["smg"])
-        # The two runs differ in their Grand Central setting.
+        # The plain run sets SMG_REQUIRE_* according to the tools the shard
+        # installs. A tool-free shard keeps both runs on the same setup,
+        # with SMG_TEST_GRAND_CENTRAL as the sole difference.
         self.assertEqual(gateway[1]["needs"], "-")
 
     def test_matrix_maps_matched_filters_to_shards(self):

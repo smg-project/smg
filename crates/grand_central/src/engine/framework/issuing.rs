@@ -25,17 +25,22 @@
 //!
 //! This module is a child of the framework's because it reads private
 //! items of that module as they stand: the engine's fields `sessions`,
-//! `takers`, `profiles`, `keepers` and `hears`, its method `with_sends`,
+//! `takers`, `profiles`, `keepers`, `hears` and `sent_alone`, its method
+//! `with_sends`,
 //! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
 //! and under `in-process` the engine's field `born`, its method
 //! `heard_on` and the method `profile` of [`StagePlace`].
 
 // `Takers` is named only by doc links of this module.
+use std::sync::Arc;
+
 #[cfg(doc)]
 use super::Takers;
 use super::{Engine, StagePlace};
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::RankSend;
 // `Needs` and `SessionTable` are named only by doc links of this module,
 // on functions under `in-process`.
 #[cfg(all(doc, feature = "in-process"))]
@@ -47,8 +52,9 @@ use crate::{
         view::WorkerId,
     },
     stages::lifecycle::Lifecycle,
-    tracking::lease::{
-        EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
+    tracking::{
+        dispatch_credit::DispatchCredit,
+        lease::{EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
     },
 };
 
@@ -155,7 +161,8 @@ impl Engine {
     /// asks `present` only where the send would enter a rank it does not
     /// know: a served controller asks its worker objects there, so a late
     /// report enters no rank behind a removal. An engine whose profiles
-    /// read no sends asks nothing.
+    /// read no sends asks nothing. The send states no holding of its
+    /// worker: every tally counts it whole ([`Self::dispatched_held`]).
     #[inline]
     pub(crate) fn dispatched_sent(
         &self,
@@ -165,17 +172,48 @@ impl Engine {
         since_decision_micros: u32,
         present: impl Fn() -> bool,
     ) {
-        match self.sent_credits.as_slice() {
-            [] => {}
-            // One count is the common document: its record runs in line
-            // behind the caller's telling.
-            [one] => one.dispatched(lease, target, side, since_decision_micros, present),
-            _ => self.credit_dispatch(lease, target, side, since_decision_micros, present),
+        self.dispatched_held(lease, target, side, since_decision_micros, present, || 0);
+    }
+
+    /// [`Self::dispatched_sent`] for a host that holds the send's
+    /// decision: `holding` answers the tokens of the prompt the send's
+    /// worker holds by that decision's statement, and none where it
+    /// states none. A tally whose profile credits a send's remainder
+    /// counts the send less those ([`DispatchCredit::dispatched_holding`]).
+    /// `holding` is asked once, and only by an engine that holds such a
+    /// tally: under any other document no instruction of it runs.
+    #[inline]
+    pub(crate) fn dispatched_held(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl Fn() -> bool,
+        holding: impl FnOnce() -> u32,
+    ) {
+        let Some(first) = self.sent_credits.first() else {
+            return;
+        };
+        if self.sent_alone {
+            // One count that counts every send whole is the common
+            // document: its record runs in line behind the caller's
+            // telling. The word may be stale to no and never to yes: a
+            // yes over another list would tell one count and skip the
+            // rest.
+            debug_assert!(
+                self.sent_credits.len() == 1 && !first.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            first.dispatched(lease, target, side, since_decision_micros, present);
+        } else {
+            self.credit_dispatch(lease, target, side, since_decision_micros, present, holding);
         }
     }
 
-    /// Out of line: a document of several counts is rare. One count is
-    /// told in line ([`Self::dispatched_sent`]).
+    /// Out of line: a document of several counts is rare, and so is one
+    /// whose count credits a send's remainder. One count that counts every
+    /// send whole is told in line ([`Self::dispatched_held`]).
     #[inline(never)]
     fn credit_dispatch(
         &self,
@@ -184,9 +222,31 @@ impl Engine {
         side: Side,
         since_decision_micros: u32,
         present: impl Fn() -> bool,
+        holding: impl FnOnce() -> u32,
     ) {
+        let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
+        if !self.sent_credits.iter().any(credits) {
+            for credit in &self.sent_credits {
+                credit.dispatched(lease, target, side, since_decision_micros, &present);
+            }
+            return;
+        }
+        // The holding is read once, for every count that credits by it.
+        let held = holding();
         for credit in &self.sent_credits {
-            credit.dispatched(lease, target, side, since_decision_micros, &present);
+            credit.dispatched_holding(lease, target, side, since_decision_micros, &present, held);
+        }
+    }
+
+    /// Records a send that no lease states in each profile tally that
+    /// stages read: the send of a placement that owes it under no lease
+    /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
+    /// lease's dispatch ([`Self::dispatched_sent`]), by the same function
+    /// and under the same test of a rank it does not know.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+        for credit in &self.sent_credits {
+            credit.sent(sent, &present);
         }
     }
 
@@ -482,6 +542,9 @@ impl Lifecycle for Engine {
         tell_issued(stages, lease, decision);
     }
 
+    /// A host that tells the engine a dispatch itself states no holding
+    /// of the send's worker: every count of sends counts the send whole,
+    /// and a profile's `spill.uncached_credit` does nothing for it.
     #[inline(always)]
     fn on_dispatched(
         &self,

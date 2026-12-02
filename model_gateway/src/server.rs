@@ -87,7 +87,8 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, ConfigError, ParserChoice, RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
+        RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -1699,11 +1700,22 @@ pub fn build_apps(
     );
     // Under a policy spec that keeps a sample, each router also gets the
     // write of a request's own id, directly inside the edge layers
-    // ([`own_request_id_layer`]). Every other gateway installs nothing.
-    let own_request_id = own_request_id_layer(app_state.context.policy_registry.engine());
+    // ([`own_request_id_layer`]). A gateway under a controller gets the
+    // write that follows the spec in force in its place
+    // ([`pushed_request_id_layer`]): a pushed spec can start a sample, and
+    // end one. Every other gateway installs nothing.
+    let policies = &app_state.context.policy_registry;
+    let pushed = app_state
+        .context
+        .router_config
+        .grand_central_address
+        .is_some();
+    let own_request_id = own_request_id_layer(policies.engine(), pushed);
+    let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let finish = |app: Router<Arc<AppState>>| {
         attach_edge_layers(
-            app.layer_if_some(own_request_id.clone()),
+            app.layer_if_some(own_request_id.clone())
+                .layer_if_some(pushed_request_id.clone()),
             max_payload_size,
             app_state.context.inflight_tracker.clone(),
             request_id_headers.clone(),
@@ -1735,24 +1747,61 @@ pub fn build_apps(
 }
 
 /// The layer that restates each request's chosen id on the request
-/// (`middleware::request_id::restate`), for a gateway whose Grand Central
-/// keeps a sample of its decisions: `engine` runs under a policy spec whose
-/// `explain.sample` is not zero. `None` for every other gateway, a classic
-/// one among them: it installs nothing and its requests pay nothing for it
-/// (see [`LayerIfSome`]).
+/// (`middleware::request_id::restate`), for a gateway with no controller
+/// whose Grand Central keeps a sample of its decisions: `engine` runs under
+/// a policy spec whose `explain.sample` is not zero. `None` for every other
+/// gateway, a classic one among them: it installs nothing and its requests
+/// pay nothing for it (see [`LayerIfSome`]).
 ///
 /// The engine reads a host's id of a request only where it keeps a
 /// decision, so the id is stated only there. The engine starts with the
 /// context, ahead of the applications' build, and the answer is taken once,
-/// at that build. A policy spec put in force later on the running engine
-/// does not move it.
+/// at that build. A policy spec a worker's label puts in force later on the
+/// running engine does not move it. A gateway under a controller (`pushed`)
+/// gets the layer that follows the spec in force in this one's place
+/// ([`pushed_request_id_layer`]): behind a push that ends a sample, this
+/// one would still write.
 fn own_request_id_layer(
     engine: Option<&smg_grand_central::engine::InProcess>,
+    pushed: bool,
 ) -> Option<tower::util::MapRequestLayer<impl Fn(Request) -> Request + Clone + Send + Sync + 'static>>
 {
-    engine
-        .is_some_and(|engine| engine.spec().engine().explain_sample() != 0)
-        .then(|| tower::util::MapRequestLayer::new(middleware::request_id::restate))
+    let samples = engine.is_some_and(|engine| engine.spec().engine().explain_sample() != 0);
+    (samples && !pushed).then(|| tower::util::MapRequestLayer::new(middleware::request_id::restate))
+}
+
+/// The layer of a gateway under a controller (`pushed`) that restates each
+/// request's chosen id on the request (`middleware::request_id::restate`)
+/// while the policy spec in force keeps a sample of its decisions. While
+/// that spec keeps none the layer hands the request on untouched: a
+/// client's own value under the private name stays as it came, as on a
+/// gateway that installs no layer. `None` with no controller, and where no
+/// engine stands.
+///
+/// A controller's pushed spec can start a sample and end one, so the answer
+/// [`own_request_id_layer`] takes once is read here at each request's
+/// crossing. It is `engine`'s own word of its spec in force
+/// (`InProcess::keeps_sample`), which turns where a spec is put in force:
+/// one load, and no request writes a word that requests share. A request
+/// that crossed ahead of a push is decided under the pushed spec, with what
+/// stood under the name at its crossing.
+fn pushed_request_id_layer(
+    engine: Option<&'static smg_grand_central::engine::InProcess>,
+    pushed: bool,
+) -> Option<tower::util::MapRequestLayer<impl Fn(Request) -> Request + Clone + Send + Sync + 'static>>
+{
+    // The layer's function is cloned with its service for each request: it
+    // borrows the engine, which stands for the life of the process.
+    let engine = engine.filter(|_| pushed)?;
+    Some(tower::util::MapRequestLayer::new(
+        move |request: Request| {
+            if engine.keeps_sample() {
+                middleware::request_id::restate(request)
+            } else {
+                request
+            }
+        },
+    ))
 }
 
 /// The middleware every request crosses, matched or not: body limits, the
@@ -1891,10 +1940,12 @@ async fn start_observability(
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
     // Under a controller the state holds the follower of its worker list:
-    // readiness waits for the first snapshot.
+    // readiness waits for the first snapshot. It holds the policy registry
+    // too, for the pairing mode in force.
     let probe_state = ProbeState::following(
         app_context.inflight_tracker.clone(),
         app_context.worker_follower.as_ref(),
+        Some(&app_context.policy_registry),
     );
     let _readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
@@ -2079,9 +2130,10 @@ async fn start_workflow_engines(
         info!("Startup tokenizer job submitted (will complete in background)");
     }
 
-    // A worker that no workflow registers or removes here (a mesh peer's)
-    // gets its model's tokenizer job and the close of its pooled encode
-    // connections from the registry's events.
+    // A worker that no workflow registers or removes here (a mesh peer's,
+    // or one a controller's worker list told) gets its model's tokenizer
+    // job and the close of its pooled encode connections from the
+    // registry's events.
     spawn_worker_event_reactions(app_context);
 
     info!(
@@ -2580,10 +2632,13 @@ pub async fn startup_with(
     }
     // Two settings the operator's configuration still carries and that
     // choose nothing where an engine's ranks are registered as workers: the
-    // configuration runs, with the word that the setting does nothing.
+    // configuration runs, with the word that the setting does nothing. And
+    // the settings stated beside a controller's address that reach no
+    // followed worker.
     for warning in [
         dp_aware_deprecation_warning(config.router_config.dp_aware),
         dp_minimum_tokens_scheduler_scope_warning(config.router_config.dp_minimum_tokens_scheduler),
+        ConfigValidator::grand_central_address_scope_warning(&config.router_config),
     ]
     .into_iter()
     .flatten()
@@ -3056,6 +3111,13 @@ pub async fn startup_with(
 
     info!("HTTP server stopped. Starting component cleanup...");
 
+    // A gateway under a controller leaves it first: behind the drain, so
+    // the worker list was followed while the requests in flight ended, and
+    // ahead of the rest of the cleanup. Its session has ended on its own
+    // side before this call returns to a library host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    leave_the_controller(&app_context).await;
+
     drop(discovery_tasks);
 
     // This triggers background task cancellation, waits for tools, and denies approvals
@@ -3101,6 +3163,28 @@ impl ShutdownBudget {
             settle,
             drain: grace.saturating_sub(settle),
         }
+    }
+}
+
+/// Leaving the controller: a gateway under one ends its side of it and
+/// waits for that ([`crate::app_context::ListFollower::stop`]). The
+/// keeper of the link empties the cell the gateway's requests ask through
+/// first ([`PolicyRegistry::controller`](crate::policies::PolicyRegistry::controller)),
+/// so a request behind this step is decided by the gateway's own engine.
+/// Then the reader of the pushed specs ends, and the keeper's task. The
+/// link's last clone goes with them, or with the last request that still
+/// reports over it.
+/// The controller then reads the session's end at the shutdown, not at a
+/// context's last drop some time behind the start's return. With no
+/// controller there is nothing to leave.
+///
+/// The wait is for what the reader holds: one push at most, with its check
+/// and its apply. The keeper's task ends at its word. Neither waits for
+/// the controller.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn leave_the_controller(app_context: &AppContext) {
+    if let Some(follower) = &app_context.worker_follower {
+        follower.stop().await;
     }
 }
 
@@ -4358,9 +4442,11 @@ mod tests {
     /// whose policy spec keeps no sample get no layer: a client's value
     /// under the private name reaches the route as it came. Under a
     /// sampling spec the route sees the id the response's `x-request-id`
-    /// shows, whatever the client sent under the name. Each router is built
-    /// as `build_apps` finishes one: the write, then the edge layers around
-    /// it.
+    /// shows, whatever the client sent under the name. A gateway under a
+    /// controller gets no such layer either, whatever its start's spec
+    /// keeps: its write follows the spec in force, in the next case. Each
+    /// router is built as `build_apps` finishes one: the write, then the
+    /// edge layers around it.
     #[tokio::test]
     async fn the_own_request_id_is_written_under_a_sampling_policy_spec_alone() {
         use axum::body::Body;
@@ -4390,12 +4476,13 @@ mod tests {
         };
         let (keeps_none, keeps_all) = (engine(0), engine(1));
         let own = middleware::request_id::OWN_REQUEST_ID.as_str();
-        for (engine, written) in [
-            (None, false),
-            (Some(&keeps_none), false),
-            (Some(&keeps_all), true),
+        for (engine, pushed, written) in [
+            (None, false, false),
+            (Some(&keeps_none), false, false),
+            (Some(&keeps_all), false, true),
+            (Some(&keeps_all), true, false),
         ] {
-            let own_request_id = own_request_id_layer(engine);
+            let own_request_id = own_request_id_layer(engine, pushed);
             assert_eq!(own_request_id.is_some(), written);
             let app = attach_edge_layers(
                 Router::new()
@@ -4430,6 +4517,105 @@ mod tests {
                 "a-clients"
             };
             assert_eq!(body, expected, "written: {written}");
+        }
+    }
+
+    /// Under a controller the write of a request's own id follows the
+    /// policy spec in force ([`pushed_request_id_layer`]), and with no
+    /// controller that layer is not made. Under a spec that keeps no sample
+    /// a client's value under the private name reaches the route as it
+    /// came. A push that starts a sample starts the write: the route sees
+    /// the id the response's `x-request-id` shows. A push that ends the
+    /// sample ends the write, and the client's value reaches the route
+    /// again. The router is built as `build_apps` finishes one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn under_a_controller_the_own_request_id_is_written_while_the_spec_in_force_samples() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::InProcess,
+        };
+        use tower::ServiceExt;
+
+        use crate::{
+            config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+            policies::PolicyRegistry,
+            routers::common::snapshot::WorkerRegistry,
+        };
+
+        /// Every value the route received under the private name, joined
+        /// by `,`.
+        async fn seen(request: Request) -> String {
+            let values: Vec<_> = request
+                .headers()
+                .get_all(&middleware::request_id::OWN_REQUEST_ID)
+                .iter()
+                .map(|value| value.to_str().unwrap_or("?"))
+                .collect();
+            values.join(",")
+        }
+
+        // What a push hands: a document numbered `generation` that keeps
+        // every `sample`th decision, and its checked form.
+        let pushed = |generation: u64, sample: u32| {
+            let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+            document.generation = generation;
+            document.explain.sample = sample;
+            let spec = AppliedSpec::validate(&document).expect("a valid policy spec");
+            (document, spec)
+        };
+        let keys = RoutingKeyOverrideConfig::default();
+        let policies = Arc::new(PolicyRegistry::for_engine(PolicyConfig::RoundRobin, keys));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(pushed(1, 0).1)));
+        policies.set_engine(engine);
+        let with_no_controller = pushed_request_id_layer(policies.engine(), false);
+        assert!(with_no_controller.is_none());
+
+        let app = attach_edge_layers(
+            Router::new()
+                .route("/seen", get(seen))
+                .layer_if_some(pushed_request_id_layer(policies.engine(), true)),
+            1024,
+            InFlightRequestTracker::new(),
+            vec![],
+            vec![],
+            middleware::AccessLogFields::NONE,
+            false,
+        );
+        let own = middleware::request_id::OWN_REQUEST_ID.as_str();
+        let workers = WorkerRegistry::new();
+        // The start's spec, then two pushes: a sample starts, and ends.
+        for (generation, sample) in [(1, 0), (2, 1), (3, 0)] {
+            if generation > 1 {
+                let (document, spec) = pushed(generation, sample);
+                let put = policies.put_pushed(engine, &workers, document, spec);
+                assert!(put.is_ok(), "the engine's next number");
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .uri("/seen")
+                        .header(own, "a-clients")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let echoed = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let expected = if sample == 0 {
+                "a-clients"
+            } else {
+                echoed.as_str()
+            };
+            assert_eq!(body, expected, "a sample of {sample}");
         }
     }
 

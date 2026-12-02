@@ -7,7 +7,8 @@
 //! - CLIP normalization: mean [0.48145466, 0.4578275, 0.40821073], std [0.26862954, 0.26130258, 0.27577711]
 //! - Bicubic resampling for resize: the torchvision `uint8` antialiased kernel
 //!   the reference runs ([`resize_bicubic_torch_aa_rgb`])
-//! - Images resized to fit within longest_edge (default 1024)
+//! - Images resized to fit within the box `size` names: `longest_edge` for
+//!   both sides (default 1024), or its `height` and `width`
 //! - Output dimensions are multiples of patch_size (default 16)
 //! - No tiling - single image output per input
 //! - The output is the image's bytes with their normalization
@@ -53,8 +54,8 @@ const DEFAULT_PATCH_SIZE: u32 = 16;
 /// natural resolution (up to a maximum), preserving aspect ratio.
 #[derive(Debug, Clone)]
 pub struct PixtralProcessor {
-    /// Maximum dimension for the longest edge
-    longest_edge: u32,
+    /// The box an image is fit into: the bounds of its height and its width
+    max_size: (u32, u32),
     /// Patch size for calculating output dimensions
     patch_size: u32,
     /// Normalization mean values
@@ -81,11 +82,26 @@ impl PixtralProcessor {
 
     /// Creates a processor from a HuggingFace preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        let longest_edge = config
-            .size
-            .as_ref()
-            .and_then(|s| s.get("longest_edge").copied())
-            .unwrap_or(DEFAULT_LONGEST_EDGE);
+        // The reference's reading of `size`: `longest_edge` bounds both sides,
+        // `height` and `width` each their own, and a bare number, which the
+        // config reader hands on as a lone `shortest_edge`, bounds both.
+        let side = |key: &str| config.size.as_ref().and_then(|s| s.get(key).copied());
+        let square = |edge: u32| (edge, edge);
+        // A zero side in `height`, `width` or `shortest_edge` names no box:
+        // the stock bound stands for it, as before these were read.
+        let stock = (DEFAULT_LONGEST_EDGE, DEFAULT_LONGEST_EDGE);
+        let or_stock = |(height, width): (u32, u32)| {
+            if height == 0 || width == 0 {
+                stock
+            } else {
+                (height, width)
+            }
+        };
+        let max_size = side("longest_edge")
+            .map(square)
+            .or_else(|| side("height").zip(side("width")).map(or_stock))
+            .or_else(|| side("shortest_edge").map(square).map(or_stock))
+            .unwrap_or(stock);
 
         // Patch size uses the new PatchSize type from config
         let patch_size = config.get_patch_size(DEFAULT_PATCH_SIZE as usize) as u32;
@@ -105,7 +121,7 @@ impl PixtralProcessor {
             .unwrap_or(DEFAULT_IMAGE_STD);
 
         Self {
-            longest_edge,
+            max_size,
             patch_size,
             image_mean,
             image_std,
@@ -125,16 +141,16 @@ impl PixtralProcessor {
 
     /// Calculates the target output size for an image.
     ///
-    /// The image is resized to fit within `longest_edge` while preserving aspect ratio.
+    /// The image is resized to fit within the box of `max_size` while preserving aspect ratio.
     /// The output dimensions are then adjusted to be multiples of `patch_size`.
     fn get_resize_output_size(&self, height: u32, width: u32) -> (u32, u32) {
-        let max_size = self.longest_edge;
+        let (max_height, max_width) = self.max_size;
         let patch_size = self.patch_size;
 
-        // Calculate ratio for scaling down (only if larger than max_size)
+        // Calculate ratio for scaling down (only if a side is over its bound)
         let ratio = f64::max(
-            height as f64 / max_size as f64,
-            width as f64 / max_size as f64,
+            height as f64 / max_height as f64,
+            width as f64 / max_width as f64,
         );
 
         let (new_height, new_width) = if ratio > 1.0 {
@@ -605,7 +621,7 @@ mod tests {
 
         let processor = PixtralProcessor::from_preprocessor_config(&config);
 
-        assert_eq!(processor.longest_edge, 2048);
+        assert_eq!(processor.max_size, (2048, 2048));
         assert_eq!(processor.patch_size, 14);
         assert_eq!(processor.image_mean, [0.5, 0.5, 0.5]);
         assert_eq!(processor.image_std, [0.5, 0.5, 0.5]);

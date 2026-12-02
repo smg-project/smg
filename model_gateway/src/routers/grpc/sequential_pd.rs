@@ -40,8 +40,8 @@ use crate::{
                     decode_silence_response, dispatch_prefill_within,
                     first_prefill_response_within, is_prefill_silence, owe_decode_end,
                     pd_start_failure_response, prefill_silence_response, retire_pd_side,
-                    tell_prefill_failure, PdSides, PrefillBound, PrefillWait, Retirement,
-                    SideDispatch, StreamResult,
+                    tell_prefill_failure, void_round, PdSides, PrefillBound, PrefillWait,
+                    Retirement, SideDispatch, StreamResult,
                 },
                 MovedDecode, RequestAgain, WorkerSelectionStage,
             },
@@ -256,7 +256,8 @@ fn is_decode_side_silence(status: &tonic::Status) -> bool {
 /// room is aborted once the handoff it may be in the middle of has produced
 /// a first item, or the deferral's cap passes) and the silence verdict takes
 /// its place. Without a bound or a worker to charge, the call is awaited as
-/// it is. No reprieve: unlike a prefill side queued on a busy worker, a
+/// it is. A round whose timer was polled late is void (see [`void_round`]).
+/// No reprieve: unlike a prefill side queued on a busy worker, a
 /// decode side was admitted to a room before its dispatch, so nothing of the
 /// worker's other sides stands between it and its first token.
 async fn dispatch_decode_within(
@@ -270,33 +271,41 @@ async fn dispatch_decode_within(
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return dispatch.await;
     };
-    match tokio::time::timeout_at(bound.deadline.into(), &mut dispatch).await {
-        Ok(result) => result,
-        Err(_) => {
-            retire_pd_side(
-                PdSide::Decode,
-                connection,
-                Arc::clone(&worker),
-                dispatch,
-                Retirement::HandoffSilent,
-            );
-            Err(decode_side_silent(
-                &worker,
-                connection,
-                &request_id,
-                prompt_tokens,
-                bound.bound,
-                "dispatch",
-            ))
+    let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
+    loop {
+        if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut dispatch).await {
+            return result;
         }
+        let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id)
+        else {
+            break;
+        };
+        deadline = later;
     }
+    retire_pd_side(
+        PdSide::Decode,
+        connection,
+        Arc::clone(&worker),
+        dispatch,
+        Retirement::HandoffSilent,
+    );
+    Err(decode_side_silent(
+        &worker,
+        connection,
+        &request_id,
+        prompt_tokens,
+        bound.bound,
+        "dispatch",
+    ))
 }
 
 /// Wait for a sequential decode side's first item within what is left of its
 /// bound, and say what it was. The item stays on the stream for its reader;
 /// past the bound, the silence verdict (the caller drops the side, whose
-/// abort is deferred past the handoff). Without a bound nothing is pulled
-/// ahead and the side counts as answered, as its dispatch did.
+/// abort is deferred past the handoff). A round whose timer was polled late
+/// is void (see [`void_round`]). Without a bound nothing is pulled ahead
+/// and the side counts as answered, as its dispatch did.
 async fn first_decode_response_within(
     stream: &mut ProtoStream,
     bound: Option<DecodeBound>,
@@ -308,17 +317,25 @@ async fn first_decode_response_within(
     let (Some(bound), Some(worker)) = (bound, worker) else {
         return Ok(FirstItem::Response);
     };
-    match stream.first_response_within(bound.deadline).await {
-        Ok(first) => Ok(first),
-        Err(_) => Err(decode_side_silent(
-            worker,
-            connection,
-            request_id,
-            prompt_tokens,
-            bound.bound,
-            "first_response",
-        )),
+    let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
+    loop {
+        if let Ok(first) = stream.first_response_within(deadline).await {
+            return Ok(first);
+        }
+        let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) else {
+            break;
+        };
+        deadline = later;
     }
+    Err(decode_side_silent(
+        worker,
+        connection,
+        request_id,
+        prompt_tokens,
+        bound.bound,
+        "first_response",
+    ))
 }
 
 /// The attempt's answer for a decode side that failed to start or fell

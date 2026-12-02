@@ -154,6 +154,13 @@ fn a_request_states_its_id_with_no_making() {
     assert!(made.headers.get().is_none(), "the request was not made");
     let _ = made.make(engine.standing_spec());
     assert!(made.headers.get().is_some(), "a making fills its headers");
+    let listless = preset("round_robin");
+    let made = Made::new(&listless, &request, &[]);
+    let _ = made.make(listless.standing_spec());
+    assert!(
+        made.headers.get().is_none(),
+        "a view that lists none has no list made"
+    );
     let bare = PlaceRequest::of(MODEL, WorkerLists::None);
     let made = Made::new(&engine, &bare, &[]);
     assert!(made.request_id(engine.standing_spec()).is_empty());

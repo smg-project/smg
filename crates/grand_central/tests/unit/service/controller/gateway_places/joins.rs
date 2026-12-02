@@ -366,6 +366,24 @@ fn an_address_given_again_is_another_list() {
     assert!(!given_again, "the table's hold keeps the address");
 }
 
+/// A list that holds no worker reads no table: no veto is on a worker of
+/// it. Every empty list's ids read one address, so two empty lists of one
+/// gateway would share a name, and each ask would make its join again.
+#[test]
+fn a_list_with_no_worker_reads_no_table() {
+    let (store, ids) = fleet(2);
+    let t0 = Instant::now();
+    store.gateway_veto(ASKER, ids[0], Some(t0 + Duration::from_secs(60)));
+    let world = store.snapshot();
+    let (first, second) = (List::of(&[]), List::of(&[]));
+    assert_eq!(first.ids.as_ptr(), second.ids.as_ptr(), "one address");
+    let mut table = Joins::default();
+    for list in [&first, &second, &first] {
+        asked(&mut table, &world, ASKER, list, t0);
+    }
+    assert_eq!((table.made, table.joins.len()), (0, 0));
+}
+
 /// A generation that falls while the table holds a join of its list takes
 /// its workers with it: the table's hold of it is weak.
 #[test]
@@ -604,6 +622,11 @@ fn an_entry_and_a_fallen_generation_weigh_what_the_bound_states() {
     // a run a join at the most.
     let entries = 2 * JOINS * (hold + 1 + join + 1) + JOINS * size_of::<Named>();
     assert!(entries < 1 << 20, "the entries: {entries}");
-    let generation = size_of::<Members>();
-    assert!(generation <= 1_008, "a generation's value: {generation}");
+    // Each join may name a generation of its own that fell: its weak hold
+    // keeps the allocation, the two counts and the value. Where the build
+    // follows a controller too, each of the value's four cells keeps two
+    // words for its list's places: the generations then weigh the bound's
+    // 3 MiB to the byte.
+    let fallen = JOINS * (2 * size_of::<usize>() + size_of::<Members>());
+    assert!(fallen <= 3 << 20, "the fallen generations: {fallen}");
 }

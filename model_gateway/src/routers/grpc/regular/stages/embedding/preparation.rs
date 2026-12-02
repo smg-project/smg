@@ -164,9 +164,9 @@ fn empty_member(members: impl ExactSizeIterator<Item = bool>) -> Option<String> 
 /// text takes the single encode, a batch the in-place pass over its texts.
 async fn encode_inputs(
     tokenizer: &std::sync::Arc<dyn Tokenizer>,
-    texts: Vec<String>,
+    mut texts: Vec<String>,
 ) -> Result<Vec<EmbeddingInput>, Response> {
-    let encodings = match texts.as_slice() {
+    let encodings = match texts.as_mut_slice() {
         [text] => utils::encode_blocking(tokenizer.clone(), text, true)
             .await
             .map(|encoding| vec![encoding]),

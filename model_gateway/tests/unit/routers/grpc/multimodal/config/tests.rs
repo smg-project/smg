@@ -932,3 +932,55 @@ fn a_budget_that_admits_nothing_stops_startup() {
     let inflight = sized.inflight.expect("a usable budget is kept");
     assert_eq!(inflight.budget_bytes(), 8192);
 }
+
+/// The canvas keys of a llama4 preprocessor config reach the image processor
+/// a model directory is served with: `max_patches` bounds the canvas and
+/// `resize_to_max_canvas` fills the largest one, as the model's processor
+/// lays them out. The canvas is what the worker receives as `aspect_ratios`.
+#[tokio::test]
+async fn a_llama4_model_dir_lays_out_the_canvas_its_config_sets() {
+    use llm_multimodal::{ModelMetadata, ModelSpecificValue};
+    use llm_tokenizer::mock::MockTokenizer;
+
+    // preprocessor config, (width, height), canvas (rows, columns)
+    let rows = [
+        ("{}", (673, 337), [2, 3]),
+        (r#"{"max_patches": 4}"#, (673, 337), [2, 2]),
+        ("{}", (64, 64), [1, 1]),
+        (r#"{"resize_to_max_canvas": true}"#, (64, 64), [4, 4]),
+        (r#"{"resize_to_max_canvas": 1}"#, (64, 64), [4, 4]),
+    ];
+    let mock = MockTokenizer::new();
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let registry = ModelRegistry::default();
+    for (index, (preprocessor, (width, height), canvas)) in rows.into_iter().enumerate() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("config.json"),
+            r#"{"model_type":"llama4","image_token_index":200092}"#,
+        )
+        .unwrap();
+        fs::write(tmp.path().join("preprocessor_config.json"), preprocessor).unwrap();
+        let source = tmp.path().to_string_lossy().into_owned();
+        let config = MultimodalConfigRegistry::new()
+            .get_or_load(&format!("llama4-canvas-{index}"), &source)
+            .await
+            .unwrap();
+        let spec = registry
+            .lookup(&ModelMetadata {
+                model_id: "test",
+                tokenizer: &tokenizer,
+                config: &config.config,
+            })
+            .unwrap();
+        let processors = config.vision_processors(spec);
+        let processor = processors.image.as_ref().expect("the image processor");
+        let image = image::DynamicImage::new_rgb8(width, height);
+        let preprocessed = processor.preprocess(&[&image]).expect("preprocess");
+        let laid = match preprocessed.model_specific.get("aspect_ratios") {
+            Some(ModelSpecificValue::IntTensor { data, .. }) => data.as_slice(),
+            _ => &[],
+        };
+        assert_eq!(laid, canvas, "{preprocessor} at {width}x{height}");
+    }
+}

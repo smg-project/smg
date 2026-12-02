@@ -270,6 +270,18 @@ Called from the router Deployment template.
 {{- end }}
 - "--policy"
 - {{ .Values.router.policy | quote }}
+{{- /* A router under a controller: the address of the controller's gateway
+     listener. The gateway takes the address with Grand Central on alone, and
+     the chart has no other value for that switch, so the switch goes with
+     it. What the gateway refuses beside the address (worker URLs, a
+     discovery provider, the mesh) it refuses at its start. Absent when an
+     upgrade reuses the values of a release from before this value. */}}
+{{- with .Values.router.grandCentralAddress }}
+- "--grand-central"
+- "on"
+- "--grand-central-address"
+- {{ . | quote }}
+{{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}
 {{- /* The role flags of disaggregated serving, typed: a role given without

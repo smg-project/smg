@@ -45,6 +45,13 @@
 //! while the status keeps answering for the gateway as a whole. A model whose
 //! last worker left is no longer listed.
 //!
+//! Under encode-prefill-decode a model with an encode worker is ready only
+//! where its workers hold one prepared-input pipeline
+//! (`no_compatible_epd_pipeline` where they hold none). The pipeline is
+//! judged under the pairing mode and the shed word in force, read where a
+//! pair's placement reads them: a policy spec's own where the gateway runs
+//! one, else the gateway's two settings.
+//!
 //! # Drain semantics
 //!
 //! Once graceful shutdown begins (`InFlightRequestTracker::begin_drain`),
@@ -110,6 +117,7 @@ use crate::{
     },
     middleware::ProbeResponse,
     observability::inflight_tracker::InFlightRequestTracker,
+    policies::PolicyRegistry,
     routers::{
         common::{
             overload,
@@ -121,7 +129,8 @@ use crate::{
 
 /// How often the maintainer re-derives readiness from the registry even
 /// without worker events. This bounds the staleness of what no event
-/// carries (tokenizer registrations and removals) and is deliberately
+/// carries (tokenizer registrations and removals, and the pairing mode and
+/// the shed word in force) and is deliberately
 /// shorter than the metrics collectors' 3s checkpoint: readiness gates
 /// traffic, so a flip should land within one probe interval.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
@@ -201,10 +210,20 @@ impl ModelReadiness {
     /// The entry for `model` from its workers (at least one: a model with
     /// none is not served and gets no entry), under the gateway's mode and
     /// tokenizer rule.
+    ///
+    /// `pairing` and `shed` are the two words a pair's placement reads now:
+    /// the pairing mode ([`PolicyRegistry::pd_pairing_mode`]) and whether a
+    /// pool whose every worker is vetoed is refused
+    /// ([`WorkerRegistry::overload_shed_enabled`]). A prepared-input
+    /// pipeline is judged under them, so a model reads ready where its
+    /// pairs are placed. With no policy spec they are the gateway's two
+    /// settings. Under a spec they are the spec's own.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
         router_config: &RouterConfig,
+        pairing: PdPairingMode,
+        shed: bool,
         tokenizer_registered: &impl Fn(&str) -> bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
@@ -258,11 +277,7 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_pipeline_ready(
-                workers,
-                router_config.pd_pairing_mode,
-                router_config.worker_overload_shed,
-            )
+            && !prepared_pipeline_ready(workers, pairing, shed)
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
@@ -325,6 +340,10 @@ pub struct ProbeState {
     /// held weakly. The dedicated listener keeps this state until the
     /// process exits, and the follower's task ends with its context.
     follower: Option<Weak<ListFollower>>,
+    /// The policy registry of the gateway's own server, which the pairing
+    /// mode in force is read off ([`Self::pairing_in_force`]). It is held
+    /// weakly, as the follower is.
+    policies: Option<Weak<PolicyRegistry>>,
 }
 
 impl std::fmt::Debug for ProbeState {
@@ -341,22 +360,38 @@ impl ProbeState {
     /// previous behaviour for an empty registry). The first recompute by
     /// the maintainer replaces it.
     pub fn new(inflight_tracker: Arc<InFlightRequestTracker>) -> Arc<Self> {
-        Self::following(inflight_tracker, None)
+        Self::following(inflight_tracker, None, None)
     }
 
     /// [`Self::new`] over the follower of a controller's worker list, where
     /// the gateway is under a controller (`--grand-central-address`):
     /// readiness then waits for the follower's first snapshot
-    /// ([`Self::readiness_response`]). With no follower it is [`Self::new`].
+    /// ([`Self::readiness_response`]). And over the policy registry the
+    /// gateway's routes read, for the pairing mode in force
+    /// ([`Self::pairing_in_force`]). With neither it is [`Self::new`].
     pub(crate) fn following(
         inflight_tracker: Arc<InFlightRequestTracker>,
         follower: Option<&Arc<ListFollower>>,
+        policies: Option<&Arc<PolicyRegistry>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
+            policies: policies.map(Arc::downgrade),
         })
+    }
+
+    /// The pairing mode in force, which a prepared-input pipeline is judged
+    /// under: the policy registry's word, where a pair's route reads it at
+    /// each request. A state that holds no registry, or whose registry went
+    /// with its context, reads the word the configuration puts in force at
+    /// a start. With no policy spec both are the gateway's own setting.
+    fn pairing_in_force(&self, router_config: &RouterConfig) -> PdPairingMode {
+        match self.policies.as_ref().and_then(Weak::upgrade) {
+            Some(policies) => policies.pd_pairing_mode(),
+            None => router_config.pd_pairing_in_force(),
+        }
     }
 
     /// Whether a gateway under a controller still waits for the first
@@ -398,6 +433,10 @@ impl ProbeState {
     /// Core of [`Self::recompute`] with the tokenizer lookup and the media
     /// placement injected, so tests can exercise the gating logic without
     /// loading real tokenizers or seeding the process-wide settings.
+    ///
+    /// A prepared-input pipeline is judged under the two words in force,
+    /// read here where a pair's placement reads them: the pairing mode
+    /// ([`Self::pairing_in_force`]) and the shed word of `worker_registry`.
     ///
     /// The workers come from the registry's immutable membership snapshot
     /// (the one the routing paths and the liveness sweep read): one pointer
@@ -509,13 +548,22 @@ impl ProbeState {
         // follows).
         let mut model_ids = worker_registry.get_models();
         model_ids.sort_unstable();
+        let pairing = self.pairing_in_force(router_config);
+        let shed = worker_registry.overload_shed_enabled();
         let models: Vec<_> = model_ids
             .into_iter()
             .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
                 let of_model = worker_registry.get_by_model(&model);
                 (!of_model.is_empty()).then(|| {
-                    ModelReadiness::derive(model, &of_model, router_config, &tokenizer_registered)
+                    ModelReadiness::derive(
+                        model,
+                        &of_model,
+                        router_config,
+                        pairing,
+                        shed,
+                        &tokenizer_registered,
+                    )
                 })
             })
             .collect();
@@ -647,8 +695,8 @@ fn mark_probe(mut response: Response) -> Response {
 
 /// Spawn the readiness maintainer: recomputes the snapshot on every
 /// `WorkerRegistry` event (bursts coalesced into one recompute) and on a
-/// checkpoint interval that catches what no event carries: tokenizer
-/// registrations and removals (a lagged broadcast recomputes in the event
+/// checkpoint interval that catches what no event carries, which the doc of
+/// `CHECKPOINT_INTERVAL` lists (a lagged broadcast recomputes in the event
 /// arm itself). The loop runs on the caller's runtime — if that runtime is
 /// starved the snapshot goes stale but probes still answer in O(1), which
 /// is the failure mode we want (stale-but-served, never timed out).
@@ -714,7 +762,7 @@ pub fn spawn_readiness_maintainer(
                 }
                 _ = checkpoint.tick() => {
                     // Catch what no event carries: tokenizer registrations
-                    // and removals.
+                    // and removals, and the two words in force.
                 }
             }
 

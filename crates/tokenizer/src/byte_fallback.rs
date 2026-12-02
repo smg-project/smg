@@ -21,18 +21,20 @@ use crate::{
     word_cache::{token_of, Listing},
 };
 
-/// What an id contributes to a decode.
+/// What an id contributes to a decode. The two kinds a decode always reads
+/// stand ahead of the two it can skip: the skip test a window step asks of
+/// every id is then one compare of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Piece {
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
     /// A piece of text (its bytes in the table).
     Text,
+    /// A `<0xHH>` token: one byte of a byte run.
+    Byte(u8),
     /// A special added token: text when kept, nothing when
     /// `skip_special_tokens` strips it.
     Special,
-    /// A `<0xHH>` token: one byte of a byte run.
-    Byte(u8),
+    /// Not in the vocabulary: the decode skips it.
+    Absent,
 }
 
 /// Per-id text and kind for a vocabulary whose decoder chain is the one this
@@ -190,6 +192,30 @@ impl PieceTable {
         }
         let text = self.text_of(id);
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
+    }
+
+    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
+    /// among the ids: a special token the decode strips under
+    /// `skip_special_tokens`, or an id the vocabulary has no token for.
+    pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        match self.piece(id) {
+            Piece::Absent => true,
+            Piece::Special => skip_special_tokens,
+            Piece::Text | Piece::Byte(_) => false,
+        }
+    }
+
+    /// Whether the text [`Self::render`] gives ends in a replacement
+    /// character whenever `id` is the last of the ids: a piece of text (or a
+    /// kept special token) whose own text ends in one. A byte token answers
+    /// no: what its run renders depends on the run.
+    pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        match self.piece(id) {
+            Piece::Text => {}
+            Piece::Special if !skip_special_tokens => {}
+            Piece::Absent | Piece::Special | Piece::Byte(_) => return false,
+        }
+        self.text_of(id).ends_with('\u{FFFD}')
     }
 }
 

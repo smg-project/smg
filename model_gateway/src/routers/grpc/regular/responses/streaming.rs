@@ -50,8 +50,8 @@ use super::{
     common::{
         build_next_request, convert_mcp_tools_to_chat_tools, dispatch_arguments,
         extract_all_tool_calls_from_chat, has_unfinished_mcp_call, partition_tool_calls,
-        prepare_tool_choice, record_mcp_call, ExtractedToolCall, McpToolCallLimit,
-        ResponsesCallContext, ToolLoopState,
+        prepare_tool_choice, record_mcp_call, thought_key_beside_calls, ExtractedToolCall,
+        McpToolCallLimit, ResponsesCallContext, ToolLoopState,
     },
     conversions,
 };
@@ -636,7 +636,12 @@ async fn process_and_transform_sse_stream(
     // recorded, under the id it announced; the answer is the departure.
     drop(stream);
     if client_left {
-        return record_departure(
+        // The departure's future is boxed: only a stored stream its client
+        // left runs it, and awaited in place its state would size this
+        // future, and with it the task of every stream, for its whole life.
+        // Measured in an optimized build, this future was 12,440 B with the
+        // departure awaited in place and 9,008 B with it boxed.
+        return Box::pin(record_departure(
             event_emitter,
             usage.as_ref().map(ResponseUsage::from),
             &original_request,
@@ -646,7 +651,7 @@ async fn process_and_transform_sse_stream(
             tenant.as_deref(),
             request_context,
             &tx,
-        )
+        ))
         .await;
     }
 
@@ -953,7 +958,7 @@ enum Turns {
     Done,
     Failed(Value),
     /// The client left: at the loop's own sends between generations (the
-    /// tool list, a call's events, the reasoning item), or inside one.
+    /// tool list, a call's events), or inside one.
     ClientLeft {
         between: bool,
     },
@@ -1131,7 +1136,7 @@ async fn execute_tool_loop_streaming_internal(
 
         // A fresh generation: no finish until its terminal chunk names one, so
         // the finish of an earlier turn of the request never reads for this
-        // one (as the Harmony loop does).
+        // one.
         emitter.set_finish_reason(None);
         // Convert chat stream to Responses API events while accumulating for tool call detection
         // Stream text naturally - it only appears on final iteration (tool iterations have empty content)
@@ -1162,6 +1167,12 @@ async fn execute_tool_loop_streaming_internal(
         {
             break Turns::Done;
         }
+
+        // The turn's thought rides ahead of the first call recorded below,
+        // where the model's table names a key for it (as the plain loop).
+        state.keep_turn_thought(&accumulated_response, || {
+            thought_key_beside_calls(&ctx.components, &params, &current_request.model)
+        });
 
         // Check for tool calls (extract all of them for parallel execution)
         let tool_calls = extract_all_tool_calls_from_chat(&accumulated_response);
@@ -1220,22 +1231,7 @@ async fn execute_tool_loop_streaming_internal(
         // No tool calls, this is the final response
         trace!("No tool calls found, ending streaming MCP loop");
 
-        // Check for reasoning content
-        let reasoning_content = accumulated_response
-            .choices
-            .first()
-            .and_then(|c| c.message.reasoning_content.clone());
-
-        // Emit reasoning item if present
-        if let Some(reasoning) = reasoning_content {
-            if !reasoning.is_empty() {
-                if let Err(message) = emitter.emit_reasoning_item(&tx, Some(reasoning)).await {
-                    break 'turns Turns::left_or(&tx, message)?;
-                }
-            }
-        }
-
-        // Text message events already emitted naturally by process_chunk during stream processing
+        // The thought and the text were already emitted by process_chunk during stream processing
         // (OpenAI router approach - text only appears on final iteration when no tool calls)
 
         break Turns::Done;
@@ -1270,6 +1266,17 @@ async fn execute_tool_loop_streaming_internal(
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));
+    // A generation whose stream ended or failed before its finish left its
+    // thought or its text open: they close before the final object is read,
+    // as the regular stream closes them, so the record holds what the stream
+    // told (a failed run leaves them in progress). A client that left at
+    // that instant does not stop the record: a close that could not be sent
+    // returns where the terminal event returned it before, behind the write
+    // of a stored foreground response.
+    if terminal_error.is_some() {
+        emitter.set_finish_reason(Some("failed"));
+    }
+    let closed = emitter.close_items(&tx).await;
     // The final object, read before the terminal event drains the emitter's
     // items; a background response needs its terminal record under the id
     // the client polls.
@@ -1291,9 +1298,11 @@ async fn execute_tool_loop_streaming_internal(
         // Written before its terminal event: a record that could not be
         // written ends the stream with response.failed.
         let not_stored = persist.await.err().map(|e| e.error_object());
+        closed?;
         let error = terminal_error.as_ref().or(not_stored.as_ref());
         emitter.emit_terminal(terminal_usage, error, &tx).await?;
     } else {
+        closed?;
         emitter
             .emit_terminal(terminal_usage, terminal_error.as_ref(), &tx)
             .await?;

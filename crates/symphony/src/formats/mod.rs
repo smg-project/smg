@@ -123,6 +123,9 @@ fn thought_layout(close: &str, after: &str, between: &str) -> Layout {
 /// the template writes between two calls of one turn (nothing, or one newline). The tag of a
 /// required turn that may hold several calls then takes the calls, that text after each and no
 /// other text ([`Format::grammar_for`](crate::Format::grammar_for)); parsing does not read it.
+/// A table whose template writes the calls of a turn in one block says it the same way
+/// (DeepSeek V3.1, DeepSeek V3, Hy V3, Hy4, K2-Horizon): the block holds that text between its
+/// calls, and the tag takes the block and no other text.
 fn calls_layout(between: &str) -> Layout {
     Layout {
         between_calls: Some(between.into()),

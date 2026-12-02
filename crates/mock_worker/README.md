@@ -49,7 +49,16 @@ messages (a role is `disaggregation_mode` in the server args on the TokenSpeed
 and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
-moves no KV cache and names Mooncake as its transport on every wire). The
+moves no KV cache and names Mooncake as its transport on every wire). On the
+TokenSpeed wire a `shm_namespace_id` or `cache_trace_epochs` the info patch
+states is answered in the scheduler map of the server info too, and a
+`constrained_decoding` text in the field of that name, spelled as the patch
+spells it (`requested` and `always` are the policies a gateway accepts),
+where the gateway reads the three; each stays in the server args. Epochs
+stated as a text (an entry of the library's `Config::server_args` is always
+one) enter the scheduler map as a list where the text is a JSON array of
+strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
+text stays a text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the three gRPC wires'. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
@@ -204,6 +213,28 @@ service the server hosts the standard `grpc.health.v1` service (`Check`,
 when `HealthCheck` answers healthy (`POST /admin/serving/{port}` flips both),
 any other name is unknown; the gateway detects a worker's runtime by the
 scheduler service that answers its health check, so a worker serves one.
+
+A request's adapter selector (`lora_id`) on the SGLang wire is held to the
+adapters the worker's server args state, by the two entries the engine reads
+from its own: where they hold a boolean `enable_lora` (the admin API's info
+patch, `/admin/info/{port}`, states one), `false` refuses every selector and
+`true` passes the `lora_name` or the `lora_id` of an entry of `lora_paths`
+and refuses every other, `INVALID_ARGUMENT` with the engine's text behind the
+mock's `mock-worker: ` prefix, ahead of the request's media batches. A worker
+that states no `enable_lora` serves every selector, where an engine with no
+adapters refuses them all; no answer differs by its adapter.
+
+A request that asks hidden states (`return_hidden_states`) on the SGLang wire
+is held to the cap the worker's server args state, by the two entries the
+engine reads from its own launch (the admin API's info patch,
+`/admin/info/{port}`, states them): a `return_hidden_states_mode` of `last`
+refuses the ask, `full` or a true `enable_return_hidden_states` passes it, and
+any other stated value refuses it, `INVALID_ARGUMENT` with the engine's text
+behind the mock's `mock-worker: ` prefix, ahead of the request's media
+batches. The flag is true as a boolean `true` and as the string `true` or `1`
+in any case; any other string is false. A worker that states neither entry
+passes the ask, as an engine without the cap does; no answer of the mock
+carries hidden states.
 
 **ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I]`):
 mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
@@ -639,7 +670,7 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   ```json
   {"input_ids": [151644, 872, 198], "output_ids": [9707, 11, 1879], "output_text": ["Hello", ",", " world"],
    "finish_reason": "stop", "matched_stop": 151645, "cached_tokens": 0, "prompt_tokens": 3,
-   "logprobs": [-0.1, -0.2, -0.3], "delay_ms": 0, "chunk_tokens": 1}
+   "logprobs": [-0.1, -0.2, -0.3], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1}
   ```
 
   `key` may stand in for `input_ids`: `<len>:<fold>`, the prompt's length and
@@ -654,8 +685,12 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   of each token id a scoring request asks for (`token_ids_logprob` on the
   SGLang wire), in the request's order, on an answer of no tokens
   (`"output_text": ""`), for a request that asks for logprobs, as the engine
-  computes the row only then; `delay_ms` is the pause before every
-  frame but the first; `chunk_tokens` the tokens per frame (1 by default).
+  computes the row only then; `stall_ms` holds the call that long before
+  it is answered (its first frame comes behind the hold, with the head of
+  the response on the gRPC and HTTP wires, and so does the `status` of a
+  line that states one; a call of several choices is held for the longest
+  of its answers); `delay_ms` is the pause before every frame but the
+  first; `chunk_tokens` the tokens per frame (1 by default).
 - `POST /admin/script/{worker}` on the admin API, with one such answer or an
   array of them: the answers the worker's next requests get, in order
   (`all`: whichever worker gets the request). An answer with a `key` or
@@ -663,12 +698,14 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   with a `prompt_contains` text is filed for the first request whose prompt
   holds the text, served once, whatever order the requests arrive in: what
   a test states when its requests run concurrently, or when the gateway
-  picks the worker. `GET /admin/script/{worker}` reads `queued`, `marked`
+  picks the worker. A post is one JSON body of at most 2 MiB (the HTTP
+  framework's default; this crate sets none): a larger one reads 413 and
+  queues nothing. `GET /admin/script/{worker}` reads `queued`, `marked`
   (the answers filed under a text), `hits`, `misses` and the `keyed` count;
   `DELETE` drops the queue and the answers filed under a text; a name no
-  worker of the process has is a 404. This is the form a test wants: it
-  states the model's answer right before it sends the request, no tokenizer
-  prediction needed.
+  worker of the process has is a 404 for a request that is otherwise
+  valid. This is the form a test wants: it states the model's answer right
+  before it sends the request, no tokenizer prediction needed.
 
 For a request a worker looks in this order: its own queue, the shared queue,
 the answers filed under a text its prompt holds (its own, then the shared
@@ -715,6 +752,21 @@ without `output_ids` is encoded on the token wires with the worker's
 answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
 canned answer; one without `output_text` has no frames on the HTTP wire.
+
+A worker that stalls is scripted with the same fields:
+
+| The worker | The answer states |
+|------------|-------------------|
+| answers late: nothing of the call for M ms, then the answer | `"stall_ms": M` |
+| holds a gRPC call M ms and fails it | `"stall_ms": M` and a `status` |
+| goes silent for M ms between two frames | `chunks` of two cuts and `"delay_ms": M` |
+| sends a long run of one token in one frame | `output_ids` of N copies and `"chunk_tokens": N` |
+
+A `stall_ms` longer than the caller waits is a worker that never answers.
+A prefill worker answers ahead of the script, so its line's `stall_ms` is not
+read: hold a gRPC or HTTP prefill side with the `fail` hook's `stall_ms`
+(realistic mode) or `--gen-ms` (canned mode); a ZMQ prefill rank takes
+neither and answers at once.
 
 ```bash
 cargo run --release -p mock-worker -- \
@@ -766,12 +818,14 @@ what the engine says; the file replays later with no engine behind it.
   not read as a request of its wire: a replay holds nothing of such a
   call, and where its request reaches the script it finds what other
   calls of its key left, or nothing), as lines
-  `--script` reads: `input_ids`, `output_ids` (`"output_text": ""` for an
-  answer of no tokens), `chunks` (the tokens of each frame in turn, as the
-  engine cut a streamed answer; a frame may hold none, and where no frame
-  held a token the output is the one of the completion: its cuts hold none
-  of it, an empty list for a streamed call answered by its completion
-  alone), `finish_reason`
+  `--script` reads: `input_ids` (for a request of the SGLang wire's
+  prepared-input path that has its control and a layout bound to it, as
+  a decode worker reads them, the prompt ids of that layout), `output_ids`
+  (`"output_text": ""` for an answer of no tokens), `chunks` (the tokens of
+  each frame in turn, as the engine cut a streamed answer; a frame may hold
+  none, and where no frame held a token the output is the one of the
+  completion: its cuts hold none of it, an empty list for a streamed call
+  answered by its completion alone), `finish_reason`
   (`error` where the call ended with a status ahead of the choice's
   completion, `abort` when the caller let go ahead of it), `matched_stop`,
   `prompt_tokens`, `cached_tokens` (where no completion came, the two the
@@ -785,7 +839,8 @@ what the engine says; the file replays later with no engine behind it.
   and under `recorded` the facts of the exchange: the `wire`, the choice's
   `index`, what the request `asked` beyond its prompt, the fold of that
   (`variant`) and the count of output ids its completion carried
-  (`complete_ids`). The gRPC workers of the process keep the answers of
+  (`complete_ids`, null where no completion came). The gRPC workers of the
+  process keep the answers of
   `GetModelInfo` and `GetServerInfo` once each between them, as the bytes of
   the message in hex, in the info file: `PATH` with its extension replaced by
   `info.jsonl` (`session.jsonl` gives `session.info.jsonl`, and two records
@@ -837,14 +892,21 @@ what the engine says; the file replays later with no engine behind it.
   recorded `status` ends the call, its trailers
   with it: the frames the call's lines hold go out first (a line whose
   finish reason is `error` is a choice the engine left open, sent without a
-  completion), and a call that delivered nothing is answered with the
+  completion, unless its `recorded.complete_ids` holds a count: that
+  completion came and stated `error` itself, and one with that reason is
+  sent), and a call that delivered nothing is answered with the
   status alone. The status of a call the engine reset at the recording,
   ahead of its headers or behind them, replays with the code and the words
   its caller read then, `the recorder's upstream` ahead of the reason.
   Once a recorded line is held, a gRPC worker of the process fails a request
   that finds nothing with `INTERNAL` and the key it missed (and whether the
   prompt is recorded, asked otherwise) instead of going on to its engine: a
-  recording is replayed whole, or the test learns what was not recorded. A
+  recording is replayed whole, or the test learns what was not recorded. Where
+  the prompt is recorded, asked otherwise, the worker's error log line says
+  the status's words and then what the request asked, as a record file states
+  it under `recorded.asked`, so the two read side by side; the line holds up
+  to 2,048 bytes of the ask and, behind a longer one, the count of the bytes
+  it leaves out; the status says no ask. A
   record file with no line beside its info file (what a session with no
   `Generate` call leaves) is such a recording: every request fails so. The
   HTTP and ZMQ workers do not read what a request asks, so no recorded line
@@ -890,8 +952,14 @@ what the engine says; the file replays later with no engine behind it.
 - The limits of a recorded line. A status that arrives as the first item
   of a stream is written like a refusal of the call and replays as one: a
   line cannot tell the two apart. A completion whose own finish reason is
-  `error`, in a call that also ended with a status, replays without that
-  completion: its line reads as a choice the engine left open. A line whose
+  `error`, in a call that also ended with a status, replays as every
+  completion does: it holds every output id of its line, where the
+  engine's own held as many as the line counts (`recorded.complete_ids`);
+  the choices go out in the order of their index, each whole, so it may go
+  out ahead of a frame of a later choice that the engine sent first; and
+  where its line holds `token_id_logprobs`, the TokenSpeed wire, which
+  hands the replay no ids to score, ends the call in `FAILED_PRECONDITION`
+  as it does for every completed line with that row. A line whose
   finish reason is `abort` (the caller of the recording let go ahead of the
   completion) replays to a caller that stays as the frames the engine had
   sent and a completion with that reason, which the engine never sent. A

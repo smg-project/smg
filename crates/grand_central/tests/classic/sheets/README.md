@@ -34,7 +34,8 @@ after each thing its load monitor is handed about the worker.
 
 One sheet records one rule over the policies that read no routing key themselves: `sticky_override.json` holds
 where the gateway's routing-key override places a keyed request, and what it does with a key that has two
-requests in flight on its worker.
+requests in flight on its worker. It holds where a request with no key goes beside a pinned key too: the
+policy's own pick, as with the override off.
 
 One sheet records that override on the two sides of a pair: `pair_sticky.json` holds which pair the gateway places
 a keyed request on, request after request, each side under its own pin.
@@ -160,12 +161,14 @@ The rows of `cache_aware.json` are sequence rows and six drawn rows. A row names
 (`matcher`): the tree of text (`text`), the tree of token ids (`tokens`) or the index of the blocks the workers
 report (`events`). It names the policy's configuration in the gateway's own spelling (`config`): the match
 threshold, the two parts of the count gate, the block size, the two KV gates and, where a row sets one, the
-selection temperature and the overlap decay. Each worker has the requests the
+selection temperature, the overlap decay, the accounting time and the uncached credit. Each worker has the
+requests the
 router holds on it, a state (`free`, `over` or `down`, as on the all-vetoed sheet) and its load report where it has
 one, as on the power-of-two sheet. A step is a pick (its `prompt`, and the workers an earlier attempt `tried`), the
 end of an earlier pick's request (`complete`, by the pick's number among the row's picks), new loads, new states,
 new reports, or, under the index, the blocks a worker stored (`stored`) or removed (`removed`: the blocks of a
-prompt past its first `kept_blocks`). A prompt is written as runs of token ids, as on the prefix hash sheet; under
+prompt past its first `kept_blocks`). A row under an accounting time can also wait (`wait`, in milliseconds).
+A prompt is written as runs of token ids, as on the prefix hash sheet; under
 the text matcher it is carried as text, each id as four hex digits. Every prompt and every shared prefix is whole
 blocks: sixteen token ids, or sixteen characters of a text. A picked worker holds one more request. A tree is
 written at every pick: the picked worker holds the prompt from then on. The index is written by the `stored` and
@@ -175,11 +178,17 @@ the index the affinity column, every worker's own depth, and under a tree the ro
 deepest holders alone, since the gateway's tree names nobody else. Beside those rows it hands the match's two
 numbers, its size and the prompt's in the tree's own unit, which it derives from the row's prompts: token ids by
 whole blocks, and a text's characters one by one. A row under the index is replayed by the replay's own count of
-the blocks each worker stored. The replay builds a row's profile from the crate's `cache_aware` preset.
+the blocks each worker stored. A row under an accounting time is replayed by the engine over a gateway's worker
+objects and the index of cache events its host lends: the engine writes its own record of sent prefixes as each
+dispatch is said. The policy dates a booking by the system clock, so the recorder sleeps through a `wait`, and
+the replay moves its own clock by it. A row's time is a minute, or twenty milliseconds under a wait of sixty.
+A row under the uncached credit runs over those worker objects too: the host that holds a request's decision
+says at the dispatch what the request's worker holds of the prompt.
+The replay builds a row's profile from the crate's `cache_aware` preset.
 It sets on the preset each number of the row's configuration that differs from the gateway's command line
 default, and a tree row names its source. So a row recorded under those defaults asks the preset as it is named.
-A row's selection temperature and its overlap decay are set on the preset's `prefix-affinity` stage, where
-the gateway's settings write them.
+A row's selection temperature, its overlap decay, its accounting time and its uncached credit are set on the
+preset's `prefix-affinity` stage, where the gateway's settings write them.
 The sheet records none of these yet: the hash index, a cache namespace, a pool over 32 workers, the trees'
 eviction, a prompt that ends inside a block, a worker that leaves, and the warm-up slice with its diversion (every
 worker of a row is as young as the row, and no index holds a thousand blocks).
@@ -425,7 +434,7 @@ pool, which is the pool's order and no rule of the policy.
   for share and rotation for rotation: every set of a round's requests whose recorded workers go round one
   rotation goes round the same rotation in the replay, from whichever of its workers it starts at.
 
-The rows of `sticky_override.json` are sequence rows and four drawn rows in the manual sheet's shape, taken through
+The rows of `sticky_override.json` are sequence rows and five drawn rows in the manual sheet's shape, taken through
 the routing-key override: the policy registry's own selection with the override on. A row names the policy under
 the override (`policy`) and the sticky map's assignment mode (`assignment`). Each worker has the requests the router
 holds on it and the routing keys with a request in flight on it. A step is a pick (the request's routing key, if it
@@ -434,7 +443,9 @@ for every worker (`loads`), or the requests of one key in flight on every worker
 the override's cap reads. No row states the cap: it is the gateway's own, two requests of the key on its worker,
 and the rows at one request and at two hold it. No pick moves a count: the counts move by the row's steps alone.
 Under `delegate` a sequence row runs power of two over two workers with no load report, so the policy compares
-both by their requests in flight and draws nothing.
+both by their requests in flight and draws nothing. A round robin row holds requests alone, each run from a
+fresh registry, so its rotation starts at the list's first worker. A cache-aware row states no prompt: no worker
+holds a prefix of its request, and the policy places it by the requests in flight.
 
 ## The sheets
 
@@ -463,8 +474,8 @@ directory. The sha256 is of the file as committed.
 | `media_refs.json` | media by reference and pixel media: the workers that process references, the pipeline a plan pins, the workers that apply per-item hints, the vision encoder, and each refusal where a demand leaves nobody | `4b858cc724bf9ded3b911a4b39c83db0229b78ec` | 12 demand rows | `2ee017f01ab252b600bc7d4b2d43762aa47703cbbf2d55bf16e20163572c6c92` | `classic_hard_demand_rows.rs` |
 | `context_window.json` | the context window: the input and the completion budget each against the window, a scoring position, an unknown window, the widest window a refusal names | `a4935a5acd15151641b1988e234016a95fd172da` | 8 demand rows | `bf49bf479afab2621fa118ea07c35ff21cbbd0b06dcb499fa1d1318bd60e0f62` | `classic_hard_demand_rows.rs` |
 | `constraint_decider.json` | the constraint's decider on a retry: the workers that decide a constraint as the first attempt's worker did, and the pool's answer where none is left | `a4935a5acd15151641b1988e234016a95fd172da` | 5 demand rows | `5008922d28db1276f4a202de44b24935b8f10fe8d3581a0e9483d597358493c0` | `classic_hard_demand_rows.rs` |
-| `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes, a selection temperature over holders of one depth and of several, an overlap decay over holders with a backlog | `c980fab8e689d8286ee55d6932b0669c2b4c46b1` | 46: 40 sequence, 6 drawn | `a653cc26b832941ac4adbede00283e0e16d6cfcad90c7362399e347d971cfae2` | `classic_cache_aware_rows.rs` |
-| `sticky_override.json` | the routing-key override over a policy that reads no key: a pin under the cap and under its model, a key seen first under the map's modes and under `delegate`, each pin order after a failover, and at the cap a pin that follows, a pick on the pinned worker again, a pick on a worker at the cap, every worker at the cap, no other worker routable | `26f90083091e4dd791420febd88beda3bef3faac` | 18: 14 sequence, 4 drawn | `d74b5e3c8a31b4f1c8cd55cef5629acad0659658c830d937f94b056e9580562b` | `classic_sticky_override_rows.rs` |
+| `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes, a selection temperature over holders of one depth and of several, an overlap decay over holders with a backlog, an accounting time over a dispatch no worker reported yet, the uncached credit over a holder of the whole prompt, a holder of a part of it and a spill | `0b32fe727eb9b43098f64b29c3a001b03de9ac15` | 59: 53 sequence, 6 drawn | `4bcbac1bd76c60984011952bc6dc1daa593b77528f542865baab20a48a0e9616` | `classic_cache_aware_rows.rs` |
+| `sticky_override.json` | the routing-key override over a policy that reads no key: a pin under the cap and under its model, a key seen first under the map's modes and under `delegate`, each pin order after a failover, and at the cap a pin that follows, a pick on the pinned worker again, a pick on a worker at the cap, every worker at the cap, no other worker routable; a request with no key beside a pinned key under `delegate`, over round robin, random, power of two and cache-aware | `c75b44dee16c6b1d7c1f070be1494e96923ec12b` | 22: 17 sequence, 5 drawn | `033535cbd1d5e450d841c742178a9ebbf0db917b4cf768c38797f8cd74db6d54` | `classic_sticky_override_rows.rs` |
 | `ruled_turns.json` | round robin under a request's own rule: ruled requests in a row, a rule that refuses the first worker and one that refuses the last, plain requests beside a ruled one, a rule that takes every worker, two rules, a rule that takes one worker, a rule over five workers | `dff3ce8ab0dd005f17cba68aa4a6f5442395e775` | 8 turn rows | `065e14bee0a0d9ab163ab5fe5ca8dbff2b0861c4cff94250fbffed94095c55de` | `classic_ruled_turn_rows.rs` |
 
 ## Recording
@@ -633,8 +644,14 @@ fails once the reason no longer holds.
   no key and is placed as one with nothing to hash, on the fewest requests
   (`a-ten-token-prompt-keeps-its-key-s-worker-over-the-fewest-requests`). The other 45 rows replay.
 - `bucket.json`: none. All 19 rows replay.
-- `cache_aware.json`: none. All 46 rows replay.
-- `sticky_override.json`: none. All 18 rows replay.
+- `cache_aware.json`: one row is decided apart, and the replay names it with the outcome the crate gives. Under
+  the uncached credit the gateway books a remainder for a pick among the deepest holders its count gate keeps,
+  and the whole prompt for every other pick. The crate counts a send by what its worker holds of the prompt,
+  by the decision's own statement, after a spill too
+  (`events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt`). The other 58 rows replay.
+- `sticky_override.json`: none. All 22 rows replay. The six rows with a request that carries no key replay a
+  second time through the one call of a host in process, over worker objects. The round robin row is held to
+  its recorded turns from the row's own first pick: a rotation starts where its policy first sights its list.
 - `minimum_tokens.json`: none through the load monitor's rank cache. All 18 rows replay there, rank for rank.
   A row records the rank the load monitor's rank cache gives a request
   on a worker that stands for several ranks: an answer of the host's own code, asked after the pick. The crate's

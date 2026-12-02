@@ -2257,6 +2257,62 @@ fn under_a_temperature_a_sampled_decision_weighs_every_holder_on_either_road() {
     }
 }
 
+/// Under an accounting time the cache-aware preset keeps its sample of
+/// sixteen, and its decision behind the draw leads as the whole pass
+/// does. The index names two holders, at two blocks and at one. The record
+/// names a third worker at three blocks: under the share a predicted
+/// placement must clear with no time, and counted at any share under one.
+/// Three holders are fewer than the sample, so the decision draws its rows
+/// first and each holder joins them. The recorded worker leads there and
+/// on the whole pass, whether the draw reached its row or not. Named one
+/// holder more than the sample the request is read whole, to the same
+/// lead. With no time the deeper holder of the index leads on both roads.
+#[test]
+fn under_an_accounting_time_a_sampled_decision_leads_as_the_whole_pass_does() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let cache_aware = |time: Option<u64>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset");
+        let profile = document.profiles.get_mut("cache_aware");
+        for stage in &mut profile.expect("the preset's profile").score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.accounting_ttl_ms = time;
+            }
+        }
+        document.validate().expect("the document validates")
+    };
+    let recorded = crate::engine::AffinityHolder {
+        row: 40,
+        overlap_blocks: 0,
+        predicted_blocks: 3,
+    };
+    let few = [holding(20, 2), holding(30, 1), recorded];
+    let many: Vec<crate::engine::AffinityHolder> = (0..16)
+        .map(|row| holding(row, 1 + row % 2))
+        .chain([recorded])
+        .collect();
+    let pool = pool_of(64, |_| false);
+    for (time, leads) in [(Some(200), 40), (None, 20)] {
+        let engine = cache_aware(time);
+        assert_eq!(engine.sample_for("m", Phase::Single), 16, "{time:?}");
+        let cap = if time.is_some() { u32::MAX } else { 16 };
+        assert_eq!(engine.affinity_rows_cap("m", Phase::Single), cap);
+        for seed in 0..200 {
+            let within = naming(seed, &few);
+            let got = drawn(&engine, &within, &pool);
+            assert!(got.trace().drew_first(), "{time:?}, seed {seed}");
+            assert_eq!(lead(&got), Some(leads), "{time:?}, seed {seed}");
+            let whole = whole_pass(&engine, &within, &pool);
+            assert_eq!(lead(&whole), Some(leads), "{time:?}, seed {seed}");
+            if time.is_some() {
+                let got = drawn(&engine, &naming(seed, &many), &pool);
+                assert!(!got.trace().drew_first(), "seed {seed}: read whole");
+                assert_eq!(lead(&got), Some(40), "seed {seed}: read whole");
+            }
+        }
+    }
+}
+
 /// The mean in flight is the engine's to set behind a draw. A host that
 /// writes one stops a debug build, by the assertion's own words: on a
 /// pool read whole the stages would read its number for their rows'.
@@ -2297,30 +2353,132 @@ fn a_sampled_draw_stands_under_a_filter_that_refuses_half_of_the_pool() {
     assert!(got.pick().is_none());
 }
 
+/// What a read of the best scores leaves in `K` slots, each score by its
+/// bits, and the count it answers. A slot the read left alone keeps the
+/// place and the score no row has.
+fn best_bits<const K: usize>(
+    read: impl Fn(&[f32], &mut [(usize, f32); K]) -> usize,
+    scores: &[f32],
+) -> ([(usize, u32); K], usize) {
+    let mut top = [(usize::MAX, f32::NEG_INFINITY); K];
+    let len = read(scores, &mut top);
+    (top.map(|(i, score)| (i, score.to_bits())), len)
+}
+
+/// The pass's law over a list that grows, a row at a time. A row past a
+/// full list enters only where it beats the last row kept, which then
+/// leaves. It stands above each kept row it strictly beats, from the last
+/// one up, and under the first it does not.
+fn a_row_at_a_time<const K: usize>(scores: &[f32], top: &mut [(usize, f32); K]) -> usize {
+    let mut kept: Vec<(usize, f32)> = Vec::with_capacity(K);
+    for (i, &score) in scores.iter().enumerate() {
+        if kept.len() == K {
+            if score <= kept[K - 1].1 {
+                continue;
+            }
+            kept.pop();
+        }
+        let mut at = kept.len();
+        while at > 0 && score > kept[at - 1].1 {
+            at -= 1;
+        }
+        kept.insert(at, (i, score));
+    }
+    top[..kept.len()].copy_from_slice(&kept);
+    kept.len()
+}
+
+/// The pass keeps the rows a read of one row at a time keeps, slot for
+/// slot and score for score by its bits, under the trace's count of slots
+/// and the ranked push's five. The lists are of every length around those
+/// counts and far past them, with ties, scores under zero and scores
+/// without an order. They rise, fall and stand level, and one row that
+/// differs stands at each place of a level list.
+#[test]
+fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
+    fn held<const K: usize>(scores: &[f32]) {
+        assert_eq!(
+            best_bits(top_pass::<K>, scores),
+            best_bits(a_row_at_a_time::<K>, scores),
+            "{K} slots over {scores:?}"
+        );
+    }
+    fn held_at_every_count(scores: &[f32]) {
+        held::<1>(scores);
+        held::<TRACE_TOP>(scores);
+        held::<5>(scores);
+    }
+    let values = [
+        0.0f32,
+        -0.0,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        1.0,
+        -1.0e-40,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize
+    };
+    for round in 0..3_000usize {
+        // Every tenth list is long: most of its rows beat nobody kept.
+        let rows = if round % 10 == 9 {
+            64 + next() % 600
+        } else {
+            round % 41
+        };
+        // Every third list holds three values alone, so its ties run
+        // long. Of the others every second holds no score without an
+        // order.
+        let among = if round % 3 == 0 {
+            3
+        } else {
+            values.len() - round % 2
+        };
+        let scores: Vec<f32> = (0..rows).map(|_| values[next() % among]).collect();
+        held_at_every_count(&scores);
+    }
+    for rows in [0usize, 1, 4, 5, 6, 7, 8, 9, 16, 17, 64, 512] {
+        // Rising, every row enters. Falling, none behind the slots does.
+        let rising: Vec<f32> = (0..rows).map(|row| row as f32).collect();
+        let falling: Vec<f32> = rising.iter().rev().copied().collect();
+        held_at_every_count(&rising);
+        held_at_every_count(&falling);
+        held_at_every_count(&vec![0.5; rows]);
+        for place in 0..rows.min(40) {
+            for odd in [1.0f32, 0.25, f32::NAN] {
+                let mut scores = vec![0.5f32; rows];
+                scores[place] = odd;
+                held_at_every_count(&scores);
+            }
+        }
+    }
+}
+
 /// A draw's read of the best scores is the whole pass's, slot for slot:
 /// ties, scores under zero, scores without an order and every count of
 /// rows around the count kept. The keys' own read is held to the pass's
 /// at every count, under the count a draw reads by keys too.
 #[test]
 fn the_best_scores_of_a_draw_are_the_best_scores_of_a_pass() {
-    fn bits<const K: usize>(
-        read: impl Fn(&[f32], &mut [(usize, f32); K]) -> usize,
-        scores: &[f32],
-    ) -> ([(usize, u32); K], usize) {
-        let mut top = [(usize::MAX, f32::NEG_INFINITY); K];
-        let len = read(scores, &mut top);
-        (top.map(|(i, score)| (i, score.to_bits())), len)
-    }
     fn held<const K: usize>(scores: &[f32]) {
         assert_eq!(
-            bits(top_drawn::<K>, scores),
-            bits(top_pass::<K>, scores),
+            best_bits(top_drawn::<K>, scores),
+            best_bits(top_pass::<K>, scores),
             "{scores:?}"
         );
         if !scores.iter().any(|score| score.is_nan()) {
             assert_eq!(
-                bits(top_keyed::<K>, scores),
-                bits(top_pass::<K>, scores),
+                best_bits(top_keyed::<K>, scores),
+                best_bits(top_pass::<K>, scores),
                 "{scores:?}"
             );
         }
