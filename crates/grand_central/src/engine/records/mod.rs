@@ -735,6 +735,19 @@ impl Reported {
     }
 }
 
+/// One cut of a list: the rows that carry every label selector of one
+/// mask a binding of the records' document holds its workers to.
+#[derive(Debug)]
+struct Cut {
+    mask: u64,
+    /// The positions of the rows that carry the mask, ascending
+    /// ([`PoolRecords::carrying_among`]).
+    places: Box<[u32]>,
+    /// The rotation key of the set of those rows ([`RoundRobin::set_key`]),
+    /// made with the cut ([`PoolRecords::cut_at`]).
+    key: u64,
+}
+
 /// The rows a list holds, as one decision read the slot: held for the
 /// decision through the calling thread's own protection, with no lock and
 /// no write another thread reads.
@@ -776,11 +789,11 @@ pub struct PoolRecords {
     /// ([`Self::place_of`]). Empty where two rows of the list carry one
     /// id.
     places: Box<[(WorkerId, u32)]>,
-    /// The positions of the rows that carry each mask of label selectors a
-    /// binding of the records' document holds its workers to, ascending
-    /// ([`Self::carrying_among`]): cut once a list, here. Empty under a
-    /// document that holds no binding to labels.
-    carrying: Box<[(u64, Box<[u32]>)]>,
+    /// The list's cut for each mask of label selectors a binding of the
+    /// records' document holds its workers to ([`Cut`]), in the order of
+    /// the document's masks: cut once a list, here. Empty under a document
+    /// that holds no binding to labels.
+    carrying: Box<[Cut]>,
     /// The positions of the pool's rows engine after engine, and each
     /// engine's end among them ([`Engines::new`]). Both empty where no
     /// engine of the pool holds several rows.
@@ -968,7 +981,9 @@ impl PoolRecords {
         let carrying = spec.engine().label_masks().into_iter().map(|mask| {
             let carries = |row: &&Candidate| row.labels & mask == mask;
             let rows = fixed.iter().filter(carries).map(|row| row.position);
-            (mask, rows.collect())
+            let places: Box<[u32]> = rows.collect();
+            let key = RoundRobin::set_key(&fixed, &places);
+            Cut { mask, places, key }
         });
         let carrying = carrying.collect();
         let number = clock.next_pool();
@@ -1296,8 +1311,8 @@ impl PoolRecords {
         among: Option<&[u32]>,
         kept: &'a mut Vec<u32>,
     ) -> &'a [u32] {
-        let cut = self.carrying.iter().find(|(held, _)| *held == mask);
-        let cut: &[u32] = cut.map_or(&[], |(_, places)| places);
+        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
+        let cut: &[u32] = cut.map_or(&[], |cut| &cut.places);
         let Some(among) = among else {
             return cut;
         };
@@ -1305,6 +1320,18 @@ impl PoolRecords {
         let of_the_cut = |place: &u32| cut.binary_search(place).is_ok();
         kept.extend(among.iter().copied().filter(of_the_cut));
         kept
+    }
+
+    /// The list's own cut at `at`, ascending: the places whose worker
+    /// carries every label selector of one mask, the one at that place
+    /// among the document's masks ([`Engine::label_masks`]). The cuts are
+    /// made in that order, once a list. With it, the rotation key of the
+    /// set of the cut's every row: the key a whole decision held to the
+    /// cut turns by where it keeps every row of it. `None` past the last
+    /// mask.
+    pub(crate) fn cut_at(&self, at: u8) -> Option<(&[u32], u64)> {
+        let cut = self.carrying.get(usize::from(at))?;
+        Some((&cut.places, cut.key))
     }
 
     /// The generation of the document the records were read under. Records
