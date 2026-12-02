@@ -247,6 +247,8 @@ impl InProcess {
 
 At its turn the request is placed again by the same call, with a new field `PlaceRequest::ticket` set. No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads.
 
+The two shed names, `admission` and `admission-closed`, become public constants among the names the engine keeps for its own refusals, as `binding` is. So a spec that names a host's own stage of either name is refused from then on. That is this design's fourth break, beside the oldest protocol number, the frame's new case and the request's new field. A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
+
 ## Under a controller
 
 **The controller keeps one order and one room for every gateway.** Its lines read its own load monitor and its own tally, which holds the sends it decided. A request that a gateway places by itself tells the controller no send. It reaches a line at the workers' next report. `share` is not read there.
@@ -262,6 +264,7 @@ At its turn the request is placed again by the same call, with a new field `Plac
 
 - A controller issues no ticket over an older session. It sheds the request where it would hold it, as at the cap.
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
+- A gateway behind its own close gives up a ticket that its controller still answers, and refuses that request as it refuses the held ones.
 - Tickets are not replicated. A ticket's number holds the term that minted it, as a lease's id does.
 - A turn that no ask follows within a lease's dispatch deadline ends as abandoned. The controller frees its booking, and a later ask with that ticket is a new arrival.
 - Each new word adds to a generated public type. A host that matches the controller's frame whole, or writes a `DecideRequest` as a literal, builds again.
@@ -397,7 +400,7 @@ The cells to count, head against parent:
 13. Each default: `mode: log-only`, `priority: { max: -1 }`, `headroom: 0`, `reopen: 0.9` and `share: 1`. Recommended: these. The longest wait, the cap and the retry range have none: they are an operator's promises.
 14. The HTTP answer of a full hold and of a wait that ran out. Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`. The gateway's own queues answer 503 at a timeout.
 15. The answer to a held request at a shutdown, and to one refused behind the close. Main answers a request that waits at its drain's end 503, `server_shutting_down`. Recommended: that answer, sent at the close with `Retry-After`. A code of the hold's own gives one event two answers.
-16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees). Recommended: all of them, the series read at a scrape. The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted.
+16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees). Recommended: all of them, the series read at a scrape. The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted: decision 24 has their cost.
 17. A `model` label on the two line gauges. Recommended: yes. Without it a binding of many models shows no one pool. The cost: the crate's first model label, and a series for each model.
 18. The start refuses a holding spec beside `--priority-scheduler-enabled`. Recommended: yes.
 19. The start refuses a `max_held` that is not under `--max-concurrent-requests`. Recommended: yes.
@@ -405,6 +408,7 @@ The cells to count, head against parent:
 21. The first-token clock of a held request. Recommended: it starts at the turn, and the wait has its own series.
 22. A new flag. Recommended: none. The spec switches the step.
 23. The crate's new public names: the sketch's, and the block's schema types. Recommended: settle each at its piece's review.
+24. The two shed names join the engine's kept names, as `binding` is. Recommended: yes: the gateway answers by the name alone. The cost: a spec that names a host's own stage of either name is refused. The other road is a shed reason of the hold's own.
 
 ## Build order
 
