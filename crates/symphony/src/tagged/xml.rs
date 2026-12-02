@@ -34,6 +34,21 @@ use crate::{
     Declared,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`substance`] was asked about: what an element's first text costs, for a test
+    /// to count.
+    pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `text` holds anything but whitespace: what an element's first text is asked, piece by
+/// piece. A test counts the bytes asked.
+fn substance(text: &str) -> bool {
+    #[cfg(test)]
+    ASKED.with(|asked| asked.set(asked.get() + text.len()));
+    !text.trim().is_empty()
+}
+
 /// The nesting the arguments may reach, the arguments object counted: the prefix parser's bound
 /// ([`PartialJson::DEFAULT_MAX_DEPTH`]), which the JSON syntax's judge applies, so that the
 /// fragments of a call stay a prefix that parser takes, whichever syntax wrote them. An element
@@ -651,10 +666,11 @@ impl Assembler {
             Some(Shape::Leaf(_)) => self.leaf_text(text, out),
             Some(Shape::Open) => {
                 // The element's first text: whitespace alone is held, since a child tag may still
-                // follow; anything else makes the element a leaf, the whitespace part of it.
+                // follow; anything else makes the element a leaf, the whitespace part of it. What
+                // is held is whitespace alone, so this piece alone says whether substance came.
                 self.value.push_str(&text);
                 self.carried.push_str(&text);
-                if !self.value.trim().is_empty() {
+                if substance(&text) {
                     self.become_leaf(declared, out);
                 }
             }
