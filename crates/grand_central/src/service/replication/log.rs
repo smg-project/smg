@@ -105,6 +105,12 @@ struct Kept {
     /// event the ring let go, the place of a restart, or the place before
     /// every write.
     floor: Position,
+    /// The number the ring's line of places started at: the place before
+    /// every write, or the place of the last restart. The line passed
+    /// every number from it up to the floor's, and the ring let each go
+    /// ([`Log::passed`]).
+    #[cfg(feature = "controller")]
+    since: u64,
 }
 
 impl Kept {
@@ -112,6 +118,8 @@ impl Kept {
         Self {
             events: VecDeque::with_capacity(capacity),
             floor: Position::default(),
+            #[cfg(feature = "controller")]
+            since: 0,
         }
     }
 
@@ -162,6 +170,10 @@ impl Kept {
     fn restart(&mut self, at: Position) {
         self.events.clear();
         self.floor = at;
+        #[cfg(feature = "controller")]
+        {
+            self.since = at.seq;
+        }
     }
 }
 
@@ -529,6 +541,24 @@ impl Log {
                 .checked_sub(head.seq)
                 .and_then(|ahead| usize::try_from(ahead).ok())
                 .is_some_and(|ahead| (1..=self.watched).contains(&ahead))
+    }
+
+    /// Whether this log's own line of places passed `at` and the ring
+    /// retains it no more: a place under a term, numbered from where the
+    /// line started up to the ring's floor. The line starts at the place
+    /// before every write, and again at a restart's place: what the log
+    /// numbered before a restart is no part of it. A reader at a passed
+    /// place followed this history and fell behind the ring. A place
+    /// before the line's start, past the head or under no term is not one:
+    /// it may be another history's, and a place the log cannot tell reads
+    /// as that. A place of another run whose number falls inside the
+    /// passed range reads as passed: its odds are that range over the
+    /// places a run's start is drawn from. A controller's watch asks it,
+    /// and no other build of the crate.
+    #[cfg(feature = "controller")]
+    pub(crate) fn passed(&self, at: Position) -> bool {
+        let ring = self.ring.lock();
+        at.term != 0 && (ring.watched.since..ring.watched.floor.seq).contains(&at.seq)
     }
 
     /// The writes after `after`, oldest first, into `out` (cleared first):

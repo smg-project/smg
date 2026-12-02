@@ -82,6 +82,7 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 
 - Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
 - It answers each request `Busy` with no reason, and the request's gateway decides it.
+- A leader that answers so while its worker list is unproven counts under no cause. `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
 
 **`smg_policy_faults_total`.** This is the family an embedded gateway publishes.
 

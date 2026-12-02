@@ -960,13 +960,13 @@ async fn a_client_identity_that_is_no_pem_is_refused_at_the_bind() -> Result<(),
 
 /// A controller over `file`'s source that leads, served on `gateway`
 /// where one is given, in `served` until its stop is sent: the address of
-/// its gateway listener, and its stop.
+/// its gateway listener, its store and its stop.
 #[cfg(feature = "follower")]
 async fn leading_over(
     file: &ManifestFile,
     gateway: Option<std::net::SocketAddr>,
     served: &mut JoinSet<()>,
-) -> Result<(std::net::SocketAddr, oneshot::Sender<()>), Box<dyn Error>> {
+) -> Result<(std::net::SocketAddr, Arc<MemoryStore>, oneshot::Sender<()>), Box<dyn Error>> {
     use crate::service::controller::{Scope, State};
 
     let mut config = valid();
@@ -978,6 +978,7 @@ async fn leading_over(
     controller.identity_as_told("gateway")?;
     let address = controller.addresses().of(Scope::Gateway);
     let address = address.ok_or("no gateway listener")?;
+    let store = controller.store();
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel();
     served.spawn(async move {
@@ -987,17 +988,23 @@ async fn leading_over(
         ended.await.expect("the serve");
     });
     assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-    Ok((address, stop))
+    Ok((address, store, stop))
 }
 
-/// A controller that starts again hands its gateways ready rows. A
-/// gateway's keeper follows a controller over a source that names one
-/// engine, and the worker's row is ready at its registration's end, with
-/// its checks on. The controller stops, and another run starts on its
-/// address with an empty store. The keeper is told to start again and
-/// takes the new run's list: the worker's row of that run, under another
-/// id, ready too. Neither row waits for a probe's second pass, which comes
-/// one check interval behind a registration: 60 seconds by default.
+/// A controller that starts again hands its gateways ready rows, and no
+/// list short of them. A gateway's keeper follows a controller over a
+/// source that names one engine, and the worker's row is ready at its
+/// registration's end, with its checks on. The controller stops, and
+/// another run starts on its address with an empty store, over a source
+/// that names no worker yet. The keeper resumes there from the first
+/// run's place and is held: the new run's list is unproven. The source
+/// then names the engine. The new run registers it, reads its rows
+/// proven for the settle time and tells the keeper to start again, and
+/// the keeper takes that list in one turn: the worker's row of that run,
+/// under another id, ready too. No read of the keeper's store between
+/// the two runs finds the worker's row gone or unready. Neither row
+/// waits for a probe's second pass, which comes one check interval
+/// behind a registration: 60 seconds by default.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Result<(), Box<dyn Error>>
@@ -1013,7 +1020,7 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     let file = ManifestFile(tempfile::tempdir()?);
     file.publish(&[url.as_str()])?;
     let mut served = JoinSet::new();
-    let (address, stop) = leading_over(&file, None, &mut served).await?;
+    let (address, _, stop) = leading_over(&file, None, &mut served).await?;
 
     let followed = Arc::new(MemoryStore::new());
     let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
@@ -1030,13 +1037,32 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     let _ = stop.send(());
     let ended = time::timeout(WAIT, served.join_next()).await?;
     ended.ok_or("no served controller")??;
-    let (_, stop) = leading_over(&file, Some(address), &mut served).await?;
-    let second = until(SERVED, || ready().filter(|row| row.id != first.id)).await;
+    file.publish(&[])?;
+    let (_, run, stop) = leading_over(&file, Some(address), &mut served).await?;
+    // Each read from here finds the worker's row, ready, or is counted.
+    let mut gaps = 0;
+    let mut kept = || {
+        let row = ready();
+        gaps += usize::from(row.is_none());
+        row
+    };
+    // The keeper's resumed watch is the first that the new run holds:
+    // from there that run decides nothing.
+    let held = until(SERVED, || {
+        kept();
+        run.decides_nothing(Instant::now()).then_some(())
+    })
+    .await;
+    file.publish(&[url.as_str()])?;
+    let second = until(SERVED, || kept().filter(|row| row.id != first.id)).await;
     keeper.stop().await;
     let _ = stop.send(());
     let ended = time::timeout(WAIT, served.join_next()).await?;
     ended.ok_or("no served controller")??;
+    held.ok_or("the second run did not hold the keeper's watch in time")?;
     let second = second.ok_or("the second run's row was not ready in time")?;
     assert_eq!(second.facts.key, url);
+    assert_eq!(gaps, 0, "a read found the worker's row gone or unready");
+    assert!(!run.decides_nothing(Instant::now()), "the list is proven");
     Ok(())
 }

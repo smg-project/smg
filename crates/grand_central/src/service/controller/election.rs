@@ -1004,6 +1004,13 @@ fn report(
     match tick {
         TickOutcome::Acquired { term } => {
             following.clear();
+            // The list this take leads with: the replica's first take
+            // bears it, unproven over no row in its store and proven over
+            // a row, and a later take turns nothing
+            // ([`MemoryStore::lead_taken`]). It is read ahead of the
+            // term's rise: no row is written under the term until then,
+            // so a row the first read finds is a leader's before this one.
+            store.lead_taken(Instant::now());
             store.set_term(*term);
             // The take started no term in the store's log.
             followed = store.followed();

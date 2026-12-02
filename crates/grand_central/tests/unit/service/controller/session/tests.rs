@@ -637,6 +637,80 @@ async fn the_floors_word_logs_one_line_a_rising_floor() {
     );
 }
 
+/// A gateway's floor leaves a fresh leader's list unproven. The
+/// election's own thread takes the first lead over no row, which starts
+/// the list unproven. A gateway that remembers a term of the run before
+/// says it at its `Hello`: the leader leaves the lease and takes it again
+/// above the floor. That take proved no row: the word and its first bound
+/// stand, and the gateway's watch, which resumes from a position of the
+/// run before, is held under the new term.
+#[tokio::test]
+async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven() {
+    /// Waits until the store of `shared` entered `term` and its replica
+    /// leads under it: the take's report tells the store the take, then
+    /// its term.
+    async fn leads_under(shared: &Shared, store: &MemoryStore, term: u64) {
+        let begun = Instant::now();
+        while store.term() != term || shared.leading(Instant::now()) != Some(term) {
+            let waited = begun.elapsed();
+            assert!(waited < Duration::from_secs(5), "no lead under {term}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    let Bed {
+        elector,
+        standing,
+        shared,
+        store,
+        addr,
+        _serving,
+    } = bed(PATIENT).await;
+    let mut running = shared.elect(elector, standing).expect("a thread");
+    leads_under(&shared, &store, 1).await;
+    let first = Instant::now();
+    assert!(store.list_unproven(first), "the first take found no row");
+
+    let mut session = open(addr).await;
+    let mut high = hello(GATEWAY);
+    high.term_floor = 5;
+    session.send(high).await;
+    let refusal = "the gateway's term floor 5 is above this controller's term 1";
+    assert_eq!(
+        session.status().await,
+        (Code::FailedPrecondition, refusal.to_owned())
+    );
+    leads_under(&shared, &store, 6).await;
+    // The word stands, and its bound is the first take's: that take came
+    // ahead of `first`.
+    assert!(store.list_unproven(Instant::now()), "a take proved no row");
+    assert!(!store.list_unproven(first + MemoryStore::UNPROVEN_FOR));
+
+    let channel = Channel::from_shared(format!("http://{addr}"))
+        .expect("a uri")
+        .connect()
+        .await
+        .expect("the listener accepts");
+    let mut resumed = Request::new(proto::WatchWorkersRequest {
+        resume_seq: 1_000,
+        resume_term: 5,
+        ..Default::default()
+    });
+    resumed
+        .metadata_mut()
+        .insert(ENTRY, GATEWAY.parse().expect("an ASCII value"));
+    let mut client = GrandCentralClient::new(channel);
+    let opened = client.watch_workers(resumed).await;
+    let mut watch = opened.expect("the watch opens").into_inner();
+    let heard = timeout(Duration::from_millis(200), watch.message()).await;
+    assert!(heard.is_err(), "a held watch tells nothing: {heard:?}");
+
+    running.stop();
+    timeout(Duration::from_secs(20), running.ended())
+        .await
+        .expect("the election thread ends within 20 s of its stop");
+}
+
 /// The floors one process says spend a budget of terms. Fifteen of
 /// the whole believed range fit, each above the term the one before it
 /// left and each with its take's term. The sixteenth is past the

@@ -231,3 +231,88 @@ async fn a_decision_whose_budget_ended_while_it_was_made_leaves_as_busy_and_is_c
     assert_eq!(bed.counts.outlasted.load(Ordering::Relaxed), 2);
     assert_eq!(bed.script.readers.lock().len(), 7);
 }
+
+/// The bed most cases stand on, as a controller's fresh run stands: the
+/// replica took its first lead over a store with no row, which leaves its
+/// list unproven, and its fleet registered behind the take.
+fn unproven(steps: impl IntoIterator<Item = Step>) -> Bed {
+    let journaled = journaled_at(&LeasePlace::Process, 0, 2);
+    // The election's report tells the store a take ahead of its term.
+    journaled.0.lead_taken(Instant::now());
+    bed_over(journaled, Some(preset("random", 1)), true, (2, 8), steps)
+}
+
+/// A leader that holds a watch for its unproven list decides nothing
+/// until the list is proven. Each ask is answered `Busy` with no reason,
+/// counted where that reason is counted, and is issued no lease. A
+/// repeat's word still ends the lease its first ask was issued. An ask
+/// ahead of the first held watch is decided, and so is one behind the
+/// proof.
+#[tokio::test]
+async fn a_leader_that_holds_a_watch_for_its_unproven_list_answers_busy_until_it_is_proven() {
+    let mut bed = unproven([]);
+    let unspecified = |bed: &Bed| bed.counts.busy[0].load(Ordering::Relaxed);
+    let answer = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    // The leader holds its first watch: the word turns.
+    assert!(bed.store.holds_watch(bed.script.taken));
+    for id in [2, 3] {
+        let answer = bed.ask(frame(id, 1)).await;
+        assert_eq!(busy(&answer), Reason::Unspecified);
+        assert_eq!((answer.request_id.as_slice(), answer.term), (&[id][..], 1));
+    }
+    assert_eq!((unspecified(&bed), bed.store.live(GATEWAY)), (2, 1));
+    // The first ask's answer never arrived. Its gateway asks again: the
+    // lease ends, and the repeat is answered as the others.
+    let answer = bed.ask(again(frame(1, 1))).await;
+    assert_eq!(busy(&answer), Reason::Unspecified);
+    assert_eq!((asked_again(&bed), bed.store.live(GATEWAY)), ([0, 1], 0));
+    // The list is proven: the next ask is decided.
+    bed.store.list_proven();
+    let answer = bed.ask(frame(4, 1)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    assert_eq!((unspecified(&bed), bed.store.live(GATEWAY)), (3, 1));
+}
+
+/// The bound ends the hold at a decider's own read: an ask taken at the
+/// bound is decided, and nothing turned the word for it.
+#[tokio::test]
+async fn an_ask_taken_at_the_bound_of_an_unproven_list_is_decided_and_nothing_turned_the_word() {
+    let minute = Duration::from_secs(60);
+    let bound = MemoryStore::UNPROVEN_FOR;
+    let mut bed = unproven([Step::At(minute), Step::At(bound)]);
+    assert!(bed.store.holds_watch(bed.script.taken));
+    assert_eq!(bed.submit_at(frame(1, 1), GATEWAY, minute), None);
+    assert_eq!(busy(&bed.answer().await), Reason::Unspecified);
+    assert_eq!(bed.submit_at(frame(2, 1), GATEWAY, bound), None);
+    let answer = bed.answer().await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    // The word stands as the hold left it: a read inside the bound is
+    // still answered by it.
+    assert!(bed.store.decides_nothing(bed.script.taken + minute));
+}
+
+/// A lead that ends under the hold keeps the word. The replica says that
+/// it does not lead, ahead of the word. Its next take turns nothing: a
+/// lead given up and taken again proved no row. An ask under the new term
+/// is answered `Busy` with no reason still, and is decided once the list
+/// is proven.
+#[tokio::test]
+async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
+    let mut bed = unproven([]);
+    assert!(bed.store.holds_watch(bed.script.taken));
+    assert!(bed.elector.release().expect("the release"));
+    assert_eq!(busy(&bed.ask(frame(1, 1)).await), Reason::NotLeader);
+    let tick = bed.elector.tick(bed.script.taken).expect("the take");
+    assert_eq!(tick, TickOutcome::Acquired { term: 2 });
+    // The election's report tells the store each take, then its term.
+    bed.store.lead_taken(bed.script.taken);
+    bed.store.set_term(2);
+    let answer = bed.ask(frame(2, 1)).await;
+    assert_eq!((busy(&answer), answer.term), (Reason::Unspecified, 2));
+    bed.store.list_proven();
+    let answer = bed.ask(frame(3, 1)).await;
+    assert_eq!(answer.term, 2);
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
+}

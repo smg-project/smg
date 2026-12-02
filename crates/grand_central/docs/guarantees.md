@@ -92,6 +92,7 @@ This page says what a decision books and what the service refuses. It also cover
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 - The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
+- `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names. The side gets no lease.
 - That holds where no other reason ends the decision. A lost term, a spent budget and a decode call's lease that refuses the call can each end it first.
 - Four more answer a decode call its lease refuses: `decode_no_lease`, `decode_not_chosen`, `decode_prefill_not_held` and `decode_stands`.

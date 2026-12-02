@@ -871,6 +871,95 @@ async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
     );
 }
 
+/// A fresh run's leader decides nothing while it holds a watch of the run
+/// before. The election's own thread tells the store its first take, over
+/// no row: the list that take leads is unproven. Asks ahead of the first
+/// held watch are decided. A watcher then resumes from a place of the run
+/// before. Its stream is held, and from there each ask is answered `Busy`
+/// with no reason, also in the gap of a held stream that was cut. Once
+/// the fleet's rows have read proven for the settle time the watcher is
+/// told to start again, and the asks are decided as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_leader_decides_nothing_while_it_holds_a_watch_of_the_run_before() {
+    use crate::service::proto::worker_event::Event;
+
+    let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (store, feed) = journaled_from(&LeasePlace::Process, 9_000);
+    let shared = Shared::new(
+        ID.to_owned(),
+        ADDRESS.to_owned(),
+        &elector,
+        bed::unserved(stood),
+        bed::followed((Arc::clone(&store), feed)),
+        (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+        1,
+    );
+    let shared = Arc::new(shared.expect("the decider starts"));
+    let mut running = shared.elect(elector, standing).expect("a thread");
+    // The take's report tells the store the take, then its term: the
+    // fleet registers behind both.
+    let begun = Instant::now();
+    while store.term() == 0 {
+        assert!(begun.elapsed() < Duration::from_secs(5), "no first take");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    bed::fleet(&store, &shared.objects);
+    let applied = store.apply(bed::preset("random", 1));
+    applied.expect("above the unbound start");
+
+    let (sender, mut answers) = mpsc::channel(64);
+    let picks = |read: &[Result<u64, Reason>]| read.iter().filter(|answer| answer.is_ok()).count();
+    let busy = |read: &[Result<u64, Reason>]| {
+        let unspecified = |answer: &&Result<u64, Reason>| **answer == Err(Reason::Unspecified);
+        read.iter().filter(unspecified).count()
+    };
+    let ahead = bed::burst(&shared.deciders, &sender, &mut answers).await;
+    assert_eq!(picks(&ahead), 16, "{ahead:?}");
+
+    // A watcher of the run before: this run's log starts after 9,000.
+    let service = Service::new(vec![Scope::Gateway], Arc::clone(&shared));
+    let resume = || {
+        let after = proto::WatchWorkersRequest {
+            resume_seq: 1_000,
+            resume_term: 1,
+            ..Default::default()
+        };
+        from("gateway-a", after)
+    };
+    let opened = service.watch_workers(resume()).await;
+    let mut stream = opened.expect("opened").into_inner();
+    let heard = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+    assert!(heard.is_err(), "a held watch tells nothing: {heard:?}");
+    let held = bed::burst(&shared.deciders, &sender, &mut answers).await;
+    assert_eq!(busy(&held), 16, "{held:?}");
+    // The held stream is cut, and its watcher dials again.
+    drop(stream);
+    let gap = bed::burst(&shared.deciders, &sender, &mut answers).await;
+    assert_eq!(busy(&gap), 16, "{gap:?}");
+    let opened = service.watch_workers(resume()).await;
+    let mut stream = opened.expect("opened").into_inner();
+
+    // The fleet's rows are ready and nothing more is written: the list is
+    // proven the settle time behind the leader's first look at it.
+    let word = tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .expect("the word within the settle time and the case's room")
+        .expect("the stream is open")
+        .expect("an event, not a status");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    let behind = bed::burst(&shared.deciders, &sender, &mut answers).await;
+    assert_eq!(picks(&behind), 16, "{behind:?}");
+
+    running.stop();
+    tokio::time::timeout(Duration::from_secs(20), running.ended())
+        .await
+        .expect("the election thread ends within 20 s of its stop");
+}
+
 /// A watch hears the role's word from its open on. The word that
 /// nobody leads here, told before a take, stands until the take is
 /// told: the fence admits a watch under it, and it ends no such watch.

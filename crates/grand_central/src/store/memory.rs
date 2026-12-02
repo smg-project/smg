@@ -46,6 +46,8 @@ use crate::{
 
 mod blocks;
 #[cfg(feature = "controller")]
+mod list_proof;
+#[cfg(feature = "controller")]
 mod on_file;
 mod turn;
 
@@ -97,6 +99,10 @@ pub struct MemoryStore {
     /// for a store nobody follows. The membership writes tell through
     /// their table's own handle.
     journal: Option<Arc<dyn Journal>>,
+    /// Where the list that this store's replica leads stands
+    /// ([`list_proof`]): no take yet, unproven, holding or proven.
+    #[cfg(feature = "controller")]
+    list_word: AtomicU64,
 }
 
 /// The replicated rows at one place of the log's history, cut from a
@@ -171,6 +177,8 @@ impl MemoryStore {
             counted: OnceLock::new(),
             origin,
             journal: None,
+            #[cfg(feature = "controller")]
+            list_word: AtomicU64::new(0),
         }
     }
 
@@ -1962,8 +1970,10 @@ impl MemoryStore {
     ///
     /// The told status is the log's own word, kept beside the epoch:
     /// no copy of what a decision reads. A decision reads a
-    /// worker's status on its object. The told status has seven readers:
+    /// worker's status on its object. The told status has eight readers:
     ///
+    /// - the proof of a leader's unproven list, which asks whether a row
+    ///   is told pending (`MemoryStore::list_proof`, a controller's);
     /// - the next status event, which says the status its row moved from
     ///   ([`Self::status_told`]);
     /// - the event of a row changed in place, which carries it: a status
