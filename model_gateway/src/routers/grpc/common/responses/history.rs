@@ -10,7 +10,7 @@
 //! a conversation longer than [`MAX_CONVERSATION_HISTORY_ITEMS`] replays its
 //! newest items, from a turn boundary on.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::response::Response;
 use openai_protocol::{
@@ -566,18 +566,13 @@ async fn resolve_item_references(
     items: Vec<ResponseInputOutputItem>,
     tenant: Option<&str>,
 ) -> Result<Vec<ResponseInputOutputItem>, Response> {
-    let mut resolved: Vec<ResponseInputOutputItem> = Vec::with_capacity(items.len());
+    let mut resolved = ResolvedRows::with_capacity(items.len());
     for item in items {
         let ResponseInputOutputItem::ItemReference { id, .. } = &item else {
             resolved.push(item);
             continue;
         };
-        if let Some(found) = resolved
-            .iter()
-            .find(|candidate| input_item_id(candidate) == Some(id.as_str()))
-            .cloned()
-        {
-            resolved.push(found);
+        if resolved.push_copy_of(id) {
             continue;
         }
         let stored = storage
@@ -630,7 +625,100 @@ async fn resolve_item_references(
             }
         }
     }
-    Ok(resolved)
+    Ok(resolved.rows)
+}
+
+/// How many times over the references of one request may walk the rows
+/// resolved so far before the ids of those rows are indexed.
+const WALKS_BEFORE_ID_INDEX: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// The rows the references resolved on this thread walked to compare
+    /// their ids. A test reads it to pin where the walks end.
+    static REFERENCE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The keys the index of the ids copied for the rows pushed on this
+    /// thread. A test reads it to pin which pushes copy one.
+    static ID_KEYS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows `resolve_item_references` resolved so far. A reference finds the
+/// first row of its id by a walk from the first row, which is what a few
+/// references cost least. Once the walks of a request have read more rows
+/// than `WALKS_BEFORE_ID_INDEX` times the list holds, the ids are indexed and
+/// a reference reads one entry. The row a reference finds is the same by the
+/// walk and by the index: the first one of its id.
+struct ResolvedRows {
+    rows: Vec<ResponseInputOutputItem>,
+    /// Rows the walks read so far, one compare a row.
+    walked: usize,
+    /// Where the first row of each id stands; `None` while the walks serve.
+    first_of_id: Option<HashMap<String, usize>>,
+}
+
+impl ResolvedRows {
+    fn with_capacity(rows: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(rows),
+            walked: 0,
+            first_of_id: None,
+        }
+    }
+
+    /// Adds a row of the request or of the store. Where the index stands, the
+    /// row is noted under its id unless an earlier row has that id.
+    fn push(&mut self, row: ResponseInputOutputItem) {
+        if let Some(first_of_id) = &mut self.first_of_id {
+            if let Some(id) = input_item_id(&row) {
+                #[cfg(test)]
+                ID_KEYS_COPIED.set(ID_KEYS_COPIED.get() + 1);
+                first_of_id.entry(id.to_string()).or_insert(self.rows.len());
+            }
+        }
+        self.rows.push(row);
+    }
+
+    /// Adds a copy of the first row that has `id` and says whether one does.
+    /// That first row stays the one a reference finds, so the index of the
+    /// ids is left as it stands: the copy costs it no key and no second
+    /// look-up.
+    fn push_copy_of(&mut self, id: &str) -> bool {
+        let Some(found) = self.first_of(id).cloned() else {
+            return false;
+        };
+        self.rows.push(found);
+        true
+    }
+
+    /// The first row that has `id`, if one does.
+    fn first_of(&mut self, id: &str) -> Option<&ResponseInputOutputItem> {
+        if self.first_of_id.is_none()
+            && self.walked > WALKS_BEFORE_ID_INDEX.saturating_mul(self.rows.len())
+        {
+            let mut first_of_id = HashMap::with_capacity(self.rows.len());
+            for (at, row) in self.rows.iter().enumerate() {
+                if let Some(id) = input_item_id(row) {
+                    first_of_id.entry(id.to_string()).or_insert(at);
+                }
+            }
+            self.first_of_id = Some(first_of_id);
+        }
+        let at = match &self.first_of_id {
+            Some(first_of_id) => first_of_id.get(id).copied(),
+            None => {
+                let at = self
+                    .rows
+                    .iter()
+                    .position(|row| input_item_id(row) == Some(id));
+                let read = at.map_or(self.rows.len(), |at| at + 1);
+                self.walked += read;
+                #[cfg(test)]
+                REFERENCE_ROWS_WALKED.set(REFERENCE_ROWS_WALKED.get() + read);
+                at
+            }
+        };
+        at.and_then(|at| self.rows.get(at))
+    }
 }
 
 /// The id an input item carries, for `item_reference` resolution. Every
