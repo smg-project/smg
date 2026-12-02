@@ -382,9 +382,10 @@ impl<'a> BesideAPair<'a> {
 
     /// The later of two bindings whose profiles read who holds a prompt
     /// by rows of their own for one model's requests: the first such pair
-    /// in the document's order, by the place of its later binding. `None`
-    /// where no two stand so. `named` holds, by a profile's place, what
-    /// the rows of each profile that reads holders are named by.
+    /// in the document's order, by the place of its later binding, with
+    /// the first phase the two stand so at. `None` where no two stand so.
+    /// `named` holds, by a profile's place, what the rows of each profile
+    /// that reads holders are named by.
     ///
     /// A host keeps one table of a list's holders. The first of a model's
     /// takers whose profile reads holders names it
@@ -393,7 +394,9 @@ impl<'a> BesideAPair<'a> {
     /// profile decides reads the same table. So two bindings that share a
     /// request of a phase ([`Self::share_at`]) name there one such
     /// profile, or two that are named alike ([`HoldersNamed`]), or the
-    /// validator refuses the document.
+    /// validator refuses the document. A pair's side stands under the
+    /// rule as a binding of one profile does, by the profile its binding
+    /// resolves the side's phase to: the answer's phase says which side.
     ///
     /// A canary's profile counts for no model here. The engine takes a
     /// canary only where its profile decides over the rows named for its
@@ -406,7 +409,7 @@ impl<'a> BesideAPair<'a> {
     /// The validator asks that document this walk as it asks any: a name
     /// that would stand a second such profile for its model is one the
     /// binding cannot take.
-    pub(crate) fn second_holders(&self, named: &[Option<HoldersNamed>]) -> Option<usize> {
+    pub(crate) fn second_holders(&self, named: &[Option<HoldersNamed>]) -> Option<(usize, Phase)> {
         // The profile the binding at `at` resolves `phase` to, by its
         // place, with its words: where it reads holders.
         let reads = |at: usize, phase: Phase| {
@@ -419,13 +422,12 @@ impl<'a> BesideAPair<'a> {
             let two = reads(first, phase).zip(reads(second, phase));
             two.is_some_and(|((own, by), (other, as_named))| own != other && !by.alike(as_named))
         };
-        (0..self.bindings.len()).find(|&second| {
-            (0..second).any(|first| {
-                let shared = |&phase: &Phase| {
-                    apart(first, second, phase) && self.share_at(first, second, phase)
-                };
-                PHASES.iter().any(shared)
-            })
+        (0..self.bindings.len()).find_map(|second| {
+            let shared = |&phase: &Phase| {
+                (0..second)
+                    .any(|first| apart(first, second, phase) && self.share_at(first, second, phase))
+            };
+            PHASES.into_iter().find(shared).map(|phase| (second, phase))
         })
     }
 
@@ -720,6 +722,59 @@ impl Engine {
         None
     }
 
+    /// The profile that answers for `side` of `model`'s pair ahead of a
+    /// request, by position, where a request's facts choose among the
+    /// model's pair bindings ([`Self::side_named_by`]'s miss). Those
+    /// bindings name one decode profile, the first's
+    /// ([`Self::pair_first_taker`]). Their prefill profiles differ: the
+    /// prefill side's is the first of them that reads who holds a prompt
+    /// ([`Self::asked_holders`]), the walk a single request's table is
+    /// read by, and each such profile is named alike
+    /// ([`BesideAPair::second_holders`]). `None` under a document that
+    /// states no request field, for a model whose requests take no pair
+    /// binding, where no prefill profile of them reads holders, and for
+    /// a phase a pair has no side for.
+    #[cfg(any(test, feature = "in-process"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_side(&self, model: &str, side: Phase) -> Option<u16> {
+        if !self.matches_requests() {
+            return None;
+        }
+        let first = self.pair_first_taker(model)?;
+        match side {
+            Phase::Prefill => {
+                let (_, index, _) = self.asked_holders(model, side)?;
+                Some(index)
+            }
+            Phase::Decode => profile_index(&first.binding, side),
+            Phase::Single | Phase::Encode => None,
+        }
+    }
+
+    /// [`Self::prefill_holders`] where no one binding takes every request
+    /// of the request's model. Under a document a binding of which matches
+    /// by a fact of the request, the request is named its holders where
+    /// the prefill profile of its own binding reads them, as a single
+    /// request is ([`Self::names_holders`]): a model's pairs are decided
+    /// by more prefill profiles than one there, and a host keeps one
+    /// table of holders a list. A request another profile decides, or one
+    /// no binding takes, is named none. Under any other document no
+    /// binding names the model, and the side stands as its phase reads.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_prefill_holders(&self, facts: &RequestFacts<'_>) -> super::PrefillHolders {
+        use super::PrefillHolders::{Stated, Unnamed, Unstated};
+        if !self.matches_requests() {
+            Unstated
+        } else if self.resolves_to_holders(facts, Phase::Prefill) {
+            Stated
+        } else {
+            Unnamed
+        }
+    }
+
     /// Whether the request of `facts` is named who holds its prompt, under
     /// a document a binding of which matches by a fact of the request: a
     /// binding of the request's phase reads the holders, and the profile
@@ -745,7 +800,7 @@ impl Engine {
     #[cold]
     #[inline(never)]
     pub(crate) fn names_holders(&self, facts: &RequestFacts<'_>) -> bool {
-        self.phase_needs[slot(facts.phase)].affinity && self.resolves_to_holders(facts)
+        self.phase_needs[slot(facts.phase)].affinity && self.resolves_to_holders(facts, facts.phase)
     }
 
     /// [`Self::names_holders`] for a request whose list keeps the word of
@@ -761,14 +816,15 @@ impl Engine {
             self.phase_needs[slot(facts.phase)].affinity,
             "the list's word says a binding of the phase reads holders"
         );
-        self.resolves_to_holders(facts)
+        self.resolves_to_holders(facts, facts.phase)
     }
 
-    /// Whether the profile the request of `facts` resolves to reads who
-    /// holds a prompt by its own stages.
+    /// Whether the profile the request of `facts` resolves to at `phase`
+    /// reads who holds a prompt by its own stages. `phase` is the phase
+    /// asked: a single request's own, and the prefill's for a pair.
     #[inline(always)]
-    fn resolves_to_holders(&self, facts: &RequestFacts<'_>) -> bool {
-        self.resolve_of(facts, facts.phase)
+    fn resolves_to_holders(&self, facts: &RequestFacts<'_>, phase: Phase) -> bool {
+        self.resolve_of(facts, phase)
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
     }
 

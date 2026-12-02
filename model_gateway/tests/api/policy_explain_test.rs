@@ -951,6 +951,110 @@ async fn a_pairs_decision_is_kept_under_the_binding_its_request_takes() {
     gateway.shutdown().await;
 }
 
+/// The policy spec of the case below: two `pd-pair` bindings that take
+/// every model's requests. The first takes a request whose `x-tier` header
+/// says `gold`, and its prefill profile `held` reads who holds a prompt
+/// (`prefix-affinity`). The second takes every other request, and its
+/// prefills take turns. Both name the one decode profile, which takes
+/// turns too.
+#[expect(clippy::expect_used, reason = "test helper: failures should panic")]
+fn a_side_that_reads_holders_by_request() -> PolicySpec {
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+    let pair = pair.expect("the pair presets");
+    let mut spec = serde_json::to_value(&pair).expect("the spec serializes");
+    spec["view"]["headers"] = json!(["x-tier"]);
+    spec["profiles"]["held"] = json!({
+        "filter": ["healthy"],
+        "score": ["prefix-affinity"],
+        "pick": "best",
+    });
+    let mut gold = spec["bindings"][0].clone();
+    gold["match"] = json!({"header": {"name": "x-tier", "values": ["gold"]}});
+    gold["profiles"]["prefill"] = json!("held");
+    let bindings = spec["bindings"].as_array_mut().expect("the bindings");
+    bindings.insert(0, gold);
+    serde_json::from_value(spec).expect("a well-formed policy spec")
+}
+
+/// A pair's side reads who holds a prompt beside a match on the request.
+/// The gateway starts under a policy spec whose `pd-pair` binding of the
+/// `gold` tier names a prefill profile with `prefix-affinity`
+/// ([`a_side_that_reads_holders_by_request`]): its own check takes the
+/// spec. On the gRPC pair route, over two prefills, a gold request's prompt
+/// goes back to the prefill it was first sent to, under that binding's
+/// prefill profile. A request of the other binding is decided by a profile
+/// that reads no holder: the same prompt's prefills take their turns.
+#[tokio::test]
+async fn a_pairs_side_reads_who_holds_a_prompt_beside_a_match_on_the_request() {
+    const MODEL: &str = "explain-pair-side-holders-model";
+    let canned = || {
+        serve_canned_worker(Canned {
+            model: MODEL,
+            gen_delay: Duration::ZERO,
+            output_tokens: 2,
+        })
+    };
+    let (first, second, decode) = (canned().await, canned().await, canned().await);
+    let mut config = grpc_router_config()
+        .prefill_decode_mode(vec![], vec![])
+        .build_unchecked();
+    sampled_under(&mut config, a_side_that_reads_holders_by_request(), 1);
+    let context = grpc_test_context(config, MODEL).await;
+    let workers = grpc_workers(
+        &[
+            (first, WorkerType::Prefill),
+            (second, WorkerType::Prefill),
+            (decode, WorkerType::Decode),
+        ],
+        RuntimeType::TokenSpeed,
+        MODEL,
+    );
+    let router: Arc<dyn RouterTrait> = Arc::from(grpc_router(&context, workers).await);
+    let app = create_test_app_with_context(router, context);
+
+    // 256 words of the mock tokenizer's vocabulary: whole blocks to hold.
+    let text = ["Hello world test token"; 64].join(" ");
+    let asked = json!({"model": MODEL, "text": text, "stream": false});
+    for (tier, binding, profile, prefills, ids) in [
+        (
+            Some("gold"),
+            0,
+            "held",
+            1,
+            ["gold-0", "gold-1", "gold-2", "gold-3"],
+        ),
+        (
+            None,
+            1,
+            "prefill",
+            2,
+            ["rest-0", "rest-1", "rest-2", "rest-3"],
+        ),
+    ] {
+        let mut sent_to = Vec::new();
+        for id in ids {
+            let mut request = posted("/generate", &asked);
+            let headers = request.headers_mut();
+            headers.insert("x-request-id", HeaderValue::from_static(id));
+            if let Some(tier) = tier {
+                headers.insert("x-tier", HeaderValue::from_static(tier));
+            }
+            let (status, _, answer) = sent(&app, request).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {answer}");
+            let (status, _, kept) = sent(&app, explain(id)).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {kept}");
+            assert_eq!(kept["plan_name"], json!("pd-pair"), "{id}: {kept}");
+            assert_eq!(kept["binding"], json!(binding), "{id}: {kept}");
+            assert_eq!(kept["profile_name"], json!(profile), "{id}: {kept}");
+            let target = kept["decision"]["pick"]["targets"][0]["url"].clone();
+            if !sent_to.contains(&target) {
+                sent_to.push(target);
+            }
+        }
+        assert_eq!(sent_to.len(), prefills, "{profile}: {sent_to:?}");
+    }
+}
+
 /// A run in a task of its own states the gateway's id too. A Responses
 /// request with `background: true` is answered at once, and its run is
 /// placed behind the answer, in a spawned task that holds the request's

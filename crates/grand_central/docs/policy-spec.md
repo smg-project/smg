@@ -408,9 +408,9 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
-| A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
+| A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own. | `bindings[N].profile` or `bindings[N].profiles.SIDE`, the later binding |
 
-Such a spec holds its profiles that read who holds a prompt by model. Bindings of models that share no id can each name one. Two bindings that one model's requests can take can each name one too, where both read the same rows. The model then keeps one record, and a request of either profile reads it and is written to it.
+Such a spec holds its profiles that read who holds a prompt by model. Bindings of models that share no id can each name one. Two bindings that one model's requests can take can each name one too, where both read the same rows. The model then keeps one record, and a request of either profile reads it and is written to it. A pair's side is held to the rule as a `single` binding is: the refusal then names `profiles.prefill` or `profiles.decode`.
 
 Two such profiles read the same rows where these match:
 
@@ -466,6 +466,9 @@ Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `l
 - The bindings that can take one model's requests state the same plan. Under `pd-pair` they also name the same `profiles.decode` and state the same `overload` block.
 - So such bindings differ in `match` and in `profiles.prefill` alone. No fact of a request chooses its decode profile yet.
 - A decode picked after its prefill reads no fact of its request. It runs that one decode profile, whatever size its call states.
+- A side's profile can hold `prefix-affinity` or `warmup-slice`. A pair is named who holds its prompt among the prefills where the prefill profile of its own binding reads them.
+- A pair that another prefill profile picks is named no prefill, and its prefill is not recorded. A profile that reads holders learns of that prompt from the workers' cache events alone.
+- Every pair reads who holds its prompt among the decodes by the one decode profile.
 
 In this build such a spec is refused where it holds one of these:
 
@@ -473,7 +476,6 @@ In this build such a spec is refused where it holds one of these:
 |---|---|
 | A `pd-pair` binding, in the standalone service. | `bindings[N].plan` |
 | A `pd-pair` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
-| A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
 | A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` binding with `sessions`, in any host. | `bindings[N].sessions` |
 | A `pd-pair` binding with a `canary`, in any host. | `bindings[N].canary` |

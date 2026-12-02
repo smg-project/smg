@@ -859,3 +859,59 @@ fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
     }
     assert_eq!(owner.side_maps(), 0, "no side asked for a tree");
 }
+
+/// Turns a maker's request to one that states `tokens` token ids.
+fn stating(tokens: u32) -> impl Fn(&mut Entered<'_>) {
+    move |maker| maker.asks.0.facts.prompt_tokens = tokens
+}
+
+/// A pair's prefill side walks its lent tree beside a match on the request
+/// where the prefill profile of the request's own binding reads who holds
+/// the prompt. A prompt of 64 token ids or more takes the first binding,
+/// whose prefill profile is `cache_aware`'s: it is stored in the prefills'
+/// tree for its prefill, and goes back there under any draw. A shorter
+/// request of the same model takes the second, whose prefills take turns:
+/// it walks no tree of the prefills and is stored for no prefill. Both
+/// walk the decodes' tree, by the one decode profile the bindings name.
+#[test]
+fn a_prefill_side_walks_its_tree_where_its_requests_binding_reads_holders() {
+    use crate::document::spec::Bounds;
+
+    let mut document = aware();
+    let turns = PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
+    let turns = turns.profiles["prefill"].clone();
+    document.profiles.insert("turns".to_owned(), turns);
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(64),
+        max: None,
+    });
+    let rest = &mut document.bindings[0].profiles;
+    rest.insert("prefill".to_owned(), "turns".to_owned());
+    document.bindings.insert(0, long);
+    let lent = Lent::under(document, [Some(16); 2], None);
+
+    let sent = tokens(1_000, 4);
+    let (first, pages) = lent.asked(&sent, 1, stating(64), alone);
+    assert_eq!(pages, [16], "asked once, by the trees' page");
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&sent, seed, stating(64), alone);
+        assert_eq!(again, first, "seed {seed}");
+    }
+
+    let short = tokens(50_000, 4);
+    let (mut prefills, mut decodes) = (BTreeSet::new(), BTreeSet::new());
+    for seed in 0..8 {
+        let ((prefill, decode), _) = lent.asked(&short, seed, stating(63), alone);
+        prefills.insert(prefill);
+        decodes.insert(decode);
+    }
+    assert_eq!(prefills.len(), 4, "{prefills:?}");
+    assert_eq!(decodes.len(), 1, "{decodes:?}");
+    let [of_prefills, of_decodes] = lent.holders(&short);
+    assert_eq!(of_prefills, Vec::<String>::new(), "stored for no prefill");
+    assert_eq!(of_decodes.len(), 1, "{of_decodes:?}");
+    assert_eq!(lent.recorded(), [], "a side in its tree writes no record");
+}
