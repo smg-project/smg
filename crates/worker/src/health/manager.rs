@@ -25,6 +25,7 @@ use std::{
     ops::ControlFlow,
     pin::Pin,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -351,7 +352,10 @@ impl WorkerManager {
 
     /// Gracefully shut down the WorkerManager loop, awaiting the task.
     /// Prefer this over dropping when an async context is available — it
-    /// lets the in-flight probe iteration finish instead of aborting.
+    /// lets the in-flight probe iteration finish instead of aborting. A
+    /// removal or a label re-read that still waits for a slot of the job
+    /// queue is not awaited here: one task waits it out, so it may reach the
+    /// queue after this returns.
     pub async fn shutdown(&mut self) {
         self.shutdown_notify.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -490,6 +494,143 @@ fn deadline_after(now: tokio::time::Instant, delay: Duration) -> tokio::time::In
     now + delay.min(MAX_PROBE_DELAY)
 }
 
+/// A hand-over of the loop that waits in the line of the job queue, with
+/// what is said at its end.
+type WaitingHandOver = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The loop's wrapper of the job queue. The loop never waits for a slot of
+/// the queue: while it waited, no probe was launched, no outcome applied, no
+/// registry event read and no shutdown heard. A hand-over is polled once
+/// where the loop asks it. One that does not end there found no slot: it
+/// keeps its place in the line of the queue, as it had while the loop
+/// waited there, and the loop reads its end by a branch of its own. What
+/// still waits when the loop ends is waited out by one task.
+struct LoopJobs {
+    queue: Arc<dyn WorkerJobs>,
+    waiting: parking_lot::Mutex<FuturesUnordered<WaitingHandOver>>,
+}
+
+impl LoopJobs {
+    fn new(queue: Arc<dyn WorkerJobs>) -> Self {
+        Self {
+            queue,
+            waiting: parking_lot::Mutex::new(FuturesUnordered::new()),
+        }
+    }
+
+    /// Polls `hand_over` once. `Some` is its end. `None` says that it found
+    /// no slot and waits in the line; `said` is told its end then. Called on
+    /// the loop's own task alone: a hand-over that waits is next polled by
+    /// the loop's branch on `next_handed`.
+    async fn begin<T: Send + 'static>(
+        &self,
+        hand_over: impl Future<Output = T> + Send + 'static,
+        said: impl FnOnce(T) + Send + 'static,
+    ) -> Option<T> {
+        let mut hand_over = Box::pin(hand_over);
+        let first = std::future::poll_fn(|cx| Poll::Ready(hand_over.as_mut().poll(cx))).await;
+        match first {
+            Poll::Ready(handed) => Some(handed),
+            Poll::Pending => {
+                self.waiting
+                    .lock()
+                    .push(Box::pin(async move { said(hand_over.await) }));
+                None
+            }
+        }
+    }
+
+    /// Ends when a hand-over that waited in the line ends; pending while
+    /// none waits.
+    async fn next_handed(&self) {
+        std::future::poll_fn(|cx| match self.waiting.lock().poll_next_unpin(cx) {
+            Poll::Ready(Some(())) => Poll::Ready(()),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        })
+        .await;
+    }
+
+    /// Gives what still waits in the line to one task that waits it out:
+    /// the end of the loop ends no hand-over.
+    fn wait_out(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        if waiting.is_empty() {
+            return;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the hand-overs that wait in the queue's line outlive the loop; the task ends with the last of them"
+        )]
+        let _waited_out = tokio::spawn(waiting.collect::<()>());
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerJobs for LoopJobs {
+    async fn remove_workers_at(
+        &self,
+        url: String,
+        guards: Vec<(WorkerId, u64)>,
+        asker: WorkerJobAsker,
+    ) -> Result<(), String> {
+        let queue = Arc::clone(&self.queue);
+        let said_url = url.clone();
+        self.begin(
+            async move { queue.remove_workers_at(url, guards, asker).await },
+            move |handed| {
+                if let Err(error) = handed {
+                    say_removal_refused(&said_url, &error);
+                }
+            },
+        )
+        .await
+        // One that waits in the line is not refused: its end is said then.
+        .unwrap_or(Ok(()))
+    }
+
+    async fn refresh_worker_labels(
+        &self,
+        url: String,
+        asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        let queue = Arc::clone(&self.queue);
+        let said_url = url.clone();
+        self.begin(
+            async move { queue.refresh_worker_labels(url, asker).await },
+            // The caller was answered `Ok(true)`: any other end is said.
+            move |handed| {
+                if !matches!(handed, Ok(true)) {
+                    say_label_refresh(&said_url, handed);
+                }
+            },
+        )
+        .await
+        .unwrap_or(Ok(true))
+    }
+
+    async fn add_worker(
+        &self,
+        spec: crate::worker::WorkerSpec,
+        mode: crate::jobs::WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        self.queue.add_worker(spec, mode, asker).await
+    }
+
+    fn job_in_flight(&self, url: &str) -> bool {
+        self.queue.job_in_flight(url)
+    }
+}
+
+/// The end of the next hand-over of the loop that waited in the line of the
+/// job queue; pending while none waits, and for a loop with no queue.
+async fn next_handed(jobs: Option<&LoopJobs>) {
+    match jobs {
+        Some(jobs) => jobs.next_handed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Background task body: deadline-driven probe loop + event subscription.
 ///
 /// The loop keeps deadline scheduling, in-flight probe tracking, and event
@@ -516,6 +657,11 @@ async fn run_health_loop<G: Generation>(
     job_queue: Option<Arc<dyn WorkerJobs>>,
     shutdown: Arc<Notify>,
 ) {
+    // The loop reaches the queue through its own wrapper, which never waits
+    // for a slot there.
+    let loop_jobs = job_queue.map(|queue| Arc::new(LoopJobs::new(queue)));
+    let job_queue: Option<Arc<dyn WorkerJobs>> =
+        loop_jobs.clone().map(|jobs| jobs as Arc<dyn WorkerJobs>);
     // Removals go to the queue only under a removal scope; label refreshes
     // (a worker coming into service) always do.
     let removal_queue = if config.remove_unhealthy == UnhealthyRemovalScope::Disabled {
@@ -590,7 +736,8 @@ async fn run_health_loop<G: Generation>(
                 {
                     ProbeAnswer::Moved { new, .. } => {
                         // A worker that just failed under removal leaves the
-                        // schedule (its removal is in flight). Every other
+                        // schedule (its removal is in flight, or waits its
+                        // turn at the job queue). Every other
                         // transition keeps the deadline armed at the probe's
                         // launch.
                         if ProbeSlot::of_worker(
@@ -659,6 +806,8 @@ async fn run_health_loop<G: Generation>(
                 }
             }
             () = tokio::time::sleep_until(sleep_until) => {}
+            // A hand-over that waited in the line of the job queue ended.
+            () = next_handed(loop_jobs.as_deref()) => {}
             signal = signals.recv() => {
                 match signal {
                     Some(WorkerSignal::LivenessMoved { url }) => {
@@ -685,14 +834,17 @@ async fn run_health_loop<G: Generation>(
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
                 if apply_registry_event(event, &registry, &mut next_check, &config).is_break() {
-                    return;
+                    break;
                 }
             }
             () = shutdown.notified() => {
                 debug!("WorkerManager received shutdown signal");
-                return;
+                break;
             }
         }
+    }
+    if let Some(jobs) = &loop_jobs {
+        jobs.wait_out();
     }
 }
 
@@ -1349,20 +1501,25 @@ fn labels_follow_the_engine<G: Generation>(
 /// submission is logged; the next transition retries.
 async fn submit_label_refresh(worker: &Arc<dyn Worker>, job_queue: &dyn WorkerJobs) {
     let url = worker.url().to_string();
-    match job_queue
+    let handed = job_queue
         .refresh_worker_labels(url.clone(), WorkerJobAsker::Health)
-        .await
-    {
+        .await;
+    say_label_refresh(&url, handed);
+}
+
+/// Says what the job queue answered a label refresh.
+fn say_label_refresh(url: &str, handed: Result<bool, String>) {
+    match handed {
         Ok(true) => debug!(
-            worker_url = %Endpoint::redacted_str(&url),
+            worker_url = %Endpoint::redacted_str(url),
             "Submitted a label refresh for a worker that came into service"
         ),
         Ok(false) => debug!(
-            worker_url = %Endpoint::redacted_str(&url),
+            worker_url = %Endpoint::redacted_str(url),
             "A job for the worker is in flight; its label refresh runs when that job ends"
         ),
         Err(error) => warn!(
-            worker_url = %Endpoint::redacted_str(&url),
+            worker_url = %Endpoint::redacted_str(url),
             %error,
             "Could not submit a label refresh for a worker that came into service"
         ),
@@ -1591,12 +1748,17 @@ async fn submit_removal_job<G: Generation>(
         )
         .await
     {
-        error!(
-            worker_url = %Endpoint::redacted_str(&url),
-            error = %e,
-            "Failed to submit worker removal job"
-        );
+        say_removal_refused(&url, &e);
     }
+}
+
+/// Says a removal the job queue refused.
+fn say_removal_refused(url: &str, error: &str) {
+    error!(
+        worker_url = %Endpoint::redacted_str(url),
+        error = %error,
+        "Failed to submit worker removal job"
+    );
 }
 
 impl WorkerManager {
