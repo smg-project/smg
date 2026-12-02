@@ -984,3 +984,48 @@ async fn a_llama4_model_dir_lays_out_the_canvas_its_config_sets() {
         assert_eq!(laid, canvas, "{preprocessor} at {width}x{height}");
     }
 }
+
+/// A request that finds the vision processors of its model built reads them
+/// while another reader holds the entry: the read takes the shard for
+/// reading, where the build of a missing entry takes it for writing and
+/// would wait for that reader.
+#[test]
+fn built_vision_processors_are_read_while_another_reader_holds_the_entry() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use llm_multimodal::ModelMetadata;
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let mock = MockTokenizer::new();
+    let tokenizer = super::super::RegistryTokenizer(&mock);
+    let registry = ModelRegistry::default();
+    let model = serde_json::json!({"model_type": "qwen3_omni_moe"});
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: "test",
+            tokenizer: &tokenizer,
+            config: &model,
+        })
+        .unwrap();
+    let config = MultimodalModelConfig::new(model.clone(), PreProcessorConfig::default(), None);
+    let built = config.vision_processors(spec);
+
+    let held = config.vision_processors.get(spec.name()).unwrap();
+    let (ended, lookups) = mpsc::channel();
+    thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..8 {
+                let read = config.vision_processors(spec);
+                ended.send(Arc::ptr_eq(&built, &read)).unwrap();
+            }
+        });
+        let seen: Vec<bool> = (0..8)
+            .map_while(|_| lookups.recv_timeout(Duration::from_secs(2)).ok())
+            .collect();
+        drop(held);
+        assert_eq!(
+            seen, [true; 8],
+            "lookups that ended while another reader held the entry"
+        );
+    });
+}
