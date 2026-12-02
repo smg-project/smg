@@ -436,6 +436,37 @@ fn a_number_counts_the_workers_a_bindings_labels_leave_out() {
     }
 }
 
+/// Where every worker that carries a binding's labels is over its
+/// thresholds, under a binding that sheds such a list, the request is shed
+/// as saturated under the overload veto's name, though a worker that does
+/// not carry them has room. A pair's request reads the same of its
+/// decodes.
+#[test]
+fn a_request_whose_labelled_workers_are_all_over_their_thresholds_is_shed_as_saturated() {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    let binding = &mut document.bindings[0];
+    binding.matcher.labels = vec!["tier=gold".to_owned()];
+    let mut overload = binding.overload.take().unwrap_or_default();
+    overload.shed_when_all_vetoed = true;
+    binding.overload = Some(overload);
+    let engine = holding(&document);
+    let list = six();
+    for carries in [0, 1, 4] {
+        assert!(list[carries].set_overloaded(true));
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let saturated = Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "not-overloaded",
+        retry_after_secs: 1,
+        side: None,
+    };
+    assert_eq!(engine.place(&request).err(), Some(saturated));
+}
+
 /// What the decision declines ahead of a request's rows stands ahead of
 /// the labels' shed, and a list of no worker is shed as under any binding.
 ///

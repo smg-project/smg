@@ -60,11 +60,13 @@
 //! placing call (`--entry place`). Under any other cell, and by the
 //! host's own entry, the request is made. `0`, the
 //! default, lists none, and a run under an `N` over 0 says `N` on its
-//! row. A single
-//! request's cell alone takes the switch. `--labels-at K` has the
+//! row. A single request's cell and a pair's take the switch: on a pair's
+//! cell the first worker of each `N` of each of its two lists carries the
+//! label, and each side is held to those. `--labels-at K` has the
 //! document's binding at `K`, counted from 0, list that label in the place
 //! of the cell's own: the cell's requests are then held to no label, under
-//! a document that holds one. Under `--other-models 1` the binding at 0 is
+//! a document that holds one. A single request's cell alone takes that
+//! switch. Under `--other-models 1` the binding at 0 is
 //! the other model's. In the cell `power_of_two_by_size` the binding at 1
 //! is the one behind the binding that asks a prompt's size: a turn could
 //! take it, and none does.

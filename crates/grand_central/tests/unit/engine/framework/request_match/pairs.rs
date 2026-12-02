@@ -294,6 +294,38 @@ fn a_models_pair_bindings_differ_in_their_match_and_their_prefill_profile_alone(
     );
 }
 
+/// A model's pair bindings list their labels alike: the labels a pair is
+/// held to are asked of its model, ahead of its request's facts. Two that
+/// list the same labels in another order are alike. A later binding that
+/// lists others, or none, is refused by the field's path, with the place
+/// of the earlier one.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_models_pair_bindings_list_their_labels_alike() {
+    let holding = StageRegistry::builtin().holding_labels();
+    let refused = |bindings: &str| {
+        let mut document = document(bindings);
+        document.view.labels = vec!["tier=gold".to_owned(), "zone=a".to_owned()];
+        document.validate_in(&holding, &[]).err()
+    };
+    let sized = concat!(
+        r#""match":{"model":"m","prompt_tokens":{"min":4096},"#,
+        r#""labels":["tier=gold","zone=a"]}"#
+    );
+    let rest = |labels: &str| {
+        let profiles = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}"#;
+        format!(r#"{{"match":{{"model":"m"{labels}}},{profiles}}}"#)
+    };
+    let alike = rest(r#","labels":["zone=a","tier=gold"]"#);
+    assert_eq!(refused(&format!("{{{sized},{PAIR}}},{alike}")), None);
+    let what = "labels chosen by a fact of the request under the pd-pair plan";
+    for later in [rest(""), rest(r#","labels":["tier=gold"]"#)] {
+        let bindings = format!("{{{sized},{PAIR}}},{later}");
+        let differs = differs("bindings[1].match.labels", what, 0);
+        assert_eq!(refused(&bindings), Some(differs), "{later}");
+    }
+}
+
 /// Two bindings are held to the rule where one request can be taken by
 /// either. A binding ahead of the later one that asks nothing and names
 /// every model of either takes each such request first. Two bindings of

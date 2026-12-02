@@ -7,7 +7,9 @@
 //! same cell under no label may be answered by one pick. Under
 //! `--labels 1` every worker carries the label: the count
 //! beside the plain cell's is then what the hold costs over the same
-//! workers. Under `--labels-at K` the document's binding at `K` lists the
+//! workers. On a pair's cell the first worker of each `N` of each of its
+//! two lists carries the label, and each side is held to those
+//! ([`typed`]). Under `--labels-at K` the document's binding at `K` lists the
 //! label in the place of the cell's own: the cell's requests are held to
 //! no label, and the count beside the same run under no label is what a
 //! labelled document costs a request of another binding.
@@ -25,7 +27,7 @@ use smg_worker::{
     },
     model_card::ModelCard,
     test_support::no_health_check,
-    worker::{WorkerStatus, WorkerType},
+    worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
 
 use super::{address, MODEL};
@@ -41,6 +43,22 @@ pub(super) fn worker(at: usize) -> Arc<dyn Worker> {
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
         .model(ModelCard::new(MODEL))
+        .label(LABEL.0, LABEL.1)
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+/// A pair's worker of `worker_type` at `url` with the label in its
+/// registration: ready, and else as the bench makes every worker of a
+/// pair's list.
+pub(super) fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
+    let spec = WorkerSpec {
+        worker_type,
+        ..WorkerSpec::new(url)
+    };
+    let worker = <BasicWorkerBuilder>::from_spec(spec)
         .label(LABEL.0, LABEL.1)
         .health_config(no_health_check())
         .build();

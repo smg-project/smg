@@ -27,6 +27,49 @@ fn rings() -> &'static InProcess {
     stock("consistent_hashing", "consistent_hashing")
 }
 
+/// The stock pair of the presets `prefill` and `decode` whose binding
+/// holds its workers to those that carry `tier=gold`, under a host whose
+/// catalog says that it holds a binding's labels.
+pub(super) fn gold(prefill: &str, decode: &str) -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// A caller's two lists of ready workers, which carry `tier=gold` where
+/// `carries` says so: the prefills, then the decodes.
+pub(super) fn carrying(carries: [&[bool]; 2]) -> Lists {
+    let side = |name: &str, worker_type, carries: &[bool]| -> Arc<[Arc<dyn Worker>]> {
+        let ready = |(at, &gold): (usize, &bool)| -> Arc<dyn Worker> {
+            let made = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                worker_type,
+                ..WorkerSpec::new(format!("grpc://{name}-{at}:9000"))
+            });
+            let made = if gold {
+                made.label("tier", "gold")
+            } else {
+                made
+            };
+            let worker = made.health_config(no_health_check()).build();
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker)
+        };
+        carries.iter().enumerate().map(ready).collect()
+    };
+    let prefills = side("prefill", WorkerType::Prefill, carries[0]);
+    let decodes = side("decode", WorkerType::Decode, carries[1]);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    Lists {
+        prefills,
+        decodes,
+        published,
+    }
+}
+
 /// The places in `lists` of the pair `request` is placed on.
 fn placed(
     engine: &'static InProcess,
@@ -1474,4 +1517,31 @@ fn a_named_pair_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() 
         assert_eq!(placed(engine, &lists, &request), ruled);
     }
     assert_eq!(decodes, [400; 3]);
+}
+
+/// A pair whose binding lists labels counts its workers as any pair does:
+/// on each side the number counts the workers the labels leave out too. A
+/// number that reaches a worker that carries them on both sides is placed
+/// there. One that reaches a worker they leave out is shed under the
+/// target's name, for the side of that worker, the prefills' first. A pair
+/// that names no worker goes to workers that carry the labels.
+#[test]
+fn a_labelled_pairs_number_counts_the_workers_its_labels_leave_out() {
+    let engine = gold("consistent_hashing", "consistent_hashing");
+    // Prefills 0 and 1 carry the label, and decodes 1 and 2.
+    let lists = carrying([&[true, true, false], &[false, true, true]]);
+    let classes = lists.every();
+    let asked = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
+    assert_eq!(asked("1"), Ok((1, 1)));
+    assert_eq!(asked("0"), Err(missed_on(PairSide::Decode)));
+    assert_eq!(asked("2"), Err(missed_on(PairSide::Prefill)));
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let (prefill, decode) = placed(engine, &lists, &request).expect("a placement");
+        assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
+    }
 }

@@ -120,8 +120,8 @@ use smg_worker::{
 use tokio::runtime::Builder;
 
 use super::{
-    conversations, encode, handed, measure, mix, place, plain, preset, published, reports, ruled,
-    signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
+    conversations, encode, handed, labelled, measure, mix, place, plain, preset, published,
+    reports, ruled, signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -791,12 +791,19 @@ pub(super) fn runs(run: &Run) -> bool {
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
-    assert!(run.labels == 0, "a pair's cell lists no label");
+    let elsewhere = run.labels_at.is_some();
+    assert!(!elsewhere, "a pair's cell lists a label at its own binding");
+    // Under `--labels N` the first worker of each `N` of a side carries
+    // the label the pair's binding lists.
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
-        (0..run.workers)
-            .map(|at| typed(url(at), worker_type))
-            .collect()
+        let made = |at: usize| match run.labels {
+            every if every != 0 && at.is_multiple_of(every) => {
+                labelled::typed(url(at), worker_type)
+            }
+            _ => typed(url(at), worker_type),
+        };
+        (0..run.workers).map(made).collect()
     };
     let prefills = side("prefill", WorkerType::Prefill);
     let decodes = side("decode", WorkerType::Decode);
@@ -829,6 +836,9 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     let mut document = document();
+    if run.labels != 0 {
+        labelled::held(&mut document, 0);
+    }
     if run.shadow == Shadowed::Twin {
         // A copy of each side's profile shadows that side. The encode side
         // takes none.

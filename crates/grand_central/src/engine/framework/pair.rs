@@ -33,6 +33,7 @@
 use std::cell::OnceCell;
 
 use super::{
+    binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, held_to, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, run_side_lent, shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count,
@@ -273,6 +274,7 @@ impl Engine {
         let Some(entry) = self.pair_entry_of(facts) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
+        debug_assert_sides_held(entry.labels, [(prefills, cx), (decodes, decode_cx)]);
         // The binding's word for a pool a soft veto empties: the live
         // decode side is put to the all-vetoed rule by it ([`Set::ruled`]).
         let (binding, vetoed) = (&entry.binding, entry.vetoed);
@@ -1920,6 +1922,7 @@ impl Engine {
         if counts_no_place(decode_cx) {
             return number_not_counted(bare, index);
         }
+        debug_assert_held(entry.labels, decodes, decode_cx);
         // This call has one draw sequence, seeded by its own request.
         decode_facts.seed = facts.seed;
         let _opened = shown.then(|| profile.open(&decode_facts, decodes, pool));

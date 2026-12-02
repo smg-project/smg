@@ -13,10 +13,12 @@
 //! decision. A host holds a labelled binding's request to the places of
 //! the rows that meet the mask ([`Constraints::places`]), ahead of every
 //! entry, and the rule of a request held to places decides among them
-//! (`places`). The host says on its stage catalog that it does so
-//! ([`StageRegistry::holding_labels`]), and the validator takes the field
-//! over no other catalog. The engine over worker lists holds every such
-//! request itself, so a host that decides through it owes nothing more.
+//! (`places`). A pair's request is held so a side at a time, each side to
+//! the rows of its own list. The host says on its stage catalog that it
+//! does so ([`StageRegistry::holding_labels`]), and the validator takes
+//! the field over no other catalog. The engine over worker lists holds
+//! every such request itself, so a host that decides through it owes
+//! nothing more.
 //!
 //! One pick over the workers a caller hands would step past the mask. So
 //! the place of a labelled binding is no pick's alone, for any request of
@@ -27,6 +29,8 @@
 //! [`StageRegistry::holding_labels`]: crate::stages::StageRegistry::holding_labels
 //! [`InTheWay::Labels`]: super::InTheWay::Labels
 
+#[cfg(feature = "in-process")]
+use super::DrawnPair;
 use super::{Engine, LABELS};
 use crate::engine::view::{Candidate, Constraints};
 #[cfg(feature = "in-process")]
@@ -43,6 +47,12 @@ impl Engine {
     /// The engine over worker lists keeps each mask it is told, once and
     /// ascending (`Engine::label_masks`): a binding is held once.
     ///
+    /// A draw asks about any worker of its list. So the pair of a binding
+    /// that lists a label is asked by no draw, by the binding's own word
+    /// ([`Engine::pair_drawn_for`]), and the engine's two bytes are read
+    /// again off the bindings that still draw. Another binding's pair
+    /// draws as it did.
+    ///
     /// The index is the validator's own: one the engine does not hold is a
     /// bug, and a debug build refuses it.
     pub(crate) fn hold_to_labels(&mut self, at: usize, mask: u64) {
@@ -50,9 +60,16 @@ impl Engine {
         debug_assert!(entry.is_some(), "binding {at} is not built");
         let Some(entry) = entry else { return };
         entry.labels = mask;
-        if mask != 0 {
-            self.seat_flags |= LABELS;
-            #[cfg(feature = "in-process")]
+        if mask == 0 {
+            return;
+        }
+        self.seat_flags |= LABELS;
+        #[cfg(feature = "in-process")]
+        {
+            entry.pair_drawn = DrawnPair::No;
+            let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
+            self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
+            self.pairs_drawn = self.pairs_drawn_in.contains(&true);
             if let Err(at) = self.held_masks.binary_search(&mask) {
                 self.held_masks.insert(at, mask);
             }
@@ -64,6 +81,24 @@ impl Engine {
     /// no binding stands at `at`.
     pub(crate) fn labels_at(&self, at: u32) -> u64 {
         let entry = self.bindings.get(at as usize);
+        entry.map_or(0, |entry| entry.labels)
+    }
+
+    /// The mask a pair of `model` is held to, a side at a time: that of the
+    /// first binding the model's requests can take
+    /// ([`Self::pair_first_taker`]), which is an encode request's too. The
+    /// pair bindings a model's requests can take list their labels alike,
+    /// by the spec's check: so the first answers for the one a request's
+    /// facts choose, and for a decode decided again, which asks no fact.
+    /// Zero where that binding lists no label, and where no pair binding
+    /// takes the model. Cold and out of line: asked for a pair under a
+    /// document that holds a binding to labels, and for one that names its
+    /// decode by a number.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn pair_labels(&self, model: &str) -> u64 {
+        let entry = self.pair_first_taker(model);
         entry.map_or(0, |entry| entry.labels)
     }
 
@@ -149,8 +184,11 @@ impl Engine {
 /// A debug build refuses a decision under a binding that holds its workers
 /// to `mask` whose request is not held to places, or is held to a row that
 /// does not meet the mask: its host did not hold it
-/// ([`Engine::hold_to_labels`]). A release build checks nothing: the test
-/// would ride every decision.
+/// ([`Engine::hold_to_labels`]). A pair's entry and the decode's ask it of
+/// each side they decide, with that side's rows and constraints
+/// ([`debug_assert_sides_held`]). A side over no row is asked nothing: a
+/// list of no worker is answered as it stands. A release build checks
+/// nothing: the test would ride every decision.
 #[inline]
 pub(super) fn debug_assert_held(mask: u64, candidates: &[Candidate], cx: &Constraints<'_>) {
     let meets = |&at: &u32| {
@@ -158,9 +196,24 @@ pub(super) fn debug_assert_held(mask: u64, candidates: &[Candidate], cx: &Constr
         row.is_none_or(|row| row.labels & mask == mask)
     };
     debug_assert!(
-        mask == 0 || cx.places.is_some_and(|places| places.iter().all(meets)),
+        mask == 0
+            || candidates.is_empty()
+            || cx.places.is_some_and(|places| places.iter().all(meets)),
         "a labelled binding's request is held to the places of the rows that meet its mask"
     );
+}
+
+/// [`debug_assert_held`] of a pair's two sides, each with its rows and its
+/// constraints: the prefills', then the decodes'. One list alone is no
+/// pair. Over a side of no row the pair is answered for no candidate,
+/// whatever the other side's places, so neither side is asked anything.
+#[inline]
+pub(super) fn debug_assert_sides_held(mask: u64, sides: [(&[Candidate], &Constraints<'_>); 2]) {
+    if sides.iter().all(|(rows, _)| !rows.is_empty()) {
+        for (rows, cx) in sides {
+            debug_assert_held(mask, rows, cx);
+        }
+    }
 }
 
 #[cfg(test)]

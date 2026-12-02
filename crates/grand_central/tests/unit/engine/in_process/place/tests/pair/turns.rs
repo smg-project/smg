@@ -845,3 +845,44 @@ fn the_hold_keeps_to_the_places_a_pairs_caller_states() {
     let taken = |place: usize| six.iter().filter(|&&prefill| prefill == place).count();
     assert_eq!([0, 1, 2, 3].map(taken), [0, 2, 2, 2], "{six:?}");
 }
+
+/// A labelled pair that states its route's rule is held on each list to
+/// the workers that carry its binding's labels and that the rule takes.
+/// The workers the rule takes are the call's places ahead of its first
+/// decision, and that decision holds each list to the labelled workers
+/// among them. Over prefills and decodes of which two a list carry the
+/// label, a rule that refuses one labelled worker of a list sends every
+/// pair to that list's other one. A rule that takes a decode, and none
+/// that carries the label, leaves the pair no decode: it is shed under
+/// the labels' name, for the decodes.
+#[test]
+fn a_ruled_labelled_pair_is_held_to_the_meet_of_its_labels_and_its_rule() {
+    let engine = named::gold("round_robin", "round_robin");
+    // Prefills 0 and 1 carry the label, and decodes 1 and 2.
+    let lists = named::carrying([&[true, true, false], &[false, true, true]]);
+    let classes = lists.every();
+    let placed = |refused: &[WorkerId]| -> Result<BTreeSet<(usize, usize)>, Unplaced> {
+        let admits = |worker: &dyn Worker| !refused.contains(&worker_id(worker));
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let mut taken = BTreeSet::new();
+        for _ in 0..8 {
+            taken.insert(lists.places(&engine.place(&request)?));
+        }
+        Ok(taken)
+    };
+    let pairs = placed(&[lists.prefill_id(0)]);
+    assert_eq!(pairs, Ok(BTreeSet::from([(1, 1), (1, 2)])), "a prefill");
+    let pairs = placed(&[lists.decode_id(2)]);
+    assert_eq!(pairs, Ok(BTreeSet::from([(0, 1), (1, 1)])), "a decode");
+    let none = placed(&[lists.decode_id(1), lists.decode_id(2)]);
+    let shed = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "binding-labels",
+        retry_after_secs: 1,
+        side: Some(PairSide::Decode),
+    };
+    assert_eq!(none, Err(shed));
+}
