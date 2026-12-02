@@ -750,7 +750,8 @@ fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
 /// A call takes the storage of the tensor a sent request returned: against a call that
 /// finds none it allocates one buffer less, the tensor's own, and it writes the same
 /// values into the storage it took. Every road of a processor that appends its tensor,
-/// and a batch of several views copied back to back.
+/// and one view and a batch of several views written back to back: the batch allocates
+/// less than two tensors beside the storage it took, so no view is copied into it.
 #[test]
 fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let _window = window();
@@ -793,7 +794,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 6] = [
+    let roads: [Road<'_>; 7] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -821,6 +822,10 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
                     .preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling))
                     .expect("preprocess")
             }),
+        ),
+        (
+            "one view",
+            Box::new(|| step3.preprocess(&[&image]).expect("preprocess")),
         ),
         (
             "two views in one batch",
@@ -851,6 +856,15 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
                 "{road}: {} calls and {} bytes with the returned storage, {} and {} without: \
                  the difference is not the tensor's one buffer of {tensor} bytes",
                 with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+        // Written once: a batch filled by a copy out of buffers of its own allocates its
+        // tensor a second time beside the storage it took.
+        if *road == "two views in one batch" && with.bytes >= 2 * tensor {
+            failures.push(format!(
+                "{road}: {} bytes with the returned storage, two tensors of {tensor} or more: \
+                 a view is copied into the batch",
+                with.bytes
             ));
         }
     }
