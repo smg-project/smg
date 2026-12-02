@@ -998,10 +998,12 @@ pub(crate) struct RequestRecord {
     pub admitted_unix_ms: u64,
 }
 
-/// Every engine in this process, for the fleet oracle and the admin API.
-fn fleet() -> &'static Mutex<Vec<Engine>> {
-    static FLEET: OnceLock<Mutex<Vec<Engine>>> = OnceLock::new();
-    FLEET.get_or_init(|| Mutex::new(Vec::new()))
+/// Every engine in this process, for the fleet oracle and the admin API:
+/// one shared list, so the arrival of a request takes the pointer and copies
+/// no handle. A registration that meets a reader copies the list once.
+fn fleet() -> &'static Mutex<Arc<Vec<Engine>>> {
+    static FLEET: OnceLock<Mutex<Arc<Vec<Engine>>>> = OnceLock::new();
+    FLEET.get_or_init(|| Mutex::new(Arc::new(Vec::new())))
 }
 
 /// Recent admitted-request records across the fleet (a ring buffer).
@@ -1122,9 +1124,25 @@ fn restorable_blocks(
     }
 }
 
-/// All engines registered in this process.
+/// All engines registered in this process, as handles of the caller's own.
 pub(crate) fn fleet_engines() -> Vec<Engine> {
-    fleet().lock().unwrap_or_else(|p| p.into_inner()).clone()
+    let list = fleet_shared();
+    #[cfg(test)]
+    FLEET_HANDLES_CLONED.set(FLEET_HANDLES_CLONED.get() + list.len());
+    list.to_vec()
+}
+
+/// The engines registered in this process as the list stands, with no
+/// handle cloned: what the arrival of a request reads.
+fn fleet_shared() -> Arc<Vec<Engine>> {
+    Arc::clone(&fleet().lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The engine handles `fleet_engines` cloned on this thread. A test reads
+    /// it to pin that the arrival of a request asks it for none.
+    static FLEET_HANDLES_CLONED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Records with `seq > since`, oldest first, at most `limit`.
@@ -1220,10 +1238,8 @@ impl Engine {
         tokio::spawn(run(params, rx, shared.clone()));
         let engine = Engine { tx, shared };
         if register {
-            fleet()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(engine.clone());
+            let mut list = fleet().lock().unwrap_or_else(|p| p.into_inner());
+            Arc::make_mut(&mut list).push(engine.clone());
         }
         engine
     }
@@ -2036,7 +2052,7 @@ fn handle_msg(
             let oracle_tokens = if params.prefix_cache {
                 let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
                 let keys = prompt_blocks(ids, params.block_size as usize).0;
-                let fleet_best = fleet_engines()
+                let fleet_best = fleet_shared()
                     .iter()
                     .map(|e| e.match_prefix(&keys))
                     .max()
@@ -3570,6 +3586,41 @@ fn ewma(prev: f64, sample: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The arrival of a request reads the engines of the process for the
+    /// oracle off the shared list and asks `fleet_engines` for no copy of it,
+    /// however many are registered.
+    #[tokio::test]
+    async fn an_arrival_does_not_copy_the_engine_list_however_many_are_registered() {
+        let params = EngineParams {
+            prefix_cache: true,
+            ..EngineParams::default()
+        };
+        let mut engines = Vec::new();
+        let mut cloned = Vec::new();
+        for registered in [1_usize, 10, 100] {
+            while engines.len() < registered {
+                let name = format!("arrival-{}", engines.len());
+                engines.push(Engine::spawn_named(params.clone(), name, true));
+            }
+            let mut state = SchedulerState::new();
+            let (request, _events) = req("arrival", vec![7; 64], 1);
+            FLEET_HANDLES_CLONED.set(0);
+            handle_msg(
+                &mut state,
+                &engines[0].shared,
+                &params,
+                EngineMsg::Request(request, None),
+            );
+            assert_eq!(state.in_flight(), 1, "the arrival is queued");
+            cloned.push(FLEET_HANDLES_CLONED.get());
+        }
+        assert_eq!(
+            cloned,
+            [0, 0, 0],
+            "handles `fleet_engines` copied for one arrival at 1, 10 and 100 engines registered by this case"
+        );
+    }
 
     /// Make a request plus a receiver to observe its events.
     fn req(
