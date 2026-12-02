@@ -493,8 +493,8 @@ impl L1Cache {
     /// segment under the key before it; the first key is the digest of
     /// `add_special_tokens`. So a key names the flag and every segment up to
     /// its boundary: two inputs share a key where they share that prefix and
-    /// its boundaries (the key before enters every compression of the
-    /// segment's digest, as a chaining value does inside the plain digest).
+    /// its boundaries (every chunk and every parent node of the segment's
+    /// digest starts from the key before, the plain digest from a constant).
     /// One running digest ended at every boundary names the same prefix, and
     /// each end merges the tree hashed so far: its cost grows with the
     /// logarithm of that length.
