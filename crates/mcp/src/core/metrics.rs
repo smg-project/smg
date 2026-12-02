@@ -139,9 +139,15 @@ impl McpMetrics {
             .retain(|tool, _| tool.server_key() != server_key);
     }
 
-    /// Drops the latency stats of `tool`.
-    pub(crate) fn forget_tool_latency(&self, tool: &QualifiedToolName) {
-        self.tool_latencies.remove(tool);
+    /// Drops the latency stats of `tool` unless `held` answers true. `held`
+    /// is read with the entry locked, so no record of a tool that is held
+    /// again lands between that read and the removal.
+    pub(crate) fn forget_tool_latency_unless(
+        &self,
+        tool: &QualifiedToolName,
+        held: impl FnOnce() -> bool,
+    ) {
+        self.tool_latencies.remove_if(tool, |_, _| !held());
     }
 
     /// Reset all metrics to zero.
