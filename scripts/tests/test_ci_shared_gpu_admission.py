@@ -11,32 +11,53 @@ import pytest
 import yaml
 
 
-def test_shared_admission_remains_opt_in_on_a_separate_runner():
+def test_resources_select_shared_runner_without_a_second_switch():
     root = Path(__file__).resolve().parents[2]
     reusable = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())
-    # PyYAML's YAML 1.1 loader represents the unquoted workflow `on` key as True.
     trigger = reusable.get("on", reusable.get(True))
-    assert trigger["workflow_call"]["inputs"]["gpu_lease"]["default"] is False
+    inputs = trigger["workflow_call"]["inputs"]
+    assert "gpu_lease" not in inputs
+    assert inputs["resources"]["default"] == ""
+    job = reusable["jobs"]["run"]
+    predicate = "inputs.resources != '' && !fromJSON(inputs.resources).exclusive"
+    assert predicate in job["runs-on"] and predicate in job["container"]
+    assert "|| inputs.runner" in job["runs-on"]
     workflow = yaml.safe_load((root / ".github/workflows/pr-test-rust.yml").read_text())
-    callers = [
-        job["with"] for job in workflow["jobs"].values() if "gpu_lease" in job.get("with", {})
-    ]
+    callers = [j["with"] for j in workflow["jobs"].values() if "resources" in j.get("with", {})]
     assert callers
-    env = reusable["jobs"]["run"]["env"]
-    for variable, field in [("AMD_CI_NODES", "nodes"), ("AMD_CI_GPU_COUNT", "gpus_per_node")]:
-        assert (
-            env[variable]
-            == "${{ inputs.gpu_lease && fromJSON(inputs.resources)." + field + " || '' }}"
-        )
-    for inputs in callers:
-        tier = inputs["gpu_tier"]
-        assert json.loads(inputs["resources"]) == {"nodes": 1, "gpus_per_node": int(tier)}
-        assert inputs["gpu_lease"] == "${{ vars.SMG_AMD_SHARED_GPUS == 'true' }}"
-        assert inputs["runner"] == (
-            "${{ vars.SMG_AMD_SHARED_GPUS == 'true' && "
-            f"(vars.SMG_RUNNER_AMD_SHARED_GPU_{tier} || '{tier}-gpu-mi300x-shared') || "
-            f"vars.SMG_RUNNER_AMD_GPU_{tier} || '{tier}-gpu-mi300x' " + "}}"
-        )
+    for caller in callers:
+        assert json.loads(caller["resources"]) == {
+            "nodes": 1,
+            "gpus_per_node": int(caller["gpu_tier"]),
+        }
+        assert "gpu_lease" not in caller
+
+
+@pytest.mark.parametrize(
+    "resource_spec,ok",
+    [
+        ({"gpus_per_node": 1}, True),
+        ({"nodes": 1, "gpus_per_node": 2, "exclusive": True}, True),
+        ({"gpus_per_node": 1, "exclusive": False}, True),
+        ({"gpus_per_node": 1, "exclusive": "false"}, False),
+        ({"gpus_per_node": True}, False),
+        ({"nodes": 2, "gpus_per_node": 1}, False),
+        ({"gpus_per_node": 1, "extra": 1}, False),
+    ],
+)
+def test_resource_validation(resource_spec, ok):
+    root = Path(__file__).resolve().parents[2]
+    job = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"]["run"]
+    guard = next(s for s in job["steps"] if s.get("name") == "Validate AMD resources")
+    code = guard["run"].split("\n", 1)[1].rsplit("PY", 1)[0]
+    result = subprocess.run(
+        [sys.executable, "-O", "-c", code],
+        env={**os.environ, "RESOURCE_SPEC": json.dumps(resource_spec), "RESOURCE_VENDOR": "amd"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert (result.returncode == 0) == ok, result.stderr
 
 
 @pytest.mark.parametrize("optimized", [False, True])
@@ -45,7 +66,7 @@ def test_shared_device_count_guard(optimized, actual):
     workflow = Path(__file__).resolve().parents[2] / ".github/workflows/e2e-gpu-job.yml"
     steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["run"]["steps"]
     guard = next(s for s in steps if s.get("name") == "Verify shared GPU admission")
-    assert guard["if"] == "inputs.gpu_lease"
+    assert guard["if"] == "(inputs.resources != '' && !fromJSON(inputs.resources).exclusive)"
     command = next(line for line in guard["run"].splitlines() if line.startswith("python3 -c "))
     code = shlex.split(command)[2]
     # Run the actual workflow snippet, substituting only device enumeration.

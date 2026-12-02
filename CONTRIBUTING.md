@@ -208,54 +208,34 @@ image **by digest** (`repo/image@sha256:...`) rather than by tag: the value is
 read at job start, so a mutable tag silently changes the CI environment with no
 workflow change to review.
 
-### Optional shared AMD functional runner
+### AMD job resources
 
-`SMG_AMD_SHARED_GPUS=true` routes only the AMD one-GPU chat row to
-`SMG_RUNNER_AMD_SHARED_GPU_1` (fallback `1-gpu-mi300x-shared`). Existing AMD
-enablement gates still apply. The flag defaults off; benchmarks, PD and NVIDIA
-jobs retain their existing paths.
+The reusable GPU workflow accepts `resources` as JSON, for example
+`'{"nodes":1,"gpus_per_node":1}'`. A declaration selects the dedicated shared
+runner `SMG_RUNNER_AMD_SHARED_GPU_<count>` (fallback `<count>-gpu-mi300x-shared`).
+There is no additional enablement flag. The AMD one-GPU chat row is the first
+caller; existing AMD enablement gates and test selection still apply.
 
-The reusable workflow's `gpu_lease` input is not tied to chat tests: any
-compatible single-host AMD caller can supply `gpu_lease: true`, its existing
-`gpu_tier`, `resources: '{"nodes":1,"gpus_per_node":1}'`, and the matching
-pre-admitted runner label. `resources` describes the reservation; `gpu_tier`
-remains the existing test/model selection input. The runner's lease size must
-match `gpus_per_node`. Actions admission currently supports one host only;
-`nodes: 2` is rejected before container creation. With `gpu_lease: false`,
-resources are unused and existing runner behavior is unchanged. Test paths and
-filters remain normal workflow inputs;
-adding a caller requires no new admission implementation. The chat row is the
-first opt-in consumer, not an allowlist in the lease mechanism.
+Add `"exclusive":true` to use the original `runner` and container options with
+whole-host exclusion. Without `resources`, existing behavior is unchanged.
+`nodes` defaults to one; Actions admission currently supports one host only.
+`gpu_tier` continues to select tests/models, while `gpus_per_node` describes the
+reservation and must match the shared runner's pre-acquired lease.
 
-Infra may deploy first with sharing disabled. SMG does not need to wait for the
-Router workflow PR to merge; each consumer enables and rolls back independently
-after its own qualification.
+Deploy and qualify [infra #12 then #11](https://github.com/andyluo7/vllm-router-ci/pull/11)
+before merging shared callers. Preserve the existing exclusive SMG registrations,
+preclaim and recovery services; the infra-managed preclaim must reject retained
+shared claims while holding the host lock. Router and SMG can then merge independently.
 
-The existing mixed AMD runner uses an independent preclaim service: it takes
-an exclusive host lease before its Listener starts, and the job-start hook verifies
-that same lease. Preserve its registrations, labels, services and recovery logic.
-Before enabling sharing, every exclusive admission path must reject retained
-shared claims while holding the host lock. Deploy the infra-managed
-[preclaim implementation](https://github.com/andyluo7/vllm-router-ci/pull/11)
-and qualify its exact source before enabling sharing; merging this workflow
-does not update the host service.
-A workflow-step check is too late to protect admission because its container
-already exists. Keep `SMG_AMD_SHARED_GPUS` off until that host-side work is qualified.
+The dedicated runner acquires its lease before accepting a job. Its installed
+container hook validates the node/GPU request before creating a container and
+supplies scoped devices, CPU/RAM limits and `/models`. Shared jobs supply only an
+image, without legacy Docker options, and use private PID/IPC/network namespaces.
+Do not attach shared labels to legacy runners or allocate GPUs in a workflow step.
 
-Enable only after deploying and qualifying shared admission from
-[vllm-router-ci](https://github.com/andyluo7/vllm-router-ci). The dedicated runner
-must acquire its GPU lease **before accepting the job**, then use the installed
-Actions container hook to supply render devices, CPU/RAM limits and `/models`.
-The reusable job supplies an image without legacy Docker options and checks the
-lease marker and mounted render-device count without importing an engine. Do
-not attach this label to a legacy runner
-or allocate devices in a workflow step: the job container already exists then.
-
-The shared container has private PID, IPC and network namespaces. Before enabling,
-run concurrent jobs and cancel one to verify the other's resources are unaffected.
-CPU workflow checks do not establish that live-runtime result. Roll back by
-disabling the flag, then draining the dedicated shared runners. Retain host-side
-claim guards until all shared claims have been resolved.
+Verify concurrent jobs and cancellation before rollout. To roll back a caller,
+set `"exclusive":true` or revert its resource declaration, then drain shared
+runners. Retain host claim guards until all shared claims are resolved.
 
 ### Benchmark workflows
 
