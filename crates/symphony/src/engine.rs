@@ -340,8 +340,10 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     /// the stop or the cut ends the call, for the word its end carries ([`CallEnd`]): such a
     /// call was not left open, and its end says `Closed`. `cut` says the output's end is a cut
     /// and not the model's own stop: a value that more bytes could have continued (a number)
-    /// is whole at the stop alone. Every other syntax closes a call with bytes of its own, and
-    /// one the output's end reaches before them is open.
+    /// is whole at the stop alone. The XML syntax's call ends at the model's own stop too where
+    /// a parameter was written and every element the model opened is closed, since its closing
+    /// tag carries nothing of the arguments. Every other syntax closes a call with bytes of its own, and one the output's
+    /// end reaches before them is open.
     fn ends_with_the_output(&self, _cut: bool) -> bool {
         false
     }

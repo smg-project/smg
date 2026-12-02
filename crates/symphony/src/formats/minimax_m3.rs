@@ -746,9 +746,10 @@ mod tests {
     const OPEN: &str = "<tool_call>\n<invoke name=\"get_weather\">\n<city>Par";
 
     /// Every invoke's end says who ended it. The model ends an invoke with its closing tag,
-    /// with the next invoke's opener or with the block's close; the model's own stop finds one
-    /// open, whatever the syntax closes for it; the token limit and an abort cut one. Only the
-    /// invoke the output's end found open ends as stopped or cut.
+    /// with the next invoke's opener, with the block's close, or with its own stop once every
+    /// element it opened is closed; the model's own stop inside an element finds one open,
+    /// whatever the syntax closes for it; the token limit and an abort cut one. Only the invoke
+    /// the output's end found open ends as stopped or cut.
     #[test]
     fn an_invokes_end_says_who_ended_it() {
         let read = |output: &str, finish: EngineFinish| {
@@ -784,12 +785,13 @@ mod tests {
             malformed(&stopped),
             [(String::new(), MalformedReason::OpenAtTheStop)]
         );
-        // The stop between two elements closes the object: stopped all the same.
+        // The stop between two elements, every element closed: the model ended the call, and
+        // only its closing tag, which carries no argument, is missing.
         let between = read(
             "<tool_call>\n<invoke name=\"get_weather\">\n<city>Paris</city>\n",
             EngineFinish::Stop,
         );
-        assert_eq!(endings(&between), [(0, CallEnd::Stop)]);
+        assert_eq!(endings(&between), [(0, CallEnd::Closed)]);
         assert_eq!(arguments_of(&between, 0), r#"{"city": "Paris"}"#);
         for finish in [EngineFinish::Length, EngineFinish::Abort] {
             let cut = read(OPEN, finish);
@@ -803,6 +805,126 @@ mod tests {
         );
         let events = read(&two, EngineFinish::Length);
         assert_eq!(endings(&events), [(0, CallEnd::Closed), (1, CallEnd::Cut)]);
+    }
+
+    /// The model's own stop after the last parameter's closing tag ends the call: the
+    /// arguments are whole, and only `</invoke></tool_call>`, which carry nothing of them, are
+    /// missing. Nothing the stream sent before the stop changes; the stop only adds the call's
+    /// end. A stop inside a parameter, a container left open, a tag begun or bytes the syntax
+    /// refused still find the call open, and the token limit still cuts it. Read whole and one
+    /// character at a time, every output ends its call the same way.
+    #[test]
+    fn the_models_stop_after_every_parameter_closed_ends_the_call() {
+        let sep = SEPARATOR;
+        let declared = || {
+            declared(
+                "get_weather",
+                value!({"type": "object", "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "options": {"type": "object", "properties": {"units": {"type": "string"}}},
+                }}),
+            )
+        };
+        let read = |pieces: &[&str], finish: EngineFinish| {
+            drive_to(
+                &mut Engine::new(minimax_m3(), declared()),
+                "",
+                pieces,
+                finish,
+            )
+        };
+        let block = format!("</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"get_weather\">");
+        let whole = format!("{block}{sep}<city>Seattle{sep}</city>{sep}<days>3{sep}</days>");
+        for (output, finish, ended, arguments) in [
+            // No parameter yet: the model may have stopped before the first.
+            (block.clone(), EngineFinish::Stop, CallEnd::Stop, "{}"),
+            // Every parameter closed: the stop is the call's end.
+            (
+                whole.clone(),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            (
+                format!("{whole}\n"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            // The container around the last parameter left open: the model did not end it.
+            (
+                format!("{block}{sep}<options>{sep}<units>metric{sep}</units>"),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"options": {"units": "metric"}}"#,
+            ),
+            // Inside a string: the string closes for it, and the stop found the call open.
+            (
+                format!("{block}{sep}<city>Seattle"),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"city": "Seattle"}"#,
+            ),
+            // A tag begun after the last parameter: the member the model began is lost.
+            (
+                format!("{whole}{sep}<un"),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"city": "Seattle", "days": 3"#,
+            ),
+            // Text the syntax refused: no whole call.
+            (
+                format!("{whole} and"),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"city": "Seattle", "days": 3"#,
+            ),
+            // The token limit cuts the call, whole or not.
+            (
+                whole.clone(),
+                EngineFinish::Length,
+                CallEnd::Cut,
+                r#"{"city": "Seattle", "days": 3"#,
+            ),
+        ] {
+            let events = read(&[&output], finish.clone());
+            assert_eq!(bytes(&events), output, "{output:?}");
+            assert_eq!(endings(&events), [(0, ended)], "{output:?} {finish:?}");
+            assert_eq!(arguments_of(&events, 0), arguments, "{output:?} {finish:?}");
+            let characters: Vec<&str> = output
+                .char_indices()
+                .map(|(at, character)| &output[at..at + character.len_utf8()])
+                .collect();
+            let streamed = read(&characters, finish.clone());
+            assert_eq!(
+                (
+                    endings(&streamed),
+                    arguments_of(&streamed, 0),
+                    crate::testing::said(&streamed)
+                ),
+                (
+                    endings(&events),
+                    arguments_of(&events, 0),
+                    crate::testing::said(&events)
+                ),
+                "{output:?} {finish:?}: one character at a time reads as whole"
+            );
+        }
+        // The stop that ends the call still says that the closing tag was missing, and the
+        // call is delivered as one the model made.
+        let events = read(&[&whole], EngineFinish::Stop);
+        assert_eq!(
+            malformed(&events),
+            [(String::new(), MalformedReason::OpenAtTheStop)]
+        );
+        let choice = chat::message(0, &events);
+        assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = choice.message.tool_calls.as_deref().expect("the call");
+        assert_eq!(
+            calls[0].function.arguments.as_deref(),
+            Some(r#"{"city": "Seattle", "days": 3}"#)
+        );
     }
 
     /// A block the syntax could not read ends only the calls it started. Inside an invoke the

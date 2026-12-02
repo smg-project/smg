@@ -345,6 +345,22 @@ impl Assembler {
         self.close("", out);
     }
 
+    /// Whether the call is whole but for the invoke's closing tag: its name read, a parameter
+    /// written, every element the model opened closed by its own tag, no tag begun and no byte
+    /// refused. The closing tag carries nothing of the arguments, so a call the model's stop
+    /// finds so is one it ended (`CallAssembler::ends_with_the_output`). An invoke with no
+    /// parameter yet is not: the model may have stopped before the first.
+    fn whole_but_its_close(&self) -> bool {
+        !self.done
+            && self.stage == Stage::Body
+            && self.started()
+            && self.written > 0
+            && self.open.is_empty()
+            && self.tag.is_none()
+            && !self.refused
+            && !self.too_deep
+    }
+
     /// A streamed string still open when the call ends, at its closing marker or at the stream's
     /// stop: the model wrote nothing more of the value after the call's end, so its bytes are the
     /// value whole, and the start of a tag held is its text too, since no tag followed. The string
@@ -963,6 +979,15 @@ impl crate::engine::CallAssembler for Assembler {
             (*self).close("", out);
             false
         }
+    }
+
+    /// The model's own stop is the call's end where the call is whole but for the invoke's
+    /// closing tag (`Assembler::whole_but_its_close`): the model wrote every element it opened
+    /// to its close and then ended its output, so the call is complete as it stands. A stop
+    /// inside an element, after a tag begun or after refused bytes still finds the call open,
+    /// and a cut never ends one.
+    fn ends_with_the_output(&self, cut: bool) -> bool {
+        !cut && self.whole_but_its_close()
     }
 
     fn finish(self: Box<Self>, out: &mut Events) {
