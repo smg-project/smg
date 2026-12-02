@@ -3,6 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 
@@ -12,10 +13,13 @@ use axum::{
     http::{header, HeaderValue, Request, StatusCode},
     middleware::from_fn_with_state,
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Router,
 };
 use http_body_util::BodyExt;
+use metrics_exporter_prometheus::{
+    Matcher, PrometheusBuilder, PrometheusHandle, PrometheusRecorder,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -27,13 +31,17 @@ use super::*;
 use crate::{
     config::{PolicyConfig, RouterConfig, RoutingMode},
     middleware::{
-        auth_middleware, route_request_meta_middleware, AuthConfig, HttpMetricsLayer, SseKeepAlive,
+        auth_middleware,
+        edge_body::{BodyDuties, Permit},
+        request_id::RequestIdLayer,
+        route_request_meta_middleware, AuthConfig, HttpMetricsLayer, SseKeepAlive,
         TenantResolutionState,
     },
     observability::{
         inflight_tracker::InFlightRequestTracker,
         log_format::{JsonLine, SpanFields, TextFields, TextLine},
         logging::test_support::test_subscriber,
+        metrics::REQUEST_LIFETIME_SECONDS,
     },
 };
 
@@ -187,9 +195,10 @@ fn access_lines(capture: &Capture) -> Vec<(String, serde_json::Map<String, Value
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
         .filter(|line| {
-            line["target"]
-                .as_str()
-                .is_some_and(|target| target.starts_with("smg::"))
+            matches!(
+                line["target"].as_str(),
+                Some("smg::request" | "smg::response")
+            )
         })
         .map(|line| {
             (
@@ -207,6 +216,206 @@ fn keys(span: &serde_json::Map<String, Value>) -> Vec<&str> {
     keys
 }
 
+fn finished_lines(capture: &Capture) -> Vec<Value> {
+    capture
+        .text()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON"))
+        .filter(|line| line["target"] == "smg::request_finished")
+        .collect()
+}
+
+fn lifetime_recorder() -> PrometheusRecorder {
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(Matcher::Full(REQUEST_LIFETIME_SECONDS.into()), &[1.0, 5.0])
+        .unwrap()
+        .build_recorder()
+}
+
+fn assert_lifetime(handle: &PrometheusHandle, method: &str, seconds: u64) {
+    let rendered = handle.render();
+    let labels = format!("method=\"{method}\",path=\"/test\"");
+    for sample in [
+        format!("{REQUEST_LIFETIME_SECONDS}_count{{{labels}}} 1"),
+        format!("{REQUEST_LIFETIME_SECONDS}_sum{{{labels}}} {seconds}"),
+        format!("{REQUEST_LIFETIME_SECONDS}_bucket{{{labels},le=\"5\"}} 1"),
+    ] {
+        assert!(rendered.lines().any(|line| line == sample), "{rendered}");
+    }
+}
+
+fn finish_app(response: Response) -> Router {
+    let slot = Arc::new(Mutex::new(Some(response)));
+    Router::new()
+        .route(
+            "/test",
+            get(move || {
+                let response = slot.lock().unwrap().take().unwrap();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    response
+                }
+            }),
+        )
+        .layer(create_logging_layer(AccessLogFields::NONE))
+        .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()))
+        .layer(RequestIdLayer::new(vec!["x-request-id".into()]))
+}
+
+fn finish_request(method: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri("/test")
+        .header("x-request-id", "finish-test")
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_finished_includes_handler_and_body_time_once() {
+    for (status, empty, sized) in [
+        (200, false, true),
+        (200, false, false),
+        (200, true, true),
+        (400, false, true),
+        (503, false, true),
+    ] {
+        let recorder = lifetime_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let capture = Capture::default();
+        let _subscriber = test_subscriber(json_subscriber(&capture));
+        let body = if empty {
+            Body::empty()
+        } else if sized {
+            Body::from("ok")
+        } else {
+            Body::from_stream(futures::stream::iter([Ok::<_, Infallible>("ok")]))
+        };
+        let response = finish_app(Response::builder().status(status).body(body).unwrap())
+            .oneshot(finish_request("GET"))
+            .await
+            .unwrap();
+        if !empty {
+            assert!(finished_lines(&capture).is_empty());
+            assert!(!handle.render().contains(REQUEST_LIFETIME_SECONDS));
+        }
+        // The upstream answer is ready, but the server is not consuming it.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        response.into_body().collect().await.unwrap();
+        let lines = finished_lines(&capture);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["event"], "request_finished");
+        assert_eq!(line["duration_ms"], if empty { 2000.0 } else { 5000.0 });
+        assert_eq!(line["response_status"], status);
+        assert_eq!(line["span"]["request_id"], "finish-test");
+        assert_eq!(line["span"]["latency"], 2_000_000);
+        assert_lifetime(&handle, "GET", if empty { 2 } else { 5 });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_finished_records_body_errors_and_early_ends_once() {
+    struct Preempted;
+    impl Permit for Preempted {
+        fn first_data_frame(&mut self) -> bool {
+            false
+        }
+    }
+    for case in ["body_error", "drop", "unpolled_drop", "preempted", "head"] {
+        let recorder = lifetime_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let capture = Capture::default();
+        let _subscriber = test_subscriber(json_subscriber(&capture));
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+        let mut response = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+        if case == "preempted" {
+            BodyDuties::hand(&mut response, |duties| {
+                duties.permit = Some(Box::new(Preempted));
+            });
+        }
+        let response = finish_app(response)
+            .oneshot(finish_request(if case == "head" { "HEAD" } else { "GET" }))
+            .await
+            .unwrap();
+        if case != "head" {
+            assert!(finished_lines(&capture).is_empty());
+        }
+        let mut body = response.into_body();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        match case {
+            "body_error" => {
+                tx.send(Err(io::Error::other("broken body"))).await.unwrap();
+                assert!(body.frame().await.unwrap().is_err());
+            }
+            "drop" => {
+                let mut frame = Box::pin(body.frame());
+                assert!(matches!(futures::poll!(frame.as_mut()), Poll::Pending));
+            }
+            "preempted" => {
+                tx.send(Ok(Bytes::from_static(FRAME))).await.unwrap();
+                assert!(body.frame().await.is_none());
+            }
+            _ => {}
+        }
+        drop(body);
+        let lines = finished_lines(&capture);
+        assert_eq!(lines.len(), 1, "{case}: {lines:?}");
+        assert_eq!(
+            lines[0]["duration_ms"],
+            if case == "head" { 2000.0 } else { 5000.0 },
+            "{case}"
+        );
+        assert_eq!(lines[0]["response_status"], 200);
+        let (method, seconds) = if case == "head" {
+            ("HEAD", 2)
+        } else {
+            ("GET", 5)
+        };
+        assert_lifetime(&handle, method, seconds);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_finished_records_cancellation_before_the_response() {
+    let recorder = lifetime_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let capture = Capture::default();
+    let _subscriber = test_subscriber(json_subscriber(&capture));
+    let mut pending =
+        Box::pin(finish_app(Response::new(Body::empty())).oneshot(finish_request("GET")));
+    assert!(matches!(futures::poll!(pending.as_mut()), Poll::Pending));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(pending);
+    let lines = finished_lines(&capture);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["duration_ms"], 1000.0);
+    assert!(lines[0]["response_status"].is_null());
+    assert_lifetime(&handle, "GET", 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_finished_keeps_probe_responses_at_debug() {
+    let capture = Capture::default();
+    let _subscriber = test_subscriber(json_subscriber(&capture));
+    let mut response = Response::new(Body::empty());
+    response.extensions_mut().insert(ProbeResponse);
+    finish_app(response)
+        .oneshot(finish_request("GET"))
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap();
+    let lines = finished_lines(&capture);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["level"], "DEBUG");
+}
+
 /// The finish line's span fields as they have always been (no request
 /// id layer in these apps).
 const DEFAULT_FINISH_KEYS: [&str; 7] = [
@@ -219,8 +428,7 @@ const DEFAULT_FINISH_KEYS: [&str; 7] = [
     "version",
 ];
 
-/// Without a selection, the record is byte for byte what it was: the
-/// same two lines, the same span keys.
+/// Without a selection, the two legacy access lines keep their fields.
 #[tokio::test]
 async fn the_default_record_keeps_its_fields_under_the_json_format() {
     let capture = Capture::default();
@@ -324,7 +532,7 @@ async fn every_selected_field_is_on_the_finish_line_under_the_json_format() {
 }
 
 /// A streamed body's bytes are known at its end: the finish line carries
-/// no count, a line at the end does; without the field, no third line.
+/// no count, a line at the end does; without the field, no byte-count line.
 #[tokio::test]
 async fn a_streamed_response_gets_its_bytes_on_an_end_line() {
     for (fields, expected_lines) in [(AccessLogFields::all(), 3), (AccessLogFields::NONE, 2)] {

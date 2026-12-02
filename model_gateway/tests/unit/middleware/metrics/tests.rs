@@ -121,7 +121,8 @@ fn the_head_of_a_refused_body_gets_the_code_header() {
     use crate::routers::error::create_error;
 
     let header_after = |mut response: Response| {
-        ResponseOutcome::pending(PathLabel::Static("/test")).head(&mut response);
+        ResponseOutcome::pending(PathLabel::Static("/test"), "GET", clock_now())
+            .head(&mut response);
         response
             .headers()
             .get(HEADER_X_SMG_ERROR_CODE)
