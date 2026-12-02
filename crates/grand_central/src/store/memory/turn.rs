@@ -1172,6 +1172,11 @@ impl MemoryStore {
     /// at an index a chosen side's pick holds no target at moves nothing
     /// and is handed on all the same.
     ///
+    /// One word that found no lease is told all the same: the dispatch
+    /// that names a lease the file remembers behind its deadline's end
+    /// ([`Self::missed`]). The file is asked what it remembers there alone:
+    /// a word that found its lease reads none of it.
+    ///
     /// A side a decode call issued stands in the place of the chosen side
     /// the pair's first decision filed. A release that ends the issued
     /// side ends that chosen side too, and the engine hears it as the
@@ -1211,6 +1216,41 @@ impl MemoryStore {
                 let alone = Said::Released(Some(lease::Side::Decode), reason);
                 self.tell(at, one.world(self), &chosen, alone);
             }
+        } else {
+            self.missed(at, leases, key, said, one);
+        }
+    }
+
+    /// What a frame's word that found no lease to move asks of the leases
+    /// the file remembers behind their deadline's end, under `key` on the
+    /// file at `at`.
+    ///
+    /// - **A dispatch** files such a lease again
+    ///   ([`Leases::filed_again`]), and the engine is handed the lease as
+    ///   that end left it: its teller reads there that the dispatch filed
+    ///   it again.
+    /// - **A release or an end** says no send of it will come: the file
+    ///   remembers it no more ([`Leases::forgotten`]), and nothing is told.
+    ///
+    /// A word a lease on file took nothing of comes here too: one on a
+    /// side the lease does not hold, or on a side that had ended. Its
+    /// dispatch files nothing over that lease and tells nothing, as before
+    /// the file remembered any.
+    ///
+    /// Cold and out of line: the frame's door reads what the file
+    /// remembers here alone, so a word that found its lease pays nothing
+    /// for it.
+    #[cold]
+    #[inline(never)]
+    fn missed(&self, at: usize, leases: &mut Leases, key: Key, said: Said, one: &mut OneLoad) {
+        match said {
+            Said::Dispatched(dispatch, when) => {
+                let filed = leases.filed_again(self.counts(), &key, dispatch, when);
+                if let Some(found) = filed {
+                    self.tell(at, one.world(self), &found, said);
+                }
+            }
+            Said::Completed(_) | Said::Released(..) => leases.forgotten(&key),
         }
     }
 }

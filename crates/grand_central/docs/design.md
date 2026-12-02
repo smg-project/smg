@@ -2408,6 +2408,16 @@ still waits is released at the first pass past that deadline. A sweep passes ove
 decider works, so neither pass has a latest time. A side a decode call issued keeps the call's
 own deadline.
 
+A host can send a request later than that deadline: it waited for something ahead of its send.
+The release stands, and the file remembers a lease the deadline took whole: a single's, or a
+pair's with neither side sent or ended. It remembers one for 120 seconds from the release, and
+the last 4,096 such leases at most. A dispatch said in that time files the lease again
+(`store/memory/remembered.rs`). Each side that waited is issued again and books its worker, and
+the stages hear that issue first, dated at the read of the dispatch's frame. A pair is filed
+again by its prefill's dispatch. From there the lease lives and ends as any lease on file. Past
+either bound the dispatch names no lease, and the request runs uncounted. A release or a
+completion that names a remembered lease finds none, and ends what the file remembers of it.
+
 The engine stores nothing about a lease. The host keeps what it was handed and hands it back
 with each event (`DecisionEngine::say`). The crate has a guard for that, `DecisionGuard`
 (`tracking/decision_guard.rs`): it holds one decision's lease, has `dispatched`, `completed` and

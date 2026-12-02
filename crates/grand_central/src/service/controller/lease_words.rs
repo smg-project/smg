@@ -74,7 +74,9 @@ use crate::{
 /// target of the pick tells nothing. A pair's decode side that stood
 /// chosen is told its issue first: no call issued it, and it goes out as
 /// the first pick's, dated by the read of the dispatch's frame on the
-/// store's clock.
+/// store's clock. A lease its dispatch filed again, behind the end its
+/// deadline gave it, is told each side's issue again first, by that date
+/// ([`issued_again`]).
 ///
 /// A lease's words are told by the rule a host that holds its decisions
 /// tells them by ([`lease_events::single`], [`lease_events::pair`]), over
@@ -164,8 +166,21 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// by [`lease_events::pair`] over [`Sides::with_held_pair`], a side at a
 /// time. This function says which engines hear, and by which clock the
 /// issue of a decode side sent with no call is dated: the store's own, at
-/// the read of the dispatch's frame. It says nothing more.
+/// the read of the dispatch's frame.
+///
+/// It says one rule of the stages' books beside: a dispatch on a record's
+/// own side that stood released as abandoned is a lease filed again
+/// ([`Sides::filed_again_by`]), and each side's issue is told again ahead
+/// of it ([`issued_again`]). The stages heard those sides released at the
+/// deadline, so the dispatch and the end that follow would stand in their
+/// books with no issue under them. The dispatch itself goes by the rule
+/// above, over the lease as its file holds it again. The case is read
+/// first and told out of line ([`tell_again`]): each word reads its
+/// record's state for it, and nothing more where that state is another.
 fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(WorkerId, u16) -> bool) {
+    if let Some(at) = found.filed_again_by(said) {
+        return tell_again(world, found, said, at, listed);
+    }
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
@@ -181,8 +196,76 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     });
 }
 
-/// Tells `engine`'s stages the issue of a pair's decode side a decode call
-/// files behind the pair's first decision.
+/// [`tell`] for the dispatch `said` that filed its lease again
+/// ([`Sides::filed_again_by`]), read at `at`. Each side's issue is told
+/// first ([`issued_again`]). The dispatch then goes by [`tell`]'s own rule,
+/// over the lease as its file holds it again: that lease stands issued, so
+/// the rule comes here once for a dispatch.
+///
+/// Cold and out of line: a dispatch that found its lease on file never
+/// comes here.
+#[cold]
+#[inline(never)]
+fn tell_again(
+    world: &StoreSnapshot,
+    found: &Sides,
+    said: Said,
+    at: Instant,
+    listed: &impl Fn(WorkerId, u16) -> bool,
+) {
+    let again = issued_again(world, issuing(world, &found.record.lease), found, at);
+    tell(world, &again, said, listed);
+}
+
+/// Tells the stages the issue of each side of a lease its dispatch filed
+/// again, and answers the lease as its file holds it ahead of that
+/// dispatch ([`Sides::issued_again`]).
+///
+/// A lease past its dispatch deadline leaves its file, and its stages hear
+/// each side released. The file remembers it for a while, and a dispatch
+/// said late files it again: each side that waited stands issued once
+/// more. Its stages hear that issue here, ahead of the dispatch, so every
+/// dispatch and every end they hear follows an issue.
+///
+/// - **Who hears** is asked as at a decode call's later issue: `engine`,
+///   what hears the lease's generation under the world ([`issuing`]), and
+///   of its stages those the side's own word names
+///   ([`lease_events::stages_hear`]). A side its sessions rule keeps from
+///   the profile is told no issue, as at its first.
+/// - **The date** is `at`, the read of the dispatch's frame, by the rule
+///   of every later issue ([`issued_later`]).
+/// - **The pick** is the file's ([`Sides::with_issues`]): the targets the
+///   record keeps, under no trace.
+/// - **The session table** hears no issue. The claim the first decision
+///   made stands through the deadline's end, which takes none back, and
+///   the dispatch settles it as any dispatch does.
+///
+/// A stage's call that unwinds here unwinds ahead of the dispatch's own
+/// telling: no count of sends takes that dispatch, and the session table
+/// hears none of it. The rule tells a dispatch to the counts and the table
+/// ahead of its stages, so a stage that unwinds there leaves both written.
+/// Either way the lease stands on file as dispatched, and the fault is
+/// counted ([`told`]).
+fn issued_again(
+    world: &StoreSnapshot,
+    engine: Option<Stood<'_>>,
+    found: &Sides,
+    at: Instant,
+) -> Sides {
+    let again = found.issued_again();
+    if let Some(engine) = engine {
+        again.with_issues(|lease, decision| {
+            if lease_events::stages_hear(decision, lease.side) {
+                issued_later(world, engine, lease, decision, at);
+            }
+        });
+    }
+    again
+}
+
+/// Tells `engine`'s stages an issue the store files behind a lease's first
+/// decision: of a pair's decode side a decode call files, and of each side
+/// of a lease a late dispatch files again ([`issued_again`]).
 ///
 /// One rule dates an issue: the instant the store files the side, on the
 /// store's own clock. A side filed in its decision bears that decision's
@@ -192,7 +275,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// dated `at`, the decider's read at the call. At the dispatch that sends
 /// the side with no call the engine's rule tells it
 /// ([`lease_events::pair`]), dated by the read of that dispatch's frame on
-/// the same clock ([`tell`]).
+/// the same clock ([`tell`]). A side filed again is told here too, dated
+/// by the read of the dispatch's frame that filed it.
 /// The lease on file keeps the instant of the pair's first decision for
 /// its other words.
 ///
@@ -200,6 +284,10 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// its newest as a clock that went back, and ends what it passed. So a
 /// later issue bears neither the instant of that first decision nor the
 /// date a gateway gives a dispatch.
+///
+/// Inline at each caller: a decode call tells its issue here at each
+/// decision, whatever other caller tells one.
+#[inline(always)]
 pub(crate) fn issued_later(
     world: &StoreSnapshot,
     engine: Stood<'_>,

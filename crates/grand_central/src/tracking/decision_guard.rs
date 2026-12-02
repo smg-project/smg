@@ -787,7 +787,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// The host sent the request to the target it took, at `now`: the
     /// lease is dispatched on that target, and no dispatch deadline ends
     /// it from here. A dispatch said after that deadline already ended
-    /// the lease meets no lease: the request runs unbooked, and its host
+    /// the lease is counted where its controller's file still remembers
+    /// the lease: for 120 seconds behind that end, and for the last 4,096
+    /// such ends of the file. The file then holds the lease again, and
+    /// the request is booked until its end. Past either bound the
+    /// dispatch meets no lease: the request runs unbooked, and its host
     /// is told nothing. Said once: a second call says nothing.
     /// For a pair this says the prefill's dispatch. A decode side issued
     /// with that prefill stands on a controller's file from here while the

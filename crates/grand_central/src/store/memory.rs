@@ -49,11 +49,13 @@ mod blocks;
 mod list_proof;
 #[cfg(feature = "controller")]
 mod on_file;
+mod remembered;
 mod turn;
 
 use blocks::{Blocks, Minted};
 #[cfg(feature = "controller")]
 pub(crate) use on_file::SideOnFile;
+use remembered::Remembered;
 pub use turn::{AtWork, Hand, LookOutcome};
 
 /// The store's counts one scrape reports.
@@ -2477,6 +2479,11 @@ struct Leases {
     /// When a sweep next asks the file, shared with the file so a sweep
     /// can pass it without taking its turn ([`NextDue`]).
     next_due: Arc<NextDue>,
+    /// The leases the dispatch deadline's end took whole, each as that end
+    /// found it: a dispatch said late files one again
+    /// ([`Leases::filed_again`]). The file keeps them inside two bounds,
+    /// and holds no table while it remembers none ([`Remembered`]).
+    remembered: Remembered,
     /// Each gateway's leases on this file with a side in flight
     /// ([`Leases::is_live`]), kept at the writes that turn that word
     /// ([`Leases::flown`]). A gateway's entry is laid at its first such
@@ -2686,8 +2693,18 @@ struct Decodes {
 
 impl Decodes {
     /// Lays `decode` for the lease under `key` in a free place and names
-    /// the place.
+    /// the place: the door of an issue, and of an issue alone. With that
+    /// one caller, the door that issues a pair has the lay built in. A
+    /// door that files a record whole lays by [`Self::put`] itself.
     fn lay(&mut self, key: Key, decode: FiledDecode) -> u32 {
+        self.put(key, decode)
+    }
+
+    /// The lay itself, built into each caller: the issue's door
+    /// ([`Self::lay`]), and the door that files a record whole
+    /// ([`Leases::file_as`]).
+    #[inline(always)]
+    fn put(&mut self, key: Key, decode: FiledDecode) -> u32 {
         let laid = Some((key, decode));
         if let Some(at) = self.free.pop() {
             if let Some(place) = self.places.get_mut(at as usize) {
@@ -2811,6 +2828,19 @@ fn waits(found: &Sides, side: Side) -> bool {
 fn takes_dispatch(found: &Sides, side: Side) -> bool {
     waits(found, side)
         || (side == Side::Decode && found.decode.is_some_and(|decode| decode.state.is_chosen()))
+}
+
+/// The lease `found`, both its parts, as the dispatch deadline's end left
+/// them: each side that waited released as abandoned, and every other side
+/// as it stood.
+fn left_whole(found: Sides) -> Sides {
+    Sides {
+        record: left(found.record),
+        decode: found.decode.map(|decode| DecodeSide {
+            state: state_after_deadline(decode.state),
+            ..decode
+        }),
+    }
 }
 
 /// `record`, of a lease the dispatch deadline's end took, as that end
@@ -2944,6 +2974,7 @@ impl Leases {
             minted: Minted::default(),
             due: VecDeque::new(),
             next_due: Arc::new(NextDue::new(origin)),
+            remembered: Remembered::default(),
             #[cfg(feature = "controller")]
             in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
         }
@@ -3023,25 +3054,46 @@ impl Leases {
     /// Files `record` under `key` with `booked`, the handle of the count it
     /// books: a single's lease, or with `pair` the prefill part of a
     /// pair's beside its decode side. A record on file under that key
-    /// gives its counts back first.
-    fn file(&mut self, key: Key, mut record: LeaseRecord, booked: Option<Count>, pair: Paired) {
+    /// gives its counts back first, and a lease the file remembers under
+    /// it leaves: the key names the record filed here. An id the store
+    /// mints is no remembered lease's, since none repeats, and its issue
+    /// asks nothing.
+    fn file(&mut self, key: Key, record: LeaseRecord, booked: Option<Count>, pair: Paired) {
+        self.remembered.forget(&key);
+        // A record filed whole says nothing of its decision: it counts
+        // for its key wherever it has one.
+        self.file_as(key, record, booked, pair, true);
+    }
+
+    /// [`Self::file`] under a word of its own for `keyed`: whether the
+    /// lease's sides book their key's requests in flight
+    /// ([`Held::keyed`]). A lease filed again counts as its first filing
+    /// said ([`Self::filed_again`]).
+    fn file_as(
+        &mut self,
+        key: Key,
+        mut record: LeaseRecord,
+        booked: Option<Count>,
+        pair: Paired,
+        keyed: bool,
+    ) {
         self.end(&key);
         let booked = marked(&mut record, booked, &pair);
         let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
-        // A record filed whole says nothing of its decision: it counts
-        // for its key wherever it has one.
-        book_laid(&record, booked.as_deref(), side.as_ref(), true);
+        book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
         // A record is laid in the states it is handed: it takes flight
         // here where a side of it is issued or dispatched.
         let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
         let flies = record.state.is_live() || decoding;
-        let decode = side.map_or(0, |side| self.decodes.lay(key, side));
+        // The lay itself, built in here: the issue's door keeps its one
+        // caller ([`Decodes::lay`]).
+        let decode = side.map_or(0, |side| self.decodes.put(key, side));
         let held = Held {
             record,
             booked,
             decode,
-            keyed: true,
+            keyed,
         };
         self.records.insert(key, held);
         self.flown(key.0, false, flies);
@@ -3280,7 +3332,9 @@ impl Leases {
     }
 
     /// Returns the sides before dispatch so the teller sees the original
-    /// target and state even when this report moves the booking.
+    /// target and state even when this report moves the booking. `None`
+    /// for a key the file holds no lease under, and for no other: its
+    /// caller then asks what the file remembers ([`Self::filed_again`]).
     #[inline(always)]
     fn dispatched(
         &mut self,
@@ -3334,6 +3388,77 @@ impl Leases {
         }
         held.record.lease.target_index = dispatch.target_index;
         Some(found)
+    }
+
+    /// Files again the lease a dispatch names where the file holds none
+    /// under `key` and remembers one: a lease its dispatch deadline's end
+    /// took whole ([`Remembered`]). The lease is filed as that end found
+    /// it: each side that waited is issued again and books its worker's
+    /// count, under a deadline counted from `at`, and a decode that stood
+    /// chosen stands chosen. The dispatch is then applied by the door of
+    /// a lease on file ([`Self::dispatched`]), and from there the lease
+    /// lives by the rules of any lease on file.
+    ///
+    /// The dispatch names the record's own side: a single's lease, which
+    /// reads no side, or a pair's prefill. A host sends a pair's prefill
+    /// first, so a decode said first of a remembered pair meets no lease.
+    ///
+    /// The answer is the lease as it stood before the frame: as the
+    /// deadline's end left it ([`left_whole`]). No lease on file answers a
+    /// dispatch on its record's own side so and is told: its teller reads
+    /// there that the dispatch filed the lease again, and tells each
+    /// side's issue again ahead of the dispatch.
+    ///
+    /// `None`, and nothing written, where the file remembers no lease
+    /// under `key`, where the lease is at its age, on another side, and at
+    /// an index the pick holds no target at: but for the aged one, the
+    /// lease stays remembered. So too where the file holds a lease under
+    /// `key` beside the one it remembers, as it can once the store mints
+    /// an id another door filed before: the dispatch was the lease's on
+    /// file, which took nothing of it. Cold and out of line: a dispatch
+    /// that moved no lease on file alone comes here.
+    #[cold]
+    #[inline(never)]
+    fn filed_again(
+        &mut self,
+        counts: Counts<'_>,
+        key: &Key,
+        dispatch: Dispatch,
+        at: Instant,
+    ) -> Option<Sides> {
+        let found = self.remembered.get(key, at)?.sides;
+        if self.records.contains_key(key) {
+            return None;
+        }
+        if found.decode.is_some() && dispatch.side != Side::Prefill {
+            return None;
+        }
+        found.record.target_at(dispatch.target_index)?;
+        let kept = self.remembered.take(key)?;
+        let mut record = found.record;
+        record.dispatch_deadline = at + DISPATCH_TTL;
+        let pair = found.decode.map(|side| (side, counts.of_side(&side)));
+        let booked = counts.of(record.target);
+        self.file_as(*key, record, booked, pair, kept.keyed);
+        self.dispatched(counts, key, dispatch, at)?;
+        Some(left_whole(found))
+    }
+
+    /// A release or an end found no side to end under `key`. Where the
+    /// file remembers a lease under it, no send of that lease will come,
+    /// and it leaves ([`Remembered::forget`]). The word ended nothing, as
+    /// before the file remembered any.
+    ///
+    /// Its caller is the door of such a word, behind its miss: a frame's
+    /// ([`MemoryStore::missed`]) and a host's own
+    /// ([`MemoryStore::completed`], [`MemoryStore::released`]). The doors
+    /// of the file itself ([`Self::end_side`], [`Self::released`]) read
+    /// nothing of what the file remembers. Cold and out of line: a word
+    /// that ended a side never comes here.
+    #[cold]
+    #[inline(never)]
+    fn forgotten(&mut self, key: &Key) {
+        self.remembered.forget(key);
     }
 
     /// Dispatches the named side if it is issued or chosen. Every target
@@ -3485,14 +3610,25 @@ impl Leases {
     /// Shows the sweep the deadline of the queue's first place, or that
     /// the queue is empty: the file is asked again once that instant is
     /// reached. The sweep's, at its take and behind its ends, under the
-    /// file's turn.
+    /// file's turn. The first lease the file remembers asks the sweep too,
+    /// at its age ([`Remembered::first_leaves`]): the earlier of the two
+    /// instants is shown.
     fn show_due(&self) {
-        self.next_due.set(self.due.front().map(|&(due, _)| due));
+        let due = self.due.front().map(|&(due, _)| due);
+        let aged = self.remembered.first_leaves();
+        let next = match (due, aged) {
+            (Some(due), Some(aged)) => Some(due.min(aged)),
+            (due, aged) => due.or(aged),
+        };
+        self.next_due.set(next);
     }
 
-    /// Clears the deadline queue and its hint under the file's turn.
+    /// Clears the deadline queue and its hint under the file's turn, and
+    /// what the file remembers with them: a file emptied remembers
+    /// nothing.
     fn clear_due(&mut self) {
         self.due.clear();
+        self.remembered.clear();
         self.next_due.set(None);
     }
 
@@ -3523,10 +3659,34 @@ impl Leases {
             self.due.pop_front();
             *steps -= 1;
             if waits && !self.waits_on(&key, now) {
-                return self.abandon(&key);
+                return self.abandon_due(&key, now);
             }
         }
         None
+    }
+
+    /// [`Self::abandon`] for the deadline's own pass at `now`, which
+    /// remembers what it takes whole: a single's lease, and a pair's each
+    /// side of which waited or stood chosen, so that the end took every
+    /// side and no word had moved one. The lease is kept as the pass found
+    /// it ([`Remembered::keep`]), and a dispatch said late files it again
+    /// ([`Self::filed_again`]). A pair one side of which was sent or had
+    /// ended is not kept: the side that waited ends as it did, and the
+    /// lease stands or leaves by its other side.
+    ///
+    /// The first lease a file remembers asks the sweep for the file, as a
+    /// new first place of the deadline queue does: the sweep lets the aged
+    /// ones go. Cold, as the end it wraps.
+    #[cold]
+    fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
+        let keyed = self.records.get(key).is_some_and(|held| held.keyed);
+        let found = self.abandon(key)?;
+        let stood = |decode: DecodeSide| decode.state.is_issued() || decode.state.is_chosen();
+        let whole = found.record.state.is_issued() && found.decode.is_none_or(stood);
+        if whole && self.remembered.keep(*key, found, keyed, now) {
+            self.next_due.ask();
+        }
+        Some(found)
     }
 
     /// Whether the pair's lease under `key`, whose deadline the door found
@@ -4111,8 +4271,12 @@ impl MemoryStore {
             leases.term = term;
         }
         // The blocks start again under the new term, and the table the
-        // rise leaves is kept while a lease of its term is on some file.
-        let on_file = turns.iter().flat_map(|leases| leases.records.keys());
+        // rise leaves is kept while a lease of its term is on some file,
+        // or remembered by one: a dispatch can file that one again, and
+        // finds its file by the same table.
+        let on_file = turns
+            .iter()
+            .flat_map(|leases| leases.records.keys().chain(leases.remembered.keys()));
         self.blocks.rise(term, on_file.map(|&(_, lease)| lease));
         true
     }
@@ -4230,15 +4394,11 @@ impl MemoryStore {
             let (mut steps, mut one) = (usize::MAX, turn::OneLoad::default());
             while let Some(found) = leases.end_due(now, &mut steps) {
                 self.tell_abandoned(at, one.world(self), &found);
-                let decode = found.decode.map(|decode| DecodeSide {
-                    state: state_after_deadline(decode.state),
-                    ..decode
-                });
-                ended.push(Sides {
-                    record: left(found.record),
-                    decode,
-                });
+                ended.push(left_whole(found));
             }
+            // The leases the file remembers past their age leave at this
+            // pass, from the front, ahead of the instant it shows.
+            leases.remembered.forget_aged(now);
             leases.show_due();
         }
         ended
@@ -4376,6 +4536,16 @@ impl MemoryStore {
     /// changes nothing. A dispatch on a chosen decode side books the
     /// target it names. At an index the pick holds no target at, that
     /// side stays chosen and books none.
+    ///
+    /// A lease the dispatch deadline's end took whole is known a while
+    /// longer: its file remembers it inside two bounds, a time from that
+    /// end (`REMEMBERED_FOR`) and a count of such ends (`REMEMBERED`). A
+    /// dispatch said inside both on the record's own side, a single's
+    /// lease or a pair's prefill, files the lease again: each side that
+    /// waited is issued again and books its worker's count, and the
+    /// dispatch moves the lease as it moves one on file. A release or a
+    /// completion that names a remembered lease finds none, and the file
+    /// remembers it no more.
     pub fn dispatched(
         &self,
         gateway: GatewayId,
@@ -4383,19 +4553,32 @@ impl MemoryStore {
         dispatch: Dispatch,
         at: Instant,
     ) -> bool {
-        self.turn_of(self.file_of(lease))
-            .dispatched(self.counts(), &(gateway, lease), dispatch, at)
-            // A pair needs its decode place even to dispatch its prefill.
-            .is_some_and(|found| found.record.decode.is_none() || found.decode.is_some())
+        let mut leases = self.turn_of(self.file_of(lease));
+        let (counts, key) = (self.counts(), (gateway, lease));
+        // A pair needs its decode place even to dispatch its prefill.
+        let placed = |found: Sides| found.record.decode.is_none() || found.decode.is_some();
+        match leases.dispatched(counts, &key, dispatch, at) {
+            Some(found) => placed(found),
+            // No lease on file: one the file remembers is filed again.
+            None => leases
+                .filed_again(counts, &key, dispatch, at)
+                .is_some_and(placed),
+        }
     }
 
     /// A side completed. Returns `false` when the lease is unknown. A
     /// pair's live side ends alone and gives its count back. The lease
     /// and any chosen side leave the file at the last live side's end.
     pub fn completed(&self, gateway: GatewayId, lease: LeaseId, outcome: &Outcome) -> bool {
-        self.turn_of(self.file_of(lease))
-            .end_side(&(gateway, lease), outcome.side, LeaseState::Completed)
-            .is_some()
+        let mut leases = self.turn_of(self.file_of(lease));
+        let key = (gateway, lease);
+        let ended = leases.end_side(&key, outcome.side, LeaseState::Completed);
+        if ended.is_none() {
+            // No side ended. A lease the file remembers under the key
+            // leaves: no send of it will come.
+            leases.forgotten(&key);
+        }
+        ended.is_some()
     }
 
     /// The gateway gave the lease up, on `side` or, with `None`, on every
@@ -4408,10 +4591,15 @@ impl MemoryStore {
         side: Option<Side>,
         reason: ReleaseReason,
     ) -> bool {
-        let found = self
-            .turn_of(self.file_of(lease))
-            .released(&(gateway, lease), side, reason);
-        found.is_some()
+        let mut leases = self.turn_of(self.file_of(lease));
+        let key = (gateway, lease);
+        let released = leases.released(&key, side, reason).is_some();
+        if !released {
+            // Nothing given up. A lease the file remembers under the key
+            // leaves: no send of it will come.
+            leases.forgotten(&key);
+        }
+        released
     }
 
     /// The record of the lease: a single's whole, or the prefill part of
@@ -4469,6 +4657,9 @@ impl MemoryStore {
             for key in leases.of(gateway) {
                 leases.end(&key);
             }
+            // What the file remembers of the gateway goes with what its
+            // pages omit: the pages are the whole of what it holds.
+            leases.remembered.forget_gateways(&[gateway]);
             for record in records {
                 let id = record.lease.id;
                 let here = self.blocks.settled(id, files) == Some(at);
@@ -4509,6 +4700,9 @@ impl MemoryStore {
         for file in 0..self.files.len() {
             let mut leases = self.files[file].take();
             let acts = self.applied(file, &mut leases);
+            // What the file remembers of a gateway that goes leaves with
+            // it, told to nobody: its end was told at its deadline.
+            leases.remembered.forget_gateways(&sorted);
             // One pass names the leases of every gateway that goes.
             let ended: Vec<(usize, Key)> = leases
                 .records

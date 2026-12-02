@@ -63,6 +63,15 @@ impl MemoryStore {
         files.map(|at| self.turn_of(at).due.len()).sum()
     }
 
+    /// What the files remember behind the ends their dispatch deadlines
+    /// gave, summed: the leases, then the places of the ends' order. No
+    /// door tells either.
+    pub(in crate::store) fn remembered(&self) -> (usize, usize) {
+        let files = 0..self.files.len();
+        let held = files.map(|at| self.turn_of(at).remembered.held());
+        held.fold((0, 0), |sum, held| (sum.0 + held.0, sum.1 + held.1))
+    }
+
     /// The length of the files' lists of places, summed: in each the most
     /// pairs that stood at once.
     pub(in crate::store) fn places(&self) -> usize {
