@@ -355,8 +355,7 @@ fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
 
 /// The place among the profile's scorers of the `prefix-affinity` entry
 /// that writes `spill.uncached_credit: true`: the first, where several do.
-/// The refusal of the credit names it (`PolicySpec::credit_refusal`).
-pub(super) fn credited_at(p: &ProfileSpec) -> Option<usize> {
+fn credited_at(p: &ProfileSpec) -> Option<usize> {
     p.score.iter().position(|entry| match entry {
         ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) => {
             let spill = params.spill.as_ref();

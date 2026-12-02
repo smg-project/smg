@@ -4130,7 +4130,7 @@ The bar for that change:
 |---|---|
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
-| `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3), and refuses the uncached credit |
+| `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
 
 They came back with the change (decision 9). No released version has them.
 

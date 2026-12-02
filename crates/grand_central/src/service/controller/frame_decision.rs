@@ -90,7 +90,9 @@ use super::{
 use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
-        decision::{shed, Decision, DecodePlacing, Pair, Pick, ShedReason, Target, TARGET_WORKER},
+        decision::{
+            shed, Decision, DecodePlacing, Overlap, Pair, Pick, ShedReason, Target, TARGET_WORKER,
+        },
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
         framework::{release, EncodeItems, EncodePlaced},
@@ -1157,6 +1159,15 @@ pub(crate) fn names_decode(spec: &AppliedSpec, frame: &Checked) -> bool {
 /// The store mints its id, and writes the mark of a pair's lease where it
 /// files one.
 ///
+/// The record keeps what the pick states of its first target
+/// ([`Pick::overlap`]) where a count of sends of the decision's document
+/// credits a send's remainder: the dispatch the file tells later is lent
+/// it, and the count takes that send less what the worker holds, as under
+/// a host that holds its decisions. Under any other document it keeps
+/// none, and a dispatch is lent the pick it always was. A lease issued
+/// under a document that credits nothing is told whole, also behind a
+/// later document that credits.
+///
 /// Inline in both issues: a single's issue stays the code it was before a
 /// pair's shared the record with it.
 #[inline(always)]
@@ -1184,12 +1195,17 @@ fn record_of(
         chars: 0,
         bytes: 0,
     };
+    let stated = if front.credits_a_remainder() {
+        pick.overlap()
+    } else {
+        Overlap::NONE
+    };
     LeaseRecord {
         lease,
         gateway: taken.gateway,
         request: fingerprint(taken.request.id()),
         target: first.id,
-        picked: PickRecord::of(&pick.targets),
+        picked: PickRecord::of(&pick.targets).stating(stated),
         decode: None,
         // An issue states the word of a pick its sessions rule keeps from
         // the profile: a single's, and each side's of a pair.

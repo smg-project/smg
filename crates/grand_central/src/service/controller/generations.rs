@@ -248,15 +248,10 @@ macro_rules! one_word {
     };
 }
 
-/// A controller's pass of a document: the stock pass, then the uncached
-/// credit, then one word of the overload switch. A controller's store
-/// keeps no pick's word of what a worker holds, so its count of sends
-/// would take each send whole under `spill.uncached_credit`: a document
-/// that writes the word is refused as not in this build, at the stage
-/// that writes it ([`PolicySpec::credit_refusal`]), as it was before the
-/// credit was built. A controller builds its workers with one default set
-/// of overload thresholds, so the bindings of its document say the switch
-/// once. A document whose bindings differ is refused by the path of the
+/// A controller's pass of a document: the stock pass, then one word of
+/// the overload switch. A controller builds its workers with one default
+/// set of overload thresholds, so the bindings of its document say the
+/// switch once. A document whose bindings differ is refused by the path of the
 /// first binding that differs from the first, with its value
 /// ([`OverloadSwitch::differs`]), as a gateway refuses it at its start.
 /// Every pass of the door runs this: a source's hand, a dry run, a
@@ -269,7 +264,6 @@ fn one_switch(
     denied_headers: &[&str],
 ) -> Result<AppliedSpec, SpecError> {
     let applied = AppliedSpec::validate_digested(document, digest, catalog, denied_headers)?;
-    document.credit_refusal().map_or(Ok(()), Err)?;
     let Some((at, says)) = OverloadSwitch::differs(&document.bindings) else {
         return Ok(applied);
     };

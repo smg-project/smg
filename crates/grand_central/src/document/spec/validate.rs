@@ -1734,24 +1734,6 @@ impl PolicySpec {
         Ok(engine)
     }
 
-    /// The refusal of a document that writes the uncached credit where
-    /// the build cannot serve it: not in this build, at the first
-    /// `prefix-affinity` entry that writes the word, in the profiles' name
-    /// order. It is the answer a document whose one fault was the word was
-    /// given before the credit was built, word for word. A served
-    /// controller's own pass gives it wherever the word stands, behind the
-    /// stock pass: its store keeps no pick's word of what a worker holds.
-    /// The validator gives it nowhere, so the function is built with the
-    /// controller alone. `None`: no profile writes the word.
-    #[cfg(feature = "controller")]
-    pub(crate) fn credit_refusal(&self) -> Option<SpecError> {
-        let at = |(name, p)| Some((name, profile::credited_at(p)?));
-        let (name, entry): (&String, usize) = self.profiles.iter().find_map(at)?;
-        let what = "the prefix-affinity uncached credit";
-        let path = format!("profiles.{name}.score[{entry}].prefix-affinity");
-        Some(SpecError::NotInBuild { path, what })
-    }
-
     /// [`PolicySpec::validate_in`], and beside the engine how deep its
     /// stages read a request's block hashes and the document's signals,
     /// resolved.

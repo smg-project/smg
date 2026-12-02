@@ -209,8 +209,9 @@ impl Targets {
     }
 
     /// States what the first target holds of the request. A list led anew
-    /// ([`Self::lead`]) says nothing of its new first target.
-    #[cfg(any(test, feature = "in-process"))]
+    /// ([`Self::lead`]) says nothing of its new first target. A file of
+    /// leases states it too, on the pick it lends with a dispatch whose
+    /// record kept the statement (`Sides::with_held_single`).
     pub(crate) fn state(&mut self, overlap: Overlap) {
         self.overlap = overlap;
     }
