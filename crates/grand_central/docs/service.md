@@ -85,6 +85,8 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--lease-renew-period-ms` | 1000 | Milliseconds between two renewals of the leader, and between two looks of a follower. |
 
 - With no lease flag the lease is local to the process.
+- A controller that starts again holds no row of the run before. Its discovery registers each worker again, ready at the end of that registration. A worker that a `RegisterWorker` call registered is gone until a caller registers it again.
+- A synced standby under a shared lease holds the rows and their statuses through its leader's restart.
 - The two shared lease types, the file and the named `Lease`, are exclusive.
 - A shared lease requires `--advertise-address` when the gateway listener binds a wildcard address.
 - The duration must exceed the deadline, which must exceed the positive period.
@@ -240,6 +242,7 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 ### What a pass writes
 
 - A registration runs a gateway's registration steps on the worker. It then writes the worker's row as provider `discovery`, under the term the replica leads.
+- That write leaves the row ready, as a gateway's registration leaves its worker: the job dialed the worker and read its models. The probes judge the row from there. [Probes](worker-rows.md#probes) says which rows the write readies.
 - A removal marks the row draining, waits the worker's drain window and takes the row out.
 - A replica that does not lead runs no pass. A write is refused where the replica does not lead when it is made, and what its job wrote before stays: a drain, or a registration's earlier ranks.
 - No flag sets a registration's timing yet. A registration takes a gateway's defaults: a pause of 30 seconds between two probes of a starting worker, and a startup timeout of 1800 seconds.

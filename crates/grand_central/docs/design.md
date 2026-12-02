@@ -4650,6 +4650,14 @@ term. A connect signal that was not written is sent again by an upsert of the sa
 registration. Equal facts write no record. The signal goes with the word of that call's own
 term, to a worker whose checks are off and which is neither ready nor draining.
 
+The replica's own registration sends that signal too, in the turn of its write and under
+its term, for each record the write registered and for a URL's next life, checked or not.
+Its job dialed the worker and read its models, as a gateway's registration does before it
+turns its worker ready. So a found worker is ready at its registration's end, and the probes
+judge it from there. A record the write left or changed in place keeps its status, and a
+worker of the host-local wire waits for its handshake. A control call's record with its
+checks on was dialed by nobody: it is pending until a probe passes.
+
 The locks in their order: the object's own, then the store's membership lock. No
 holder of the store's lock takes an object's, and no decision takes one.
 
@@ -4739,6 +4747,11 @@ gateway                                           controller (leader)
   gone), the gateway decides by itself with the same engine, under the document the controller
   pushed, over the worker list it follows (decision 6). That list stops changing while the
   controller is gone.
+- A controller that starts again holds no record of its run before. Its discovery registers
+  its workers again, each ready at its registration's end (section 10.3), and a gateway takes
+  that list in place of the one it held. A worker that a control call registered is gone
+  until it is registered again. A synced standby that takes the lead holds the records and
+  their statuses.
 - A controller that holds no document decides nothing: it has no source, its spec store is
   empty, or its start's document waits for its first lead. It answers each ask `Busy` with no
   reason, and the gateway decides the request by itself, under its own start's document. A shed
