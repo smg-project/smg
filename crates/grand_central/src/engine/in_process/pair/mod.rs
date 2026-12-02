@@ -1031,7 +1031,15 @@ impl<'a> PairLists<'a> {
             )
         };
         let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-            Ok(mut buffers) => decide(&mut buffers),
+            Ok(mut buffers) => {
+                let decision = decide(&mut buffers);
+                // The word that a decision's picks take no turn of a list
+                // is this decision's alone ([`Turnless`]), and goes back
+                // with the buffers: a stage that hears the issue may place
+                // a request on this thread.
+                buffers.scratch.turnless([false; 2]);
+                decision
+            }
             // A stage asked for a decision from inside its own, on this
             // thread: that decision takes buffers of its own, and its word
             // of a shed is kept for its call ([`said_apart`]).
@@ -1149,6 +1157,46 @@ thread_local! {
     /// The word of the list it shed over that the thread's last decision
     /// on buffers of its own left ([`said_apart`]).
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
+}
+
+/// The word that a decision's picks take no turn of a list
+/// ([`Scratch::turnless`]), as it stands on the calling thread's scratch
+/// for one decision: the placing call's, for the first decision of a pair
+/// or an encode request that nobody can take ([`place`](super::place)). A
+/// value of this type is the word said. The decision takes the word back
+/// where it gives the thread's buffers back, ahead of its issue: a
+/// request that a stage places on this thread at that issue is decided
+/// under no word. Where the value is dropped the word is taken back too:
+/// behind a panic that leaves the decision by any road.
+///
+/// A call that stands inside a decision of this thread, which holds the
+/// buffers, says nothing: its decision is made on buffers of its own, and
+/// takes the turn any decision takes.
+pub(super) struct Turnless(());
+
+impl Turnless {
+    /// Says the word a side of a pair, the prefill side's first
+    /// ([`Engine::pair_sides_turn_a_set`](crate::engine::framework::Engine::pair_sides_turn_a_set)).
+    pub(super) fn said(sides: [bool; 2]) -> Self {
+        Self::state(sides);
+        Self(())
+    }
+
+    /// States `sides` to the thread's scratch, where no decision of this
+    /// thread holds it.
+    fn state(sides: [bool; 2]) {
+        BUFFERS.with(|buffers| {
+            if let Ok(mut buffers) = buffers.try_borrow_mut() {
+                buffers.scratch.turnless(sides);
+            }
+        });
+    }
+}
+
+impl Drop for Turnless {
+    fn drop(&mut self) {
+        Self::state([false; 2]);
+    }
 }
 
 /// Keeps the word of a decision made on buffers of its own, with `scratch`:

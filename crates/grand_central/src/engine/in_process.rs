@@ -1204,10 +1204,8 @@ impl Loaded<'_, '_> {
 /// The mark says what the profile's decisions draw, and not what the one
 /// decision behind this pick will: no fact of the request is made yet.
 /// Where that decision steps no word of this pool, the request takes no
-/// turn of it. Such are a request that states a later attempt, which a
-/// rotation's draw leaves ahead of its step, one the decision declines
-/// ahead of its draw, and one whose maker names another list while it
-/// makes the request.
+/// turn of it. Such are one the decision declines ahead of its draw, and
+/// one whose maker names another list while it makes the request.
 ///
 /// The step back is a second write of a word that every deciding thread
 /// shares. Between the two writes another request can take the next turn,

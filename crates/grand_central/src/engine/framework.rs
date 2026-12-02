@@ -1002,7 +1002,12 @@ pub trait Picker: Lifecycle + Debug {
     /// list of which it refuses none takes the turn a request with no
     /// rule takes. Where the rule takes no worker of a list, or no
     /// prefill that pairs with a decode, the call holds nothing: its
-    /// first decision is made over the lists whole.
+    /// first decision is made over the lists whole. That decision takes
+    /// no turn of a list. The crate's own rotation turns such requests
+    /// by a rotation of their own there. A host's own picker is asked for
+    /// its pick over the workers its stages keep, and never for its draw:
+    /// the turn that pick takes is the picker's to say. A decision behind
+    /// the first is made among the rule's workers, as any held request's.
     fn takes_turns(&self) -> bool {
         false
     }
@@ -1680,6 +1685,11 @@ struct Buffers {
     /// What a front said of the rows it wrote whole, for the decisions it
     /// asks over them with these buffers ([`Scratch::whole`]).
     whole: WholeRows,
+    /// Whether a pick made with these buffers for a pair's own side that
+    /// its stages decide takes no turn of the rows it kept
+    /// ([`stages_turnless`]): the word a front states to the scratch
+    /// ([`Scratch::turnless`]).
+    turnless: bool,
 }
 
 /// What a front that wrote a list's every row says of them to the scratch
@@ -2164,6 +2174,29 @@ impl Scratch {
     #[inline(always)]
     pub(crate) fn whole(&mut self, rows: WholeRows) {
         self.single.whole = rows;
+    }
+
+    /// States, a side of a pair, whether a pick made with this scratch
+    /// from here on for a pair's own side takes no turn of the rows it
+    /// kept, where the side's stages decide it ([`stages_turnless`]): the
+    /// prefill side's word, then the decode side's. A front states it of
+    /// a side whose picker is the crate's own rotation
+    /// ([`Engine::pair_sides_turn_a_set`]), for the first decision of a
+    /// request it knows nobody takes, and states every place of that
+    /// side's list beside it. The fold's pass over a side held to places
+    /// says no under the word ([`fold_side_held`]), so the stages decide
+    /// such a side. A side held to no place, which its fold decides,
+    /// reads no word.
+    ///
+    /// The word stands until it is stated again. The decision it is
+    /// stated for takes it back where it gives the thread's buffers back,
+    /// ahead of its issue, and the front that states it does so behind a
+    /// decision that panics.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn turnless(&mut self, sides: [bool; 2]) {
+        self.single.turnless = sides[0];
+        self.decode.turnless = sides[1];
     }
 
     /// Takes back the word of [`Self::whole`] by its count alone: a word of
@@ -3576,14 +3609,35 @@ fn run_profile(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
-    run_side::<true>(profile, index, facts, pool, set, cx, buf, None)
+    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None)
 }
 
-/// [`run_profile`] for the decode side of a pair's first decision. A pick
+/// [`run_profile`] for a side of a pair's own first decision. Where the
+/// stages run, they are asked by the function that reads the front's word
+/// that the decision's picks take no turn of a list ([`filter_side`],
+/// [`Scratch::turnless`]), and a name they answer goes to that side's own
+/// home ([`side_emptied`]). The prefill side runs this one, and the decode
+/// side the one that names no best row ([`run_profile_joined`]). The run
+/// over an encode request's encoders and a decode decided again are
+/// [`run_profile`]'s and [`run_side`]'s own, and read no word.
+fn run_pair_side(
+    profile: &Profile,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None)
+}
+
+/// [`run_pair_side`] for the decode side of a pair's first decision. A pick
 /// of that side is joined under the prefill side's trace, which the pair
 /// keeps whole: of the decode's own it keeps the mark of a lifted veto
 /// alone ([`Engine::decide_pair`]). So the side's pick names no best row
-/// ([`score_survivors`]). Its shed is the pair's answer and names them.
+/// ([`score_survivors`], [`side_emptied`]). Its shed is the pair's answer
+/// and names them.
 fn run_profile_joined(
     profile: &Profile,
     index: u16,
@@ -3593,7 +3647,7 @@ fn run_profile_joined(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
-    run_side::<false>(profile, index, facts, pool, set, cx, buf, None)
+    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None)
 }
 
 /// The body of [`run_profile`], which hands no `first`. A pair's decode
@@ -3611,15 +3665,25 @@ fn run_profile_joined(
 /// pass is not asked about the side, and where it keeps no row
 /// ([`filter`]).
 ///
+/// `OF_A_PAIR` says whose run it is. The instances a pair's own sides run
+/// ([`run_pair_side`], [`run_profile_joined`]) ask the stages and the home
+/// of a name by such a side's two functions ([`filter_side`],
+/// [`side_emptied`]). Each takes the arguments of the function it stands
+/// for, so such a run holds the calls of any other and is the same to the
+/// instruction. By count, a test of the word in the run itself, or one
+/// call more beside it, cost every side's run one to four instructions, a
+/// side its fold decides among them.
+///
 /// `TOP` is the scoring half's word of a pick's best rows
 /// ([`score_survivors`]): a decode decided again says yes, as its trace is
-/// its answer's.
+/// its answer's. A pair's side hands the word to its home for a name
+/// ([`side_emptied`]), which writes that half's end again.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "a side's run, beside the decode the pair's first decision named"
 )]
-fn run_side<const TOP: bool>(
+fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
@@ -3634,11 +3698,151 @@ fn run_side<const TOP: bool>(
     // stands out of line.
     let folded = set.fold.is_some() && fold_side(facts, set, cx, buf);
     if !folded {
-        if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
+        let emptied = if OF_A_PAIR {
+            filter_side(profile, facts, cx, buf, set)
+        } else {
+            filter(profile, facts, cx, buf, set)
+        };
+        if let Some(emptied_by) = emptied {
+            if OF_A_PAIR {
+                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf);
+            }
             return single_emptied(index, facts, pool, candidates, emptied_by, buf);
         }
     }
     score_survivors::<TOP>(profile, index, facts, pool, candidates, buf, first)
+}
+
+/// The word that names a member no list holds, folded behind a set's rows
+/// where a pick takes no turn of them ([`stages_turnless`]): the crate's
+/// own rotation then turns the same rows by a rotation of such picks' own
+/// ([`RoundRobin::key_with`]).
+const TURNLESS_NAME: u64 = 0x6e6f_5f74_7572_6e00;
+
+/// [`filter`] for a side of a pair's own decision ([`run_pair_side`]): the
+/// stages, behind one read of the front's word that the decision's picks
+/// take no turn of a list ([`Scratch::turnless`]). Under no word the
+/// stages are a jump away. Under the word they stand with the word's
+/// pick, out of line ([`stages_turnless`]). Its arguments are the stages'
+/// own, and it is never built into its caller. A side held to no place
+/// that its fold decides reads nothing. A side held to places reads the
+/// word once in its fold's pass ([`fold_side_held`]), and a side its
+/// stages decide pays this one read.
+#[inline(never)]
+fn filter_side(
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+) -> Option<&'static str> {
+    if buf.turnless {
+        return Some(stages_turnless(profile, facts, cx, buf, set));
+    }
+    filter(profile, facts, cx, buf, set)
+}
+
+/// The stages of a side under the front's word ([`filter_side`]), and
+/// behind them the scoring half with the word's turn in the place of the
+/// picker's `pick`. That turn is taken of the kept rows' set with one
+/// member more, which no list holds ([`TURNLESS_NAME`]): the rows' own
+/// rotation is not stepped, and such picks turn among themselves. The
+/// word is said of a side under the crate's own rotation alone, by a
+/// front that states every place of the side's list. Its fold's pass
+/// says no under the word ([`fold_side_held`]), so such a side is always
+/// one its stages decide.
+///
+/// It always answers a name. One the stages answer is answered as it is.
+/// Where they kept rows, the targets of the pick wait in the thread's
+/// cell ([`TURNLESS_PICK`]) and the answer is the picker's name, the one a
+/// pick that pushed no target is shed under: the side's home for a name
+/// makes the decision of them ([`side_emptied`]). So the stages' answer
+/// carries the word's pick with no argument more on its way. The name is
+/// read ahead of the cell's write: nothing that a host wrote runs between
+/// that write and the home's read.
+#[cold]
+#[inline(never)]
+fn stages_turnless(
+    profile: &Profile,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    set: Set<'_>,
+) -> &'static str {
+    let candidates = set.candidates;
+    if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
+        return emptied_by;
+    }
+    let mut targets = Targets::new();
+    score_and(
+        profile,
+        facts,
+        candidates,
+        buf,
+        &mut targets,
+        |kept, _, _, targets| {
+            let set = RoundRobin::set_key(candidates, kept);
+            let set = RoundRobin::key_with(set, TURNLESS_NAME);
+            let turn = profile.picker.pick_among(set, kept.len());
+            push_turn(candidates, kept, turn, targets);
+        },
+    );
+    let name = profile.picker.name();
+    TURNLESS_PICK.set(Some(targets));
+    name
+}
+
+thread_local! {
+    /// The targets of a pick made under the front's word
+    /// ([`stages_turnless`]), on their way to the side's home for a name
+    /// ([`side_emptied`]): the two calls stand one behind the other in a
+    /// side's run, on one thread, and nothing waits here between two runs.
+    /// They wait in no field of the buffers: by count, such a field moved
+    /// the buffers' other fields, and the fold's loop then ran two
+    /// instructions more a row.
+    static TURNLESS_PICK: std::cell::Cell<Option<Targets>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`single_emptied`] for a side of a pair's own decision
+/// ([`run_pair_side`]): the home of a name its stages answered. Where the
+/// pick of a side under the front's word waits in the thread's cell
+/// ([`stages_turnless`]), the decision is that pick's, with the end of
+/// [`score_survivors`] written again as [`turn_whole`] writes it:
+/// `emptied_by` is then the picker's name. Any other name is the emptied
+/// side's. Cold and out of line, its arguments those of
+/// [`single_emptied`].
+///
+/// `TOP` is the scoring half's word, and this end follows it: the pick of
+/// a decode side joined under the prefill side's trace names no best row
+/// ([`run_profile_joined`]), and a shed names them whatever the word.
+#[cold]
+#[inline(never)]
+fn side_emptied<const TOP: bool>(
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    candidates: &[Candidate],
+    emptied_by: &'static str,
+    buf: &mut Buffers,
+) -> Decision {
+    let Some(targets) = TURNLESS_PICK.take() else {
+        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+    };
+    let scores = if TOP || targets.is_empty() {
+        buf.traced()
+    } else {
+        &[]
+    };
+    let trace = trace_of(index, facts, pool, candidates, &buf.kept, scores);
+    if targets.is_empty() {
+        return shed(ShedReason::PolicyDeclined, emptied_by, trace);
+    }
+    Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    })
 }
 
 /// The filter half of a pass over a pair's side by the profile's fold:
@@ -3679,6 +3883,12 @@ fn fold_side(
 /// room, as the whole side's pass asks it, and the fold's one pass over
 /// the rows at the places ([`keep_side_held`]).
 ///
+/// A side under the front's word that its pick takes no turn of a list
+/// ([`Scratch::turnless`]) is not this pass's. It says no at once, and
+/// the stages decide the side: they read the word ([`filter_side`]). Such
+/// a front states every place of the side's list, so the side always
+/// comes here.
+///
 /// Out of line: a side held to no places holds nothing of it.
 #[inline(never)]
 fn fold_side_held(
@@ -3689,6 +3899,9 @@ fn fold_side_held(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> bool {
+    if buf.turnless {
+        return false;
+    }
     buf.reserve(candidates.len());
     keep_side_held(tests, facts, candidates, classes, cx, &mut buf.kept)
 }
@@ -9734,6 +9947,34 @@ impl Engine {
                 let turns = |index: u16| self.takes_turns.get(usize::from(index)) == Some(&true);
                 live_sides(&entry.binding).into_iter().any(turns)
             })
+    }
+
+    /// Whether the picker of each profile of `model`'s pair binding is the
+    /// crate's own rotation, by the word of the builder that made the
+    /// engine's pickers ([`Self::made_by_a_catalog`]): its prefill
+    /// profile's, then its decode profile's, as [`Self::turns_for`] reads
+    /// one. Neither where no pair binding matches. The call that places a
+    /// request asks it for a pair or an encode request nobody can take,
+    /// ahead of the first decision of that call: the sides it then says
+    /// take no turn of a list ([`Scratch::turnless`]). No word a host's
+    /// own picker says of itself tells how it turns, so its side is not
+    /// said.
+    ///
+    /// Under a binding that names a canary, a side is said where the
+    /// canary's profile of it is the crate's own rotation too
+    /// ([`Canary::sides`]): a pair the canary takes is decided by the
+    /// canary's profiles, under the word its call said ahead of that
+    /// decision.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pair_sides_turn_a_set(&self, model: &str) -> [bool; 2] {
+        self.pair_entry(model).map_or([false; 2], |entry| {
+            let turns = |index: u16| self.set_turns.get(usize::from(index)) == Some(&true);
+            let own = live_sides(&entry.binding).map(turns);
+            entry.canary.as_ref().map_or(own, |canary| {
+                let next = canary.sides().map(turns);
+                [own[0] && next[0], own[1] && next[1]]
+            })
+        })
     }
 
     /// The test the standing pass of the decision's profile asks of a row

@@ -1432,3 +1432,46 @@ fn a_pair_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
     });
     assert_eq!((placed(engine, &lists, &request), asked.get()), (ruled, 5));
 }
+
+/// A ruled pair that names its worker takes no turn of a list where its
+/// rule alone left no prefill to count. Here the prefills' side reads the
+/// number and the decodes turn, over three prefills and three decodes that
+/// all pair, and the rule refuses every prefill. Run 600 times, two pairs
+/// with no rule and then one such pair: the pairs with no rule go 400, 400
+/// and 400 on the decodes, and each such pair is shed under the rule's
+/// name. Its first decision took a turn of the decodes before, and the
+/// pairs with no rule went 600, 600 and 0.
+#[test]
+fn a_named_pair_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let prefills: Vec<&str> = lists.prefills.iter().map(|worker| worker.url()).collect();
+    let no_prefill = |worker: &dyn Worker| !prefills.contains(&worker.url());
+    let key = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "0")];
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    let mut decodes = [0_usize; 3];
+    for _ in 0..600 {
+        for _ in 0..2 {
+            let plain = PlaceRequest {
+                headers: &key,
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let (_, decode) = placed(engine, &lists, &plain).expect("a placement");
+            decodes[decode] += 1;
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&no_prefill),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        assert_eq!(placed(engine, &lists, &request), ruled);
+    }
+    assert_eq!(decodes, [400; 3]);
+}

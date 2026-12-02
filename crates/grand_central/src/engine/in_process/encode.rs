@@ -668,7 +668,14 @@ impl EncodeLists<'_> {
             )
         };
         let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-            Ok(mut buffers) => decide(&mut buffers),
+            Ok(mut buffers) => {
+                let decision = decide(&mut buffers);
+                // The word that a decision's picks take no turn of a list
+                // goes back with the buffers, as a pair's does
+                // ([`pair::Turnless`]).
+                buffers.scratch.turnless([false; 2]);
+                decision
+            }
             // A stage asked for a decision from inside its own, on this
             // thread: that decision takes buffers of its own, and its word
             // of a shed is kept for its call ([`said_apart`]).
