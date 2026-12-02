@@ -34,6 +34,7 @@ use openai_protocol::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{sync::Semaphore, task::yield_now};
+use tokio_util::task::AbortOnDropHandle;
 use tool_parser::types::ToolCallItem;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
@@ -1845,6 +1846,36 @@ enum ChatRender {
     Python(PreparedChat),
 }
 
+impl ChatRender {
+    async fn finish(
+        self,
+        tokenizer: &dyn Tokenizer,
+        placeholder_tokens: Option<&PlaceholderTokens>,
+    ) -> Result<ChatRenderResult, PromptError> {
+        match self {
+            Self::Ready(result) => Ok(result),
+            Self::Python(prepared) => {
+                let renderer = tokenizer.python_chat_renderer().ok_or_else(|| {
+                    PromptError::TemplateFailed("Python chat renderer is unavailable".into())
+                })?;
+                let rendered = renderer
+                    .render(
+                        &prepared.messages,
+                        prepared.params(),
+                        prepared.assistant_prefix.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| PromptError::of_render(&error))?;
+                Ok(finish_chat_render(
+                    placeholder_tokens,
+                    rendered,
+                    prepared.forced_calls,
+                ))
+            }
+        }
+    }
+}
+
 /// Render in place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text. From
 /// there on, run the Rust preparation and rendering on the blocking pool
 /// behind the [`encode_permits`]. A Python render is awaited on the request
@@ -1883,8 +1914,8 @@ where
     T: Fn() -> CallTurns + Send + 'static,
     D: Fn() -> bool + Send + 'static,
 {
-    let render = if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
-        render_or_prepare_chat(
+    if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
+        return render_or_prepare_chat(
             rendered,
             &**tokenizer,
             placeholder_tokens,
@@ -1892,81 +1923,63 @@ where
             provider,
             call_turns,
             needs_tool_descriptions,
-        )
-    } else {
-        let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
-            std::borrow::Cow::Owned(narrowed) => Some(narrowed),
-            std::borrow::Cow::Borrowed(_) => None,
-        };
-        let (shared, on_pool, placeholders) = (
-            Arc::clone(request),
-            Arc::clone(tokenizer),
-            placeholder_tokens.cloned(),
-        );
-        let (turns_on_pool, descriptions_on_pool) = owned_askers();
-        // The semaphore is never closed, so a permit is always handed.
-        let permit = encode_permits().acquire().await.ok();
-        let span = tracing::Span::current();
-        let job = tokio::task::spawn_blocking(move || {
-            let _entered = span.enter();
-            let _permit = permit;
-            let render = render_or_prepare_chat(
-                narrowed.as_ref().unwrap_or(&*shared),
-                &*on_pool,
-                placeholders.as_ref(),
-                media_order,
-                provider,
-                &turns_on_pool,
-                &descriptions_on_pool,
-            );
-            (render, narrowed)
-        });
-        match job.await {
-            Ok((render, narrowed)) => {
-                if let Some(narrowed) = narrowed {
-                    *rendered = std::borrow::Cow::Owned(narrowed);
-                }
-                render
-            }
-            Err(failed) => match failed.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_) => {
-                    *rendered = request_as_rendered(request);
-                    render_or_prepare_chat(
-                        rendered,
-                        &**tokenizer,
-                        placeholder_tokens,
-                        media_order,
-                        provider,
-                        call_turns,
-                        needs_tool_descriptions,
-                    )
-                }
-            },
-        }
-    }?;
-
-    match render {
-        ChatRender::Ready(result) => Ok(result),
-        ChatRender::Python(prepared) => {
-            let renderer = tokenizer.python_chat_renderer().ok_or_else(|| {
-                PromptError::TemplateFailed("Python chat renderer is unavailable".into())
-            })?;
-            let rendered = renderer
-                .render(
-                    &prepared.messages,
-                    prepared.params(),
-                    prepared.assistant_prefix.as_deref(),
-                )
-                .await
-                .map_err(|error| PromptError::of_render(&error))?;
-            Ok(finish_chat_render(
-                placeholder_tokens,
-                rendered,
-                prepared.forced_calls,
-            ))
-        }
+        )?
+        .finish(tokenizer.as_ref(), placeholder_tokens)
+        .await;
     }
+    let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
+        std::borrow::Cow::Owned(narrowed) => Some(narrowed),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let (shared, on_pool, placeholders) = (
+        Arc::clone(request),
+        Arc::clone(tokenizer),
+        placeholder_tokens.cloned(),
+    );
+    let (turns_on_pool, descriptions_on_pool) = owned_askers();
+    // The semaphore is never closed, so a permit is always handed.
+    let permit = encode_permits().acquire().await.ok();
+    let span = tracing::Span::current();
+    // A request that leaves takes a job the pool has not begun off the pool,
+    // its permit with it; a job that runs ends by itself.
+    let job = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+        let render = render_or_prepare_chat(
+            narrowed.as_ref().unwrap_or(&*shared),
+            &*on_pool,
+            placeholders.as_ref(),
+            media_order,
+            provider,
+            &turns_on_pool,
+            &descriptions_on_pool,
+        );
+        (render, narrowed)
+    }));
+    let render = match job.await {
+        Ok((render, narrowed)) => {
+            if let Some(narrowed) = narrowed {
+                *rendered = std::borrow::Cow::Owned(narrowed);
+            }
+            render
+        }
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => {
+                *rendered = request_as_rendered(request);
+                render_or_prepare_chat(
+                    rendered,
+                    &**tokenizer,
+                    placeholder_tokens,
+                    media_order,
+                    provider,
+                    call_turns,
+                    needs_tool_descriptions,
+                )
+            }
+        },
+    }?;
+    render.finish(tokenizer.as_ref(), placeholder_tokens).await
 }
 
 fn render_or_prepare_chat(
@@ -2059,6 +2072,7 @@ impl PreparedChat {
             ..Default::default()
         }
     }
+
     fn render_sync(
         mut self,
         tokenizer: &dyn Tokenizer,

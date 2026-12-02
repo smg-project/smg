@@ -6027,16 +6027,27 @@ fn header_of(
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(MediaConnectorError::Io)?;
-    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
-    let mut decoder = reader.into_decoder()?;
-    // The decoder has parsed a JPEG's header by now; its own orientation call
-    // would parse every table of it a second time.
-    let walked = if jpeg {
-        parsed_jpeg_orientation(bytes)
+    // A JPEG's header is walked first. Where every segment of it keeps the
+    // rules its decoder parses by, the walk states what that decoder would
+    // and the decoder is not built: it copies what it is handed and builds a
+    // lookup table for each Huffman definition, which no decode here reads.
+    let walked = if reader.format() == Some(image::ImageFormat::Jpeg) {
+        walked_jpeg_header(bytes)
     } else {
         None
     };
+    if let Some(WalkedJpegHeader {
+        size: Some(size),
+        orientation,
+    }) = walked
+    {
+        return Ok((size, orientation));
+    }
+    let mut decoder = reader.into_decoder()?;
+    // The decoder has parsed a JPEG's header by now; its own orientation call
+    // would parse every table of it a second time.
     let orientation = walked
+        .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     Ok((decoder.dimensions(), orientation))
@@ -6045,17 +6056,43 @@ fn header_of(
 /// The EXIF orientation of a JPEG, from its header alone; absent or
 /// unreadable metadata means no transform.
 fn jpeg_orientation(bytes: &[u8]) -> image::metadata::Orientation {
+    let walked = walked_jpeg_header(bytes);
+    if let Some(WalkedJpegHeader {
+        size: Some(_),
+        orientation,
+    }) = walked
+    {
+        // The decoder would parse this header: the tag stands without it.
+        return orientation;
+    }
     JpegDecoder::new(std::io::Cursor::new(bytes))
         .ok()
         .and_then(|mut decoder| {
-            parsed_jpeg_orientation(bytes).or_else(|| decoder.orientation().ok())
+            walked
+                .map(|header| header.orientation)
+                .or_else(|| decoder.orientation().ok())
         })
         .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
 
-/// The orientation tag of a JPEG whose header the `image` crate's decoder has
-/// parsed, read without that decoder's second parse of the header: its own
-/// orientation call parses every table again to reach the EXIF payload.
+/// What [`walked_jpeg_header`] reads of a JPEG's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkedJpegHeader {
+    /// The EXIF orientation tag, as the `image` crate's decoder reads it
+    /// behind a header parse that succeeded.
+    orientation: image::metadata::Orientation,
+    /// The frame's width and height where every segment up to the scan header
+    /// keeps the rules that decoder's header parse refuses by, so the parse
+    /// would succeed and state this size. `None` where a segment breaks a
+    /// rule or stands outside what the walk judges: the decoder answers for
+    /// such a header, a refusal too.
+    size: Option<(u32, u32)>,
+}
+
+/// The orientation tag and the frame size of a JPEG, read by a walk of its
+/// header without the `image` crate's decoder, whose parse of a header builds
+/// a table for every Huffman definition and whose orientation call parses
+/// every table again to reach the EXIF payload.
 ///
 /// The walk follows the rule of that parse, so it reads the payload the parse
 /// keeps. Markers are found by a byte scan that passes stray bytes and runs of
@@ -6067,12 +6104,16 @@ fn jpeg_orientation(bytes: &[u8]) -> image::metadata::Orientation {
 ///
 /// `None` where the walk does not reach a scan header, and at an `APP0`
 /// segment whose length is 6, where that parse reads one byte past the segment
-/// and so loses the marker behind it: the caller asks the decoder then. Call
-/// it only behind a header parse that succeeded, since the parse refuses
-/// segments this walk steps over.
-fn parsed_jpeg_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation> {
+/// and so loses the marker behind it: the caller asks the decoder then. The
+/// tag stands only with a size or behind a header parse that succeeded: the
+/// parse refuses segments this walk steps over, and each of them takes the
+/// size away ([`jpeg_segment_parses`]).
+fn walked_jpeg_header(bytes: &[u8]) -> Option<WalkedJpegHeader> {
     use image::metadata::Orientation;
     let mut exif = None;
+    // Whether the parse would take the header so far, and the frame it read.
+    let mut parses = bytes.starts_with(&[0xFF, 0xD8]);
+    let mut frame: Option<JpegFrame> = None;
     let mut last = 0;
     // The two bytes of the SOI are behind.
     let mut at = 2;
@@ -6090,10 +6131,15 @@ fn parsed_jpeg_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation>
         }
         if last == 0xFF {
             if byte == 0xDA {
-                return Some(
-                    exif.and_then(Orientation::from_exif_chunk)
+                let scan = bytes.get(at..).unwrap_or_default();
+                return Some(WalkedJpegHeader {
+                    orientation: exif
+                        .and_then(Orientation::from_exif_chunk)
                         .unwrap_or(Orientation::NoTransforms),
-                );
+                    size: frame
+                        .filter(|frame| parses && frame.takes_scan(scan))
+                        .map(|frame| frame.size),
+                });
             }
             // The length counts its own two bytes.
             let length = usize::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
@@ -6111,10 +6157,188 @@ fn parsed_jpeg_orientation(bytes: &[u8]) -> Option<image::metadata::Orientation>
                     }
                 }
             }
+            parses = parses && jpeg_segment_parses(byte, body, &mut frame);
             at += length;
         }
         last = byte;
     }
+}
+
+/// A JPEG's frame header, as far as the walk of the header reads it.
+#[derive(Clone, Copy)]
+struct JpegFrame {
+    /// Width and height.
+    size: (u32, u32),
+    /// The identifiers of its components, `count` of the four.
+    components: [u8; 4],
+    count: usize,
+}
+
+impl JpegFrame {
+    /// The frame of `body`, the bytes behind a frame header's length word,
+    /// where the `image` crate's decoder parses it: eight bits a sample, no
+    /// empty side, one to four components that fill the segment, each with a
+    /// horizontal factor of 1, 2 or 4, a vertical factor of 1 to 4 and a
+    /// quantization table of 0 to 3.
+    fn read(body: &[u8]) -> Option<Self> {
+        let (&[precision, h0, h1, w0, w1, count], components) = body.split_first_chunk::<6>()?;
+        let (width, height) = (u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1]));
+        let count = usize::from(count);
+        if precision != 8
+            || width == 0
+            || height == 0
+            || !(1..=4).contains(&count)
+            || components.len() != 3 * count
+        {
+            return None;
+        }
+        let mut identifiers = [0; 4];
+        let components = components.as_chunks::<3>().0;
+        for (identifier, &[id, sampling, table]) in identifiers.iter_mut().zip(components) {
+            let (horizontal, vertical) = (sampling >> 4, sampling & 0x0F);
+            if !matches!(horizontal, 1 | 2 | 4) || !(1..=4).contains(&vertical) || table > 3 {
+                return None;
+            }
+            *identifier = id;
+        }
+        Some(Self {
+            size: (u32::from(width), u32::from(height)),
+            components: identifiers,
+            count,
+        })
+    }
+
+    /// Whether that decoder parses the scan header whose bytes behind the
+    /// marker are `scan`: a length that fits its one to four components, each
+    /// named once and a component of this frame, a spectral selection within
+    /// 0 to 63 and both approximation bit positions within 0 to 13.
+    fn takes_scan(&self, scan: &[u8]) -> bool {
+        let Some((&[l0, l1, count], rest)) = scan.split_first_chunk::<3>() else {
+            return false;
+        };
+        let count = usize::from(count);
+        if usize::from(u16::from_be_bytes([l0, l1])) != 6 + 2 * count || !(1..=4).contains(&count) {
+            return false;
+        }
+        let Some((components, rest)) = rest.split_at_checked(2 * count) else {
+            return false;
+        };
+        let Some(&[start, end, approximation]) = rest.first_chunk::<3>() else {
+            return false;
+        };
+        let named = || components.as_chunks::<2>().0.iter().map(|&[id, _]| id);
+        let own = |id: u8| {
+            self.components
+                .iter()
+                .take(self.count)
+                .any(|&component| component == id)
+        };
+        named()
+            .enumerate()
+            .all(|(index, id)| own(id) && named().take(index).all(|earlier| earlier != id))
+            && start <= 63
+            && end <= 63
+            && approximation >> 4 <= 13
+            && approximation & 0x0F <= 13
+    }
+}
+
+/// Whether the header parse of the `image` crate's JPEG decoder takes the
+/// segment of `marker` whose bytes behind the length word are `body`, all of
+/// them present. What it refuses: a second frame header or one
+/// [`JpegFrame::read`] does not take; a quantization table or a Huffman
+/// definition out of its rules; a restart interval that is not two bytes; an
+/// end of image, an arithmetic conditioning or a line count segment before
+/// the scan; an Adobe segment cut short or with a transform above 2. An
+/// extended XMP segment, which that parse refuses when short and keeps to
+/// reassemble, is left to it. Every other segment is stepped over there as
+/// here. A frame header it takes is written to `frame`.
+///
+/// The rules were read from `zune-jpeg` 0.5.15, the decoder the `image` crate
+/// builds for a JPEG: read them again when that version moves.
+fn jpeg_segment_parses(marker: u8, body: &[u8], frame: &mut Option<JpegFrame>) -> bool {
+    match marker {
+        // Baseline, extended and progressive: the frames that parse reads.
+        0xC0..=0xC2 => {
+            if frame.is_some() {
+                return false;
+            }
+            *frame = JpegFrame::read(body);
+            frame.is_some()
+        }
+        0xC4 => huffman_definitions_parse(body),
+        0xDB => quantization_tables_parse(body),
+        0xDD => body.len() == 2,
+        0xD9 | 0xCC | 0xDC => false,
+        0xE1 => !body.starts_with(b"http://ns.adobe.com/xmp/extension/\0"),
+        // That parse compares the five bytes behind the length word with the
+        // tag wherever the segment ends, so a shorter body is left to it.
+        0xEE => body.first_chunk::<5>().is_some_and(|tag| {
+            tag != b"Adobe" || body.get(11).is_some_and(|&transform| transform <= 2)
+        }),
+        _ => true,
+    }
+}
+
+/// Whether that parse takes the Huffman definitions of `body`: each is a byte
+/// of class (0 or 1) and index (0 to 3), sixteen counts of codes by length and
+/// one symbol a code, at most 256; the codes up to each length leave a code
+/// of that length free; a symbol of a DC table (class 0) is at most 15; and
+/// the definitions fill the segment. The parse finds the code rule and the DC
+/// rule by building a lookup table, which this does not; the fill it checks
+/// itself.
+fn huffman_definitions_parse(mut body: &[u8]) -> bool {
+    while body.len() > 16 {
+        let Some((&info, rest)) = body.split_first() else {
+            return false;
+        };
+        let Some((counts, rest)) = rest.split_first_chunk::<16>() else {
+            return false;
+        };
+        let total: usize = counts.iter().map(|&count| usize::from(count)).sum();
+        let Some((symbols, rest)) = rest.split_at_checked(total) else {
+            return false;
+        };
+        if info & 0x0F > 3 || info >> 4 > 1 || total > 256 {
+            return false;
+        }
+        // The next free code at each length, as the canonical assignment
+        // counts on from the shorter codes.
+        let mut code = 0_u32;
+        for (length, &count) in (1_u32..).zip(counts) {
+            code += u32::from(count);
+            if code >= 1 << length {
+                return false;
+            }
+            code <<= 1;
+        }
+        if info >> 4 == 0 && symbols.iter().any(|&symbol| symbol > 15) {
+            return false;
+        }
+        body = rest;
+    }
+    body.is_empty()
+}
+
+/// Whether that parse takes the quantization tables of `body`: each is a byte
+/// of precision (0 or 1) and index (0 to 3) and 64 values of one or two bytes
+/// by the precision, and the tables fill the segment.
+fn quantization_tables_parse(mut body: &[u8]) -> bool {
+    while let Some((&info, rest)) = body.split_first() {
+        let values = match info >> 4 {
+            0 => 64,
+            1 => 128,
+            _ => return false,
+        };
+        let Some(rest) = rest.get(values..) else {
+            return false;
+        };
+        if info & 0x0F > 3 {
+            return false;
+        }
+        body = rest;
+    }
+    true
 }
 
 /// The orientation tag of a WebP file, from its metadata chunk, as the

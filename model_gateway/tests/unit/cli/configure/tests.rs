@@ -16,7 +16,7 @@ use super::{
     super::{url_port::CommandLine, Cli, CliArgs, Commands},
     PolicySpecPrint,
 };
-use crate::config::{RouterConfig, RoutingMode};
+use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
 
 /// The urls of a side that the binary reads ahead of clap, each with its
 /// bootstrap port.
@@ -174,6 +174,29 @@ fn the_controllers_address_reaches_the_router_configuration() {
     assert!(
         listed.contains("grand_central_address") && listed.contains("--worker-urls"),
         "{listed}"
+    );
+}
+
+/// A line that states the address and none of the settings the address's
+/// warning watches is warned of nothing: the command line's own default of
+/// each watched setting is the configuration's. The warning compares with
+/// the configuration's defaults, so a flag whose default moved away from
+/// them would be named at every start under an address, though nobody
+/// typed it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
+    let argv = [
+        "smg",
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&argv.map(str::to_owned)).expect("the binary takes the line");
+    assert_eq!(
+        ConfigValidator::grand_central_address_scope_warning(&config),
+        None
     );
 }
 
