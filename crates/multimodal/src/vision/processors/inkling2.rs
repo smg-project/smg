@@ -744,6 +744,69 @@ mod tests {
         assert!(processor.keeps_alpha());
     }
 
+    /// A generic field refuses both policies by being set at all, each field by itself.
+    #[test]
+    fn inkling2_rejects_each_generic_override_by_itself() {
+        type Set = fn(&mut PreProcessorConfig);
+        let overrides: [(&str, Set); 18] = [
+            ("do_pad", |c| c.do_pad = Some(false)),
+            ("do_resize", |c| c.do_resize = Some(false)),
+            ("do_center_crop", |c| c.do_center_crop = Some(false)),
+            ("resampling", |c| c.resampling = Some(0)),
+            ("crop_size", |c| c.crop_size = Some(HashMap::new())),
+            ("merge_size", |c| c.merge_size = Some(1)),
+            ("min_pixels", |c| c.min_pixels = Some(1)),
+            ("max_pixels", |c| c.max_pixels = Some(1)),
+            ("num_crops", |c| c.num_crops = Some(1)),
+            ("dynamic_hd", |c| c.dynamic_hd = Some(1)),
+            ("max_image_tiles", |c| c.max_image_tiles = Some(1)),
+            ("num_img_tokens", |c| c.num_img_tokens = Some(1)),
+            ("im_start_token", |c| c.im_start_token = Some(String::new())),
+            ("im_end_token", |c| c.im_end_token = Some(String::new())),
+            ("slice_start_token", |c| {
+                c.slice_start_token = Some(String::new());
+            }),
+            ("slice_end_token", |c| {
+                c.slice_end_token = Some(String::new());
+            }),
+            ("vision_start_token", |c| {
+                c.vision_start_token = Some(String::new());
+            }),
+            ("vision_end_token", |c| {
+                c.vision_end_token = Some(String::new());
+            }),
+        ];
+        let section = PreProcessorConfig::from_value(released_section()).expect("section");
+        for base in [config(), section] {
+            Inkling2ImageProcessor::validate_config(&base).expect("the base loads");
+            for (name, set) in overrides {
+                let mut changed = base.clone();
+                set(&mut changed);
+                assert!(
+                    Inkling2ImageProcessor::validate_config(&changed).is_err(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// The patch bound counts the whole batch: one patch above it is refused by that bound, in
+    /// one image and in two images that exceed it only together.
+    #[test]
+    fn inkling2_refuses_a_batch_above_the_patch_bound() {
+        let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
+        let strip = |patches: usize| {
+            DynamicImage::ImageRgb8(RgbImage::new((patches * PATCH_SIZE) as u32, 1))
+        };
+        let (above, half) = (strip(MAX_PATCHES + 1), strip(MAX_PATCHES / 2 + 1));
+        for batch in [vec![&above], vec![&half, &half]] {
+            let Err(TransformError::ShapeError(why)) = processor.preprocess(&batch) else {
+                panic!("a batch above the patch bound was not refused as a shape");
+            };
+            assert!(why.contains("allocation limit"), "{why}");
+        }
+    }
+
     #[test]
     fn inkling2_wire_is_the_float_tensor_written_in_both_narrow_dtypes() {
         let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
