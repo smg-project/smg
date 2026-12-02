@@ -865,18 +865,14 @@ fn p50_p99(samples: &mut [f64]) -> (f64, f64) {
 }
 
 /// The key of every prefix that ends at a boundary, as a lookup computes
-/// them: each segment hashed by itself, each key the digest of the key before
-/// it and the digest of its segment.
+/// them: each segment hashed once, each key the keyed digest of its segment
+/// under the key before it.
 fn prefix_digests(bytes: &[u8], boundaries: &[usize]) -> Vec<[u8; 32]> {
     let mut key = *blake3::hash(&[0u8]).as_bytes();
-    let mut link = [0u8; 64];
     let mut last = 0;
     let mut keys = Vec::with_capacity(boundaries.len());
     for &boundary in boundaries {
-        let segment = blake3::hash(&bytes[last..boundary]);
-        link[..32].copy_from_slice(&key);
-        link[32..].copy_from_slice(segment.as_bytes());
-        key = *blake3::hash(&link).as_bytes();
+        key = *blake3::keyed_hash(&key, &bytes[last..boundary]).as_bytes();
         keys.push(key);
         last = boundary;
     }

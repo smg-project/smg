@@ -489,13 +489,15 @@ impl L1Cache {
 
     /// Compute the seed list for `input`: a key at every special token
     /// boundary, in one O(N) pass. The text between two boundaries is hashed
-    /// once, by itself, and the key of a boundary is the blake3 digest of the
-    /// key before it and the digest of its own segment; the first key starts
-    /// from the digest of `add_special_tokens`. So a key names the flag and
-    /// every segment up to its boundary: two inputs share a key where they
-    /// share that prefix and its boundaries. One running digest ended at
-    /// every boundary names the same prefix, and each end merges the tree
-    /// hashed so far: its cost grows with the logarithm of that length.
+    /// once: the key of a boundary is the keyed blake3 digest of its own
+    /// segment under the key before it; the first key is the digest of
+    /// `add_special_tokens`. So a key names the flag and every segment up to
+    /// its boundary: two inputs share a key where they share that prefix and
+    /// its boundaries (the key before enters every compression of the
+    /// segment's digest, as a chaining value does inside the plain digest).
+    /// One running digest ended at every boundary names the same prefix, and
+    /// each end merges the tree hashed so far: its cost grows with the
+    /// logarithm of that length.
     ///
     /// The two values of `add_special_tokens` seed distinct keys; the entries
     /// hold the text's own ids either way (the frame the flag adds is applied
@@ -511,16 +513,11 @@ impl L1Cache {
         }
 
         let mut key = *blake3::hash(&[add_special_tokens as u8]).as_bytes();
-        let mut link = [0u8; 2 * size_of::<Blake3Hash>()];
         let mut seeds = Vec::with_capacity(boundaries.len());
         let mut last_pos = 0;
         let bytes = input.as_bytes();
         for &(boundary_pos, special) in &boundaries {
-            let segment = blake3::hash(&bytes[last_pos..boundary_pos]);
-            let (before, own) = link.split_at_mut(size_of::<Blake3Hash>());
-            before.copy_from_slice(&key);
-            own.copy_from_slice(segment.as_bytes());
-            key = *blake3::hash(&link).as_bytes();
+            key = *blake3::keyed_hash(&key, &bytes[last_pos..boundary_pos]).as_bytes();
             seeds.push(Seed {
                 end: boundary_pos,
                 digest: key,
@@ -1488,11 +1485,11 @@ mod tests {
             .collect()
     }
 
-    /// The key of a boundary is the digest of the key before it and the
-    /// digest of its own segment, the first from the digest of the flag: a
-    /// boundary hashes its own segment and never the prefix again.
+    /// The key of a boundary is the keyed digest of its own segment under
+    /// the key before it, the first from the digest of the flag: a boundary
+    /// hashes its own segment and never the prefix again.
     #[test]
-    fn a_boundary_key_chains_the_digest_of_its_segment() {
+    fn a_boundary_key_is_the_digest_of_its_segment_keyed_by_the_key_before() {
         let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>tail";
         for flag in [false, true] {
             let keys = keys_of(input, flag);
@@ -1501,8 +1498,9 @@ mod tests {
             let mut expected = *blake3::hash(&[flag as u8]).as_bytes();
             let mut last = 0;
             for (end, key) in keys {
-                let segment = blake3::hash(&input.as_bytes()[last..end]);
-                expected = *blake3::hash(&[expected, *segment.as_bytes()].concat()).as_bytes();
+                let mut keyed = blake3::Hasher::new_keyed(&expected);
+                keyed.update(&input.as_bytes()[last..end]);
+                expected = *keyed.finalize().as_bytes();
                 assert_eq!(key, expected, "the key of the boundary at {end}");
                 last = end;
             }
