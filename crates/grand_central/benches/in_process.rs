@@ -48,6 +48,7 @@
 //! under a document that names one. `--canary N` names a copy of the
 //! cell's profile as its binding's canary, for `N` in a hundred of the
 //! cell's requests: no request of the cell is then answered by one pick.
+//! Under a pair's cell the canary names a copy of each side's profile.
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cell `round_robin` one pick among them answers

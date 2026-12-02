@@ -1,0 +1,146 @@
+//! The cases of a pair placed under its binding's canary: the labels its
+//! placement names the two sides' profiles by ([`Placement::profile`],
+//! [`Placement::decode_profile`]), at its first call and behind its decode
+//! decided again ([`Placement::decode_again`]).
+//!
+//! The classic router holds no canary, so every answer here is the
+//! engine's own.
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::engine::in_process::with_shadow::tests::{Rule, Takes};
+
+/// The labels of the binding's own two profiles, and of its canary's.
+const OWN: [&str; 2] = ["prefill", "decode"];
+const NEXT: [&str; 2] = ["next-prefill", "next-decode"];
+
+/// The canary's header, carried.
+const CARRIED: [(&str, &str); 1] = [("x-canary", "on")];
+
+/// An engine under the stock pair document, whose caller asks a pair's
+/// decode again behind its prefill. The binding's own profile of a side
+/// takes the first worker of the side's list. Its canary names a profile
+/// for each side of `named`, which takes the second, and decides the pairs
+/// `by` names. The catalog says that its host hands a later decode its
+/// pair's first decision, and the view lists the canary's header first.
+fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
+    let taking = |name: &'static str, place: usize| {
+        move || -> Box<dyn Picker> {
+            Box::new(Takes {
+                name,
+                rule: Rule::Place(place),
+                asked: Arc::default(),
+                named: Arc::default(),
+                heard: Arc::default(),
+            })
+        }
+    };
+    let mut catalog = StageRegistry::builtin().following_first_decisions();
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.headers.insert(0, "x-canary".to_owned());
+    let mut sides = BTreeMap::new();
+    for (at, side) in OWN.into_iter().enumerate() {
+        let (own, next) = (["takes-prefill", "takes-decode"][at], NEXT[at]);
+        for (name, place) in [(own, 0), (next, 1)] {
+            let added = catalog.picker(name, taking(name, place));
+            added.expect("a free name");
+        }
+        let profile = document.profiles.get_mut(side);
+        let profile = profile.expect("the side's profile");
+        profile.filter.clear();
+        profile.pick = own.into();
+        if named[at] {
+            let mut twin = profile.clone();
+            twin.pick = next.into();
+            document.profiles.insert(next.to_owned(), twin);
+            sides.insert(side, next);
+        }
+    }
+    let sides = serde_json::to_string(&sides).expect("the sides");
+    let canary = format!(r#"{{ "profiles": {sides}, {by} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("a valid document")))
+}
+
+/// What a placement shows of its two sides: each side's label, and the
+/// places of its two workers in `lists`.
+fn shown(lists: &Lists, placement: &Placement<'_>) -> ([Option<&'static str>; 2], (usize, usize)) {
+    let labels = [Some(placement.profile), placement.decode_profile];
+    (labels, lists.places(placement))
+}
+
+/// A placement names each side by the label of the profile that ran it.
+/// For a pair its binding's canary takes, that is the canary's profile of
+/// a side the canary names, and the binding's own of a side it leaves out.
+/// A pair the canary leaves bears the binding's own two. The pair's decode
+/// byte tells the placing call which pair it holds
+/// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+/// A decode decided again follows its first decision, so the labels the
+/// first call wrote name the profile that ran it too.
+#[test]
+fn a_placement_labels_each_side_by_the_profile_that_ran_it() {
+    let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
+    let cases = [
+        ([true, true], NEXT, (1, 1)),
+        ([false, true], [OWN[0], NEXT[1]], (0, 1)),
+        ([true, false], [NEXT[0], OWN[1]], (1, 0)),
+    ];
+    for (named, taken, places) in cases {
+        let engine = canaried(named, r#""header": { "name": "x-canary" }"#);
+        let lists = Lists::of(2, 2);
+        let classes = lists.every();
+        for (headers, labels, places) in [(carried, taken, places), (bare, OWN, (0, 0))] {
+            let request = PlaceRequest {
+                decode_again: true,
+                headers,
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let mut placement = engine.place(&request).expect("a placement");
+            let stands = (labels.map(Some), places);
+            assert_eq!(shown(&lists, &placement), stands, "{named:?}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&request), Ok(()));
+            assert_eq!(shown(&lists, &placement), stands, "{named:?}, again");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// A canary by a share takes a pair with no key by its first decision's
+/// seed, which the placement's guard holds: the decode decided again
+/// follows that decision through the placing call too. So each placement's
+/// labels name the profiles that ran its sides at both calls: the canary's
+/// two where both of its workers are the canary's, and the binding's own
+/// two where neither is. About half of the requests fall to a share of
+/// fifty.
+#[test]
+fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
+    let engine = canaried([true; 2], r#""percent": 50"#);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest {
+        decode_again: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let mut taken = 0;
+    for turn in 0..64 {
+        let mut placement = engine.place(&request).expect("a placement");
+        let side = usize::from(placement.profile == NEXT[0]);
+        let stands = ([OWN, NEXT][side].map(Some), (side, side));
+        assert_eq!(shown(&lists, &placement), stands, "turn {turn}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        assert_eq!(shown(&lists, &placement), stands, "turn {turn}, again");
+        taken += side;
+    }
+    assert!(
+        (12..=52).contains(&taken),
+        "{taken} of 64 requests at a share of 50"
+    );
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}

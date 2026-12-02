@@ -553,7 +553,10 @@ pub struct Placement<'a> {
     pub profile: &'static str,
     /// The label of the profile that picks a pair's decode side: the
     /// binding's decode profile, and its one profile where it names no
-    /// other. What a host counts the decode side under. `None` for a single
+    /// other. For a pair the binding's canary decided it is the canary's
+    /// profile of that side
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// What a host counts the decode side under. `None` for a single
     /// request. Neither constructor reads one: the call that places a pair
     /// writes it, under the document it decided with.
     pub decode_profile: Option<&'static str>,

@@ -1875,12 +1875,19 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\nthe canary of a binding of one profile in a host's own process, and\nrefuses every other canary by its path.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profiles are\nnamed as its binding's own are: under the `single` plan by `profile`, or\nby `profiles` with the key `single`, and by side under a plan of several\nsides. This build decides the canary of a binding of one profile, and a\n`pd-pair` binding's in a host's own process, and refuses every other\ncanary by its path.",
       "type": "object",
       "properties": {
         "profile": {
-          "description": "The profile deciding the canary's share.",
+          "description": "The profile deciding the canary's share under the `single` plan,\nwhere `profiles` does not name it. Empty otherwise.",
           "type": "string"
+        },
+        "profiles": {
+          "description": "The profiles deciding the canary's share, as a binding's own\n`profiles` names them: by side under a plan of several sides, and\nby the key `single` under the `single` plan. A side left out is\ndecided by the binding's profile for that side.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "percent": {
           "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
@@ -1913,10 +1920,7 @@
           ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "profile"
-      ]
+      "additionalProperties": false
     },
     "Override": {
       "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",

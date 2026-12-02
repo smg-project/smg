@@ -426,6 +426,7 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
 | A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` binding with `sessions`, in any host. | `bindings[N].sessions` |
+| A `pd-pair` binding with a `canary`, in any host. | `bindings[N].canary` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
 | Two such `pd-pair` bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
@@ -807,7 +808,9 @@ A pair's side has rules of its own:
 
 ### A canary profile
 
-A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A canary names a `profile` and exactly one of `percent`, `tenants` and `header`.
+A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A `pd-pair` binding can name one too, by side, in a host that links the library: see "On a pair" below.
+
+A canary names its profiles as its binding does, and exactly one of `percent`, `tenants` and `header`. Under `single` that is `profile`, or `profiles` with the key `single`. Under `pd-pair` it is `profiles` by side.
 
 - A canary's decision serves its request. A shadow's decision is only counted.
 - `percent` is a share in a hundred, from 1 to 100. It is a share of the binding's routing keys, and of its requests that carry none.
@@ -835,8 +838,9 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - A session whose requests differ in the header falls on both sides. Under a `sessions` rule a pinned key keeps its worker, whichever profile decides. So the header moves a session's request only where no pin holds.
 - Beside a `shadow`, the shadow sees the requests of the other tenants, or the requests without the header. That is not a random share.
 
-**Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings:
+**Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings of one profile:
 
+- A `pd-pair` binding of such a spec names no canary yet. The validator refuses it at `canary`: a pair's later decode would ask the canary of another binding.
 - The first binding whose match holds takes the request. Then that binding's canary takes the request or leaves it. A canary decides for its own binding alone.
 - Such a spec holds no `routing_key` yet. Under a `sessions` rule there, a canary by `percent` draws a keyed request by its key, read off the binding that takes the request. So a session stays on one side.
 - A request that carries no key is drawn by its decision's seed.
@@ -865,17 +869,37 @@ A `single` binding can name a canary, as in `canary: { profile: next, percent: 5
 - Where either profile of the binding holds a stage that may refuse by a late report, the controller applies its gateways' late reports ahead of every decision of the binding.
 - A canary beside a match on the request decides the frames of its own binding. A stage that may refuse by a late report may stand in any profile of the model's bindings, own or canary. The controller then applies late reports ahead of every decision of that model.
 
+**On a pair.** A `pd-pair` binding names its canary's profiles by side, as in `canary: { profiles: { prefill: next-p, decode: next-d }, percent: 5 }`:
+
+- It needs a host that asks a pair's later decode with what the pair's first decision held. The host says so on its stage catalog: `StageRegistry::following_first_decisions`.
+- The SMG gateway does not say the word yet, and the standalone service takes it off every catalog. Each refuses a pair's canary by its path.
+- A side left out keeps the binding's own profile. `canary.profile` is the `single` plan's word. Under a pair's plan it stays refused, as not in this build.
+- The canary takes a pair whole or leaves it whole. One draw answers for both sides: by the session key, or by the seed of a pair that carries none.
+- A decode decided again follows its pair's first decision. A keyed pair follows by its key.
+- A pair with no key follows by the seed of that first decision, which the host's guard holds. A host that keeps its own lists hands that seed to `Engine::decide_decode_held`.
+- A decode asked again with no first decision in hand draws nothing. Those calls are `PairLists::decide` and `Engine::decide_decode`. A pair with no key under `percent` is then decided by the binding's own decode profile.
+- `tenants` and `header` are read off each call's own request.
+- Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side. It can hold no plugin stage yet.
+- A pair the canary takes asks no side's shadow, at either decision.
+- A pair's trace names its prefill side's profile. Under a canary that names the decode side alone, that is the binding's own.
+- A pair says whether the canary decided it, in its decode byte: `DecodePlacing::under_canary`. Each of its two decisions writes that by its own test of the canary.
+- A placement labels each side by the profile that ran it. For a pair the canary took, that is the canary's profile of each side it names.
+
 **Not built yet.** The validator refuses each of these by its own path:
 
 | Path | What is refused |
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
-| `canary` | A canary under `pd-pair` or `epd`. |
-| `canary.profile` | A profile that would read cached-block rows or a hash ring place of its own. |
+| `canary` | A canary under `epd`. A canary of one `profile` under a pair's plan. |
+| `canary` | A canary on a `pd-pair` binding in a spec that matches on a fact of the request. |
+| `canary` | A canary under `pd-pair` over a catalog that does not say `following_first_decisions`: the SMG gateway's and the stock controller's. |
+| `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
+| `canary.profiles.<side>` | A pair's canary profile that holds a plugin stage. |
 
 **Limits.**
 
 - A request that carries no key is drawn again at each decision. One call can decide a request three times, each by a seed of its own.
+- A prefill or a decode request that is decided by itself under a pair's binding reads no canary.
 - The engine over worker lists draws and decides a canary. `Engine::decide`, the call of a host that writes its own rows, runs the binding's own profile for every request.
 - No metric counts a canary's decisions yet.
 

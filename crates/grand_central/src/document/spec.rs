@@ -1358,15 +1358,30 @@ pub struct KeySourceSpec {
 
 /// A second profile deciding a share of the binding's requests, the
 /// deciding profile named in the decision's trace. Exactly one of
-/// `percent`, `tenants` and `header` chooses the share. This build decides
-/// the canary of a binding of one profile in a host's own process, and
-/// refuses every other canary by its path.
+/// `percent`, `tenants` and `header` chooses the share. Its profiles are
+/// named as its binding's own are: under the `single` plan by `profile`, or
+/// by `profiles` with the key `single`, and by side under a plan of several
+/// sides. This build decides the canary of a binding of one profile, and a
+/// `pd-pair` binding's in a host's own process, and refuses every other
+/// canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CanarySpec {
-    /// The profile deciding the canary's share.
+    /// The profile deciding the canary's share under the `single` plan,
+    /// where `profiles` does not name it. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
+    /// The profiles deciding the canary's share, as a binding's own
+    /// `profiles` names them: by side under a plan of several sides, and
+    /// by the key `single` under the `single` plan. A side left out is
+    /// decided by the binding's profile for that side.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub profiles: BTreeMap<String, String>,
     /// A share in a hundred, 1 to 100: of the binding's routing keys, and
     /// of its requests that carry none. A key's requests all fall on one
     /// side while the share stands.
@@ -1763,6 +1778,17 @@ pub struct PolicySpec {
     pub explain: ExplainSpec,
 }
 
+/// The sentence of `fault`, a binding's refusal for the form of its
+/// profiles, less the binding it names ("binding 2: "): a canary's
+/// refusal for the same form says it behind the canary's path
+/// ([`SpecError::CanaryProfiles`]).
+fn sentence_of(fault: &SpecError) -> String {
+    let said = fault.to_string();
+    let sentence = said.trim_start_matches("binding ");
+    let sentence = sentence.trim_start_matches(|c: char| c.is_ascii_digit());
+    sentence.trim_start_matches([':', ' ']).to_owned()
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SpecError {
@@ -1862,6 +1888,12 @@ pub enum SpecError {
     UnknownProfileAt { path: String, name: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
+    /// A canary whose profiles are written in a form its binding's plan
+    /// does not take. `fault` is the refusal a binding's own profiles get
+    /// in that form, and the canary's says its sentence behind the canary's
+    /// path.
+    #[error("{path}: {}", sentence_of(.fault))]
+    CanaryProfiles { path: String, fault: Box<SpecError> },
     #[error("index {model:?}: a hash index needs view.boundaries")]
     HashIndexNeedsBoundaries { model: String },
     #[error("{path}: {reason}")]
@@ -1936,6 +1968,12 @@ impl SpecError {
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
             | Self::Reserved { path, .. } => path.clone(),
+            // The field the binding's own refusal names, under the canary.
+            Self::CanaryProfiles { path, fault } => {
+                let own = fault.field_path();
+                let field = own.split_once(']').map_or("", |(_, field)| field);
+                format!("{path}{field}")
+            }
             Self::Plugin { name, field, .. } => format!("plugins.{name}{field}"),
             Self::UnknownPreset(_) | Self::NoCanonicalForm(_) => String::new(),
         }

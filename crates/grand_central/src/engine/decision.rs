@@ -248,7 +248,9 @@ impl Targets {
     /// The decision that put the request on that decode stands: the call
     /// found the decode again, by the claim that decision made for the key
     /// or by its own stages, and placed nothing. A list that names another
-    /// decode first placed the side anew, and keeps its own word.
+    /// decode first placed the side anew, and keeps its own word. The
+    /// canary's bit is this call's own in either case
+    /// ([`DecodePlacing::under_canary`]): the call asked the canary itself.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn decode_placed_as(&mut self, held: &Pair) {
         let named = |pair: Pair| (pair.decode_id, pair.decode_dp_rank);
@@ -256,9 +258,11 @@ impl Targets {
         if first.map(named) != Some(named(*held)) {
             return;
         }
+        let word = held.decode_placing.0 & !DecodePlacing::CANARY;
         for target in &mut self.items[..usize::from(self.len)] {
             if let Some(pair) = &mut target.pair {
-                pair.decode_placing = held.decode_placing;
+                let own = pair.decode_placing.0 & DecodePlacing::CANARY;
+                pair.decode_placing.0 = word | own;
             }
         }
     }
@@ -285,10 +289,21 @@ impl Targets {
     /// pair's prefill holds behind this turn. The entries past the count
     /// are not rewritten, as [`Self::clear`] leaves them. No accessor goes
     /// past the count.
-    pub(crate) fn pair_under(&mut self, prefill: &Target, decode: SessionVerdict, placed: Placing) {
+    ///
+    /// `canary` is the answer of the binding's canary at the decision that
+    /// made the list, and every pair states it
+    /// ([`DecodePlacing::under_canary`]).
+    pub(crate) fn pair_under(
+        &mut self,
+        prefill: &Target,
+        decode: SessionVerdict,
+        placed: Placing,
+        canary: bool,
+    ) {
         // Taken by the first pair: the pairs behind it read none.
         let mut verdict = DecodeVerdict::of(decode);
-        let placing = DecodePlacing(self.placing as u8);
+        let bit = if canary { DecodePlacing::CANARY } else { 0 };
+        let placing = DecodePlacing(self.placing as u8 | bit);
         for target in &mut self.items[..usize::from(self.len)] {
             *target = Target {
                 position: prefill.position,
@@ -787,6 +802,11 @@ pub(crate) enum Placing {
 /// It is a byte with a name for each word, and no enum: every value of
 /// the byte is a word's or reads as the stages', so the byte tells nothing
 /// of whether a target names a pair, and a pick is laid out as it was.
+///
+/// One bit beside the word says that the binding's canary decided the pair
+/// ([`Self::under_canary`]). The word's two readers read the byte less
+/// that bit. The whole byte of such a pair is equal to none of the three
+/// constants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodePlacing(u8);
 
@@ -799,11 +819,13 @@ impl DecodePlacing {
     /// The rule placed the side alone and keeps it from the profile
     /// ([`RulePlaced::Untold`]).
     pub const RULE_UNTOLD: Self = Self(Placing::RuleUntold as u8);
+    /// The bit of a pair the binding's canary decided, beside the word.
+    const CANARY: u8 = 4;
 
     /// Who placed the side ([`PlacedBy`]).
     #[must_use]
     pub const fn placed_by(self) -> PlacedBy {
-        match self {
+        match Self(self.0 & !Self::CANARY) {
             Self::RULE | Self::RULE_UNTOLD => PlacedBy::Rule,
             _ => PlacedBy::Stages,
         }
@@ -813,7 +835,18 @@ impl DecodePlacing {
     /// it of a single.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) const fn untold(self) -> bool {
-        self.0 == Self::RULE_UNTOLD.0
+        self.0 & !Self::CANARY == Self::RULE_UNTOLD.0
+    }
+
+    /// Whether the binding's canary decided the pair: both of its sides
+    /// ran under the canary's profiles, each side the canary leaves out
+    /// under the binding's own. It is the answer of the canary's test at
+    /// the decision that made the pick: a pair's first decision says its
+    /// own, and a decode decided again says its own, whatever the pair it
+    /// is held by said.
+    #[must_use]
+    pub const fn under_canary(self) -> bool {
+        self.0 & Self::CANARY != 0
     }
 }
 

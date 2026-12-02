@@ -57,8 +57,8 @@ use super::{
 use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target},
-        decision_engine::DecisionRefused,
-        framework::ShedOver,
+        decision_engine::{DecideOutcome, DecisionRefused},
+        framework::{ShedOver, PAIR_CANARIES},
         in_process::{lists::LentList, pair::shed_over, Loaded},
         prefills_full,
         view::WorkerId,
@@ -77,6 +77,28 @@ use crate::{
 pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
     let position = engine.document.spec.engine().decode_profile_of(model);
     position.map_or("", |position| engine.label_at(position))
+}
+
+/// [`decode_label`] of a pair that says whether the binding's canary decided
+/// it (`canary`: [`under_canary`]): for a pair it decided, the canary's
+/// profile of the decode side.
+fn decode_label_under(engine: Loaded<'_, '_>, model: &str, canary: bool) -> &'static str {
+    let spec = engine.document.spec.engine();
+    let canary = canary.then(|| spec.canary_decode(model)).flatten();
+    canary.map_or_else(|| decode_label(engine, model), |at| engine.label_at(at))
+}
+
+/// Whether the binding's canary decided the pairs of the decision in
+/// `whole`: one decision makes a pick's pairs, and each says so by its own
+/// word
+/// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+/// Asked under a spec a pair binding of which names a canary, out of line,
+/// of the decision where its call left it: a read of it once it is moved,
+/// ahead of its issue, costs every pair a copy of it.
+#[inline(never)]
+fn under_canary(whole: Option<&(DecideOutcome, bool)>) -> bool {
+    let pair = whole.and_then(|(first, _)| first.decision.pick()?.targets.first()?.pair);
+    pair.is_some_and(|pair| pair.decode_placing.under_canary())
 }
 
 /// Whether each side of a pair over `lists` may be decided inside a token
@@ -119,7 +141,7 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// request names ([`target::pair`](super::target::pair)).
 ///
 /// The placement names the request's routing value, and the profile of its
-/// decode side by its label ([`decode_label`]).
+/// decode side by its label ([`decode_label_under`]).
 ///
 /// The request is made with no block of its prompt hashed where each of the
 /// two lists says that its side may be decided inside a token tree
@@ -173,6 +195,10 @@ pub(super) fn ask<'a, const RULE: bool>(
     }
     let (alone, dated) = decided.map_err(Unplaced::Refused)?;
     let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
+    // One test under a spec no pair binding of which names a canary. Under
+    // any other the decision is asked where the call left it.
+    let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
+    let canary = named && under_canary(whole.as_ref());
     // A pair's decision is whole: no one pick decides a place of two lists.
     let (None, Some((decided, later))) = (alone, whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
@@ -190,7 +216,7 @@ pub(super) fn ask<'a, const RULE: bool>(
     let placement = walk_naming_side(engine, &decided, later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label(engine, request.model));
+        placement.decode_profile = Some(decode_label_under(engine, request.model, canary));
         placement
     }))
 }
