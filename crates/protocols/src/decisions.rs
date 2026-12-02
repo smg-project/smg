@@ -56,20 +56,39 @@ impl DecisionInput {
         match self {
             Self::Text(text) => text.clone(),
             Self::Messages(messages) => {
-                let mut text = String::new();
-                for message in messages {
-                    match &message.content {
-                        DecisionInputContent::Text(content) => append_text(&mut text, content),
-                        DecisionInputContent::Parts(parts) => {
-                            for part in parts {
-                                if let DecisionInputPart::InputText { text: content, .. } = part {
-                                    append_text(&mut text, content);
-                                }
-                            }
+                // Sized before a byte is copied; a text that stands alone is its own copy.
+                let mut len = 0_usize;
+                let mut first = "";
+                for_each_text(messages, |content| {
+                    if !content.is_empty() {
+                        if len == 0 {
+                            first = content;
                         }
+                        len += content.len() + usize::from(len != 0);
+                    }
+                });
+                if len == first.len() {
+                    first.to_owned()
+                } else {
+                    let mut text = String::with_capacity(len);
+                    for_each_text(messages, |content| append_text(&mut text, content));
+                    text
+                }
+            }
+        }
+    }
+}
+
+fn for_each_text<'a>(messages: &'a [DecisionInputMessage], mut visit: impl FnMut(&'a str)) {
+    for message in messages {
+        match &message.content {
+            DecisionInputContent::Text(content) => visit(content),
+            DecisionInputContent::Parts(parts) => {
+                for part in parts {
+                    if let DecisionInputPart::InputText { text: content, .. } = part {
+                        visit(content);
                     }
                 }
-                text
             }
         }
     }
