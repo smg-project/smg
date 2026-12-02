@@ -243,7 +243,9 @@ fn a_late_dispatch_is_told_with_the_lease_as_its_deadlines_end_left_it() {
 /// A key can name a lease on file and one the file remembers: the store
 /// minted an id another door had filed before. A dispatch the lease on
 /// file takes nothing of files nothing over it. The lease on file stands
-/// as it stood, and the other stays remembered.
+/// as it stood, and the other stays remembered: the end of the lease on
+/// file asks the file nothing, and a dispatch said behind that end files
+/// the remembered lease again.
 #[test]
 fn a_dispatch_a_lease_on_file_took_nothing_of_files_no_remembered_lease_over_it() {
     let (store, a) = bed();
@@ -267,6 +269,17 @@ fn a_dispatch_a_lease_on_file_took_nothing_of_files_no_remembered_lease_over_it(
     let filed = store.get(GATEWAY, LeaseId(id)).expect("on file");
     assert_eq!(filed.state, LeaseState::Dispatched { at: end });
     assert_eq!(filed.request, record.request, "the minted lease's record");
+    assert_eq!(in_flight(&store), [(a, 1)]);
+    // The lease on file ends: the other stays remembered.
+    store.hand(&hand, LeaseId(id), Said::Completed(done(Side::Single)));
+    assert!(store.get(GATEWAY, LeaseId(id)).is_none());
+    assert_eq!(store.remembered(), (1, 1));
+    assert_eq!(in_flight(&store), [(a, 0)]);
+    // A dispatch said behind that end files the remembered lease again.
+    store.hand(&hand, LeaseId(id), sent);
+    let filed = store.get(GATEWAY, LeaseId(id)).expect("filed again");
+    assert_eq!(filed.state, LeaseState::Dispatched { at: end });
+    assert_eq!(store.remembered().0, 0);
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 

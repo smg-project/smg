@@ -19,7 +19,7 @@ use smg_grand_central::{
         controller::{Config, Controller, Listener, Scope, State, PRINCIPAL_ENTRY},
         proto::{grand_central_client::GrandCentralClient, RegimeRequest},
     },
-    store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
+    store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts, WorkerRow},
     worker_host::{Members, Objects},
 };
 use smg_worker::metrics::handles;
@@ -161,6 +161,19 @@ fn bands(members: u32) -> Vec<u32> {
     band_of
 }
 
+/// The health policy of a member of the bench: its probes off. A member's
+/// host resolves nowhere, so every probe of it fails, and a member that
+/// fails the policy's count of probes in a row is taken for unhealthy. A
+/// run longer than that patience found its fleet empty: the row's plan
+/// keeps healthy members alone, and a decision that found none ended the
+/// run. A member with its probes off is asked none and stays ready.
+fn unprobed() -> HealthPolicy {
+    HealthPolicy {
+        probes: false,
+        ..HealthPolicy::default()
+    }
+}
+
 /// The shape's fleet: ready members under the row's preset as generation
 /// 1, written through `objects`, the controller's holder of its worker
 /// objects. No report is written for them ([`READS_LOADS`]):
@@ -184,6 +197,9 @@ fn bands(members: u32) -> Vec<u32> {
 /// A worker's accessor panics where no client builds at all. The fill takes
 /// the first such panic and asks no further member. The monitor's read of
 /// such a worker brings no report, and the row runs on.
+///
+/// No member is probed ([`unprobed`]): each is ready by the connect signal
+/// the fill gives it, for a run of any length.
 fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let fleets: Vec<(String, Vec<String>)> = match shape.fleet {
@@ -219,6 +235,7 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
                 models: models.clone(),
                 dp_size: 1,
                 max_running: Some(ceiling),
+                health: unprobed(),
                 ..WorkerFacts::default()
             };
             let written = objects.upsert(store, facts, Registrant::Control);

@@ -362,7 +362,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 | Gateway | `WatchWorkers` | A snapshot, or a resume from a position, then membership and status changes. For all models or a named set. The leader serves it, and so does a synced standby. |
 | Control | `RegisterWorker` | `ADD` (default), `REPLACE`, or `UPSERT` by URL. |
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
-| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. |
+| Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
 | Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
@@ -487,6 +487,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The count is kept as leases are filed and end: reading the gateways reads no lease, and the count is whole whatever the files hold. The read holds each deciding thread's file for one lookup a gateway it tells, 4,096 gateways a hold at most.
 - A call that asks the leases and the gateways takes each file's turn twice, one after the other. The two slices are read at two instants: a lease that ends between them stands in one and not in the other. Ask neither on a timer.
 - The health, the loads, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
+- A standby answers three slices while its `Leader` answer says `synced`: the worker rows, the spec's status and the cache index's summary. The header names the standby, and its term is the one the standby's log follows.
+- A standby's rows and spec status are its leader's, as the log told them: they trail the leader's by the events the standby has not applied yet. Its summary is of its own index.
+- A standby refuses a request that names the health, the loads, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows. It answers no slice beside a refused one: ask the leader for those four.
+- A standby that is not synced refuses every snapshot as it refuses a watch: `UNAVAILABLE`, with the leader it knows.
 - The cache index's summary is five counts and no row. It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
 - It counts the blocks the rows hold, a block two rows hold counted twice. Its `workers` are the rows that publish cache events: a rank of a data-parallel engine is a row. An index holds 1,024 rows, and a row stated past that is in no count.
 - A row heard from is live, or it is resyncing: a replay was asked whose batches have not arrived, or a gap left its set partial. A row not heard from yet is in neither count. A row that a resync started over reads live until its next batch.

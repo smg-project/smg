@@ -3062,8 +3062,9 @@ impl Leases {
     /// pair's beside its decode side. A record on file under that key
     /// gives its counts back first, and a lease the file remembers under
     /// it leaves: the key names the record filed here. An id the store
-    /// mints is no remembered lease's, since none repeats, and its issue
-    /// asks nothing.
+    /// mints repeats none it minted, and its issue asks nothing: a lease a
+    /// host filed by hand under that id can stand remembered beside the
+    /// minted one ([`Self::filed_again`]).
     fn file(&mut self, key: Key, record: LeaseRecord, booked: Option<Count>, pair: Paired) {
         self.remembered.forget(&key);
         // A record filed whole says nothing of its decision: it counts
@@ -3421,8 +3422,11 @@ impl Leases {
     /// lease stays remembered. So too where the file holds a lease under
     /// `key` beside the one it remembers, as it can once the store mints
     /// an id another door filed before: the dispatch was the lease's on
-    /// file, which took nothing of it. Cold and out of line: a dispatch
-    /// that moved no lease on file alone comes here.
+    /// file, which took nothing of it. That lease's end finds a side to
+    /// end and asks the file nothing, so a dispatch said behind it under
+    /// the key files the remembered lease again, inside its age. Cold and
+    /// out of line: a dispatch that moved no lease on file alone comes
+    /// here.
     #[cold]
     #[inline(never)]
     fn filed_again(
