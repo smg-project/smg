@@ -303,7 +303,7 @@ fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
 
 /// The `cache_aware` preset under the generation `number`, with its tree
 /// index. Where `credits`, its `prefix-affinity` writes the uncached
-/// credit: beside a hash index that word is not in this build.
+/// credit.
 fn cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
     use crate::document::spec::{ScoreSpec, ScoreStage};
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");

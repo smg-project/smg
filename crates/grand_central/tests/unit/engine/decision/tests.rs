@@ -284,6 +284,13 @@ fn an_entry_is_stated_by_its_larger_reading_of_the_requests_blocks() {
     let halved = stated(17_500, 50_000, OverlapSource::Tree);
     assert_eq!(in_tree(70_000, 200_000), halved);
     assert_eq!(in_tree(0, 100), stated(0, 100, OverlapSource::None));
+    // A lent placement map's head is stated in tokens of the request's
+    // ids, and halved as blocks are. A head of nothing states nothing at
+    // all, where a tree's miss states zero of the request.
+    assert_eq!(Overlap::in_map(48, 64), stated(48, 64, OverlapSource::Map));
+    let halved = stated(512, 50_000, OverlapSource::Map);
+    assert_eq!(Overlap::in_map(2_048, 200_000), halved);
+    assert_eq!(Overlap::in_map(0, 64), Overlap::NONE);
 }
 
 /// The word of who placed a pick costs the pick no byte: it sits in the

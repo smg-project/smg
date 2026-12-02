@@ -1302,39 +1302,37 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
         .expect("a sum in the normal range");
 }
 
-/// The uncached credit beside a hash index is not in this build, and is
-/// refused as a document whose one fault was the credit was refused before
-/// the credit was built: by the same kind and the same words, at the stage
-/// that writes it. A single request under a hash index may be decided
-/// inside a placement map its host lends, and a pick made there states no
-/// share, so the count would take each such send whole. The classic policy
-/// credits a holder of its map the boundary it holds (`select_worker_hash`,
-/// model_gateway/src/policies/cache_aware.rs). Under a tree index the same
-/// profile validates, and so does a hash index beside a profile that
-/// writes no credit.
+/// The uncached credit validates beside a hash index, as it does beside a
+/// tree index and beside none: the validator refuses the word nowhere. A
+/// single request under a hash index may be decided inside a placement
+/// map its host lends, and its pick of a worker the request's head names
+/// states the head, which the profile's count of sends reads. The classic
+/// policy credits a holder of its map the boundary it holds
+/// (`select_worker_hash`, model_gateway/src/policies/cache_aware.rs). So
+/// beside each index the profile's count credits a send's remainder where
+/// the profile writes the word, and counts every send whole where it
+/// unsets the word or leaves it out.
 #[test]
-fn the_uncached_credit_beside_a_hash_index_is_refused_as_not_in_this_build() {
+fn the_uncached_credit_validates_beside_a_hash_index() {
     let with = |index: &str, spill: &str| {
         doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"boundaries":[512,2048]}},"index":{index},"profiles":{{"p":{{"score":["least-load",{{"prefix-affinity":{{"spill":{spill}}}}}],"pick":"best"}}}}}}"#
         ))
     };
-    let (hash, credit) = (
-        r#"{"chat-*":{"kind":"hash"}}"#,
-        r#"{"uncached_credit":true}"#,
-    );
-    assert_eq!(
-        not_in_build(&with(hash, credit)),
-        (
-            "profiles.p.score[1].prefix-affinity".to_string(),
-            "the prefix-affinity uncached credit"
-        )
-    );
-    assert!(with(r#"{"chat-*":{}}"#, credit).validate().is_ok());
-    assert!(with("{}", credit).validate().is_ok());
-    let unset = r#"{"uncached_credit":false}"#;
-    assert!(with(hash, unset).validate().is_ok());
-    assert!(with(hash, "{}").validate().is_ok());
+    let words = [
+        (r#"{"uncached_credit":true}"#, true),
+        (r#"{"uncached_credit":false}"#, false),
+        ("{}", false),
+    ];
+    for index in [r#"{"chat-*":{"kind":"hash"}}"#, r#"{"chat-*":{}}"#, "{}"] {
+        for (spill, credits) in words {
+            let engine = with(index, spill).validate();
+            let engine = engine.unwrap_or_else(|refusal| panic!("{index} {spill}: {refusal:?}"));
+            let counts = engine.sent_credits.iter();
+            let credited = counts.filter(|count| count.credits_remainder()).count();
+            assert_eq!(credited, usize::from(credits), "{index} {spill}");
+        }
+    }
 }
 
 #[test]
@@ -3503,11 +3501,12 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     assert!(written.contains(r#""pick":{"best-with-temperature":{"temperature":0.05}}"#));
     assert!(written.contains(r#""override":"allowed""#));
     // The shape is whole; this build lacks the stages, in document order.
+    // The uncached credit beside the hash index is none of them.
     assert_eq!(
         not_in_build(&spec),
         (
-            "profiles.cache_aware.score[0].prefix-affinity".to_string(),
-            "the prefix-affinity uncached credit"
+            "profiles.cache_aware".to_string(),
+            "a hash ring in a document that matches by a fact of the request"
         )
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");

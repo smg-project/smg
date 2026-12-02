@@ -412,9 +412,8 @@ them:
   that size, and the document binds both families. A gateway lends its ring, and leaves no
   family out for a ring's sake.
 - In the encode mode of many routers, the controller's check refuses the document of both
-  families, whatever it refuses. One such main policy sets what the build does not run: the
-  uncached credit beside a hash index. Under a host that lends no ring another places by a
-  prefix ring the view carries no block for: its depth, or any cache boundary of the view,
+  families, whatever it refuses. Under a host that lends no ring one such main policy places
+  by a prefix ring the view carries no block for: its depth, or any cache boundary of the view,
   holds no whole block of the view's size or more blocks than a request carries. The mode's own
   document is checked where it is applied, and its refusal still ends a start: sides that state
   no policy run the main one, except an encode side, which is placed by consistent hashing.
@@ -3830,10 +3829,11 @@ request ──> route (HTTP or gRPC, any family)
   decides by events or in a tree, so both sides of a pair where both make such a selection.
 
   Under a hash index a single request decided inside the placement map the gateway lends states
-  no share, so the gateway observes nothing for it, as classic's hash decision observes none. A
-  pair there is lent no map. Where its pick states a share, it states it by what its prefill's
-  column holds: the engine's record of sent prefixes or the model's index of cache events.
-  Classic's hash sides observe none.
+  no share, so the gateway observes nothing for it, as classic's hash decision observes none.
+  Under the uncached credit its pick of a holder states the head the map names, for the count
+  of sends, and the gateway observes nothing from it. A pair there is lent no map. Where its
+  pick states a share, it states it by what its prefill's column holds: the engine's record of
+  sent prefixes or the model's index of cache events. Classic's hash sides observe none.
 
   For a request of more than 65,535 tokens or characters a pick states both numbers halved
   together, until the request's fits sixteen bits. The share they state is then within one part in
@@ -4099,7 +4099,7 @@ The bar for that change:
 |---|---|
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
-| `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
+| `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3), and refuses the uncached credit |
 
 They came back with the change (decision 9). No released version has them.
 

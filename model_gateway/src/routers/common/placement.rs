@@ -26,9 +26,9 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, PairAdmission, PairLists,
-        PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced, WorkerLists, BINDING,
-        TARGET_WORKER,
+        EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource, PairAdmission,
+        PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced, WorkerLists,
+        BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -735,6 +735,9 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// that states nothing observes nothing: a profile that reads no such row,
 /// a request the sessions rule placed and keeps from the profile, and a
 /// request that goes to a later target of its pick, which is another worker.
+/// A head that a lent placement map names observes nothing either
+/// ([`OverlapSource::Map`]): the engine states it for its count of sends,
+/// and a classic selection observes no match ratio under a hash index.
 ///
 /// A traced request's decision record takes one row, as a classic
 /// selection's does ([`PolicyRegistry::select_worker_for_model`]): the
@@ -877,7 +880,12 @@ fn placed_of<const COUNTED: bool>(
             counted_under,
         );
     }
-    observe_match_ratio(placement.overlap.blocks, placement.overlap.of);
+    // The statement's own test first: a placement that states nothing
+    // reads no source.
+    let stated = placement.overlap;
+    if stated.of != 0 && stated.source != OverlapSource::Map {
+        observe_match_ratio(stated.blocks, stated.of);
+    }
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
     // A placement is moved whole only where the engine is owed the request's

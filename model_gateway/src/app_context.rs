@@ -2267,6 +2267,26 @@ mod tests {
     /// (`model_gateway/src/policies/cache_aware.rs`, `select_worker_hash`).
     #[tokio::test]
     async fn the_start_lends_the_engine_the_placement_map_a_hash_index_reads() {
+        a_start_reads_the_placement_map_it_lends(false).await;
+    }
+
+    /// Under the uncached credit beside a hash index the start runs its
+    /// engine, and a conversation is placed as it is with the word unset.
+    /// A turn that goes back to its holder states the head the map names,
+    /// for the engine's count of sends alone: no turn observes a match
+    /// ratio.
+    ///
+    /// The classic policy books a holder of its map the prompt less the
+    /// boundary it holds, and observes no match ratio there
+    /// (`model_gateway/src/policies/cache_aware.rs`, `select_worker_hash`).
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_beside_a_hash_index_observes_no_match_ratio() {
+        a_start_reads_the_placement_map_it_lends(true).await;
+    }
+
+    /// One start of the two cases above: where `credits`, under the
+    /// uncached credit.
+    async fn a_start_reads_the_placement_map_it_lends(credits: bool) {
         use std::time::Instant;
 
         use kv_index::{hash_token_head, live_holders_in};
@@ -2284,11 +2304,13 @@ mod tests {
         if let PolicyConfig::CacheAware {
             cache_index,
             cache_boundaries,
+            balance_uncached_credit,
             ..
         } = &mut policy
         {
             *cache_index = CacheIndexKind::Hash;
             *cache_boundaries = vec![64, 256];
+            *balance_uncached_credit = credits;
         }
         let mut config = config_with_policy(policy);
         config.grand_central = true;
@@ -2711,10 +2733,13 @@ mod tests {
     /// the engine is lent, and a side of a pair in the engine's record of
     /// sent prefixes. With boundaries a request reaches, the start runs its
     /// engine and says no line of the index: not at its step with Grand
-    /// Central off, under the tree kind or over a supplied document, not
-    /// where the check refuses the start, and not where the gateway starts.
+    /// Central off, under the tree kind, over a supplied document or under
+    /// the uncached credit, not where the check refuses the start, and not
+    /// where the gateway starts.
     #[tokio::test]
     async fn the_start_under_the_hash_index_runs_its_engine_and_says_nothing_of_it() {
+        use smg_grand_central::document::Override;
+
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         use crate::config::{validation::ConfigValidator, CacheIndexKind, PolicyConfig};
@@ -2755,29 +2780,37 @@ mod tests {
         assert!(matches!(step(&off), Ok(None)));
         assert!(matches!(step(&of_kind(CacheIndexKind::Tree)), Ok(Some(_))));
         let supplied = RouterConfig {
-            policy_spec: Some(document),
+            policy_spec: Some(document.clone()),
             ..hashed.clone()
         };
         assert!(matches!(step(&supplied), Ok(Some(_))));
-        assert!(!logs.contain(LINE), "a step of the start said it");
-        // A setting the check refuses: the settings translate, and the start
-        // ends by the refusal alone. The uncached credit beside a hash index
-        // is not in this build.
-        let mut refused = hashed.clone();
+        // The uncached credit beside the hash index is a setting the check
+        // takes: a holder's pick inside the lent map states its head.
+        let mut credited = hashed.clone();
         if let PolicyConfig::CacheAware {
             balance_uncached_credit,
             ..
-        } = &mut refused.policy
+        } = &mut credited.policy
         {
             *balance_uncached_credit = true;
         }
         assert!(
-            refused.policy_document_in_force().is_ok(),
-            "the settings translate"
+            matches!(step(&credited), Ok(Some(_))),
+            "the check takes the uncached credit beside a hash index"
         );
+        assert!(!logs.contain(LINE), "a step of the start said it");
+        // A document the check refuses: the start ends by the refusal alone.
+        // The gateway hands the engine no profile a request names, so its
+        // check refuses a document that lets a request name one.
+        let mut overriding = document;
+        overriding.bindings[0].profile_override = Override::Allowed;
+        let refused = RouterConfig {
+            policy_spec: Some(overriding),
+            ..hashed.clone()
+        };
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses the uncached credit beside a hash index"
+            "the check refuses a request that names its profile"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 

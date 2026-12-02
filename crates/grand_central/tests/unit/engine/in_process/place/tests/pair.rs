@@ -1206,6 +1206,81 @@ fn a_pairs_placement_states_what_its_prefill_holds() {
     }
 }
 
+/// Under a hash index a side of a pair reads the engine's record of sent
+/// prefixes: a host lends a pair no placement map. Under the uncached
+/// credit a pair's prefill send counts what is left by that record. The
+/// pick states the blocks the record names its prefill at, and the prefill
+/// profile's count takes the send less that share of its tokens. A
+/// prompt's first pair is a miss and counts whole. Its next goes back to
+/// that prefill, which the record names at the head of 256 tokens, the
+/// deepest boundary the prompt reaches: the send counts the prompt less
+/// the head.
+///
+/// The classic policy books a prefill it picks among the holders of its
+/// own placement map the prompt less the boundary
+/// (`select_worker_hash` and `select_expected_wait_on_holders`,
+/// model_gateway/src/policies/cache_aware.rs).
+#[test]
+fn a_pairs_prefill_under_a_hash_index_counts_what_is_left_by_the_record() {
+    use super::unleased::counted;
+    use crate::{
+        document::spec::{IndexKind, IndexSpec, ScoreSpec, ScoreStage},
+        engine::decision::OverlapSource,
+    };
+    const PROMPT: u32 = 4_096;
+    const HEAD: u32 = 256;
+    let mut document = PolicySpec::pair_presets("cache_aware", "round_robin").expect("presets");
+    document.generation = 1;
+    document.view.boundaries = vec![64, HEAD];
+    let hash = IndexSpec {
+        kind: IndexKind::Hash,
+        ..IndexSpec::default()
+    };
+    document.index.insert("*".into(), hash);
+    // The prefill side as a gateway's flags mean it under a hash index: no
+    // warm-up stage, and a match threshold of 0.
+    let prefill = document.profiles.get_mut("prefill");
+    let prefill = prefill.expect("the prefill side's profile");
+    prefill.score.retain(|stage| stage.name() != "warmup-slice");
+    for stage in &mut prefill.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.threshold = Some(0.0);
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = Some(true);
+        }
+    }
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let send = || {
+        let mut placement = engine.place(&request).expect("a pair");
+        placement.sent(Side::Prefill);
+        placement.sent(Side::Decode);
+        (worker_id(placement.worker.as_ref()), placement.overlap)
+    };
+    let (prefill, said) = send();
+    assert_eq!((said.blocks, said.source), (0, OverlapSource::None));
+    let whole = counted(engine, prefill).0[1];
+    assert_eq!(whole, u64::from(PROMPT), "a miss counts whole");
+    let (again, said) = send();
+    assert_eq!(again, prefill, "the prompt goes back to its prefill");
+    let held = (HEAD / 16, PROMPT / 16, OverlapSource::Predictor);
+    assert_eq!(
+        (u32::from(said.blocks), u32::from(said.of), said.source),
+        held
+    );
+    let sent = counted(engine, prefill).0[1] - whole;
+    assert_eq!(sent, u64::from(PROMPT - HEAD), "the send less the head");
+}
+
 /// A placement's decode call the rule places on another decode than the
 /// pair's first decision claimed takes the key with it: the decode is sent
 /// there, and the key's next request follows that decode. The decode the

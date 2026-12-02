@@ -488,9 +488,18 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
 /// token tree. Where `credits`, its `prefix-affinity` writes the uncached
 /// credit, so the profile's count of sends credits a send's remainder.
 fn cache_aware(credits: bool) -> &'static InProcess {
-    use crate::{document::spec::ScoreSpec, engine::in_process::single::tests::lending};
+    use crate::engine::in_process::single::tests::lending;
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
+    credit(&mut document, credits);
+    let spec = AppliedSpec::validate(&document);
+    hosted(lending(spec.expect("the document validates")).0)
+}
+
+/// Where `credits`, the `prefix-affinity` of the document's `cache_aware`
+/// profile writes the uncached credit.
+fn credit(document: &mut PolicySpec, credits: bool) {
+    use crate::document::spec::ScoreSpec;
     let profile = document.profiles.get_mut("cache_aware");
     for stage in &mut profile.expect("the preset's profile").score {
         if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
@@ -498,8 +507,19 @@ fn cache_aware(credits: bool) -> &'static InProcess {
             spill.uncached_credit = credits.then_some(true);
         }
     }
-    let spec = AppliedSpec::validate(&document);
-    hosted(lending(spec.expect("the document validates")).0)
+}
+
+/// The `cache_aware` preset under a hash index whose heads end at 64 and
+/// 256 tokens, as a gateway's flags mean it ([`hashed_document`]), under a
+/// host that lends its placement map. Where `credits`, its
+/// `prefix-affinity` writes the uncached credit, as [`cache_aware`]'s.
+///
+/// [`hashed_document`]: crate::engine::in_process::single::tests::hashed_document
+fn cache_aware_hashed(credits: bool) -> &'static InProcess {
+    use crate::engine::in_process::single::tests::{hashed_document, lending_under};
+    let mut document = hashed_document(None);
+    credit(&mut document, credits);
+    hosted(lending_under(&document).0)
 }
 
 /// A count that credits a send's remainder loses nothing to the placements
@@ -551,5 +571,148 @@ fn a_send_under_the_uncached_credit_keeps_its_lease_and_counts_what_is_left() {
         assert_eq!(sent, second, "credits {credits}: the second send");
         // A thread takes its ids a run at once: the counter moved.
         assert!(ids() > before, "credits {credits}: its picks are leased");
+    }
+}
+
+/// Under a hash index the placing call's send to a holder of the prompt's
+/// head counts what is left past the head. The request is decided inside
+/// the placement map its host lends. The prompt's first send is a miss:
+/// its placement states nothing and counts whole. Its second goes back to
+/// its worker, which the map names at the head of 256 tokens, the deepest
+/// boundary the prompt reaches. Under the uncached credit that pick states
+/// the head ([`OverlapSource::Map`]), and the send counts the prompt less
+/// the head. With the word unset the pick states nothing and the send
+/// counts whole, as it did.
+///
+/// The classic policy books a holder of its placement map the prompt less
+/// the boundary the holder holds (`select_worker_hash` and
+/// `select_expected_wait_on_holders`,
+/// model_gateway/src/policies/cache_aware.rs).
+///
+/// [`OverlapSource::Map`]: crate::engine::OverlapSource::Map
+#[test]
+fn a_send_inside_a_lent_placement_map_counts_what_is_left_past_its_head() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::engine::decision::{Overlap, OverlapSource};
+    const PROMPT: u32 = 4_096;
+    const HEAD: u32 = 256;
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let head = Overlap {
+        blocks: 256,
+        of: 4_096,
+        source: OverlapSource::Map,
+        margin_held: false,
+    };
+    for (credits, stated, second) in [(false, Overlap::NONE, PROMPT), (true, head, PROMPT - HEAD)] {
+        let engine = cache_aware_hashed(credits);
+        let members = PublishedList::new(pool(2));
+        let entry = Entry::of(&tokens);
+        let request = stating(&members, &entry, None);
+        let send = || {
+            let mut placement = engine.place(&request).expect("a placement");
+            placement.sent(Side::Single);
+            (placement.id(), placement.overlap)
+        };
+        // The prompt's first send is a miss: nobody is named.
+        let (holder, said) = send();
+        assert_eq!(said, Overlap::NONE, "credits {credits}: a miss");
+        let whole = counted(engine, holder).0[1];
+        assert_eq!(whole, u64::from(PROMPT), "credits {credits}");
+        // Its second is named the holder at the head of 256 tokens.
+        let (again, said) = send();
+        assert_eq!(again, holder, "the prompt goes back to its worker");
+        assert_eq!(said, stated, "credits {credits}: the holder's pick");
+        let sent = counted(engine, holder).0[1] - whole;
+        assert_eq!(
+            sent,
+            u64::from(second),
+            "credits {credits}: the second send"
+        );
+    }
+}
+
+/// Inside a lent placement map a pick states its holder's head where a
+/// count of the place credits a send's remainder: the count of the
+/// binding's own profile, or of its canary's. A canary decides every
+/// request here, under a copy of the binding's profile, and each of the
+/// two writes the uncached credit or leaves it out. Where either writes
+/// it, the canary's pick of the holder states the head
+/// ([`OverlapSource::Map`]). Each count of the document then books the
+/// two sends by its own rule: one that credits a remainder books the
+/// second as the prompt less the head, and one that credits none books
+/// both whole. Where neither writes it the pick states nothing, as it did.
+///
+/// [`OverlapSource::Map`]: crate::engine::OverlapSource::Map
+#[test]
+fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profiles_count() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::{
+        document::spec::{CanarySpec, ScoreSpec},
+        engine::{
+            decision::{Overlap, OverlapSource},
+            in_process::single::tests::{hashed_document, lending_under},
+        },
+    };
+    const PROMPT: u64 = 4_096;
+    const HEAD: u64 = 256;
+    let tokens: Vec<u32> = (0..4_096).collect();
+    let head = Overlap {
+        blocks: 256,
+        of: 4_096,
+        source: OverlapSource::Map,
+        margin_held: false,
+    };
+    // The binding's own profile and its canary's, each with the credit or
+    // without: what each count holds of the two sends, the lower first.
+    let (whole, credited) = (2 * PROMPT, 2 * PROMPT - HEAD);
+    let cases = [
+        (false, false, vec![whole]),
+        (true, false, vec![credited, whole]),
+        (false, true, vec![credited, whole]),
+        (true, true, vec![credited]),
+    ];
+    for (own, next, counts) in cases {
+        let mut document = hashed_document(None);
+        let preset = document.profiles.get("cache_aware");
+        let mut copy = preset.expect("the preset's profile").clone();
+        for stage in &mut copy.score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                let spill = prefix.spill.get_or_insert_with(Default::default);
+                spill.uncached_credit = next.then_some(true);
+            }
+        }
+        document.profiles.insert("next".into(), copy);
+        credit(&mut document, own);
+        let canary = r#"{ "profile": "next", "percent": 100 }"#;
+        let canary: CanarySpec = serde_json::from_str(canary).expect("a canary");
+        document.bindings[0].canary = Some(canary);
+        let engine = hosted(lending_under(&document).0);
+        let members = PublishedList::new(pool(2));
+        let entry = Entry::of(&tokens);
+        let request = stating(&members, &entry, None);
+        let send = || {
+            let mut placement = engine.place(&request).expect("a placement");
+            placement.sent(Side::Single);
+            assert_eq!(placement.profile, "next", "the canary decides");
+            (placement.id(), placement.overlap)
+        };
+        // The prompt's first send is a miss: nobody is named.
+        let (holder, said) = send();
+        assert_eq!(said, Overlap::NONE, "own {own}, canary {next}: a miss");
+        // Its second is named the holder at the head of 256 tokens.
+        let (again, said) = send();
+        assert_eq!(again, holder, "the prompt goes back to its worker");
+        let stated = if own || next { head } else { Overlap::NONE };
+        assert_eq!(said, stated, "own {own}, canary {next}: the holder's pick");
+        let row = Candidate {
+            id: holder,
+            ..Candidate::default()
+        };
+        let standing = engine.standing_spec();
+        let held = standing.engine().sent_credits.iter();
+        let held = held.map(|count| count.pass(&RequestFacts::default()).of(&row).tokens);
+        let mut held: Vec<u64> = held.collect();
+        held.sort_unstable();
+        assert_eq!(held, counts, "own {own}, canary {next}: each count");
     }
 }

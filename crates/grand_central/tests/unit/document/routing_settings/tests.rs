@@ -1734,11 +1734,11 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     // A main policy the controller's check refuses is no document of
     // the single family: a prefix ring the view carries no block for
     // (its depth past the blocks a request carries, or a boundary under
-    // one block), or a cache-aware setting the build does not run. The
-    // mode's own document stands there too, the controller takes it, and
-    // a single request has no side under it. A ring under one block is
-    // no such policy: the settings name the size it counts in, unless a
-    // boundary would then count more blocks than a request carries.
+    // one block). The mode's own document stands there too, the
+    // controller takes it, and a single request has no side under it. A
+    // ring under one block is no such policy: the settings name the size
+    // it counts in, unless a boundary would then count more blocks than a
+    // request carries.
     let mut mains = Vec::new();
     for (depth, boundaries, alone) in [
         (15, vec![], false),
@@ -1762,16 +1762,16 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         mains.push((named, main, alone));
     }
     // A selection temperature, an overlap decay, an accounting time and
-    // the uncached credit are settings the build runs: the check takes
-    // each, as it takes a policy that sets none. The uncached credit
-    // beside a hash index is the one the build does not run.
+    // the uncached credit are settings the build runs, the credit beside
+    // a hash index too: the check takes each, as it takes a policy that
+    // sets none.
     for (setting, alone) in [
         ("", false),
         ("overlap_decay", false),
         ("selection_temperature", false),
         ("selection_accounting_ttl_ms", false),
         ("balance_uncached_credit", false),
-        ("the credit beside a hash index", true),
+        ("the credit beside a hash index", false),
     ] {
         let mut main = at_flag_defaults("cache_aware");
         if let PolicySettings::CacheAware {

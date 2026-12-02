@@ -319,11 +319,8 @@ const OTHERS: &[(&str, Verdict)] = &[
 
 /// The items whose document names a stage this build of the controller does
 /// not run yet, with the controller's word for it: the list of its own
-/// corpus test. The one item sets the uncached credit beside a hash index.
-const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity uncached credit",
-)];
+/// corpus test. The list is empty: the controller runs every item's document.
+const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let Some(argv) = argv(item) else {
@@ -775,6 +772,23 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
         read_back(&answer),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
+
+    // The uncached credit beside a hash index: its document prints, and
+    // this gateway's check takes it.
+    let credited = printed(&[
+        "smg",
+        "--cache-index",
+        "hash",
+        "--cache-boundaries",
+        "512,2048",
+        "--balance-uncached-credit",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(credited.refusal(), None, "{credited:?}");
+    assert_ne!(
+        read_back(&credited),
+        PolicySpec::preset("cache_aware").expect("a preset")
+    );
 }
 
 /// Whether `sentence` is one line that begins with `head` and says more.
@@ -817,32 +831,6 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
             .refusal()
             .is_some_and(|sentence| sentence.contains("Decode policy should not be allowed")),
         "{bucket:?}"
-    );
-
-    // A document this build's controller does not run yet, the uncached
-    // credit beside a hash index: it prints, with the controller's word
-    // for the part.
-    let credited = printed(&[
-        "smg",
-        "--cache-index",
-        "hash",
-        "--cache-boundaries",
-        "512,2048",
-        "--balance-uncached-credit",
-        "--print-policy-spec",
-    ]);
-    assert_ne!(
-        read_back(&credited),
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
-    assert!(
-        credited
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "profiles.cache_aware.score[1].prefix-affinity: "
-            )),
-        "{credited:?}"
     );
 }
 

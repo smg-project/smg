@@ -196,7 +196,7 @@ A host can add stages of its own in three ways:
 - A `canary` under `epd`. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
 - A pair's `canary` in an SMG gateway and in the standalone service. Each refuses a spec that writes one. A host that links the library can run it, once its stage catalog says that a later decode is handed its pair's first decision.
 - A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
-- `--balance-uncached-credit` beside `--cache-index hash`, and the credit in the standalone service. Neither states what a worker holds of a prompt yet, and each refuses the setting. A gateway under the tree index runs it.
+- `--balance-uncached-credit` in the standalone service. Its store keeps no pick's word of what a worker holds yet, so it refuses the setting. A gateway runs it under either cache index.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 
