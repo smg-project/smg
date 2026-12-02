@@ -304,6 +304,72 @@ pub(super) fn alone_by(
     })
 }
 
+/// The pick of a plain single request of a place whose binding asks
+/// nothing but its labels, under the crate's own rotation
+/// ([`PoolMembers::labelled`]): the place in `members` of a worker of the
+/// list's cut for the binding's mask ([`PoolRecords::cut_at`]), and the
+/// profile whose pick it is. `None` where the place of `model` is no such
+/// place, and where the request is made for another cause, named below.
+///
+/// The decision's pass asks it behind the short path ([`alone`]), where
+/// that path answered that the request is made ([`Ahead::Made`]), under a
+/// document that names such a place
+/// ([`InForce::picks_labelled`](super::document::InForce::picks_labelled)),
+/// for a request the engine's own call states
+/// ([`Loaded::placed_or`](super::Loaded::placed_or)). So the
+/// short path is the one it was, word and body: a request of a place one
+/// pick decides runs what it ran. A host's own maker makes its request of
+/// a labelled place, as before, and the entry of such a host holds none of
+/// this. The call that picks a place ahead of its own maker
+/// ([`super::place`]) asks none of it either: it picks under a document
+/// whose every single place one pick decides, and a labelled place is none
+/// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)).
+///
+/// The cut's own turn comes first ([`Loaded::pick_cut`]): one step of the
+/// rotation of the set of the cut's every row, and one read of the worker
+/// the turn lands on. A whole decision held to the cut turns that rotation
+/// where it keeps every row of it. So while every labelled worker is
+/// eligible, a pick and a request made take the turns of one rotation. A
+/// turn that lands on a worker that is not eligible is left to the pass
+/// over the cut: the workers that pass take turns by the rotation of
+/// their own set, the one a whole decision turns among them.
+///
+/// A pick leaves no record, so under a document that keeps a sample or
+/// takes a word on a lease the request is made, as before: the document's
+/// word is no, and this is not asked. So is one whose cut holds no
+/// eligible worker: its shed is the made road's to name. So is one that
+/// states a wire a worker of the list is not dialed on: the whole pass
+/// declines such a list by name, as the short path leaves it.
+///
+/// Out of line, and marked cold for its place in its caller's code alone:
+/// the paths of a pick and of a request made are laid as they were, and a
+/// request of a place that lists no label runs none of this.
+#[cold]
+#[inline(never)]
+pub(super) fn labelled(
+    own: Loaded<'_, '_>,
+    model: &str,
+    plain: Plain,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.picks_labelled && !own.document.leases_or_samples,
+        "asked under a document one pick decides a labelled place of"
+    );
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return None;
+    }
+    let spec = &own.document.spec;
+    let (profile, at) = members.labelled(spec, model)?;
+    let (cut, key) = members.records(spec, &own.clock).cut_at(at)?;
+    let position = own.pick_cut(profile, members, cut, key, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: spec.generation(),
+    })
+}
+
 /// The short path of a call's request that was held, ahead of its first
 /// ask, to the workers its route's rule takes, and is plain but for their
 /// places ([`Made::held`]): the place in `members` of the worker picked
