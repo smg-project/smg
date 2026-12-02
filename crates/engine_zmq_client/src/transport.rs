@@ -305,6 +305,7 @@ pub async fn connect_handshake(
                         &engine_id,
                         &input_address,
                         &output_address,
+                        &clock,
                     )
                     .await?;
                     engines.insert(engine_id, EngineStartupState::HelloReceived);
@@ -327,6 +328,7 @@ pub async fn connect_handshake(
                         &engine_id,
                         &input_address,
                         &output_address,
+                        &clock,
                     )
                     .await?;
                 }
@@ -419,11 +421,14 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
 }
 
 /// Send an INIT message giving the engine the frontend's data-plane addresses.
+/// The send waits under `clock`, as the handshake's receives do: a send that
+/// cannot end fails the handshake at its startup bound.
 async fn send_init_message(
-    handshake_socket: &mut RouterSocket,
+    handshake_socket: &mut impl SocketSend,
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
+    clock: &StartupClock,
 ) -> Result<()> {
     let init_message = HandshakeInitMessage {
         addresses: HandshakeAddresses {
@@ -439,7 +444,9 @@ async fn send_init_message(
 
     let mut message = ZmqMessage::from(engine_id.to_frame());
     message.push_back(Bytes::from(payload));
-    handshake_socket.send(message).await?;
+    clock
+        .wait("INIT send", handshake_socket.send(message))
+        .await??;
     debug!(?engine_id, "sent INIT to engine");
     Ok(())
 }
@@ -762,6 +769,47 @@ mod tests {
             .unwrap();
         let received = out_rx.recv().await.expect("sentinel delivered");
         assert!(matches!(received, Err(Error::EngineCoreDead)));
+    }
+
+    /// The INIT send waits under the startup clock, as the receives do: a
+    /// send that cannot end fails the handshake at the clock's bound.
+    #[tokio::test(start_paused = true)]
+    async fn the_init_send_waits_under_the_startup_clock() {
+        /// A send half whose send never ends: a peer the INIT cannot reach.
+        struct StuckSendHalf;
+
+        // The one method of the send trait in its plain form, a boxed
+        // future.
+        impl SocketSend for StuckSendHalf {
+            fn send<'life0, 'async_trait>(
+                &'life0 mut self,
+                _message: ZmqMessage,
+            ) -> futures::future::BoxFuture<'async_trait, std::result::Result<(), ZmqError>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let clock = StartupClock::new(TIMEOUT);
+        let engine_id = EngineId::from_engine_index(0);
+        // A bound on the paused clock far beyond the startup budget: a send
+        // that outlives it did not end by the handshake's clock.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3600),
+            send_init_message(&mut StuckSendHalf, &engine_id, "input", "output", &clock),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(Err(Error::HandshakeTimeout { stage: "INIT send", timeout }))
+                    if timeout == TIMEOUT
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// READY may overlap the HELLO phase: the first engine says HELLO and
