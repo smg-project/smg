@@ -709,6 +709,8 @@ mod tests {
             ("openbmb/MiniCPM-OCR-1.0-AWQ", Table::Qwen3Tagged),
             ("openbmb/MiniCPM-OCR-1.0-GPTQ", Table::Qwen3Tagged),
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
+            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Qwen3Tagged),
+            ("stepfun-ai/Step-5-Preview-BF16", Table::Qwen3Tagged),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");
