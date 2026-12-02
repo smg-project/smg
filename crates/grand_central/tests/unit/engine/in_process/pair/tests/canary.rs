@@ -52,6 +52,17 @@ fn canaried(
     by: &str,
     edit: impl FnOnce(&mut PolicySpec),
 ) -> (Host, [Arc<AtomicU64>; 2]) {
+    let (spec, asked) = canaried_spec(named, by, edit);
+    (Host::under((spec, Arc::default()), 2, 2), asked)
+}
+
+/// The checked document of [`canaried`], numbered 3 unless `edit` numbers
+/// it: a later number is a spec a host applies behind the first.
+fn canaried_spec(
+    named: [bool; 2],
+    by: &str,
+    edit: impl FnOnce(&mut PolicySpec),
+) -> (AppliedSpec, [Arc<AtomicU64>; 2]) {
     const PICKERS: [(&str, &str); 2] = [
         ("takes-prefill", "canary-prefill"),
         ("takes-decode", "canary-decode"),
@@ -101,8 +112,7 @@ fn canaried(
     edit(&mut document);
     let digest = document.digest().expect("a digest");
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
-    let spec = spec.expect("a valid document");
-    (Host::under((spec, Arc::default()), 2, 2), asked)
+    (spec.expect("a valid document"), asked)
 }
 
 /// The rule of the draw, written out: the first value of the canary's
@@ -127,6 +137,28 @@ fn unkeyed<'a>(host: &'a Host, classes: &'a PartnerClasses, seed: u64) -> Asks<'
     asks
 }
 
+/// The host's request for a pair whose decode is sent later, under the
+/// session key `key`.
+fn keyed_by<'a>(host: &'a Host, classes: &'a PartnerClasses, key: &'a str) -> Asks<'a> {
+    let mut asks = host.asks(classes, true);
+    asks.0.facts.session_key = Identity::plain(key);
+    asks
+}
+
+/// [`unkeyed`] under seed 1 for a request that states `tenant` and carries
+/// `headers`.
+fn stating<'a>(
+    host: &'a Host,
+    classes: &'a PartnerClasses,
+    tenant: Identity<'a>,
+    headers: &'a [Header<'a>],
+) -> Asks<'a> {
+    let mut asks = unkeyed(host, classes, 1);
+    asks.0.facts.tenant = tenant;
+    asks.0.facts.headers = headers;
+    asks
+}
+
 /// The places a pair's first decision takes on its two sides, for the
 /// request `first`, and the place of the decode its guard's call takes a
 /// millisecond later, for the request `again`.
@@ -141,8 +173,8 @@ fn both_calls(host: &Host, first: &Asks<'_>, again: &Asks<'_>) -> ((usize, usize
 
 /// A pair with no key falls to the canary by its first decision's seed,
 /// both sides at once. Its decode decided again follows that decision: the
-/// guard's call opens the canary's stream by the seed of the decision it
-/// holds, whatever seed the call's own request states. About half of the
+/// guard's call hands the pair it holds, which says whether its canary took
+/// it, whatever seed the call's own request states. About half of the
 /// seeds fall to a share of fifty.
 #[test]
 fn a_pair_with_no_key_is_one_sides_at_its_first_decision_and_at_its_decode_call() {
@@ -236,20 +268,18 @@ fn a_canary_by_tenants_or_by_a_header_takes_its_pairs_at_both_calls() {
     }
 }
 
-/// A decode asked again by a caller that holds no first decision is handed
-/// no seed: the lists' own entry here, and a controller's call. A pair with
-/// no key under a share is then decided by the binding's own decode
-/// profile, whichever side its first decision took: a second draw would put
-/// a pair on both sides. A key is the call's own request's, and its pair
-/// follows it there too.
+/// A decode asked again by the lists' own entry follows the pair its
+/// target holds, as a guard's call does: the target says whether the
+/// pair's canary took it, and the entry asks the canary nothing. A pair
+/// with no key the canary took stays the canary's there, and so does a
+/// keyed one: no pair falls on both sides.
 ///
-/// Each decision's pair says the answer of the canary at its own call
-/// ([`under_canary`]), and never the held pair's: the call that draws
-/// nothing says no canary behind a pair the canary took. So it does under
-/// a canary of the prefill side alone, where the decode it takes is the
-/// one a pair of the canary takes.
+/// Each decision's pair says what decided it ([`under_canary`]). Under a
+/// canary of the prefill side alone the decode decided again runs the
+/// binding's own decode profile, in a pair that is its canary's: the pair
+/// says so at both calls.
 #[test]
-fn a_decode_call_that_holds_no_first_decision_draws_nothing_for_a_pair_with_no_key() {
+fn a_decode_call_by_the_lists_own_entry_follows_the_pair_its_target_holds() {
     let classes = every(2, 2);
     // The decode's place and its pair's word of the canary, by the lists'
     // own entry behind a first decision the canary took on `first`.
@@ -267,27 +297,154 @@ fn a_decode_call_that_holds_no_first_decision_draws_nothing_for_a_pair_with_no_k
     let seed = seed.expect("a seed the canary takes");
     let (host, _) = canaried([true; 2], r#""percent": 50"#, |_| {});
     let bare = unkeyed(&host, &classes, seed);
-    let own = later(&host, &bare, (NEXT, NEXT));
-    assert_eq!(own, (LIVE, false), "the binding's own decode profile");
+    let unkeyed_pair = later(&host, &bare, (NEXT, NEXT));
+    assert_eq!(unkeyed_pair, (NEXT, true), "the pair's side, with no key");
     let key = (0..).map(|key| format!("session-{key}"));
     let key = key
         .take(64)
         .find(|key| drawn(Identity::plain(key).hash, 50));
     let key = key.expect("a key the canary takes");
-    let mut keyed = host.asks(&classes, true);
-    keyed.0.facts.session_key = Identity::plain(&key);
-    let follows = later(&host, &keyed, (NEXT, NEXT));
-    assert_eq!(follows, (NEXT, true), "the key's side");
+    let keyed = keyed_by(&host, &classes, &key);
+    let keyed_pair = later(&host, &keyed, (NEXT, NEXT));
+    assert_eq!(keyed_pair, (NEXT, true), "the pair's side, with a key");
     let (prefill_alone, _) = canaried([true, false], r#""percent": 50"#, |_| {});
     let bare = unkeyed(&prefill_alone, &classes, seed);
-    let same_decode = later(&prefill_alone, &bare, (NEXT, LIVE));
-    assert_eq!(same_decode, (LIVE, false), "the same decode, no canary");
+    let own_decode = later(&prefill_alone, &bare, (NEXT, LIVE));
+    assert_eq!(own_decode, (LIVE, true), "the binding's own decode");
+}
+
+/// A canary is asked once, at the pair's first decision. A later call that
+/// states another key, another tenant or another header than the first
+/// call did moves no pair: the decode decided again follows the pair its
+/// guard holds, whichever side the later call's own request would fall on.
+#[test]
+fn a_later_call_that_states_another_key_tenant_or_header_moves_no_pair() {
+    let classes = every(2, 2);
+    let (by_share, _) = canaried([true; 2], r#""percent": 50"#, |_| {});
+    let keys: Vec<String> = (0..64).map(|key| format!("session-{key}")).collect();
+    let takes = |key: &&String| drawn(Identity::plain(key).hash, 50);
+    let taken = keys.iter().find(takes).expect("a key the canary takes");
+    let left = keys.iter().find(|key| !takes(key));
+    let left = left.expect("a key the canary leaves");
+    for (first, again, side) in [(taken, left, NEXT), (left, taken, LIVE)] {
+        let first = keyed_by(&by_share, &classes, first);
+        let again = keyed_by(&by_share, &classes, again);
+        let calls = both_calls(&by_share, &first, &again);
+        assert_eq!(calls, ((side, side), side), "a key, the canary's {side}");
+    }
+
+    let (by_tenants, _) = canaried([true; 2], r#""tenants": ["gold"]"#, |_| {});
+    let (gold, silver) = (Identity::plain("gold"), Identity::plain("silver"));
+    for (first, again, side) in [
+        (gold, silver, NEXT),
+        (gold, Identity::NONE, NEXT),
+        (silver, gold, LIVE),
+        (Identity::NONE, gold, LIVE),
+    ] {
+        let first = stating(&by_tenants, &classes, first, &[]);
+        let again = stating(&by_tenants, &classes, again, &[]);
+        let calls = both_calls(&by_tenants, &first, &again);
+        assert_eq!(calls, ((side, side), side), "a tenant, the canary's {side}");
+    }
+
+    let (by_header, _) = canaried([true; 2], BY_HEADER, |_| {});
+    let (carried, bare): (&[Header<'_>], &[Header<'_>]) = (&CARRIED, &[]);
+    for (first, again, side) in [(carried, bare, NEXT), (bare, carried, LIVE)] {
+        let first = stating(&by_header, &classes, Identity::NONE, first);
+        let again = stating(&by_header, &classes, Identity::NONE, again);
+        let calls = both_calls(&by_header, &first, &again);
+        assert_eq!(calls, ((side, side), side), "a header, the canary's {side}");
+    }
+}
+
+/// What a pair's decode decided again takes and says behind a spec applied
+/// between the pair's two calls: its place, and whether its own pair says
+/// the canary decided it ([`under_canary`]). The pair's first decision is
+/// made under `first`, for a request that carries the canary's header
+/// where `carried`, and takes `sides`. Then the host applies `next`, and
+/// the pair's guard asks the decode again for the same request.
+fn behind_a_new_spec(
+    first: AppliedSpec,
+    next: AppliedSpec,
+    carried: bool,
+    sides: (usize, usize),
+) -> (usize, bool) {
+    let host = Host::under((first, Arc::default()), 2, 2);
+    let classes = every(2, 2);
+    let headers: &[Header<'_>] = if carried { &CARRIED } else { &[] };
+    let asks = stating(&host, &classes, Identity::NONE, headers);
+    let now = Instant::now();
+    let decided = leased(&host, &asks, now);
+    assert_eq!(host.picked(&decided.decision), sides, "the first decision");
+    assert_eq!(under_canary(&decided.decision), carried);
+    let held = target_at(&decided.decision, 0);
+    let applied = host.engine.apply(next);
+    applied.expect("a number above the standing one");
+    let later = decode_again(&host, &asks, (&decided, &held), now);
+    (
+        host.picked(&later.decision).1,
+        under_canary(&later.decision),
+    )
+}
+
+/// A spec applied between a pair's two calls decides the decode decided
+/// again, and the pair's bit names no profile. A pair its canary took is
+/// decided by the canary's decode profile as the spec then in force names
+/// it, and by the binding's own where that spec names no canary. A pair
+/// the canary left stays the binding's own, also under a spec whose canary
+/// would take its request. Each later decode's own pair says what decided
+/// that decode.
+///
+/// The first spec's canary is by a header. The specs applied behind it:
+/// one whose canary is by a tenant no request states and whose two decode
+/// profiles stand in each other's place, one that names no canary, and one
+/// whose canary takes every pair.
+#[test]
+fn a_spec_applied_between_a_pairs_two_calls_decides_by_the_pairs_bit() {
+    let first = || canaried_spec([true; 2], BY_HEADER, |_| {}).0;
+    let next = |by: &str, edit: fn(&mut PolicySpec)| {
+        let numbered = |document: &mut PolicySpec| {
+            document.generation = 4;
+            edit(document);
+        };
+        canaried_spec([true; 2], by, numbered).0
+    };
+    let by_a_tenant = r#""tenants": ["gold"]"#;
+    let swapped = |document: &mut PolicySpec| {
+        let binding = &mut document.bindings[0];
+        let own = binding
+            .profiles
+            .insert("decode".into(), "canary-decode".into());
+        let canary = binding.canary.as_mut().expect("the canary");
+        canary
+            .profiles
+            .insert("decode".into(), own.expect("a side"));
+    };
+    let plain = |document: &mut PolicySpec| document.bindings[0].canary = None;
+    let every_pair = r#""percent": 100"#;
+
+    // A pair its canary took, under a spec whose canary would not take its
+    // request: the canary's decode profile of that spec, which takes the
+    // place the binding's own took before.
+    let taken = behind_a_new_spec(first(), next(by_a_tenant, swapped), true, (NEXT, NEXT));
+    assert_eq!(taken, (LIVE, true), "the canary's profile of the new spec");
+    // The same pair under a spec that names no canary: the binding's own,
+    // and the later decode says so. A pair the canary left is decided
+    // alike there: such a binding reads the bit nowhere.
+    for (carried, sides) in [(true, (NEXT, NEXT)), (false, (LIVE, LIVE))] {
+        let own = behind_a_new_spec(first(), next(BY_HEADER, plain), carried, sides);
+        assert_eq!(own, (LIVE, false), "no canary, carried: {carried}");
+    }
+    // A pair the canary left, under a spec whose canary takes every pair:
+    // the binding's own still.
+    let left = behind_a_new_spec(first(), next(every_pair, |_| {}), false, (LIVE, LIVE));
+    assert_eq!(left, (LIVE, false), "a pair the canary left");
 }
 
 /// A pair says whether its binding's canary decided it at each of its two
-/// decisions, by that call's own test: the first decision by its seed, and
-/// the decode its guard asks again by the seed of the decision it holds.
-/// A pair the canary leaves says no canary at both.
+/// decisions: the first decision by its own test of the canary, and the
+/// decode its guard asks again by what the pair it holds says. A pair the
+/// canary leaves says no canary at both.
 #[test]
 fn a_pair_says_at_both_calls_whether_its_canary_decided_it() {
     let (host, _) = canaried([true; 2], r#""percent": 50"#, |_| {});
@@ -543,4 +700,13 @@ fn a_pair_its_canary_decides_asks_no_sides_shadow() {
     let sum = |kinds: [u64; 4]| kinds.iter().sum::<u64>();
     assert_eq!(side_kinds(&host).map(sum), [1, 1]);
     assert_eq!(sum(again_kinds(&host)), 1);
+    // The later decode's shadow goes by the pair, whatever the later call
+    // states. Behind a pair the canary took, a call that carries no header
+    // asks none. Behind a pair it left, a call that carries the header
+    // asks the decode's shadow.
+    assert_eq!(both_calls(&host, &carrying, &bare), ((NEXT, NEXT), NEXT));
+    assert_eq!(sum(again_kinds(&host)), 1, "none behind the canary's pair");
+    assert_eq!(both_calls(&host, &bare, &carrying), ((LIVE, LIVE), LIVE));
+    assert_eq!(sum(again_kinds(&host)), 2, "the decode's own, once more");
+    assert_eq!(side_kinds(&host).map(sum), [2, 2]);
 }

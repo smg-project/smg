@@ -93,6 +93,8 @@ use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
 pub(crate) use issuing::{Issuing, Stood};
 pub use keyed::PoolRows;
+#[cfg(feature = "in-process")]
+pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 pub(crate) use request_match::{
     BesideAPair, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, Tenant,

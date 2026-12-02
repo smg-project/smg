@@ -95,6 +95,11 @@ impl Pair {
     /// The decode side that names `decode`: its position in the decodes,
     /// its id and its rank, with no verdict on a session key and the
     /// stages as its placer.
+    ///
+    /// It says no canary's bit ([`DecodePlacing::under_canary`]): a pair
+    /// made here reads as one its canary left. A caller that hands a later
+    /// decode its pair hands the first decision's own target, which says
+    /// the bit.
     #[must_use]
     pub fn of(decode: &Candidate) -> Self {
         Self {
@@ -251,7 +256,8 @@ impl Targets {
     /// or by its own stages, and placed nothing. A list that names another
     /// decode first placed the side anew, and keeps its own word. The
     /// canary's bit is this call's own in either case
-    /// ([`DecodePlacing::under_canary`]): the call asked the canary itself.
+    /// ([`DecodePlacing::under_canary`]): it says which profile decided
+    /// this decode, under the document in force at this call.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn decode_placed_as(&mut self, held: &Pair) {
         let named = |pair: Pair| (pair.decode_id, pair.decode_dp_rank);
@@ -864,12 +870,17 @@ impl DecodePlacing {
         self.0 & !Self::CANARY == Self::RULE_UNTOLD.0
     }
 
-    /// Whether the binding's canary decided the pair: both of its sides
-    /// ran under the canary's profiles, each side the canary leaves out
-    /// under the binding's own. It is the answer of the canary's test at
-    /// the decision that made the pick: a pair's first decision says its
-    /// own, and a decode decided again says its own, whatever the pair it
-    /// is held by said.
+    /// Whether the binding's canary decided the decision that made the
+    /// pick. A pair's first decision asks the canary once, of its own
+    /// request: under a set bit both sides ran under the canary's
+    /// profiles, each side the canary leaves out under the binding's own.
+    /// A decode decided again by a caller that holds the pair follows that
+    /// bit and asks nothing, whatever its own request states. It says its
+    /// own bit: whether the canary decided it, under the document in force
+    /// at its call. So the later decode of a pair its canary took says a
+    /// bit not set where that document names no canary for the binding.
+    /// The engine's own two decode entries hold no pair: they ask the
+    /// canary again, and say that answer.
     #[must_use]
     pub const fn under_canary(self) -> bool {
         self.0 & Self::CANARY != 0

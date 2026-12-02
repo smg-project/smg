@@ -1035,17 +1035,17 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and each placing call keeps the word by itself.
 - The standalone service takes the word off every catalog, and refuses a pair's canary by its path.
 - A side left out keeps the binding's own profile. `canary.profile` is the `single` plan's word. Under a pair's plan it stays refused, as not in this build.
-- The canary takes a pair whole or leaves it whole. One draw answers for both sides: by the session key, or by the seed of a pair that carries none.
-- A decode decided again follows its pair's first decision. A keyed pair follows by its key.
-- A pair with no key follows by the seed of that first decision, which the host's guard holds. A host that keeps its own lists hands that seed to `Engine::decide_decode_held`.
-- A decode asked again with no first decision in hand draws nothing. Those calls are `PairLists::decide` and `Engine::decide_decode`. A pair with no key under `percent` is then decided by the binding's own decode profile.
-- `tenants` and `header` are read off each call's own request.
+- The canary takes a pair whole or leaves it whole. It is asked once, at the pair's first decision. It takes by the session key, by the seed of a pair that carries none, by the request's tenant, or by its header.
+- A decode decided again follows its pair. The pair says whether its canary decided it, and the canary is asked nothing again. That holds for a placement's later decode and for `PairLists::decide` with a held target.
+- So a later call that states another key, tenant or header moves no pair to the other side.
+- The spec in force names the profile. A pair its canary took is decided by the canary's decode profile as that spec names it, and by the binding's own where it names no canary now. A pair the canary left stays the binding's own.
+- The engine's own two entries hold no pair, and ask the canary again. `Engine::decide_decode` asks by its call's request, and a pair with no key under `percent` is the binding's own there. `Engine::decide_decode_held` asks by the first decision's seed.
 - Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side.
 - It can hold a plugin stage. A plugin that the canary's profiles alone name is asked for the pairs the canary takes and for no other. It is asked a side at a time: it is shown the prefills on the prefill side, and the decodes on the decode side.
 - A decode decided again asks the decode side's plugin where the canary decides that decode. The prefill side's plugin is not asked then.
 - A pair the canary takes asks no side's shadow, at either decision.
 - A pair's trace names its prefill side's profile. Under a canary that names the decode side alone, that is the binding's own.
-- A pair says whether the canary decided it, in its decode byte: `DecodePlacing::under_canary`. Each of its two decisions writes that by its own test of the canary.
+- A pair says whether the canary decided it, in its decode byte: `DecodePlacing::under_canary`. Its first decision writes what the canary answered. A decode decided again writes what decided that decode.
 - A placement labels each side by the profile that ran it. For a pair the canary took, that is the canary's profile of each side it names.
 
 **Not built yet.** The validator refuses each of these by its own path:
