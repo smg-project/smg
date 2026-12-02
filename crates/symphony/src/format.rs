@@ -406,6 +406,10 @@ pub struct Format {
     /// Parser-only recovery rows, followed after text as well, for a terminal the model writes
     /// where the canonical rows have none; grammars retain the canonical transitions.
     recovery_transitions: Vec<Transition>,
+    /// The ignored terminal that closers are dropped behind, and those closers, a bit per
+    /// terminal ([`Self::drops_closers_behind`]); parser-only, as the recovery rows.
+    closer_guard: Option<usize>,
+    dropped_behind_guard: u64,
     calls: Option<CallSyntax>,
     /// Where a call's id comes from.
     call_id: CallId,
@@ -557,6 +561,8 @@ impl Format {
             states: Vec::new(),
             transitions: Vec::new(),
             leading_transitions: Vec::new(),
+            closer_guard: None,
+            dropped_behind_guard: 0,
             recovery_transitions: Vec::new(),
             calls: None,
             call_id: CallId::Minted,
@@ -685,6 +691,34 @@ impl Format {
         assert_eq!(self.emits(row.from), Emits::Content);
         assert_eq!(self.emits(row.to), Emits::Content);
         self.leading_transitions.push(row);
+        self
+    }
+
+    /// The terminals named `closers` are the template's own markup where its ignored terminal
+    /// `separator` stands right before them in a content state that no row leads out of on
+    /// them: dropped in their place with the separator, as wrapping, where they would otherwise
+    /// be kept as the state's text under `Malformed { MarkerOutOfPlace }`. Without the separator
+    /// right before it a closer stays text, and a closer a row reads is read as before. For
+    /// MiniMax M3, whose template writes its separator before every tag of its own and never
+    /// inside the model's text, so a closer behind it outside a call block is a tag the model
+    /// left there and no text it meant. The parser alone reads this; a grammar derived from the
+    /// table never asks for such a closer.
+    pub(crate) fn drops_closers_behind(mut self, separator: &str, closers: &[&str]) -> Self {
+        let guard = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.name == separator && terminal.ignored)
+            .unwrap_or_else(|| unknown("ignored terminal", separator, &self.name));
+        self.closer_guard = Some(guard);
+        for closer in closers {
+            let closer = self.terminal_named(closer);
+            assert!(
+                closer < 64,
+                "{}: a closer past the 64th terminal",
+                self.name
+            );
+            self.dropped_behind_guard |= 1 << closer;
+        }
         self
     }
 
@@ -2112,6 +2146,17 @@ impl Format {
     /// Whether terminal `index` is one the engine drops wherever it stands.
     pub(crate) fn ignored(&self, index: usize) -> bool {
         self.terminals[index].ignored
+    }
+
+    /// The ignored terminal that closers are dropped behind ([`Self::drops_closers_behind`]).
+    pub(crate) fn closer_guard(&self) -> Option<usize> {
+        self.closer_guard
+    }
+
+    /// Whether terminal `index` is a closer dropped behind the guard where no row reads it in a
+    /// content state ([`Self::drops_closers_behind`]).
+    pub(crate) fn dropped_behind_guard(&self, index: usize) -> bool {
+        index < 64 && self.dropped_behind_guard & (1 << index) != 0
     }
 
     /// Whether terminal `index` is read as content text where it moves the engine.
@@ -4092,6 +4137,12 @@ mod tests {
         let _ = two_states()
             .ignores("sep", "|")
             .transition("content", "sep", "inside");
+    }
+
+    #[test]
+    #[should_panic(expected = "format t: no ignored terminal named \"close\"")]
+    fn closers_dropped_behind_a_terminal_the_table_does_not_ignore_is_a_programming_error() {
+        let _ = two_states().drops_closers_behind("close", &["close"]);
     }
 
     #[test]

@@ -22,7 +22,10 @@ pub const SEPARATOR: &str = "]<]minimax[>[";
 
 /// The MiniMax M3 table. With reasoning separation, closers before substantive content are
 /// ignored. Under the default content policy, surrounding whitespace belongs to the answer
-/// when text follows, and to the template otherwise. Closers after text or calls stay literal.
+/// when text follows, and to the template otherwise. Closers after text or calls stay literal,
+/// but for a call block's two closers, `</invoke>` and `</tool_call>`, with the separator right
+/// before them: the template's markup outside a block, dropped with the separator, the text
+/// around them kept.
 pub fn minimax_m3() -> Format {
     Format::new("minimax_m3")
         .terminal("think_open", "<mm:think>")
@@ -53,6 +56,7 @@ pub fn minimax_m3() -> Format {
         .transition("invoke", "invoke_open", "invoke")
         .transition("invoke", "calls_close", "after_calls")
         .transition("calls", "calls_close", "after_calls")
+        .drops_closers_behind("separator", &["invoke_close", "calls_close"])
         .calls(CallSyntax::Xml)
         .opens_turn("]~b]ai\n")
         .bounds_answer_whitespace(32)
@@ -721,6 +725,103 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
+    }
+
+    /// A call block's closer the template's separator stands right before, outside a block, is
+    /// the template's markup and no text the model meant: dropped in its place with the
+    /// separator, the text around it kept, nothing counted malformed. Before a block, after
+    /// one, and `</tool_call>` as `</invoke>`. Without the separator right before it a closer is
+    /// the answer's text, as before, and so is any other marker; inside the thought a closer is
+    /// the thought's text. Read whole, one character at a time and at every two-way cut, each
+    /// output says the same.
+    #[test]
+    fn a_closer_behind_the_separator_outside_a_block_is_dropped_and_the_text_kept() {
+        let sep = SEPARATOR;
+        let read = |pieces: &[&str]| run_with(get_weather(), "", pieces);
+        let call = format!(
+            "{sep}<tool_call>\n{sep}<invoke name=\"get_weather\">{sep}<city>Seattle{sep}</city>\
+             {sep}</invoke>\n{sep}</tool_call>"
+        );
+        let seattle = vec![(
+            "get_weather".to_string(),
+            r#"{"city": "Seattle"}"#.to_string(),
+        )];
+        for (output, said_content, calls) in [
+            (
+                format!("</mm:think>Hello {sep}</invoke>world"),
+                "Hello world",
+                vec![],
+            ),
+            (
+                format!("</mm:think>Hello {sep}</tool_call>world"),
+                "Hello world",
+                vec![],
+            ),
+            (
+                format!("</mm:think>Hi {sep}</invoke>{call}"),
+                "Hi ",
+                seattle.clone(),
+            ),
+            (
+                format!("</mm:think>{call}{sep}</invoke>"),
+                "",
+                seattle.clone(),
+            ),
+            (
+                format!("</mm:think>{call}{sep}</invoke>{sep}</tool_call> Done."),
+                " Done.",
+                seattle.clone(),
+            ),
+        ] {
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            assert_eq!(said.content, said_content, "{output:?}");
+            assert_eq!(said.calls, calls, "{output:?}");
+            let events = read(&[&output]);
+            assert_eq!(
+                bytes(&events),
+                output,
+                "{output:?}: every byte in one event"
+            );
+            assert_eq!(malformed(&events), [], "{output:?}: nothing counted");
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    Event::Dropped { text, why: DropReason::Wrapper } if text.text.starts_with("</")
+                )),
+                "{output:?}: the closer leaves as wrapping"
+            );
+        }
+        // Without the separator right before it, the closer is the answer's text, counted as a
+        // marker out of place; so is the separator with a space between, and a marker that is
+        // no closer of the block.
+        for (output, said_content) in [
+            (
+                "</mm:think>Hello </invoke>world".to_string(),
+                "Hello </invoke>world",
+            ),
+            (
+                format!("</mm:think>Hello {sep} </invoke>world"),
+                "Hello  </invoke>world",
+            ),
+            (
+                format!("</mm:think>Hello {sep}</mm:think>world"),
+                "Hello </mm:think>world",
+            ),
+        ] {
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            assert_eq!(said.content, said_content, "{output:?}");
+            let events = read(&[&output]);
+            assert_eq!(
+                malformed(&events),
+                [(String::new(), MalformedReason::MarkerOutOfPlace)],
+                "{output:?}"
+            );
+        }
+        // Inside the thought a closer is the thought's text.
+        let thought = format!("<mm:think>Plan {sep}</invoke> more</mm:think>Answer");
+        let said = crate::testing::the_same_at_every_cut(read, &thought);
+        assert_eq!(said.reasoning, "Plan </invoke> more");
+        assert_eq!(said.content, "Answer");
     }
 
     /// The bytes dropped as a malformed call's, in order.

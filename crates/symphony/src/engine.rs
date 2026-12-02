@@ -1345,7 +1345,8 @@ impl Engine {
                 self.text(Cow::Owned(text), out);
                 return;
             }
-            if self.emits() == Emits::Arguments {
+            let emits = self.emits();
+            if emits == Emits::Arguments {
                 if let Some(call) = &mut self.call {
                     let mut events: Events<'static> = std::mem::take(&mut self.scratch);
                     call.ignored(&text, &self.declared, &mut events);
@@ -1357,8 +1358,16 @@ impl Engine {
                     }
                 }
             }
-            // Inside a stay's held run, the terminal keeps its place among the bytes held.
-            if !self.stay.held.is_empty() {
+            // Inside a stay's held run, the terminal keeps its place among the bytes held. The
+            // one that closers are dropped behind waits there in the table's own content, so
+            // that a closer right behind it is known ([`Self::behind_the_guard`]); the next
+            // piece places it, as any held terminal.
+            if !self.stay.held.is_empty()
+                || (emits == Emits::Content
+                    && self.format.closer_guard() == Some(index)
+                    && !self.format.is_framing(self.state)
+                    && !self.format.is_remade(self.state))
+            {
                 self.stay.held.push(Held::Ignored(text));
                 return;
             }
@@ -1387,6 +1396,13 @@ impl Engine {
                 && !self.format.is_framing(self.state)
                 && !self.format.is_remade(self.state)
             {
+                if self.behind_the_guard(index) {
+                    // A closer the table drops behind its separator, right behind it: the
+                    // template's markup and no text the model meant, dropped in its place with
+                    // the separator ([`Format::drops_closers_behind`]).
+                    self.stay.held.push(Held::Ignored(text));
+                    return;
+                }
                 self.release_stay(out);
                 out.push(Event::Malformed {
                     text: self.tokens.text(""),
@@ -1406,6 +1422,20 @@ impl Engine {
             return;
         }
         self.take_row(index, next, None, out);
+    }
+
+    /// Whether terminal `index`, which no row reads here, is a closer the table drops behind its
+    /// separator, and the separator is the last thing the stay holds, right before it. Asked of
+    /// a marker out of place alone, so it stays out of the terminal's own path.
+    #[inline(never)]
+    fn behind_the_guard(&self, index: usize) -> bool {
+        self.format.dropped_behind_guard(index)
+            && self.format.closer_guard().is_some_and(|guard| {
+                matches!(
+                    self.stay.held.last(),
+                    Some(Held::Ignored(held)) if held == self.format.terminal_text(guard)
+                )
+            })
     }
 
     /// Takes the row that terminal `index` makes from this state into `next`, entering a call
