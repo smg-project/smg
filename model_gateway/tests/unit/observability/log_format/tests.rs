@@ -120,6 +120,10 @@ fn scenario() {
 }
 
 fn stock_lines() -> String {
+    stock_lines_of(scenario)
+}
+
+fn stock_lines_of(run: fn()) -> String {
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -129,18 +133,22 @@ fn stock_lines() -> String {
         .with_writer(capture.clone())
         .json()
         .flatten_event(true);
-    tracing::subscriber::with_default(Registry::default().with(layer), scenario);
+    tracing::subscriber::with_default(Registry::default().with(layer), run);
     capture.text()
 }
 
 fn fast_lines() -> String {
+    fast_lines_of(scenario)
+}
+
+fn fast_lines_of(run: fn()) -> String {
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_writer(capture.clone())
         .fmt_fields(SpanFields)
         .event_format(JsonLine::with_timer(FixedTime));
-    tracing::subscriber::with_default(Registry::default().with(layer), scenario);
+    tracing::subscriber::with_default(Registry::default().with(layer), run);
     capture.text()
 }
 
@@ -169,6 +177,137 @@ fn a_field_recorded_again_keeps_its_last_value_once() {
         2,
         "span and spans: {finished}"
     );
+}
+
+/// One span that records two of its fields at every piece of a long stream,
+/// a line behind every hundredth piece: its entries are compacted many
+/// times over.
+fn stream_scenario() {
+    let stream = info_span!(
+        "stream",
+        route = "/v1/chat/completions",
+        piece = tracing::field::Empty,
+        bytes = tracing::field::Empty,
+    );
+    let _entered = stream.enter();
+    for piece in 0..10_000u64 {
+        stream.record("piece", piece);
+        stream.record("bytes", format!("{} sent", piece * 7).as_str());
+        if piece % 100 == 99 {
+            info!("a hundred pieces");
+        }
+    }
+}
+
+/// The bytes a span keeps of its fields, read from the registry.
+fn stored_bytes(span: &tracing::Span) -> usize {
+    tracing::dispatcher::get_default(|dispatch| {
+        let registry = dispatch.downcast_ref::<Registry>().expect("the registry");
+        let span = registry
+            .span(&span.id().expect("an enabled span"))
+            .expect("the open span");
+        let extensions = span.extensions();
+        extensions
+            .get::<FormattedFields<SpanFields>>()
+            .map_or(0, |fields| fields.fields.len())
+    })
+}
+
+#[test]
+fn a_span_recorded_without_end_keeps_a_bounded_text() {
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::with_timer(FixedTime));
+    tracing::subscriber::with_default(Registry::default().with(layer), || {
+        let stream = info_span!(
+            "stream",
+            kept = "as recorded",
+            piece = tracing::field::Empty
+        );
+        let _entered = stream.enter();
+        let mut most = 0;
+        for piece in 0..10_000u64 {
+            stream.record("piece", piece);
+            most = most.max(stored_bytes(&stream));
+        }
+        assert!(most <= 2 * COMPACTED_ABOVE, "{most} bytes");
+        info!("the last piece");
+    });
+    let line = capture.text();
+    assert!(
+        line.contains(r#""span":{"kept":"as recorded","piece":9999,"name":"stream"}"#),
+        "{line}"
+    );
+}
+
+#[test]
+fn compacted_entries_write_the_lines_of_the_stock_json_format() {
+    let stock = stock_lines_of(stream_scenario);
+    let fast = fast_lines_of(stream_scenario);
+    assert_eq!(stock.lines().count(), 100, "{stock}");
+    for (stock_line, fast_line) in stock.lines().zip(fast.lines()) {
+        assert_eq!(fast_line, stock_line);
+    }
+    assert_eq!(fast, stock);
+}
+
+/// The walk meets `pieces` where it expects `piece` and the other way
+/// round, and meets entries out of the order of the kept ones: each key
+/// keeps its own last entry, in the order those were recorded.
+#[test]
+fn entries_recorded_again_in_another_order_are_cut_to_the_last_of_each_key() {
+    let separator = ENTRY_SEPARATOR.to_string();
+    let recorded = [
+        r#""piece":1"#,
+        r#""pieces":10"#,
+        r#""bytes":100"#,
+        r#""pieces":11"#,
+        r#""piece":2"#,
+        r#""bytes":101"#,
+        r#""pieces":12"#,
+        r#""piece":3"#,
+    ];
+    let mut stored = recorded.join(&separator);
+    keep_last_entries(&mut stored);
+    let kept = [r#""bytes":101"#, r#""pieces":12"#, r#""piece":3"#];
+    assert_eq!(stored, kept.join(&separator));
+}
+
+/// Every byte one bit away from the separator: the step of eight bytes
+/// takes none of them for it.
+const ONE_BIT_FROM_THE_SEPARATOR: [u8; 8] = [0x1e, 0x1d, 0x1b, 0x17, 0x0f, 0x3f, 0x5f, 0x9f];
+
+#[test]
+fn the_last_separator_is_where_a_plain_search_finds_it() {
+    let others = ONE_BIT_FROM_THE_SEPARATOR;
+    for len in 0..=17usize {
+        for shift in 0..others.len() {
+            let filler: Vec<u8> = (shift..shift + len)
+                .map(|at| others[at % others.len()])
+                .collect();
+            // No separator, one at each place and two at each pair of
+            // places: the place `len` is outside the text.
+            for first in 0..=len {
+                for second in first..=len {
+                    let mut text = filler.clone();
+                    for place in [first, second] {
+                        if let Some(byte) = text.get_mut(place) {
+                            *byte = ENTRY_SEPARATOR_BYTE;
+                        }
+                    }
+                    for end in 0..=len {
+                        let plain = text[..end]
+                            .iter()
+                            .rposition(|&byte| byte == ENTRY_SEPARATOR_BYTE);
+                        assert_eq!(last_separator(&text, end), plain, "{text:?} before {end}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
