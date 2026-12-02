@@ -4888,7 +4888,8 @@ its prefill. Where the gateway's document picks the decode behind the prefill an
 its decode again, the pair's frame states the later decode over a session of protocol 2 or later:
 the controller issues the prefill alone and books the decode at its send. Any other pair is asked
 for both sides at once. The decode call stands in two halves too (`Placement::decode_asked`, then
-`Placement::decode_placed`, and the same on a pair's decode side). Its frame goes over a session
+`Placement::decode_placed`, the same on a pair's decode side, and the two doors of an answer that
+keeps that side: `Placed::decode_asked`, `Placed::decode_placed`). Its frame goes over a session
 of protocol 2 or later alone, which the link holds as it queues the frame. Where the frame left
 unanswered, or none of the answer's decodes can be sent to, the first decision's decode is sent
 and counted by nobody. So it is where the answer is past its dispatch deadline at the second

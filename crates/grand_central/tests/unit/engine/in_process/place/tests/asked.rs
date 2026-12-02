@@ -6,7 +6,7 @@
 
 use std::{future::Future, pin::pin, task::Poll};
 
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
 
@@ -29,7 +29,7 @@ use crate::{
         },
     },
     store::{EncodeHandoff, MemoryStore, Reachability, Registrant, WorkerFacts},
-    tracking::lease::TransportClass,
+    tracking::{lease::TransportClass, Placed, PlacedPair, PlacementSide, Stated},
     worker_host::{Members, Objects},
 };
 
@@ -3275,6 +3275,173 @@ async fn a_decode_calls_answer_is_refused_by_another_placement() {
     assert_eq!(report(&mut peer).await, released_decode(Reason::Abandoned));
     assert!(other.decode_chosen(), "it stands as it stood");
     assert!(!asking.decode_chosen(), "its own side is given up");
+    assert!(silent(&mut peer));
+}
+
+/// The two answers a host keeps of `pair`'s pair ([`PlacedPair`]): placed
+/// by its controller's answer with its decode chosen, and its prefill
+/// sent. What the request `stated` rides the decode's answer.
+async fn answers_of<'a>(
+    pair: &'a PairHost,
+    peer: &mut Peer,
+    request: &PlaceRequest<'a>,
+    stated: Stated,
+) -> PlacedPair {
+    let placement = chosen(pair, peer, request).await;
+    PlacedPair::by_engine(placement, stated).expect("a pair's two answers")
+}
+
+/// The first door of an answer a host keeps ([`Placed::decode_asked`])
+/// opens for a decode that stands chosen and was not sent, and for no
+/// other. An answer of the host's own pick, a decode the engine booked
+/// with its prefill and a side a guard took are each answered none, and
+/// their `ask` is not called.
+#[tokio::test(start_paused = true)]
+async fn an_answers_first_door_opens_for_a_decode_owed_a_call_alone() {
+    fn unasked(answer: &Placed) -> bool {
+        let ask = |_: &PlacementSide, _: Stated| panic!("no call is owed");
+        answer.decode_asked(ask).is_none()
+    }
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let own = Placed::from(Arc::clone(pair.workers(0).1));
+    assert!(unasked(&own), "an answer of the host's own pick");
+
+    // A side a guard took: the decode went out, and its send booked it.
+    let request = again(&pair);
+    let answers = answers_of(&pair, &mut peer, &request, Stated::nothing()).await;
+    let sent = answers.decode.sent(answers.decode.ahead(None));
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the decode's dispatch");
+    };
+    assert!(!answers.decode.keeps_side() && unasked(&answers.decode));
+    drop((sent, answers));
+
+    // A decode the engine booked with its prefill, under a document that
+    // asks no decode again.
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 2, 0, &peer);
+    let request = PairHost::request(ID, pair.lists(&Open));
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = pair.host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    assert!(answers.decode.keeps_side() && unasked(&answers.decode));
+}
+
+/// The first door lets the side's lock go before the host waits: with its
+/// future held and not awaited, the answer's send answers. That send says
+/// nothing of the decode, since the call's turn stays taken.
+#[tokio::test(start_paused = true)]
+async fn an_answers_first_door_holds_no_lock_across_the_wait() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let answers = answers_of(&pair, &mut peer, &request, Stated::nothing()).await;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT))
+        .expect("a call is owed");
+    let sent = answers.decode.sent(answers.decode.ahead(None));
+    assert!(sent.counts(pair.workers(0).1) && !answers.decode.keeps_side());
+    assert!(
+        silent(&mut peer),
+        "a send behind the first half says nothing"
+    );
+    drop(ask);
+    assert!(
+        silent(&mut peer),
+        "a future that was not awaited sent no frame"
+    );
+}
+
+/// The second door of an answer a host keeps ([`Placed::decode_placed`])
+/// runs `place` between the halves, where the decode stands chosen for
+/// nobody, and moves the answer as the engine's own call does: the guard
+/// onto the decode the controller named, with the answer's side and what
+/// the request stated. The moved decode's send books it. A second half
+/// that takes the worker the guard counts answers none, with the guard as
+/// it came and the side where it was.
+#[tokio::test(start_paused = true)]
+async fn an_answers_second_door_places_between_the_halves_and_moves_the_answer() {
+    let stated = Stated::of_limit(Some(7));
+    for moves in [true, false] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 3, 0, &peer).paired_with_all();
+        let (host, request) = (&pair.host, again(&pair));
+        let answers = answers_of(&pair, &mut peer, &request, stated).await;
+        let ahead = answers.decode.ahead(None);
+        let ask = answers.decode.decode_asked(|side, kept| {
+            assert_eq!(kept, stated, "{moves}");
+            side.decode_asked(&host.objects, &request, WAIT)
+        });
+        let ask = ask.expect("a call is owed");
+        let named = if moves { 1 } else { 0 };
+        let picked = [(pair.rows(0).0, pair.rows(named).1)];
+        let told = pairs_under(&picked, &[proto::Side::Decode]);
+        let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+        let (moved, guard) = answers.decode.decode_placed(ahead, |side, kept, _| {
+            assert!(!side.decode_chosen(), "the call is out: {moves}");
+            assert_eq!(kept, stated, "{moves}");
+            side.decode_placed(asked, &request).ok()
+        });
+        let taken = pair.workers(named).1;
+        assert!(guard.counts(taken), "{moves}");
+        assert_eq!(moved.is_some(), moves);
+        let answer = moved.as_ref().unwrap_or(&answers.decode);
+        assert!(Arc::ptr_eq(answer.worker(), taken) && answer.keeps_side());
+        assert_eq!(answer.stated(), stated, "what the request stated is kept");
+        assert_eq!(
+            answers.decode.keeps_side(),
+            !moves,
+            "the side moved with it"
+        );
+        let sent = answer.sent(guard);
+        let Frame::Dispatched(said) = report(&mut peer).await else {
+            panic!("the decode's dispatch: {moves}");
+        };
+        let side = i32::from(proto::Side::Decode);
+        assert_eq!((said.lease_id, said.side), (LEASE, side), "{moves}");
+        assert!(sent.counts(taken) && !answer.keeps_side(), "{moves}");
+    }
+}
+
+/// A second door behind a send places nothing. The first decision's
+/// decode went out across the wait, so a guard took the answer's side:
+/// `place` is not called, the answer the host waited for falls with it,
+/// and the controller hears what that answer issued released by name.
+#[tokio::test(start_paused = true)]
+async fn an_answers_second_door_behind_a_send_releases_what_was_issued() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 3, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let answers = answers_of(&pair, &mut peer, &request, Stated::nothing()).await;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT))
+        .expect("a call is owed");
+    let picked = [(pair.rows(0).0, pair.rows(1).1)];
+    let told = pairs_under(&picked, &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    let sent = answers.decode.sent(answers.decode.ahead(None));
+    assert!(
+        silent(&mut peer),
+        "a send behind the first half says nothing"
+    );
+
+    let place = move |_: &mut PlacementSide, _: Stated, _: &WorkerLoadGuard| {
+        drop(asked);
+        panic!("no side to place on")
+    };
+    let (moved, sent) = answers.decode.decode_placed(sent, place);
+    assert!(moved.is_none() && sent.counts(pair.workers(0).1));
+    let given_back = released_decode(Reason::Abandoned);
+    assert_eq!(report(&mut peer).await, given_back, "the answer fell");
     assert!(silent(&mut peer));
 }
 
