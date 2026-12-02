@@ -1073,11 +1073,7 @@ impl ResponseStreamEventEmitter {
         };
         let sequence_number = self.next_sequence();
         let kept: &serde_json::Value = if retain {
-            match self
-                .output_items
-                .iter_mut()
-                .find(|tracked| tracked.output_index == output_index)
-            {
+            match Self::output_slot_mut(&mut self.output_items, output_index) {
                 Some(tracked) => tracked.item_data.insert(item),
                 None => &item,
             }
@@ -1112,11 +1108,7 @@ impl ResponseStreamEventEmitter {
             Cow::Owned(normalized) => normalized,
             Cow::Borrowed(_) => item,
         };
-        if let Some(tracked) = self
-            .output_items
-            .iter_mut()
-            .find(|tracked| tracked.output_index == output_index)
-        {
+        if let Some(tracked) = Self::output_slot_mut(&mut self.output_items, output_index) {
             tracked.item_data = Some(item);
         }
     }
@@ -1130,10 +1122,7 @@ impl ResponseStreamEventEmitter {
         tx: &SseSender,
     ) -> Result<(), String> {
         let sequence_number = self.next_sequence();
-        let kept = self
-            .output_items
-            .iter()
-            .find(|tracked| tracked.output_index == output_index)
+        let kept = Self::output_slot(&self.output_items, output_index)
             .and_then(|tracked| tracked.item_data.as_ref())
             .ok_or_else(|| format!("no kept item at output index {output_index}"))?;
         let event = OutputItemFrame {
@@ -1193,13 +1182,32 @@ impl ResponseStreamEventEmitter {
         self.allocate_output_index_with_prefix(prefix)
     }
 
+    /// Where the slot of `output_index` stands in `slots`. A slot is pushed
+    /// with the next output index and none is taken out or moved, so it
+    /// stands at that index; a list that holds it elsewhere is searched.
+    fn output_slot_at(slots: &[OutputItemState], output_index: usize) -> Option<usize> {
+        match slots.get(output_index) {
+            Some(slot) if slot.output_index == output_index => Some(output_index),
+            _ => slots
+                .iter()
+                .position(|slot| slot.output_index == output_index),
+        }
+    }
+
+    fn output_slot(slots: &[OutputItemState], output_index: usize) -> Option<&OutputItemState> {
+        slots.get(Self::output_slot_at(slots, output_index)?)
+    }
+
+    fn output_slot_mut(
+        slots: &mut [OutputItemState],
+        output_index: usize,
+    ) -> Option<&mut OutputItemState> {
+        slots.get_mut(Self::output_slot_at(slots, output_index)?)
+    }
+
     /// Mark output item as completed and store its data
     pub fn complete_output_item(&mut self, output_index: usize) {
-        if let Some(item) = self
-            .output_items
-            .iter_mut()
-            .find(|i| i.output_index == output_index)
-        {
+        if let Some(item) = Self::output_slot_mut(&mut self.output_items, output_index) {
             item.status = ItemStatus::Completed;
         }
     }
@@ -1671,10 +1679,13 @@ impl ResponseStreamEventEmitter {
         tc: ToolCallParts<'_>,
         tx: &SseSender,
     ) -> Result<(), String> {
+        // An index stands once in the list, so a search from either end
+        // answers the same entry. It starts at the back: the deltas of a
+        // call mostly come together, and then its entry is the last.
         let pos = match self
             .tool_call_items
             .iter()
-            .position(|i| i.chat_index == tc.index)
+            .rposition(|i| i.chat_index == tc.index)
         {
             Some(pos) => pos,
             None => {
