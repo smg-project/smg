@@ -72,7 +72,7 @@ pub(crate) use context_length::{
     enforce_output_budget, selection_context_length, smallest_context_length, ContextRequirements,
 };
 pub(crate) use dispatch_metadata::prepare_dispatch_metadata;
-pub(crate) use encode::EncodeStage;
+pub(crate) use encode::{encode_handoff_carries, EncodeStage};
 /// The outcome the pipeline's reserve tests place in a cell; the resolvers
 /// of a cell are its own methods.
 #[cfg(test)]
@@ -82,6 +82,7 @@ pub(crate) use request_execution::execute_plan;
 #[cfg(any(test, feature = "test-util"))]
 pub use worker_selection::SelectionBench;
 pub(crate) use worker_selection::{
-    MovedDecode, RequestAgain, WorkerSelectionMode, WorkerSelectionStage,
+    decode_takes_vision, encode_handoff_takes_refs, encodes_for, engine_binds_encode_plan,
+    uses_overloaded_encoders, MovedDecode, RequestAgain, WorkerSelectionMode, WorkerSelectionStage,
     SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
 };

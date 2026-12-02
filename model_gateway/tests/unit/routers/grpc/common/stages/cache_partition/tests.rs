@@ -129,6 +129,33 @@ async fn the_ingress_check_refuses_a_value_the_wire_cannot_carry_and_hides_it() 
     }
 }
 
+/// The gateway's family draw reads a field of an embedding, classify or
+/// decisions request as the ingress check refuses it. A value that is not
+/// a string is the client's error, so the draw does not read it.
+#[tokio::test]
+async fn the_draw_reads_an_unforwarded_field_as_the_ingress_check_refuses_it() {
+    for (body, refused) in [
+        (json!({"cache_salt": "secret"}), true),
+        (json!({"extra_key": "secret"}), true),
+        (json!({"cache_salt": "", "extra_key": null}), false),
+        (json!({}), false),
+    ] {
+        let request = embedding(body.clone());
+        let RequestType::Embedding(embed) = &request else {
+            panic!("the helper builds an embedding request");
+        };
+        assert_eq!(unforwarded_partition(&embed.other).any(), refused, "{body}");
+        match refuse_unforwarded(&request) {
+            Ok(()) => assert!(!refused, "{body}"),
+            Err(response) => {
+                let (_, error) = error_of(response).await;
+                assert_eq!(error["error"]["code"], NOT_SUPPORTED_CODE, "{body}");
+                assert!(refused, "{body}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_worker_meets_the_demand_when_its_label_lists_each_field() {
     let salt = CachePartitionDemand::of(&CachePartition {

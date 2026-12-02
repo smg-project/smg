@@ -96,6 +96,22 @@ fn a_push_handoff_refuses_what_it_cannot_carry() {
     );
 }
 
+/// A push handoff carries one sample, as the family draw's rule says
+/// ([`encode_handoff_carries`]): the push arm refuses more.
+#[test]
+fn a_push_handoff_carries_the_samples_the_draw_says_it_carries() {
+    let consumer = ec_worker("grpc://127.0.0.1:9001", "ec_consumer", &CONSUMER);
+    for samples in [1, 2, 4] {
+        let encoder = ec_worker("grpc://127.0.0.1:9000", "ec_producer", &[]);
+        let selection = push_selection(vec![encoder], Arc::clone(&consumer));
+        assert_eq!(
+            plan_push(samples, &selection, None).is_ok(),
+            encode_handoff_carries(RuntimeType::Vllm, false, samples),
+            "{samples} samples"
+        );
+    }
+}
+
 #[test]
 fn empty_plan_is_empty_and_yields_no_jobs() {
     let plan = EncodePlan {
@@ -711,6 +727,41 @@ mod prepared_input_plan {
             plan_prepared_input(&hinted),
             Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported))
         ));
+    }
+
+    /// Without the prepared-input adapter, a router builds its EPD pipeline
+    /// with the encode stage. That stage refuses an item on an SGLang encode
+    /// worker by name, as the family draw's rule says
+    /// ([`encode_handoff_carries`]). With the adapter on, the pipeline plans
+    /// the prepared input and has no encode stage.
+    #[tokio::test]
+    async fn an_item_on_a_prepared_input_encoder_is_refused_without_the_adapter() {
+        let request = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+            }]
+        }))
+        .unwrap();
+        let mut ctx = RequestContext::for_chat(
+            Arc::new(request),
+            None,
+            "test-model".into(),
+            test_components(),
+        );
+        let triplet = ready_workers(|role| worker_with_contract(role, RuntimeType::Sglang, |_| {}));
+        ctx.state.workers = Some(selection(triplet));
+        let refused = EncodeStage::new()
+            .execute(&mut ctx)
+            .await
+            .expect_err("the stage refuses the item");
+        assert_eq!(
+            extract_error_code_from_response(&refused),
+            "sglang_epd_not_enabled"
+        );
+        assert!(!encode_handoff_carries(RuntimeType::Sglang, false, 1));
+        assert!(encode_handoff_carries(RuntimeType::Sglang, true, 1));
     }
 
     #[test]

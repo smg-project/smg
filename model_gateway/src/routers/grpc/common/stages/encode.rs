@@ -57,7 +57,11 @@ use smg_worker::{
 use tracing::error;
 use uuid::Uuid;
 
-use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+use super::{
+    helpers::bootstrap_rendezvous,
+    pd_protocol::{EncodeHandoff, PdProtocol},
+    PipelineStage,
+};
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
@@ -175,6 +179,37 @@ impl PipelineStage for EncodeStage {
 
     fn name(&self) -> &'static str {
         "Encode"
+    }
+}
+
+/// Whether the EPD router hands on the media of a request with `samples`
+/// samples to an encode worker of `runtime`, by the runtime's encode
+/// handoff:
+///
+/// - A prepared-input handoff needs the prepared-input adapter
+///   (`prepared_input`). The gRPC routers turn it on only under
+///   `--epd-disaggregation --backend sglang`. Without it, the encode stage
+///   refuses the request with `400 sglang_epd_not_enabled`.
+/// - A push handoff carries one sample. `plan_push` refuses more with
+///   `400 ec_multiple_samples`.
+///
+/// The encode stage makes these checks itself. The gateway's family draw
+/// reads them from this rule, and the encode stage's tests keep the two the
+/// same.
+pub(crate) fn encode_handoff_carries(
+    runtime: RuntimeType,
+    prepared_input: bool,
+    samples: u32,
+) -> bool {
+    match PdProtocol::encode_handoff(runtime) {
+        Some(EncodeHandoff::PreparedInput) => prepared_input,
+        Some(EncodeHandoff::Push) => samples == 1,
+        // The encode stage checks no adapter and no samples on a
+        // rendezvous handoff.
+        Some(EncodeHandoff::Rendezvous) => true,
+        // A runtime with no encode role has no encode worker that can
+        // encode for its pair (`encodes_for`).
+        None => true,
     }
 }
 

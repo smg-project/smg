@@ -13,7 +13,7 @@ use axum::{
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
 use smg_grand_central::{
-    engine::{EncodeItems, Identity, InProcess, MediaCounts, References},
+    engine::{EncodeItems, Identity, InProcess, MediaCounts, Phase, Plan, References},
     store,
 };
 use smg_worker::{
@@ -3367,26 +3367,15 @@ impl WorkerSelectionStage {
         }
         // References go to E only; P consumes EC and D consumes KV. Diagnose
         // permanent constraints against membership, not transient health.
-        let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
-            let runtime = worker.metadata().spec.runtime_type;
-            encoder.metadata().spec.runtime_type == runtime
-                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
-                    || prepared_input::compatible(encoder.as_ref(), worker))
-                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
-                    || worker.worker_type() != &WorkerType::Prefill
-                    || ec_pair(encoder.as_ref(), worker))
-        };
+        let compatible =
+            |encoder: &Arc<dyn Worker>, worker: &dyn Worker| encodes_for(encoder.as_ref(), worker);
         let registered_ec = |worker: &dyn Worker| {
             !needs_encode
                 || registered_encode
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
         };
-        let decode_vision = |worker: &dyn Worker| {
-            worker.metadata().spec.runtime_type != RuntimeType::Vllm
-                || worker.worker_type() != &WorkerType::Decode
-                || vision_capable(worker)
-        };
+        let decode_vision = decode_takes_vision;
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         let ec_pair_exists = pair_admitted_by(&pairs, demand.wire, &registered_ec);
         // The encoders take no cache partition field; the pair takes them all.
@@ -3690,6 +3679,81 @@ fn ec_role(worker: &dyn Worker, role: &str) -> bool {
         && labels
             .get("ec_connector")
             .is_some_and(|value| !value.is_empty())
+}
+
+/// Whether `encoder` can encode media for `worker`, a prefill or decode
+/// worker. Both have the same runtime, and that runtime has an encode role.
+/// Under a prepared-input handoff, both state compatible prepared contracts
+/// ([`prepared_input::compatible`]). Under a push handoff, a prefill worker
+/// also takes the encoder's EC transfer. The EPD selection uses this rule,
+/// and so does the gateway's family draw.
+pub(crate) fn encodes_for(encoder: &dyn Worker, worker: &dyn Worker) -> bool {
+    let runtime = worker.metadata().spec.runtime_type;
+    encoder.metadata().spec.runtime_type == runtime
+        && match PdProtocol::encode_handoff(runtime) {
+            Some(EncodeHandoff::PreparedInput) => prepared_input::compatible(encoder, worker),
+            Some(EncodeHandoff::Push) => {
+                worker.worker_type() != &WorkerType::Prefill || ec_pair(encoder, worker)
+            }
+            Some(EncodeHandoff::Rendezvous) => true,
+            None => false,
+        }
+}
+
+/// Whether `worker` can take the decode side of a request whose media
+/// carries mRoPE grids: a vLLM decode worker needs a vision encoder, and
+/// every other worker takes it. The EPD selection uses this rule, and so
+/// does the gateway's family draw.
+pub(crate) fn decode_takes_vision(worker: &dyn Worker) -> bool {
+    worker.metadata().spec.runtime_type != RuntimeType::Vllm
+        || worker.worker_type() != &WorkerType::Decode
+        || vision_capable(worker)
+}
+
+/// Whether the policy spec in force binds `model_id` a plan with an encode
+/// side ([`Plan::Epd`]). Grand Central reads the plan of the binding for
+/// the model's prefill. Under another plan it places no request with
+/// media, and the EPD selection refuses that request with a 501
+/// ([`placement::no_plan_bound`]). The gateway's family draw uses this rule
+/// too.
+pub(crate) fn engine_binds_encode_plan(engine: &InProcess, model_id: &str) -> bool {
+    let spec = engine.spec();
+    let binding = spec.engine().binding(model_id, Phase::Prefill);
+    binding.is_some_and(|binding| matches!(binding.plan, Plan::Epd { .. }))
+}
+
+/// Whether the EPD selection uses an overloaded encode worker when it has
+/// no other. It does so only if overload shedding is off. Under Grand
+/// Central, the engine also needs that no encode worker of the model that
+/// takes the request is available. The engine reads only an encode worker
+/// that states an end of the handoff: its class in the `snapshot` is not
+/// 0 ([`encode_offer`]). A request with images or videos (`vision`) takes
+/// only an encode worker with a vision encoder. A request that forwards
+/// its media references (`refs`) takes only one that processes them
+/// ([`encode_handoff_takes_refs`]). One available encode worker keeps the
+/// overload veto for every other, also one that serves no pair. The
+/// gateway's family draw uses this rule too.
+pub(crate) fn uses_overloaded_encoders(
+    registry: &WorkerRegistry,
+    policies: Option<&PolicyRegistry>,
+    snapshot: &ModelWorkerSnapshot,
+    vision: bool,
+    refs: bool,
+) -> bool {
+    if registry.overload_shed_enabled() {
+        return false;
+    }
+    if policies.is_none_or(|policies| policies.engine().is_none()) {
+        return true;
+    }
+    let encoders = snapshot.pool(RoutingPool::GrpcEncode);
+    let facts = &snapshot.encode_columns(false, encode_offer).facts;
+    !encoders.iter().zip(facts.iter()).any(|(encoder, of)| {
+        of.class != 0
+            && (!refs || of.references)
+            && encoder.is_available()
+            && (!vision || vision_capable(encoder.as_ref()))
+    })
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
@@ -4030,18 +4094,24 @@ fn encode_offer(worker: &dyn Worker) -> store::EncodeOffer {
     offer.producer = ec_role(worker, "ec_producer");
     offer.consumer = ec_role(worker, "ec_consumer");
     offer.connector = connector.filter(|name| !name.is_empty()).cloned();
-    // An encoder that pushes, or that hands a prepared input on, may take
-    // an item's references. A rendezvous encoder takes the items the
-    // gateway processed, and no other.
-    let refers = matches!(
-        handoff,
-        store::EncodeHandoff::Push | store::EncodeHandoff::PreparedInput
-    );
-    offer.references = refers && accepts_media_refs(worker);
+    offer.references = encode_handoff_takes_refs(worker);
     if handoff == store::EncodeHandoff::PreparedInput {
         offer.contract = prepared_contract(worker);
     }
     offer
+}
+
+/// Whether the encode handoff of `worker` takes an item's media
+/// references. A push or prepared-input encoder takes them if it processes
+/// them itself ([`accepts_media_refs`]). A rendezvous encoder takes only
+/// the items that the gateway processed. Grand Central's encode classes
+/// read this rule ([`encode_offer`]), and the gateway's family draw uses it
+/// too.
+pub(crate) fn encode_handoff_takes_refs(worker: &dyn Worker) -> bool {
+    matches!(
+        PdProtocol::encode_handoff(worker.metadata().spec.runtime_type),
+        Some(EncodeHandoff::Push | EncodeHandoff::PreparedInput)
+    ) && accepts_media_refs(worker)
 }
 
 /// [`encode_offer`] for a request whose references carry per-item hints.
@@ -7713,6 +7783,9 @@ mod tests {
             placement::refusal_reason(&refusal),
             Some("the policy spec in force binds no encode plan for model 'epd-unbound'")
         );
+        // The gateway's family draw reads the spec by the same rule.
+        let engine = stage.policy_registry.engine().expect("the engine is on");
+        assert!(!engine_binds_encode_plan(engine, model));
         // The stage's entry point reports it: under the case's own
         // allowance here.
         assert_eq!(refusal_lines.load(Ordering::Relaxed), 0);
@@ -8788,6 +8861,26 @@ mod tests {
                 .build(),
         );
         registry.register(serves_no_pair).unwrap();
+        // The gateway's family draw reads the same: the classic lines use
+        // the overloaded encoder, and the engine does not.
+        let snapshot = registry.get_routing_snapshot(model);
+        let encoders = snapshot.pool(RoutingPool::GrpcEncode);
+        assert_eq!(encoders.len(), 2);
+        let (vision, refs) = (true, false);
+        assert!(uses_overloaded_encoders(
+            &registry,
+            Some(&*classic.policy_registry),
+            &snapshot,
+            vision,
+            refs
+        ));
+        assert!(!uses_overloaded_encoders(
+            &registry,
+            Some(&*stage.policy_registry),
+            &snapshot,
+            vision,
+            refs
+        ));
         for items in [one, two] {
             placed(&classic, items);
             heard.lock().expect("the stage heard").clear();
@@ -10779,6 +10872,11 @@ mod tests {
                 None,
             )
             .unwrap_or_else(|_| panic!("the EPD set is selected"));
+        // The engine placed the items, so the gateway's family draw reads
+        // that the spec binds the model an encode plan.
+        if let Some(engine) = stage.policy_registry.engine() {
+            assert!(engine_binds_encode_plan(engine, model));
+        }
         for (at, assignment) in encoders.iter().enumerate() {
             assert_eq!(assignment.item_index, at, "the items' order");
         }
@@ -10919,6 +11017,138 @@ mod tests {
         }
     }
 
+    /// An encode worker that the engine does not take for a request keeps
+    /// no overload veto for one that it takes. With no shed option, the
+    /// engine places the item on the overloaded encode worker beside an
+    /// available one that is not taken:
+    ///
+    /// - one without a vision encoder, for an image;
+    /// - one that states no end of the encode handoff, so its class is 0;
+    /// - one that processes no media references, for a request that
+    ///   forwards them.
+    ///
+    /// The gateway's family draw reads the same rule.
+    #[tokio::test]
+    async fn an_encoder_the_engine_does_not_take_keeps_no_overload_veto() {
+        let ec_labels = [
+            ("supports_ec_transfer", "true"),
+            ("ec_role", "ec_producer"),
+            ("ec_connector", "ECCPUConnector"),
+        ];
+        let processor = [("mm_processor", "inprocess")];
+        let blind = [&ec_labels[..], &processor, &[("supports_vision", "false")]];
+        let no_end = [&processor[..], &[("supports_vision", "true")]];
+        let no_processor = [&ec_labels[..], &[("supports_vision", "true")]];
+        for (name, beside, refs) in [
+            ("without vision", &blind[..], false),
+            ("that states no end", &no_end[..], false),
+            ("that processes no references", &no_processor[..], true),
+        ] {
+            let model = "epd-beside";
+            let demand = EpdDemands {
+                wire: None,
+                encode: MediaDemands {
+                    media_refs: refs,
+                    vision: true,
+                    ..MediaDemands::NONE
+                },
+                decode_vision: false,
+                image_fanout: true,
+                partition: CachePartitionDemand::default(),
+            };
+            let registry = ec_registry(
+                model,
+                &[
+                    (8960, WorkerType::Encode, "ECCPUConnector"),
+                    (8962, WorkerType::Prefill, "ECCPUConnector"),
+                    (8963, WorkerType::Decode, "ECCPUConnector"),
+                ],
+            );
+            let mut open = BasicWorkerBuilder::new("grpc://127.0.0.1:8961")
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check());
+            for (key, value) in beside.iter().copied().flatten() {
+                open = open.label(*key, *value);
+            }
+            registry.register(Arc::new(open.build())).unwrap();
+            registry.set_overload_shed(false);
+            let encoder = registry
+                .get_by_url("grpc://127.0.0.1:8960")
+                .expect("registered");
+            registry.set_worker_overloaded(&encoder, true);
+            let stage = WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                Arc::new(epd_policies(None, true, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let admitted = stage
+                .admit_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    None,
+                    &[vec![1]],
+                    demand,
+                    || pictured(1),
+                )
+                .await;
+            let Ok(((encoders, _, _, _), _ahead)) = admitted else {
+                panic!("{name}: the engine places the image on the overloaded encode worker");
+            };
+            assert_eq!(encoders.len(), 1, "{name}");
+            assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:8960", "{name}");
+            let snapshot = registry.get_routing_snapshot(model);
+            assert_eq!(snapshot.pool(RoutingPool::GrpcEncode).len(), 2, "{name}");
+            let vision = true;
+            assert!(
+                uses_overloaded_encoders(
+                    &registry,
+                    Some(&*stage.policy_registry),
+                    &snapshot,
+                    vision,
+                    refs
+                ),
+                "{name}"
+            );
+            if !refs {
+                continue;
+            }
+            // Without references, the engine takes the available encode
+            // worker, which then keeps the veto.
+            let without_refs = EpdDemands {
+                encode: MediaDemands {
+                    media_refs: false,
+                    ..demand.encode
+                },
+                ..demand
+            };
+            let admitted = stage
+                .admit_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    None,
+                    &[vec![1]],
+                    without_refs,
+                    || pictured(1),
+                )
+                .await;
+            let Ok(((encoders, _, _, _), _ahead)) = admitted else {
+                panic!("{name}: the engine places the image on the available encode worker");
+            };
+            assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:8961", "{name}");
+            assert!(!uses_overloaded_encoders(
+                &registry,
+                Some(&*stage.policy_registry),
+                &snapshot,
+                vision,
+                false
+            ));
+        }
+    }
+
     /// Every encoder of the model over its overload thresholds, for a request
     /// that carries an item. Under `--worker-overload-shed` a client reads
     /// one answer whichever places the request, by its status, its code and
@@ -10984,6 +11214,22 @@ mod tests {
                 if engine {
                     assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
                 }
+                // The gateway's family draw counts an overloaded encoder by
+                // the same rule.
+                let snapshot = stage.worker_registry.get_routing_snapshot(model);
+                let (vision, refs) = (true, false);
+                let uses_overloaded = uses_overloaded_encoders(
+                    &stage.worker_registry,
+                    Some(&*stage.policy_registry),
+                    &snapshot,
+                    vision,
+                    refs,
+                );
+                assert_eq!(
+                    admitted.is_ok(),
+                    uses_overloaded,
+                    "shed={shed}, engine={engine}"
+                );
                 let refusal = match admitted {
                     Ok(((encoders, prefill, decode, _), _ahead)) => {
                         assert!(!shed, "placed: shed={shed}, engine={engine}");

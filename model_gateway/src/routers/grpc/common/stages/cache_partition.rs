@@ -100,6 +100,19 @@ pub(crate) fn refuse_unforwarded(request_type: &RequestType) -> Result<(), Respo
     Ok(())
 }
 
+/// The cache partition fields in `body`, the passthrough map of an
+/// embedding, classify or decisions request. The gRPC wire forwards no
+/// field on these requests, so a gRPC router refuses a request that carries
+/// one ([`refuse_unforwarded`]). The gateway's family draw uses this rule
+/// too.
+pub(crate) fn unforwarded_partition(body: &Map<String, Value>) -> CachePartitionDemand {
+    CachePartitionDemand::of(&CachePartition {
+        cache_salt: body.get(CACHE_SALT).and_then(Value::as_str),
+        extra_key: body.get(EXTRA_KEY).and_then(Value::as_str),
+        lora_path: None,
+    })
+}
+
 /// Give each generate request of the plan the request's salt and extra key.
 /// The request builders set the LoRA adapter. This function does not change it.
 pub(crate) fn stamp(plan: &mut ExecutionPlan, partition: CachePartition<'_>) {
