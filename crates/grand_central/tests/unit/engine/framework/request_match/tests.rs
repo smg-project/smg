@@ -969,6 +969,20 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
             ),
             ("younger", drawn(r#""secs":30"#, "", "", "least-load", 16)),
             ("gated", drawn("", "", r#""spread":0.5"#, "least-load", 16)),
+            (
+                "timed-plain",
+                drawn("", r#""accounting_ttl_ms":200"#, "", "least-load", 16),
+            ),
+            (
+                "timed-tempered",
+                drawn(
+                    "",
+                    r#""accounting_ttl_ms":200,"temperature":0.5"#,
+                    "",
+                    "least-load",
+                    16,
+                ),
+            ),
         ] {
             document.profiles.insert(name.to_owned(), profile);
         }
@@ -979,6 +993,10 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     // Each of the two weighs every holder, one by a temperature and one
     // by a decay: both are named every holder.
     let engine = sampled("tempered", "decayed").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    // So does each of two under one accounting time, whatever temperature
+    // either writes.
+    let engine = sampled("timed-plain", "timed-tempered").expect("the document validates");
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
     for later in [
         "tempered", "decayed", "narrower", "indexed", "younger", "gated",

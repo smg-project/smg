@@ -415,11 +415,13 @@ Such a spec holds its profiles that read who holds a prompt by model. Bindings o
 Two such profiles read the same rows where these match:
 
 - Their filters. The engine compares the filters it builds itself: two profiles that hold a filter of another kind can be refused though they hold the same.
-- The rows each is named: every holder, a `sample` of the same size, or none. [`best` with a sample](stages.md#best-with-a-sample) says which stages and settings keep a profile on its sample. A profile with a plugin stage is named none.
+- The rows each is named: every holder, a `sample` of the same size, or none. A profile with a plugin stage is named none. [`best` with a sample](stages.md#best-with-a-sample) says which stages keep a profile on its sample.
 - The `source` and the `accounting_ttl_ms` of `prefix-affinity`.
 - The `secs`, `blocks` and `thin_ratio` of `warmup-slice`.
 
-The rest can differ. Every `weight` can, and so can the `threshold` and `spill` of `prefix-affinity` and the `share`, `divert_every` and `miss_share` of `warmup-slice`. A `temperature` and a `decay` can differ where each profile sets one of them above zero. Other scorers can differ where both profiles are still named the same rows.
+A profile that draws a `sample` is still named every holder where its `prefix-affinity` sets a `temperature`, a `decay` or an `accounting_ttl_ms` above zero.
+
+The rest can differ. Every `weight` can, and so can the `threshold` and `spill` of `prefix-affinity` and the `share`, `divert_every` and `miss_share` of `warmup-slice`. A `temperature`, a `decay` and the other scorers can differ where both profiles are still named the same rows.
 
 Where the two read rows of their own, the later binding is refused. A profile that no binding names counts for no model.
 
