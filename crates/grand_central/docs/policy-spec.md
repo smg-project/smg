@@ -614,7 +614,8 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - A gateway under the service asks it for a single request's worker and for a pair, and the service holds each to the labels. The gateway's own engine holds a request it decides itself.
 - A sessions rule's pin is followed among the workers that carry the labels. A pin on a worker outside them is not followed: the rule places the request among them, and the key keeps both pins.
 - A gateway of several routers draws a router family first. Under a labelled binding it draws the two regular families by the workers that carry the labels: a family that holds none takes no request.
-- Three draws keep the pools' sizes: a pair family's, a request that names no model, and a model whose first binding asks a fact of the request. So does a draw the labels leave no regular family. The drawn family then holds the request, or sheds it.
+- Three draws keep the pools' sizes: a pair family's, a request that names no model, and a model whose first binding asks a fact of the request. The drawn family then holds the request, or sheds it.
+- Where no regular family holds a labelled worker, a pair family whose every pool has workers takes the model's every request. Its route refuses them where the spec binds no pair plan. With no such pair family the draw keeps the pools' sizes, and the drawn family sheds the request.
 - A provider's request reads no binding. Neither does a call the gateway sends to every worker, or to the first healthy one.
 - The gateway's regular HTTP router states a request that names no model under the one model it serves, typed or streamed through unread: that model's binding holds it. Where it serves several, it states the wildcard `unknown`, and a labelled binding that names a model does not take it.
 - A host that embeds the engine says on its stage catalog that it holds labels. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the call.
