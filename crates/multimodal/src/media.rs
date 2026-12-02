@@ -6148,8 +6148,9 @@ fn jpeg_segment_parses(marker: u8, body: &[u8], frame: &mut Option<JpegFrame>) -
 /// of class (0 or 1) and index (0 to 3), sixteen counts of codes by length and
 /// one symbol a code, at most 256; the codes up to each length leave a code
 /// of that length free; a symbol of a DC table (class 0) is at most 15; and
-/// the definitions fill the segment. The parse finds the last two by building
-/// a lookup table, which this does not.
+/// the definitions fill the segment. The parse finds the code rule and the DC
+/// rule by building a lookup table, which this does not; the fill it checks
+/// itself.
 fn huffman_definitions_parse(mut body: &[u8]) -> bool {
     while body.len() > 16 {
         let Some((&info, rest)) = body.split_first() else {
