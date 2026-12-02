@@ -494,6 +494,39 @@ fn a_transform_is_checked_in_a_bounded_number_of_steps() {
     assert!(alone.is_ok());
 }
 
+/// The first sets of a pattern are gathered in a bounded number of steps: a
+/// new set is compared with the first sets of the list alone, and the sets
+/// behind those are found by one search. The sizes stand on both sides of
+/// that switch: the last list that is walked whole, the first with one set
+/// behind it, and a large one. The pattern still finds a character of a set
+/// among the first, in the middle and at the end of the list.
+#[test]
+fn the_first_sets_of_a_pattern_are_gathered_in_a_bounded_number_of_steps() {
+    let member = |i: usize| char::from_u32(0x4e00 + u32::try_from(i).unwrap()).unwrap();
+    for classes in [pyre::WALKED_SETS, pyre::WALKED_SETS + 1, 1_024] {
+        // Every alternative starts with a class of its own, and each class comes twice.
+        let source: Vec<String> = (0..classes)
+            .chain(0..classes)
+            .map(|i| format!("[a{}]", member(i)))
+            .collect();
+        pyre::SET_STEPS.with(|steps| steps.set(0));
+        let pattern = Pattern::new(&source.join("|"), Role::Finditer).unwrap();
+        let steps = pyre::SET_STEPS.with(std::cell::Cell::get);
+        assert!(
+            (classes..=2 * classes * pyre::WALKED_SETS).contains(&steps),
+            "{classes} classes: {steps} steps"
+        );
+        for i in [0, classes / 2, classes - 1] {
+            let hay = format!("-{}", member(i));
+            assert!(
+                pattern.search(&hay, 0, &mut Memo::default()).is_some(),
+                "class {i}"
+            );
+        }
+        assert!(pattern.search("-b", 0, &mut Memo::default()).is_none());
+    }
+}
+
 /// Parse errors name the field and what failed, never the model output:
 /// callers log them.
 #[test]
