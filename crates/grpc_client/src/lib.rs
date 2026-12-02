@@ -319,12 +319,12 @@ pub type BoxedTraceInjector = Arc<dyn TraceInjector>;
 /// decoder builds each message once on the heap and every layer above it
 /// moves a pointer. The generated client's call yields the message by value,
 /// which the first reader copied into a box and each reader after it moved
-/// whole; the path, the method extension and the codec are the generated
-/// call's own.
+/// whole; the path and the codec are the generated call's own. The method
+/// extension that call sets on a request is left out: no layer of this
+/// client reads it, and setting it allocates on every request.
 pub(crate) async fn boxed_generate<Req, Resp>(
     grpc: &mut tonic::client::Grpc<Channel>,
-    mut request: tonic::Request<Req>,
-    service: &'static str,
+    request: tonic::Request<Req>,
     path: &'static str,
 ) -> Result<tonic::Streaming<Box<Resp>>, tonic::Status>
 where
@@ -334,9 +334,6 @@ where
     grpc.ready()
         .await
         .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {e}")))?;
-    request
-        .extensions_mut()
-        .insert(tonic::GrpcMethod::new(service, "Generate"));
     let codec = codec::SizedProstCodec::<Req, Box<Resp>>::default();
     let response = grpc
         .server_streaming(request, PathAndQuery::from_static(path), codec)
@@ -479,14 +476,11 @@ macro_rules! impl_engine_client_basics {
                     $crate::service_name_eq($service, $generated_service),
                     "the generate path's service name is not the generated service's name"
                 );
-                let stream =
-                    $crate::boxed_generate::<$proto::GenerateRequest, $proto::GenerateResponse>(
-                        &mut grpc,
-                        request,
-                        $service,
-                        concat!("/", $service, "/Generate"),
-                    )
-                    .await?;
+                let stream = $crate::boxed_generate::<
+                    $proto::GenerateRequest,
+                    $proto::GenerateResponse,
+                >(&mut grpc, request, concat!("/", $service, "/Generate"))
+                .await?;
                 Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
             }
         }
