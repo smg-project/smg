@@ -1304,6 +1304,89 @@ fn input_parts_become_text_or_an_ordered_list() {
     assert!(matches!(&parts[2], ContentPart::Text { text } if text == "last"));
 }
 
+/// A merge keeps what both sides hold, in their order: two texts join by a
+/// line end, and a side that holds parts keeps each of them.
+#[test]
+fn a_merge_keeps_what_both_sides_hold_in_their_order() {
+    let text = |text: &str| MessageContent::Text(text.to_string());
+    let parts = |texts: &[&str]| {
+        MessageContent::Parts(
+            texts
+                .iter()
+                .map(|text| ContentPart::Text {
+                    text: (*text).to_string(),
+                })
+                .collect(),
+        )
+    };
+    let read = |content: MessageContent| -> Vec<String> {
+        match content {
+            MessageContent::Text(text) => vec![format!("one text: {text}")],
+            MessageContent::Parts(parts) => parts
+                .into_iter()
+                .map(|part| match part {
+                    ContentPart::Text { text } => text,
+                    _ => "a part of another kind".to_string(),
+                })
+                .collect(),
+        }
+    };
+
+    assert_eq!(
+        read(merge_message_content(text("a"), text("b"))),
+        ["one text: a\nb"]
+    );
+    assert_eq!(
+        read(merge_message_content(text("a"), parts(&["b", "c"]))),
+        ["a", "b", "c"]
+    );
+    assert_eq!(
+        read(merge_message_content(parts(&["a", "b"]), text("c"))),
+        ["a", "b", "c"]
+    );
+    assert_eq!(
+        read(merge_message_content(
+            parts(&["a", "b"]),
+            parts(&["c", "d"])
+        )),
+        ["a", "b", "c", "d"]
+    );
+}
+
+/// A merge onto a content that holds parts adds the new parts behind them
+/// and, while the list has room, leaves the held ones where they stand.
+#[test]
+fn a_merge_leaves_the_parts_it_holds_where_they_stand() {
+    fn held_at(content: &MessageContent) -> *const ContentPart {
+        match content {
+            MessageContent::Parts(parts) => parts.as_ptr(),
+            MessageContent::Text(_) => std::ptr::null(),
+        }
+    }
+    let part = |text: &str| ContentPart::Text {
+        text: text.to_string(),
+    };
+
+    let merges = 32_768_usize;
+    let mut held = Vec::with_capacity(merges + 1);
+    held.push(part("a"));
+    let mut content = MessageContent::Parts(held);
+    let mut moves = 0_usize;
+    for _ in 0..merges {
+        let before = held_at(&content);
+        content = merge_message_content(content, MessageContent::Parts(vec![part("b")]));
+        moves += usize::from(held_at(&content) != before);
+    }
+    assert!(
+        matches!(&content, MessageContent::Parts(parts) if parts.len() == merges + 1),
+        "every merge added its part"
+    );
+    assert_eq!(
+        moves, 0,
+        "merges that moved the parts held so far, of 32768 merges onto a content with room for them"
+    );
+}
+
 #[test]
 fn responses_to_chat_converts_plaintext_agent_message_and_rejects_encrypted() {
     let req: ResponsesRequest = serde_json::from_value(serde_json::json!({

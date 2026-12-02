@@ -801,15 +801,20 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
             a.push_str(&b);
             MessageContent::Text(a)
         }
-        (a, b) => MessageContent::Parts(
-            [a, b]
-                .into_iter()
-                .flat_map(|content| match content {
-                    MessageContent::Text(text) => vec![ContentPart::Text { text }],
-                    MessageContent::Parts(parts) => parts,
-                })
-                .collect(),
-        ),
+        // Add the parts of `b` to the list `a` already holds instead of
+        // building a new list from both: the parts held move only when the
+        // list grows, not at every merge of a turn of many items.
+        (a, b) => {
+            let mut parts = match a {
+                MessageContent::Text(text) => vec![ContentPart::Text { text }],
+                MessageContent::Parts(parts) => parts,
+            };
+            match b {
+                MessageContent::Text(text) => parts.push(ContentPart::Text { text }),
+                MessageContent::Parts(more) => parts.extend(more),
+            }
+            MessageContent::Parts(parts)
+        }
     }
 }
 
