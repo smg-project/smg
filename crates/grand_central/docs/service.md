@@ -1,6 +1,6 @@
 # Run the service
 
-Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker on its regular HTTP router. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 The [README](../README.md#as-a-standalone-service) has the short start. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
@@ -287,7 +287,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so. The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
-- Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. It waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
+- Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. Its gRPC routes ask for a first attempt. Each waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
 - A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue. A pick is placed where a target holds and its prefill has a slot.
 - A pair that must wait for a prefill's slot is the gateway's own. The service's pick is given up as a failed commit, and the gateway's own engine decides the pair at the queue's head. That pair tells the service nothing.
@@ -295,7 +295,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone. The gateway does not ask the service for that decode again yet. It sends the decode the answer named, and the service books it at that send.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
-- An encode request, a request on the gRPC routes and the pair router's token count are not asked yet. The gateway's own engine decides each. So it does the pair of the pair router's deep health probe.
+- An encode request, a pair on the gRPC routes and the pair router's token count are not asked yet. The gateway's own engine decides each. So it does the pair of the pair router's deep health probe.
+- On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
 - A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.

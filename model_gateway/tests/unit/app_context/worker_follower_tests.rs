@@ -41,7 +41,7 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use smg_grand_central::{
-    engine::Role,
+    engine::{Role, WireModes},
     service::{
         client::Link,
         controller::{Config, Controller, Listener, Scope, State},
@@ -74,7 +74,7 @@ use crate::{
     tenant::TenantKey,
 };
 
-const MODEL: &str = "sample-model";
+pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
 const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// How long a step of another task may take: far more than a busy machine
@@ -136,7 +136,7 @@ async fn counting_worker() -> (String, Arc<AtomicUsize>) {
 
 /// Waits until `reached` holds, or panics with `what` once [`WITHIN`] has
 /// passed: the follower's task is a task of its own.
-async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     let waited = tokio::time::timeout(WITHIN, async {
         while !reached() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -404,7 +404,7 @@ async fn a_served_controller_takes_the_longest_name_the_gateway_makes() {
 
 /// The policy spec a controller's file holds first, and the one it holds
 /// next.
-const PUSHED: [&str; 2] = [
+pub(crate) const PUSHED: [&str; 2] = [
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n",
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n",
 ];
@@ -1228,6 +1228,19 @@ fn tell(
     role: Role,
     model: &str,
 ) {
+    tell_over(store, holder, url, role, model, WireModes::default());
+}
+
+/// [`tell`] for a worker that states the wires `wire_modes`: a case of
+/// another route tells a worker of its own wire so.
+pub(crate) fn tell_over(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
+    wire_modes: WireModes,
+) {
     let stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
@@ -1235,6 +1248,7 @@ fn tell(
         role,
         models: vec![model.to_owned()],
         dp_size: 1,
+        wire_modes,
         health: HealthPolicy {
             probes: false,
             ..HealthPolicy::default()
@@ -1411,7 +1425,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
 
 /// A gateway under the controller at `address`, started and following the
 /// one worker the controller was told at `url`, with its session standing.
-async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
+pub(crate) async fn gateway_following(address: SocketAddr, url: &str) -> Arc<AppContext> {
     gateway_of(RouterConfig::default(), address, url).await
 }
 
@@ -1437,7 +1451,7 @@ async fn gateway_of(settings: RouterConfig, address: SocketAddr, url: &str) -> A
 }
 
 /// The gateway's one link to its controller.
-fn link(app: &AppContext) -> Link {
+pub(crate) fn link(app: &AppContext) -> Link {
     let under = app.policy_registry.controller();
     under.expect("the registry's cell is set").link.clone()
 }

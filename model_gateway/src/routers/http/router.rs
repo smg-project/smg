@@ -1629,7 +1629,7 @@ impl Router {
     /// it, or the refusal this router answers.
     /// The route reads the model's snapshot once and places the request
     /// over its HTTP pool whole, by the selection every other single
-    /// request takes ([`placement::select_single_of`]): a worker that
+    /// request takes ([`placement::OwnPlacer::select_single_of`]): a worker that
     /// registered a data-parallel rank takes a transcription like a plain
     /// one. Multipart transcription can't route through
     /// `worker.prepare_request`, the hook that injects `data_parallel_rank`
@@ -1651,7 +1651,7 @@ impl Router {
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
         let placed = own.select_single_of(
-            workers, policies, model_id, &snapshot, pool, None, inputs, stated,
+            workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
         );
         placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
     }
