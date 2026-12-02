@@ -94,6 +94,9 @@ thread_local! {
     /// The steps the reader took to find group names, one a name of the list
     /// it compared and one a search of the map: for a test to count.
     pub(crate) static NAME_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The searches the reader made for a group number that holds no name, one
+    /// a new group name: for a test to count.
+    pub(crate) static NUMBER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One step of a name lookup, counted in tests alone.
@@ -209,8 +212,9 @@ struct Reader {
     group_index: Vec<(String, usize)>,
     /// The pairs of `group_index` behind its first `WALKED_NAMES`, by name.
     group_by_name: BTreeMap<String, usize>,
-    /// `group_name`: number to name.
-    group_name: HashMap<usize, String>,
+    /// The group numbers that hold a name, as runs of neighbours: the first
+    /// number of a run to its last.
+    named_runs: BTreeMap<usize, usize>,
     open_groups: Vec<usize>,
     open_group_count: HashMap<usize, usize>,
     /// Names and numbers to resolve at the end. A backreference's node holds
@@ -231,7 +235,7 @@ impl Reader {
             group_count: 0,
             group_index: Vec::new(),
             group_by_name: BTreeMap::new(),
-            group_name: HashMap::new(),
+            named_runs: BTreeMap::new(),
             open_groups: Vec::new(),
             open_group_count: HashMap::new(),
             references: Vec::new(),
@@ -809,18 +813,25 @@ impl Reader {
         let group = match known {
             Some(group) => group,
             None => {
-                loop {
-                    self.group_count += 1;
-                    if name.is_none() || !self.group_name.contains_key(&self.group_count) {
-                        break;
-                    }
-                }
+                self.group_count += 1;
                 if let Some(name) = name {
+                    #[cfg(test)]
+                    NUMBER_STEPS.with(|steps| steps.set(steps.get() + 1));
+                    // The count moves past the numbers that hold a name by
+                    // their run: a branch-reset group sets it back for every
+                    // branch, and a walk would pass each of them again.
+                    let from = self.group_count;
+                    let (first, number) = match self.named_runs.range(..=from).next_back() {
+                        Some((&first, &last)) if last + 1 >= from => (first, from.max(last + 1)),
+                        _ => (from, from),
+                    };
+                    let last = self.named_runs.remove(&(number + 1)).unwrap_or(number);
+                    self.named_runs.insert(first, last);
+                    self.group_count = number;
                     if self.group_index.len() >= WALKED_NAMES {
                         self.group_by_name.insert(name.to_owned(), self.group_count);
                     }
                     self.group_index.push((name.to_owned(), self.group_count));
-                    self.group_name.insert(self.group_count, name.to_owned());
                 }
                 self.group_count
             }
