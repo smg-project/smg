@@ -1820,6 +1820,16 @@ async fn a_streamed_request_is_asked_under_the_one_model_its_fleet_serves() {
     .await;
 }
 
+/// A typed request that names no model is asked under the one model the
+/// gateway's workers name, as a request the router streams through is. The
+/// spec binds that model alone. Stated under the wildcard, the request
+/// found no binding at the controller, nor at the gateway's own engine, and
+/// was refused.
+#[tokio::test]
+async fn a_request_that_names_no_model_is_asked_under_the_one_model_its_fleet_serves() {
+    Box::pin(the_controllers_worker_leads(Sent::Unnamed, BINDS_THE_MODEL)).await;
+}
+
 #[tokio::test]
 async fn a_transcription_goes_where_the_controller_decides() {
     Box::pin(the_controllers_worker_leads(Sent::Transcription, PUSHED[1])).await;
