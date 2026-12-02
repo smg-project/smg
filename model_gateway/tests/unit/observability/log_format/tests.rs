@@ -254,6 +254,62 @@ fn compacted_entries_write_the_lines_of_the_stock_json_format() {
     assert_eq!(fast, stock);
 }
 
+/// The walk meets `pieces` where it expects `piece` and the other way
+/// round, and meets entries out of the order of the kept ones: each key
+/// keeps its own last entry, in the order those were recorded.
+#[test]
+fn entries_recorded_again_in_another_order_are_cut_to_the_last_of_each_key() {
+    let separator = ENTRY_SEPARATOR.to_string();
+    let recorded = [
+        r#""piece":1"#,
+        r#""pieces":10"#,
+        r#""bytes":100"#,
+        r#""pieces":11"#,
+        r#""piece":2"#,
+        r#""bytes":101"#,
+        r#""pieces":12"#,
+        r#""piece":3"#,
+    ];
+    let mut stored = recorded.join(&separator);
+    keep_last_entries(&mut stored);
+    let kept = [r#""bytes":101"#, r#""pieces":12"#, r#""piece":3"#];
+    assert_eq!(stored, kept.join(&separator));
+}
+
+/// Every byte one bit away from the separator: the step of eight bytes
+/// takes none of them for it.
+const ONE_BIT_FROM_THE_SEPARATOR: [u8; 8] = [0x1e, 0x1d, 0x1b, 0x17, 0x0f, 0x3f, 0x5f, 0x9f];
+
+#[test]
+fn the_last_separator_is_where_a_plain_search_finds_it() {
+    let others = ONE_BIT_FROM_THE_SEPARATOR;
+    for len in 0..=17usize {
+        for shift in 0..others.len() {
+            let filler: Vec<u8> = (shift..shift + len)
+                .map(|at| others[at % others.len()])
+                .collect();
+            // No separator, one at each place and two at each pair of
+            // places: the place `len` is outside the text.
+            for first in 0..=len {
+                for second in first..=len {
+                    let mut text = filler.clone();
+                    for place in [first, second] {
+                        if let Some(byte) = text.get_mut(place) {
+                            *byte = ENTRY_SEPARATOR_BYTE;
+                        }
+                    }
+                    for end in 0..=len {
+                        let plain = text[..end]
+                            .iter()
+                            .rposition(|&byte| byte == ENTRY_SEPARATOR_BYTE);
+                        assert_eq!(last_separator(&text, end), plain, "{text:?} before {end}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn the_timestamp_is_chronos_pattern() {
     for seconds in [

@@ -48,7 +48,10 @@ pub const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 /// Separates a span's entries in its [`FormattedFields`]. JSON never emits
 /// a raw control character (they are escaped), so the byte cannot occur
 /// inside an entry.
-const ENTRY_SEPARATOR: char = '\x1f';
+const ENTRY_SEPARATOR: char = ENTRY_SEPARATOR_BYTE as char;
+
+/// [`ENTRY_SEPARATOR`] as the one byte it is in the entries.
+const ENTRY_SEPARATOR_BYTE: u8 = 0x1f;
 
 /// The size past which a span's entries are compacted. A request's span
 /// records each of its fields once or twice and stays well under it, so it
@@ -278,29 +281,87 @@ fn entry_key(entry: &str) -> &str {
 /// Cuts a span's entries to the last entry of each key, in the order those
 /// were recorded, with room for as much again. [`write_span`] writes the
 /// same members from either text.
+///
+/// The walk goes over the bytes from the last entry to the first. A span
+/// that records the same fields in the same order has every replaced entry
+/// where the walk expects its key, so such an entry costs one comparison.
 fn keep_last_entries(stored: &mut String) {
     let compact = {
-        let mut kept: Vec<(&str, &str)> = Vec::with_capacity(MOST_KEYS);
-        for entry in stored
-            .rsplit(ENTRY_SEPARATOR)
-            .filter(|entry| !entry.is_empty())
-        {
-            let key = entry_key(entry);
-            if !kept.iter().any(|(later, _)| *later == key) {
-                kept.push((key, entry));
+        let text = stored.as_bytes();
+        // The last entry of each key, the latest first: where it starts,
+        // where its key ends (the closing quote included) and where it ends.
+        let mut kept: Vec<(usize, usize, usize)> = Vec::with_capacity(MOST_KEYS);
+        let key_of = |&(from, key_end, _): &(usize, usize, usize)| &text[from..key_end];
+        let mut expected = 0;
+        let mut end = text.len();
+        loop {
+            let start = last_separator(text, end).map_or(0, |at| at + 1);
+            let entry = &text[start..end];
+            if !entry.is_empty() {
+                if kept
+                    .get(expected)
+                    .is_some_and(|slot| entry.starts_with(key_of(slot)))
+                {
+                    expected += 1;
+                } else if let Some(at) = kept.iter().position(|slot| {
+                    let key = key_of(slot);
+                    // The byte before the closing quote tells most keys apart.
+                    let last = key.len().saturating_sub(2);
+                    entry.get(last) == key.get(last) && entry.starts_with(key)
+                }) {
+                    expected = at + 1;
+                } else {
+                    let key_end = entry[1..]
+                        .iter()
+                        .position(|&byte| byte == b'"')
+                        .map_or(end, |at| start + at + 2);
+                    kept.push((start, key_end, end));
+                    expected = 0;
+                }
+                if expected == kept.len() {
+                    expected = 0;
+                }
             }
+            let Some(before) = start.checked_sub(1) else {
+                break;
+            };
+            end = before;
         }
-        let bytes: usize = kept.iter().map(|(_, entry)| entry.len() + 1).sum();
+        let bytes: usize = kept.iter().map(|&(from, _, to)| to - from + 1).sum();
         let mut compact = String::with_capacity(2 * bytes);
-        for (_, entry) in kept.iter().rev() {
+        for &(from, _, to) in kept.iter().rev() {
             if !compact.is_empty() {
                 compact.push(ENTRY_SEPARATOR);
             }
-            compact.push_str(entry);
+            compact.push_str(&stored[from..to]);
         }
         compact
     };
     *stored = compact;
+}
+
+/// Where the last separator before `end` stands in `text`, read eight bytes
+/// at a step while that many are left.
+fn last_separator(text: &[u8], mut end: usize) -> Option<usize> {
+    const LOW_SEVEN_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const SEPARATORS: u64 = u64::from_ne_bytes([ENTRY_SEPARATOR_BYTE; 8]);
+    while let Some(start) = end.checked_sub(8) {
+        let Some(&bytes) = text[start..end].first_chunk::<8>() else {
+            break;
+        };
+        // A byte of `other` is zero where a separator stands. The sum sets
+        // the top bit of every byte with a low bit set and carries nothing
+        // into the next byte, so `found` marks the separators and no more.
+        let other = u64::from_le_bytes(bytes) ^ SEPARATORS;
+        let found = !(((other & LOW_SEVEN_BITS) + LOW_SEVEN_BITS) | other | LOW_SEVEN_BITS);
+        if found != 0 {
+            return Some(end - 1 - found.leading_zeros() as usize / 8);
+        }
+        end = start;
+    }
+    text[..end]
+        .iter()
+        .rposition(|&byte| byte == ENTRY_SEPARATOR_BYTE)
 }
 
 /// `value` as JSON, through the same serializer and escaping as the stock
