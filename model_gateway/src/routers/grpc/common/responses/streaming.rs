@@ -374,6 +374,10 @@ pub(crate) struct ResponseStreamEventEmitter {
     // Local tool declarations after inline declarations and history are resolved.
     effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
+    /// The highest chat index an entry of `tool_call_items` holds, `None`
+    /// while the list is empty: set where an entry is pushed, cleared where
+    /// the list is taken whole.
+    tool_call_index_high: Option<u32>,
     /// In-flight reasoning item: opened on the first reasoning delta, closed
     /// before the first message/tool item or on finish.
     reasoning_item: Option<ReasoningStreamItem>,
@@ -490,6 +494,7 @@ impl ResponseStreamEventEmitter {
             original_request: None,
             effective_tools: None,
             tool_call_items: Vec::new(),
+            tool_call_index_high: None,
             reasoning_item: None,
             finish_reason: None,
             cut_call: false,
@@ -1482,6 +1487,7 @@ impl ResponseStreamEventEmitter {
         // keeps each call before its frame goes out, and the first failure
         // is reported once every call is kept.
         let mut sent = Ok(());
+        self.tool_call_index_high = None;
         for item in std::mem::take(&mut self.tool_call_items) {
             // The call's status as a function call, read before a custom
             // tool's call becomes its item.
@@ -1670,6 +1676,26 @@ impl ResponseStreamEventEmitter {
         Self::send_text_delta_frame(&mut self.delta_frames, self.abandoned, &event, tx).await
     }
 
+    /// Where the entry of chat index `index` stands among the open tool
+    /// calls. An index stands once in the list, so every way to look for it
+    /// answers the same entry: the entry at that index where it holds it,
+    /// none for an index above the highest one an entry holds, and a search
+    /// from the back otherwise (the deltas of a call mostly come together,
+    /// and then its entry is the last).
+    fn tool_call_item_at(&self, index: u32) -> Option<usize> {
+        let items = &self.tool_call_items;
+        let own = usize::try_from(index)
+            .ok()
+            .filter(|&at| items.get(at).is_some_and(|item| item.chat_index == index));
+        if own.is_some() {
+            return own;
+        }
+        if self.tool_call_index_high.is_none_or(|high| index > high) {
+            return None;
+        }
+        items.iter().rposition(|item| item.chat_index == index)
+    }
+
     /// A chat tool-call delta as Responses function_call events; without this
     /// the streamed call is dropped entirely. The call's item is found or
     /// opened (closing the reasoning item first), announced once it has a name
@@ -1679,14 +1705,7 @@ impl ResponseStreamEventEmitter {
         tc: ToolCallParts<'_>,
         tx: &SseSender,
     ) -> Result<(), String> {
-        // An index stands once in the list, so a search from either end
-        // answers the same entry. It starts at the back: the deltas of a
-        // call mostly come together, and then its entry is the last.
-        let pos = match self
-            .tool_call_items
-            .iter()
-            .rposition(|i| i.chat_index == tc.index)
-        {
+        let pos = match self.tool_call_item_at(tc.index) {
             Some(pos) => pos,
             None => {
                 self.close_reasoning_item(tx).await?;
@@ -1704,6 +1723,7 @@ impl ResponseStreamEventEmitter {
                     arguments: String::new(),
                     added_emitted: false,
                 });
+                self.tool_call_index_high = self.tool_call_index_high.max(Some(tc.index));
                 self.tool_call_items.len() - 1
             }
         };
