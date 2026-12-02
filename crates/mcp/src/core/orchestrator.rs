@@ -576,7 +576,7 @@ pub struct McpOrchestrator {
     /// a walk of `static_servers` would find, kept by type so a lookup takes no walk (a walk
     /// allocates once per shard). Written where an entry goes into `static_servers`, emptied
     /// where that map is; the first server registered for a type keeps it.
-    builtin_servers: RwLock<Vec<(BuiltinToolType, String, String)>>,
+    builtin_servers: Arc<RwLock<Vec<(BuiltinToolType, String, String)>>>,
     /// Tool inventory with qualified names.
     tool_inventory: Arc<ToolInventory>,
     /// Approval manager for interactive and policy-only modes.
@@ -589,9 +589,12 @@ pub struct McpOrchestrator {
     refresh_tx: mpsc::Sender<RefreshRequest>,
     active_executions: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
-    reconnection_locks: DashMap<String, Arc<ReconnectionLock>>,
+    reconnection_locks: Arc<DashMap<String, Arc<ReconnectionLock>>>,
     /// The retry schedule of one recovery cycle.
     reconnection: ReconnectionManager,
+    /// The bound of one attempt of a recovery cycle: the configuration's
+    /// `McpConfig::reconnect_attempt_timeout`, which only a test lowers.
+    reconnect_attempt_bound: Duration,
     /// Original config for reference.
     config: McpConfig,
 }
@@ -643,7 +646,7 @@ impl McpOrchestrator {
 
         let orchestrator = Self {
             static_servers: Arc::new(DashMap::new()),
-            builtin_servers: RwLock::new(Vec::new()),
+            builtin_servers: Arc::new(RwLock::new(Vec::new())),
             tool_inventory,
             approval_manager,
             connection_pool,
@@ -651,8 +654,9 @@ impl McpOrchestrator {
             refresh_tx,
             active_executions: Arc::new(AtomicUsize::new(0)),
             shutdown_token: CancellationToken::new(),
-            reconnection_locks: DashMap::new(),
+            reconnection_locks: Arc::new(DashMap::new()),
             reconnection: ReconnectionManager::default(),
+            reconnect_attempt_bound: config.reconnect_attempt_timeout(),
             config: config.clone(),
         };
 
@@ -698,7 +702,7 @@ impl McpOrchestrator {
 
         Self {
             static_servers: Arc::new(DashMap::new()),
-            builtin_servers: RwLock::new(Vec::new()),
+            builtin_servers: Arc::new(RwLock::new(Vec::new())),
             tool_inventory: Arc::new(ToolInventory::new()),
             approval_manager,
             connection_pool: Arc::new(McpConnectionPool::new()),
@@ -706,13 +710,14 @@ impl McpOrchestrator {
             refresh_tx,
             active_executions: Arc::new(AtomicUsize::new(0)),
             shutdown_token: CancellationToken::new(),
-            reconnection_locks: DashMap::new(),
+            reconnection_locks: Arc::new(DashMap::new()),
             // One attempt and no delay: a test's failing recovery fails at once.
             reconnection: ReconnectionManager {
                 max_retries: 1,
                 base_delay: Duration::ZERO,
                 max_delay: Duration::ZERO,
             },
+            reconnect_attempt_bound: config.reconnect_attempt_timeout(),
             config,
         }
     }
@@ -742,6 +747,55 @@ impl McpOrchestrator {
         self.establish_static_server(config).await
     }
 
+    /// Connect a static server through the handles a recovery cycle's task
+    /// shares with the orchestrator.
+    async fn establish_static_server(&self, config: &McpServerConfig) -> McpResult<()> {
+        self.static_connector()
+            .establish_static_server(config)
+            .await
+    }
+
+    /// Internal server connection logic.
+    async fn connect_server_impl(
+        &self,
+        config: &McpServerConfig,
+        handler: SmgClientHandler,
+    ) -> McpResult<McpClientWithHandler> {
+        self.static_connector()
+            .connect_server_impl(config, handler)
+            .await
+    }
+
+    /// What connecting a static server reads of this orchestrator.
+    fn static_connector(&self) -> StaticConnector {
+        StaticConnector {
+            static_servers: Arc::clone(&self.static_servers),
+            builtin_servers: Arc::clone(&self.builtin_servers),
+            tool_inventory: Arc::clone(&self.tool_inventory),
+            approval_manager: Arc::clone(&self.approval_manager),
+            metrics: Arc::clone(&self.metrics),
+            refresh_tx: self.refresh_tx.clone(),
+            proxy: self.config.proxy.clone(),
+        }
+    }
+}
+
+/// What connecting a static server reads of the orchestrator, as shared
+/// handles and one copied setting. A recovery cycle runs on a task of its
+/// own and borrows nothing of the call that started it; start-up connects
+/// through the same value, so a static server's entry is put in place one
+/// way.
+struct StaticConnector {
+    static_servers: Arc<DashMap<String, ServerEntry>>,
+    builtin_servers: Arc<RwLock<Vec<(BuiltinToolType, String, String)>>>,
+    tool_inventory: Arc<ToolInventory>,
+    approval_manager: Arc<ApprovalManager>,
+    metrics: Arc<McpMetrics>,
+    refresh_tx: mpsc::Sender<RefreshRequest>,
+    proxy: Option<McpProxyConfig>,
+}
+
+impl StaticConnector {
     /// Connect a static server and put its entry in place: the connection,
     /// its three listings, then one write-back under the name's guard: the
     /// tools swapped in place, the prompts and the resources replaced, the
@@ -847,8 +901,7 @@ impl McpOrchestrator {
                 token,
                 headers: custom_headers,
             } => {
-                let proxy_config =
-                    super::proxy::resolve_proxy_config(config, self.config.proxy.as_ref());
+                let proxy_config = super::proxy::resolve_proxy_config(config, self.proxy.as_ref());
                 let http_client =
                     build_http_client(proxy_config, token.as_deref(), custom_headers)?;
                 let cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
@@ -862,6 +915,22 @@ impl McpOrchestrator {
         }
     }
 
+    /// Record a connected server as the answer for its builtin type, unless an earlier server
+    /// holds the type. A recovery puts a server's own settings back, so it changes nothing here.
+    fn index_builtin_server(&self, config: &McpServerConfig) {
+        let (Some(builtin_type), Some(tool_name)) =
+            (config.builtin_type, &config.builtin_tool_name)
+        else {
+            return;
+        };
+        let mut index = self.builtin_servers.write();
+        if !index.iter().any(|(held, ..)| *held == builtin_type) {
+            index.push((builtin_type, config.name.clone(), tool_name.clone()));
+        }
+    }
+}
+
+impl McpOrchestrator {
     /// Spawn background handler for inventory refresh requests.
     fn spawn_refresh_handler(&self, mut rx: mpsc::Receiver<RefreshRequest>) {
         let token = self.shutdown_token.clone();
@@ -991,20 +1060,6 @@ impl McpOrchestrator {
         }
 
         None
-    }
-
-    /// Record a connected server as the answer for its builtin type, unless an earlier server
-    /// holds the type. A recovery puts a server's own settings back, so it changes nothing here.
-    fn index_builtin_server(&self, config: &McpServerConfig) {
-        let (Some(builtin_type), Some(tool_name)) =
-            (config.builtin_type, &config.builtin_tool_name)
-        else {
-            return;
-        };
-        let mut index = self.builtin_servers.write();
-        if !index.iter().any(|(held, ..)| *held == builtin_type) {
-            index.push((builtin_type, config.name.clone(), tool_name.clone()));
-        }
     }
 
     /// Returns the set of server names that have `builtin_type` configured.
@@ -1352,10 +1407,9 @@ impl McpOrchestrator {
         // without it.
         let pool_key = pool_key.filter(|key| key.url == Self::target_server_key(entry));
 
-        // One deadline for the whole call: the first attempt and a replay
-        // after reconnection share the configured bound instead of each
-        // starting a fresh one. Reconnection itself runs under the
-        // reconnection manager's own bounded retry budget.
+        // One deadline for the whole call: the first attempt, the recovery
+        // after a disconnect and the replay behind it share the configured
+        // bound instead of each starting a fresh one.
         let deadline = self
             .config
             .call_timeout()
@@ -1388,7 +1442,25 @@ impl McpOrchestrator {
                 // the configured servers'.
                 let recovery = match pool_key {
                     Some(_) => Err(McpError::ServerDisconnected(name.clone())),
-                    None => self.recover_after_disconnect(&name, initial_client).await,
+                    // A server that is not back by the deadline of the call ends
+                    // the call at its bound; a caller queued behind the recovery
+                    // of another call is bounded by its own deadline the same way.
+                    None => Self::bounded(
+                        Self::remaining(deadline),
+                        self.recover_after_disconnect(&name, initial_client),
+                    )
+                    .await
+                    .unwrap_or_else(|_elapsed| {
+                        Err(McpError::CallTimeout {
+                            server: name.clone(),
+                            tool: entry
+                                .alias_target
+                                .as_ref()
+                                .map_or_else(|| entry.tool_name(), |alias| alias.target.tool_name())
+                                .to_string(),
+                            secs: self.config.pool.call_timeout,
+                        })
+                    }),
                 };
                 Self::after_recovery(replayable, recovery, &name, entry.tool_name())?;
                 self.execute_tool_impl(
@@ -1423,7 +1495,9 @@ impl McpOrchestrator {
     /// lock's entry leaves the map with the last lease out, so the map's
     /// size follows the servers recovering, not the servers that ever
     /// dropped. The callers that dropped during one outage are one wave: the
-    /// first runs the recovery cycle, the ones queued behind it read the
+    /// first starts the recovery cycle, which runs on a task of its own (a
+    /// caller cut at its deadline ends its wait, not the cycle; see
+    /// `spawn_recovery_cycle`), the ones queued behind it read the
     /// cycle that ran while they waited and, with the client unchanged (the
     /// cycle failed), answer the disconnect without a cycle of their own; a
     /// server that never returns holds no growing queue of cycles.
@@ -1438,7 +1512,7 @@ impl McpOrchestrator {
 
         // One recovery at a time per server; the lease's drop releases the
         // lock entry on every exit path, a cancelled request's included (the
-        // server's own entry is recover_static_server's to put back).
+        // server's own entry is the cycle's to put back).
         let lease = ReconnectionLockLease::take(&self.reconnection_locks, name).await;
 
         // A client differing from the one that failed means another task
@@ -1452,48 +1526,105 @@ impl McpOrchestrator {
                     None => true,
                 });
 
-        let recovery = match already_reconnected {
-            Some(true) => {
-                debug!("Server '{}' already reconnected by another task", name);
-                Ok(())
-            }
-            _ if lease.a_cycle_ran_while_waiting() => {
-                debug!("Server '{}' recovery already failed for this wave", name);
-                Err(McpError::ServerDisconnected(name.to_string()))
-            }
-            _ => {
-                let recovery = self.recover_static_server(name).await;
-                lease.cycle_finished();
-                recovery
-            }
-        };
+        let recovery =
+            match already_reconnected {
+                Some(true) => {
+                    debug!("Server '{}' already reconnected by another task", name);
+                    Ok(())
+                }
+                _ if lease.a_cycle_ran_while_waiting() => {
+                    debug!("Server '{}' recovery already failed for this wave", name);
+                    Err(McpError::ServerDisconnected(name.to_string()))
+                }
+                // No cycle starts behind a shutdown.
+                _ if self.shutdown_token.is_cancelled() => {
+                    Err(McpError::ServerDisconnected(name.to_string()))
+                }
+                _ => {
+                    // The cycle takes the lease and runs on a task of its own: a
+                    // caller cut at its deadline drops this wait, not the cycle.
+                    return self.spawn_recovery_cycle(name, lease).await.unwrap_or_else(
+                        |_panicked| Err(McpError::ServerDisconnected(name.to_string())),
+                    );
+                }
+            };
         drop(lease);
         recovery
     }
 
-    /// Rebuild a static server's connection. Runs under the caller's
-    /// reconnection lock. The dropped entry stays in the map until the new
-    /// connection replaces it, so the server's settings and visibility flags
-    /// are never absent while it recovers or after a failed attempt.
-    async fn recover_static_server(&self, name: &str) -> McpResult<()> {
+    /// Rebuild a static server's connection on a task of its own, which
+    /// takes the server's reconnection lock with `lease` and holds it to the
+    /// cycle's own end: the first attempt that puts the entry back, the last
+    /// attempt of the retry schedule, or shutdown. No call ends a cycle; the
+    /// one that started it waits on the returned handle under its own
+    /// deadline. The dropped entry stays in the map until the new connection
+    /// replaces it, so the server's settings and visibility flags are never
+    /// absent while it recovers or after a failed attempt. Each attempt runs
+    /// under `McpConfig::reconnect_attempt_timeout`: no call owns the
+    /// cycle, so an attempt that never answers ends as a failed one. The
+    /// cycle is counted before the lease releases, a cancelled one too, so
+    /// the callers queued behind it answer the disconnect instead of each
+    /// starting a cycle. A panic in an attempt skips the count and releases
+    /// the lock: the next caller in line starts a new cycle.
+    fn spawn_recovery_cycle(
+        &self,
+        name: &str,
+        lease: ReconnectionLockLease,
+    ) -> tokio::task::JoinHandle<McpResult<()>> {
         let server_config = Self::recovery_config(
             self.static_servers
                 .get(name)
                 .map(|entry| entry.config.clone()),
             &self.config.servers,
             name,
-        )?;
-
-        warn!(
-            "Server '{}' disconnected, initiating thread-safe recovery",
-            name
         );
+        let connector = self.static_connector();
+        let reconnection = ReconnectionManager {
+            max_retries: self.reconnection.max_retries,
+            base_delay: self.reconnection.base_delay,
+            max_delay: self.reconnection.max_delay,
+        };
+        let attempt_bound = self.reconnect_attempt_bound;
+        let token = self.shutdown_token.clone();
+        let name = name.to_string();
 
-        self.reconnection
-            .reconnect(name, || async {
-                self.establish_static_server(&server_config).await
-            })
-            .await
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a recovery cycle outlives the call that started it; it ends by itself or at shutdown via CancellationToken"
+        )]
+        tokio::spawn(async move {
+            let cycle = async {
+                let server_config = server_config?;
+                warn!(
+                    "Server '{}' disconnected, initiating thread-safe recovery",
+                    name
+                );
+                reconnection
+                    .reconnect(&name, || async {
+                        Self::bounded(
+                            Some(attempt_bound),
+                            connector.establish_static_server(&server_config),
+                        )
+                        .await
+                        .unwrap_or_else(|_elapsed| {
+                            Err(McpError::ConnectionFailed(format!(
+                                "no connection to '{}' within {}s",
+                                name,
+                                attempt_bound.as_secs()
+                            )))
+                        })
+                    })
+                    .await
+            };
+            let recovery = tokio::select! {
+                biased;
+                () = token.cancelled() => Err(McpError::ServerDisconnected(name.clone())),
+                recovery = cycle => recovery,
+            };
+            lease.cycle_finished();
+            drop(lease);
+            recovery
+        })
     }
 
     /// The settings a server's connection is rebuilt with: what its entry was
@@ -1573,16 +1704,14 @@ impl McpOrchestrator {
         }
     }
 
-    /// Run a tool call under the configured bound, if any.
+    /// Run a tool call, or the recovery it waits for, under the configured
+    /// bound, if any.
     ///
     /// A disabled bound becomes a deadline that never fires: tokio clamps an
     /// unrepresentable deadline to "never", so `Duration::MAX` is safe. This
     /// is a plain function so the call future is stored once in the caller's
     /// state machine rather than duplicated through an async-fn argument slot.
-    fn bounded<F>(bound: Option<Duration>, call: F) -> Timeout<F>
-    where
-        F: Future<Output = Result<CallToolResult, ServiceError>>,
-    {
+    fn bounded<F: Future>(bound: Option<Duration>, call: F) -> Timeout<F> {
         tokio::time::timeout(bound.unwrap_or(Duration::MAX), call)
     }
 
@@ -2310,19 +2439,21 @@ struct ReconnectionLock {
 /// entry leaves with the last lease out, on every exit path: the release is
 /// the lease's drop, so a task dropped mid-await (a cancelled request)
 /// releases too, and a lease still waiting keeps the entry with its clone.
-struct ReconnectionLockLease<'a> {
-    locks: &'a DashMap<String, Arc<ReconnectionLock>>,
-    name: &'a str,
+/// It owns its handle on the map and the server's name, so a recovery
+/// cycle's task can hold it.
+struct ReconnectionLockLease {
+    locks: Arc<DashMap<String, Arc<ReconnectionLock>>>,
+    name: String,
     state: Option<Arc<ReconnectionLock>>,
     cycles_at_request: u64,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl<'a> ReconnectionLockLease<'a> {
+impl ReconnectionLockLease {
     /// Take the server's lock, creating its entry if no lease holds one. The
     /// lease exists before the wait, so a waiter dropped before it acquires
     /// still runs the release; the cycle count is read before the wait.
-    async fn take(locks: &'a DashMap<String, Arc<ReconnectionLock>>, name: &'a str) -> Self {
+    async fn take(locks: &Arc<DashMap<String, Arc<ReconnectionLock>>>, name: &str) -> Self {
         let state = Arc::clone(
             locks
                 .entry(name.to_string())
@@ -2337,8 +2468,8 @@ impl<'a> ReconnectionLockLease<'a> {
         let cycles_at_request = state.cycles.load(Ordering::Acquire);
         let lock = Arc::clone(&state.lock);
         let mut lease = Self {
-            locks,
-            name,
+            locks: Arc::clone(locks),
+            name: name.to_string(),
             state: Some(state),
             cycles_at_request,
             guard: None,
@@ -2363,14 +2494,14 @@ impl<'a> ReconnectionLockLease<'a> {
     }
 }
 
-impl Drop for ReconnectionLockLease<'_> {
+impl Drop for ReconnectionLockLease {
     fn drop(&mut self) {
         // The guard and this lease's own clone go first; what is left is the
         // map's entry and the clones of leases still waiting.
         drop(self.guard.take());
         drop(self.state.take());
         self.locks
-            .remove_if(self.name, |_, held| Arc::strong_count(held) == 1);
+            .remove_if(self.name.as_str(), |_, held| Arc::strong_count(held) == 1);
     }
 }
 
