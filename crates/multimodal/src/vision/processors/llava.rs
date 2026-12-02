@@ -282,9 +282,9 @@ impl LlavaProcessor {
     /// The width and height of the tensor `process_one_image` makes of an
     /// image of `width` x `height`, by its own branches: the square of
     /// the pad mode, else the shortest edge resize and the center crop, which
-    /// cuts a longer side and leaves a shorter one as it is; a `size` of a
-    /// height and a width is what either resize gives, the pad mode's with
-    /// the center crop off alone.
+    /// cuts a longer side and fills a shorter one: its tensor is the crop; a
+    /// `size` of a height and a width is what either resize gives, the pad
+    /// mode's with the center crop off alone.
     fn emitted_size(&self, width: u32, height: u32) -> (u32, u32) {
         let transforms = &self.transforms;
         let target = self.target_side();
@@ -298,14 +298,11 @@ impl LlavaProcessor {
                 }
             }
             ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
-                let (width, height) = if transforms.do_resize {
-                    self.resized_size(shortest_edge_size((width, height), target))
-                } else {
-                    (width, height)
-                };
                 if transforms.do_center_crop {
                     let crop = transforms.crop_size.map_or(target, |(h, _w)| h);
-                    (width.min(crop), height.min(crop))
+                    (crop, crop)
+                } else if transforms.do_resize {
+                    self.resized_size(shortest_edge_size((width, height), target))
                 } else {
                     (width, height)
                 }
@@ -375,15 +372,18 @@ impl LlavaProcessor {
                         self.resized_size(shortest_edge_size(image.dimensions(), target_size));
                     if transforms.do_center_crop
                         && filter == FilterType::CatmullRom
+                        && new_w >= crop_size
+                        && new_h >= crop_size
                         && (new_w > crop_size || new_h > crop_size)
                     {
                         // The crop's pixels alone on x86-64 (the columns a
                         // center crop discards are never resampled, and of the
                         // rows only the ones its height taps read are); the
                         // whole and a crop elsewhere. The same bytes as the
-                        // resize followed by `center_crop`.
-                        let crop = (crop_size.min(new_w), crop_size.min(new_h));
-                        let origin = ((new_w - crop.0) / 2, (new_h - crop.1) / 2);
+                        // resize followed by `center_crop`. A side under the
+                        // crop is filled below, behind the whole resize.
+                        let crop = (crop_size, crop_size);
+                        let origin = ((new_w - crop_size) / 2, (new_h - crop_size) / 2);
                         let cropped =
                             resize_bicubic_torch_aa_cropped(image, new_w, new_h, origin, crop);
                         return to_tensor_by_table(&cropped, &transforms.table);
@@ -393,14 +393,10 @@ impl LlavaProcessor {
                     Cow::Borrowed(image)
                 };
 
-                // Center crop to crop_size (skip if image already fits)
+                // Center crop to crop_size: a longer side is cut, a shorter
+                // one filled, as the reference's default backend does.
                 if transforms.do_center_crop {
-                    let (rw, rh) = resized.dimensions();
-                    if crop_size >= rw && crop_size >= rh {
-                        resized
-                    } else {
-                        Cow::Owned(center_crop(&resized, crop_size, crop_size))
-                    }
+                    crop_or_fill(resized, crop_size, crop_size)
                 } else {
                     resized
                 }
@@ -977,11 +973,11 @@ fn divide_to_samples(image: &DynamicImage, side: u32) -> Vec<DynamicImage> {
     samples
 }
 
-/// The center crop of the reference's default backend, of a sample to
+/// The center crop of the reference's default backend, of an image to
 /// `crop_w` x `crop_h`: a side longer than the crop is cut around its middle,
 /// and a side shorter than the crop is filled with zero bytes, the lower
-/// half of the gap before the sample. The reference fills before it rescales
-/// and normalizes, so a filled pixel reads as a black one. A sample of the
+/// half of the gap before the image. The reference fills before it rescales
+/// and normalizes, so a filled pixel reads as a black one. An image of the
 /// crop's size stays as it is.
 fn crop_or_fill(image: Cow<'_, DynamicImage>, crop_w: u32, crop_h: u32) -> Cow<'_, DynamicImage> {
     let (width, height) = image.dimensions();
@@ -1597,6 +1593,39 @@ mod tests {
                 "40987ec75c61ec5cafc9897bbc1d0998eeb79ab70c9a928f90e53c3ecf6c5190",
             ],
         );
+        // A side of the pair under the crop is filled with zeros up to the
+        // crop, so the shape and the count stay the crop's: the width under
+        // it, the height over it and the width under it, both sides under it.
+        let crop = r#""crop_size": {"height": 336, "width": 336}"#;
+        for (size, digests) in [
+            (
+                r#"{"height": 336, "width": 224}"#,
+                [
+                    "c9d8645aabfa013fbab9fbdcb8f2b97bfb0e1f8396883d6d0e3ef11b408bc277",
+                    "6e6d3de0e59f3162d9a8f74cdf20fc71534e11ec88d8f73947450eeb95569a47",
+                    "9c5b8cb4f2ec8f375ca309b2f6a0ec789f0a5cc994d1196b1877e1bccbfcdd96",
+                ],
+            ),
+            (
+                r#"{"height": 448, "width": 224}"#,
+                [
+                    "41cd1d8e8a7bb554db5438af87175767e2426aca121392498c8077fceacfa9ce",
+                    "9e2dd2aeea2f527caf3f5e29a05f059165fec4477a0f9e1b9954d12efa8fe92d",
+                    "ab7477f1e76b1ba1b198f3f4e8958d79fd93b245642ff855ac9e2adf2b3f8065",
+                ],
+            ),
+            (
+                r#"{"height": 224, "width": 280}"#,
+                [
+                    "171d3eea6d8f4747278fd9447eb367710fcc39c976c68457a2a5820cf8d2db13",
+                    "0905187deec34986391790d3261b47188e588ae321dc8296ee167364da18b051",
+                    "123891309234cedc758c2f4f360aa82cb4cd76ae0602c15544f65e279f4e3bc0",
+                ],
+            ),
+        ] {
+            let keys = format!(r#""size": {size}, {crop}"#);
+            read(false, &keys, &images, [336, 336], &digests);
+        }
         read(
             true,
             wide,
@@ -1824,6 +1853,73 @@ mod tests {
             assert_eq!(result.encoder_input.shape(), &[1, 3, 336, 336]);
             assert_pinned(&result.encoder_input.write_as(EncoderDtype::Float32), case);
         }
+    }
+
+    /// With the center crop on, a side of the resized image that stays under
+    /// the crop is filled up to the crop with zero bytes ahead of the
+    /// rescale, as the reference processor fills it: the tensor is the crop
+    /// and the count its grid (336 x 336 and 576 image tokens, where the
+    /// side was left: 224 x 320 and 352 for the first row). Each digest is
+    /// the SHA-256 of the reference processor's f32 tensor on the same
+    /// bytes: both sides under the crop, one side over it and one under it,
+    /// and the resize off with even and with odd gaps (the placement).
+    #[test]
+    fn a_side_under_the_crop_is_filled_up_to_the_crop() {
+        use sha2::{Digest, Sha256};
+
+        let mut small = reference_config();
+        small.size = Some([("shortest_edge".to_string(), 224)].into_iter().collect());
+        let mut unresized = reference_config();
+        unresized.do_resize = Some(false);
+
+        // (config, width, height, seed, the reference's digest)
+        let rows = [
+            (
+                &small,
+                1000,
+                700,
+                31,
+                "f3961f8635bab486b685c1ad367d6f766ce8e8ee29bf187d476bcee36be3dfc1",
+            ),
+            (
+                &small,
+                1000,
+                300,
+                59,
+                "0395cb280e2a632667d32d8b85995504870bd2870ba77f2eda5712acfb1eda26",
+            ),
+            (
+                &unresized,
+                100,
+                60,
+                41,
+                "795671cb711289509fc8b96bf9ad6f1ff479a99fb1c4f9598bfda901a557a280",
+            ),
+            (
+                &unresized,
+                101,
+                61,
+                53,
+                "68db2ddf381690e3b298563a3c3cbad8259ff2f3cd5ddda33ee89d530df450d3",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (config, width, height, seed, pinned) in rows {
+            let processor = LlavaProcessor::new().with_preprocessor_config(config);
+            let image = lcg_rgb_image(width, height, seed);
+            let result = processor.preprocess(&[&image]).unwrap();
+            let made = (
+                result.encoder_input.shape().to_vec(),
+                result.feature_token_counts.clone(),
+                processor.calculate_num_tokens(width, height).unwrap(),
+            );
+            let bytes = result.encoder_input.write_as(EncoderDtype::Float32);
+            let digest = hex(&Sha256::digest(&bytes));
+            if made != (vec![1, 3, 336, 336], vec![576], 576) || digest != pinned {
+                wrong.push(format!("{width}x{height}: {made:?} {digest}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Two seeded images through the anyres pipeline (the base image plus the
