@@ -55,7 +55,7 @@ fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
 
 /// Six workers. Those at 0, 1 and 4 carry `tier=gold`, and those at 0, 2,
 /// 4 and 5 a `zone`: the one at 4 the zone `c`.
-fn six() -> Arc<[Arc<dyn Worker>]> {
+pub(super) fn six() -> Arc<[Arc<dyn Worker>]> {
     let labels: [&[(&str, &str)]; 6] = [
         &[("tier", "gold"), ("zone", "a")],
         &[("tier", "gold")],

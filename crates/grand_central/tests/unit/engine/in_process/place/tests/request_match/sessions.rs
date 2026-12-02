@@ -5,7 +5,7 @@
 //! request so ([`StageRegistry::keying_by_binding`]): the stock table
 //! refuses the rule there.
 
-use super::*;
+use super::{super::binding_labels::six, *};
 use crate::tracking::TransportClass;
 
 /// An engine over `document`, as a host that keys a request by the
@@ -46,8 +46,8 @@ const BY_CHAT: &str = r#","sessions":{"sticky_header":"x-chat"}"#;
 /// of its decision names.
 type Sent = (usize, Option<String>, Option<u32>);
 
-/// A list of four workers, as published, and an engine's requests over it:
-/// each of some prompt tokens, with its headers, placed, sent and ended.
+/// A list of workers, as published, and an engine's requests over it: each
+/// of some prompt tokens, with its headers, placed, sent and ended.
 struct Host {
     engine: &'static InProcess,
     list: Arc<[Arc<dyn Worker>]>,
@@ -56,8 +56,13 @@ struct Host {
 }
 
 impl Host {
+    /// The requests of `engine` over a list of four workers.
     fn of(engine: &'static InProcess) -> Self {
-        let list = pool(4);
+        Self::over(engine, pool(4))
+    }
+
+    /// The requests of `engine` over `list`, as published.
+    fn over(engine: &'static InProcess, list: Arc<[Arc<dyn Worker>]>) -> Self {
         Self {
             engine,
             members: PublishedList::new(Arc::clone(&list)),
@@ -302,4 +307,55 @@ fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
     // profile decides, and the key's pin holds it.
     let unnamed = sent(&session, None);
     assert_eq!(unnamed, (pinned.0, Some("s-1".to_owned()), "first"));
+}
+
+/// A labelled binding beside a rule and a match, in a host whose catalog
+/// says both words. Here a long prompt's binding holds its workers to
+/// `tier=gold`, and both bindings' rules read `x-talk`. The bindings of
+/// the model share a key's pin, and the labels stand ahead of it. A
+/// session's long prompt follows the pin its short prompt made where that
+/// worker carries the label. Where it carries none, the long prompt is
+/// placed among the workers that do, and every later one goes back to the
+/// worker it took. The session's short prompts keep their worker: of a
+/// key's two pins the first leads.
+#[test]
+fn a_labelled_bindings_session_is_pinned_among_the_workers_that_carry_its_labels() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "view":{"headers":["x-talk"],"labels":["tier=gold"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+           "profile":"turns","sessions":{"sticky_header":"x-talk"}},
+          {"match":{"model":"*"},"profile":"turns","sessions":{"sticky_header":"x-talk"}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = keyed_by_binding(&document, StageRegistry::builtin().holding_labels());
+    // `tier=gold` stands at 0, 1 and 4 of the six.
+    let host = Host::over(engine, six());
+    let gold = [0, 1, 4];
+    let (mut followed, mut placed_again) = (0, 0);
+    for session in 0..12 {
+        let value = format!("s-{session}");
+        let headers = [("x-talk", value.as_str())];
+        let short = host.sent(7, &headers);
+        assert_eq!((short.1.as_deref(), short.2), (Some(&*value), Some(1)));
+        let long = host.sent(8, &headers);
+        assert_eq!((long.1.as_deref(), long.2), (Some(&*value), Some(0)));
+        assert!(gold.contains(&long.0), "{value}: held to {}", long.0);
+        if gold.contains(&short.0) {
+            assert_eq!(long.0, short.0, "{value}: its pin carries the label");
+            followed += 1;
+        } else {
+            placed_again += 1;
+        }
+        for again in host.four(8, &headers) {
+            assert_eq!(again, long, "{value}");
+        }
+        for again in host.four(7, &headers) {
+            assert_eq!(again, short, "{value}");
+        }
+    }
+    assert!(
+        followed > 0 && placed_again > 0,
+        "{followed} followed a pin, {placed_again} were placed again"
+    );
 }

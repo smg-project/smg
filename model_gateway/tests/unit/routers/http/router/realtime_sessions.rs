@@ -11,7 +11,7 @@ use smg_worker::test_support::no_health_check;
 
 use super::{tests::streaming_router, *};
 use crate::{
-    config::types::PolicyConfig,
+    config::types::{PolicyConfig, RouterConfig},
     observability::metrics::test_support::render_with_recorder,
     routers::{
         common::placement::tests::{engine_on, hearing_engine_on, Refusing},
@@ -152,6 +152,69 @@ async fn a_first_pick_the_rule_refuses_is_decided_again_among_realtime_workers()
     for _ in 0..3 {
         assert_eq!(set_up(&router).await, B);
     }
+}
+
+/// A labelled binding holds a set-up as it holds any single request of its
+/// model: to the workers that carry its label. The spec is taken over the
+/// gateway's own table of stages, which says that the gateway holds labels.
+///
+/// Both decisions keep the label. Under least load the first pick is the
+/// idle labelled worker, which advertises no `realtime` label. The route's
+/// rule refuses it, and the decision made again among the realtime workers
+/// lands on the labelled one, busy as it is: never on the idle realtime
+/// worker with no such label.
+///
+/// Where no realtime worker carries the label the front sheds the set-up,
+/// as it sheds any single request: it is not placed past its binding.
+#[tokio::test]
+async fn a_labelled_binding_holds_a_set_up_to_its_labelled_realtime_workers() {
+    const GOLD: &str = "http://gold:8000";
+    const GOLD_REALTIME: &str = "http://gold-realtime:8000";
+    let gold = |url: &str, realtime: bool| {
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .model(ModelCard::new(MODEL))
+            .label("tier", "gold");
+        if realtime {
+            worker.label("realtime", "true").build()
+        } else {
+            worker.build()
+        }
+    };
+    let held_to_gold = |router: &Router| {
+        let mut document = PolicySpec::preset("least_load").expect("a stock preset");
+        document.view.labels.push("tier=gold".to_owned());
+        let binding = document.bindings.first_mut();
+        let binding = binding.expect("the preset's binding");
+        binding.matcher.labels.push("tier=gold".to_owned());
+        let spec = AppliedSpec::validate_in(&document, RouterConfig::stock_stages(), &[]);
+        engine_on(
+            &router.policy_registry,
+            spec.expect("the gateway's table holds labels"),
+        );
+    };
+
+    let with_one = router(vec![
+        worker(A, true),
+        gold(GOLD, false),
+        gold(GOLD_REALTIME, true),
+    ]);
+    held_to_gold(&with_one);
+    let labelled = at(&with_one, GOLD_REALTIME);
+    let _busy = (busy(Arc::clone(&labelled)), busy(labelled));
+    for _ in 0..3 {
+        assert_eq!(set_up(&with_one).await, GOLD_REALTIME);
+    }
+
+    let with_none = router(vec![worker(A, true), gold(GOLD, false)]);
+    held_to_gold(&with_none);
+    let shed = refusal(&with_none, MODEL).await;
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&shed),
+        placement::NO_AVAILABLE_WORKERS_CODE
+    );
 }
 
 /// What a set-up nobody can take is answered. With no engine the

@@ -457,8 +457,12 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - The exception: under `round-robin`, a binding that states nothing but its labels is decided by one pick among the workers that carry them, the next turn of their rotation. The call that places a request takes it. A host's own maker, the standalone service's too, gets a whole decision.
 - A request that names its worker by a number counts every worker, the ones the labels leave out too. A number that reaches one of those is shed.
 - A binding under `pd-pair` or `epd` that lists labels is refused.
-- The standalone service takes the field. The SMG gateway does not hold labels yet: it refuses the field by its path, in a spec the service pushes too.
-- A gateway under the service asks it for a single request's worker, and the service holds that request to the labels. A request the gateway's own engine decides is placed under the spec the gateway kept.
+- The standalone service and the SMG gateway take the field.
+- A gateway under the service asks it for a single request's worker, and the service holds that request to the labels. The gateway's own engine holds a request it decides itself.
+- A sessions rule's pin is followed among the workers that carry the labels. A pin on a worker outside them is not followed: the rule places the request among them, and the key keeps both pins.
+- A gateway of several routers draws a router family first. The drawn family holds the request to its own labelled workers, or sheds it, also where another family holds one.
+- A provider's request reads no binding. Neither does a call the gateway sends to every worker, or to the first healthy one.
+- The gateway's regular HTTP router states a request that names no model under the one model it serves, typed or streamed through unread: that model's binding holds it. Where it serves several, it states the wildcard `unknown`, and a labelled binding that names a model does not take it.
 - A host that embeds the engine says on its stage catalog that it holds labels. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the call.
 
 ### Overload

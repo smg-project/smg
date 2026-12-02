@@ -9,9 +9,10 @@
 //! this module.
 //!
 //! The table of stages is made here too (`RouterConfig::hosted_stages`),
-//! with the gateway's two words: that it lends its ring to the engine, and
-//! that it asks the engine by its placing calls alone. The settings are
-//! asked over that table, and the document is validated over it.
+//! with the gateway's three words: that it lends its ring to the engine,
+//! that it asks the engine by its placing calls alone, and that it holds a
+//! binding's requests to its labels. The settings are asked over that
+//! table, and the document is validated over it.
 //!
 //! The routing settings are described twice: by this crate's configuration
 //! types, which the flags, the configuration file and the bindings fill, and
@@ -265,10 +266,11 @@ impl RouterConfig {
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's two words: that it lends its ring
-    /// ([`StageRegistry::lending_rings`]), and that it asks the engine by
-    /// its placing calls alone
-    /// ([`StageRegistry::asking_by_placing_calls`]).
+    /// one, with the gateway's three words: that it lends its ring
+    /// ([`StageRegistry::lending_rings`]), that it asks the engine by its
+    /// placing calls alone ([`StageRegistry::asking_by_placing_calls`]),
+    /// and that it holds a binding's requests to its labels
+    /// ([`StageRegistry::holding_labels`]).
     ///
     /// The first word is the gateway's to say. It hands the engine the model's
     /// hash ring with every request whose decision places by a ring (the
@@ -287,6 +289,12 @@ impl RouterConfig {
     /// opens a sessions rule in a document that matches on a fact of the
     /// request: the call reads a request's key off its own binding.
     ///
+    /// The third word is a host's own to say, and no sum says it. The
+    /// gateway asks the engine over worker lists, which holds a labelled
+    /// binding's request to the workers that carry its labels itself: a
+    /// typed request, a retry, a streamed body under its fleet's one
+    /// model, a request under a controller, a realtime session's set-up.
+    ///
     /// Every table this process checks a document over is made here: the
     /// start's, the one the maker of later specs keeps and the one the
     /// launcher's print reads. The routing settings are asked over the
@@ -297,6 +305,7 @@ impl RouterConfig {
         own.unwrap_or_else(StageRegistry::builtin)
             .lending_rings()
             .asking_by_placing_calls()
+            .holding_labels()
     }
 
     /// The stock table as [`Self::hosted_stages`] makes it, built once for
@@ -1950,6 +1959,45 @@ mod tests {
             config.hosted_policy(&document, &StageRegistry::builtin()).err(),
             Some(SpecError::UnknownFilter { name, .. }) if name == "keeps-all"
         ));
+    }
+
+    /// The gateway's table says that it holds a binding's labels
+    /// (`RouterConfig::hosted_stages`): a document that lists labels is
+    /// taken over the stock table and over one a host's own build handed
+    /// in. The crate's stock table says no such word, and the field is not
+    /// in that build. The gateway's table takes the labels beside a
+    /// sessions rule beside a match on a fact of the request too.
+    #[test]
+    fn a_document_that_lists_labels_is_taken_over_the_gateways_table() {
+        let mut document = preset("round_robin");
+        document.view.labels.push("tier=gold".to_owned());
+        let binding = document.bindings.first_mut();
+        let binding = binding.expect("the preset's binding");
+        binding.matcher.labels.push("tier=gold".to_owned());
+
+        let config = RouterConfig::default();
+        let stock = RouterConfig::stock_stages();
+        assert!(config.hosted_policy(&document, stock).is_ok());
+        let own = RouterConfig::hosted_stages(Some(StageRegistry::builtin()));
+        assert!(config.hosted_policy(&document, &own).is_ok());
+        assert!(matches!(
+            config.hosted_policy(&document, &StageRegistry::builtin()).err(),
+            Some(SpecError::NotInBuild { what, .. }) if what == "the label matcher"
+        ));
+
+        // Labels beside a sessions rule beside a match on a fact of the
+        // request: the table says the word for that rule too, in the sum
+        // of the placing calls.
+        let beside = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-talk"],"labels":["tier=gold"]},
+            "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+                         "profile":"turns","sessions":{"sticky_header":"x-talk"}},
+                        {"match":{"model":"*"},"profile":"turns",
+                         "sessions":{"sticky_header":"x-talk"}}]}"#;
+        let beside: PolicySpec = serde_json::from_str(beside).expect("a policy document");
+        let taken = config.hosted_policy(&beside, stock);
+        assert!(taken.is_ok(), "{:?}", taken.err());
     }
 
     /// One model's single binding with a shadow stands ahead of a pair's
