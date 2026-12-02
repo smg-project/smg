@@ -71,6 +71,7 @@
   {"model": "nvidia/Eagle2-2B", "also": ["Eagle2-1B"], "table": "qwen2.5", "opener": null, "after": null},
   {"model": "nvidia/EGM-4B-SFT", "also": ["EGM-8B-SFT"], "table": "qwen3", "opener": null, "after": null},
   {"model": "nvidia/EGM-8B", "also": ["EGM-4B"], "table": "qwen3", "opener": null, "after": null},
+  {"model": "Amazon-FMR/Ergo", "also": ["Ergo-bf16", "Ergo-mxfp8"], "table": "ergo", "opener": null, "after": null},
   {"model": "baidu/ERNIE-Image-Aes", "also": [], "table": "qwen2.5", "opener": null, "after": null},
   {"model": "LGAI-EXAONE/EXAONE-4.5-33B", "also": [], "table": "qwen3", "opener": "<|assistant|>", "after": null},
   {"model": "tiiuae/Falcon-H1-Tiny-90M-Instruct", "also": ["Falcon-H1-Tiny-90M-Instruct-Curriculum"], "table": "qwen2.5", "opener": null, "after": null},
