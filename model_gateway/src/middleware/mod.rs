@@ -12,6 +12,7 @@ pub mod body_timeout;
 pub mod concurrency;
 pub mod duty;
 pub mod edge_body;
+mod fifo;
 pub mod inert;
 pub mod logging;
 pub mod messages_errors;
