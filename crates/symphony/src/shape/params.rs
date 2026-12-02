@@ -29,6 +29,8 @@
 //! the parameters that finished, and the bytes of a parameter the cut left open go to the call,
 //! which says the cut once before the call's end.
 
+use std::collections::HashSet;
+
 use crate::{
     event::{DropReason, Event, Events, MalformedReason, Text},
     shape::{
@@ -38,6 +40,16 @@ use crate::{
     tagged::assembler::push_quoted,
     Declared,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// The steps [`Params::written_before`] took: one a key of the list it compared and one a
+    /// lookup in the set, for a test to count.
+    pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The most keys of one call the list holds; past them the keys move to the set.
+const LISTED: usize = 64;
 
 /// The parameters of one shaped call, from the bytes after its header.
 #[derive(Clone, Debug)]
@@ -53,8 +65,11 @@ pub(crate) struct Params {
     values: Values,
     /// The call's name, whose tool's schema types its values.
     name: String,
-    /// The keys written, for a reader that keeps the first of two.
+    /// The keys written, for a reader that keeps the first of two: a list while they are few.
     keys: Vec<String>,
+    /// The keys written once the list is full: a set, so that a key is found among many in one
+    /// step.
+    many: HashSet<String>,
     search: Search,
     /// The character before the bytes the search holds, which a `\b` at a tag's start reads.
     before: Option<char>,
@@ -109,6 +124,7 @@ impl Params {
             values,
             name,
             keys: Vec::new(),
+            many: HashSet::new(),
             search: Search::Scanning(String::new()),
             before,
             written: 0,
@@ -300,6 +316,30 @@ impl Params {
         open
     }
 
+    /// Whether `key` was written before in this call; a key that was not is kept as written. The
+    /// first [`LISTED`] keys are a list that is walked, and past them every key is found in the
+    /// set in one step. A test counts the steps.
+    fn written_before(&mut self, key: &str) -> bool {
+        if self.many.is_empty() {
+            let listed = self.keys.iter().any(|written| {
+                #[cfg(test)]
+                STEPS.with(|steps| steps.set(steps.get() + 1));
+                written == key
+            });
+            if listed {
+                return true;
+            }
+            if self.keys.len() < LISTED {
+                self.keys.push(key.to_string());
+                return false;
+            }
+            self.many.extend(std::mem::take(&mut self.keys));
+        }
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+        !self.many.insert(key.to_string())
+    }
+
     /// Writes the parameter `found` matched in `parameter`, its bytes: its key and its value as
     /// the next member of the arguments' object, the value read by the parser and typed by the
     /// reader with the parameter's schema. A key written before is written again, or, for a reader
@@ -307,16 +347,12 @@ impl Params {
     fn write(&mut self, parameter: &str, found: &Match, declared: &Declared, out: &mut Events) {
         let span = |slot| found.span(slot).map_or("", |span| &parameter[span]);
         let (key, value) = (span(Slot::Key), span(Slot::Value));
-        let again = self.keys.iter().any(|written| written == key);
-        if again && self.values.reader().duplicates() == Duplicates::First {
+        if self.values.reader().duplicates() == Duplicates::First && self.written_before(key) {
             out.push(Event::Malformed {
                 text: Text::uncounted(parameter.to_owned()),
                 why: MalformedReason::KeyWrittenTwice,
             });
             return;
-        }
-        if !again {
-            self.keys.push(key.to_string());
         }
         let schema = declared
             .parameter(&self.name, key)
