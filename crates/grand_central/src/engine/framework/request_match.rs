@@ -36,7 +36,8 @@
 use std::cell::Cell;
 
 use super::{
-    profile_index, slot, Binding, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
+    profile_index, slot, Binding, ByModel, Engine, Entry, Marks, NamedBy, Plan, Profile, RowTests,
+    PAIR_SIDES, PHASES,
 };
 use crate::{
     document::spec::Needs,
@@ -292,34 +293,40 @@ fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
     bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
 }
 
-/// Which two of a document's bindings one request can be taken by, where a
-/// plan of several sides stands among the two ([`Self::share`]).
+/// Which two of a document's bindings one request can be taken by
+/// ([`Self::share_at`]).
 ///
 /// Two bindings take requests of one model at one phase where their
 /// patterns share a model, both cover the phase, and the earlier asks a
 /// fact of the request: a request it does not take goes on to the later.
-/// The phases are a pair's two. A binding ahead of the later that asks
-/// nothing, covers the phase and names every model of either takes each
-/// such request first: the two then share none there.
+/// A binding ahead of the later that asks nothing, covers the phase and
+/// names every model of either takes each such request first: the two
+/// then share none there.
 ///
-/// A host asks what a pair's plan decides of a model alone, ahead of a
-/// request's facts, and a decode decided after its prefill asks no fact.
-/// So a document's check holds each two that share a request to state
-/// those words alike ([`Engine::first_taker`]).
+/// Two checks of a document ask it. A host keeps one table of a list's
+/// holders. So two bindings that share a request name there one profile
+/// that reads who holds a prompt, or two that are named alike
+/// ([`Self::second_holders`]).
 ///
-/// The check asks two bindings at a time and keeps no list of them. The
+/// And a host asks what a pair's plan decides of a model alone, ahead of
+/// a request's facts, and a decode decided after its prefill asks no fact.
+/// So each two that share a request at a pair's phase, a plan of several
+/// sides among them ([`Self::share`]), state those words alike
+/// ([`Engine::first_taker`]).
+///
+/// Each check asks two bindings at a time and keeps no list of them. The
 /// binding that takes a binding's requests first is found once a binding
-/// and kept ([`Self::taker`]), so no two bindings read the bindings ahead
-/// of them again.
+/// and a phase and kept ([`Self::taker`]), so no two bindings read the
+/// bindings ahead of them again.
 pub(crate) struct BesideAPair<'a> {
     bindings: &'a [Binding],
     /// What each binding asks of a request, place for place.
     asked: &'a [RequestMatch],
     /// The places of the bindings that ask nothing, in the document's order.
     unasking: Vec<usize>,
-    /// [`Self::taker`]'s answer for each binding at a pair's two phases,
-    /// once it is asked.
-    takers: Vec<[Cell<Option<usize>>; 2]>,
+    /// [`Self::taker`]'s answer for each binding at each phase, by the
+    /// phase's slot, once it is asked.
+    takers: Vec<[Cell<Option<usize>>; PHASES.len()]>,
 }
 
 impl<'a> BesideAPair<'a> {
@@ -351,19 +358,75 @@ impl<'a> BesideAPair<'a> {
 
     /// Whether one request can be taken by the binding at `first` and by
     /// the one at `second`, a later place, where a plan of several sides
-    /// stands among the two.
+    /// stands among the two: at one of a pair's two phases.
     pub(crate) fn share(&self, first: usize, second: usize) -> bool {
         let (earlier, later) = (&self.bindings[first], &self.bindings[second]);
         let pairs = |binding: &Binding| matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
+        (pairs(earlier) || pairs(later))
+            && [Phase::Prefill, Phase::Decode]
+                .into_iter()
+                .any(|phase| self.share_at(first, second, phase))
+    }
+
+    /// Whether one request of `phase` can be taken by the binding at
+    /// `first` and by the one at `second`, a later place.
+    pub(crate) fn share_at(&self, first: usize, second: usize, phase: Phase) -> bool {
+        let (earlier, later) = (&self.bindings[first], &self.bindings[second]);
         self.asks(first)
-            && (pairs(earlier) || pairs(later))
             && earlier.shares_a_model(later)
-            && [Phase::Prefill, Phase::Decode].into_iter().any(|phase| {
-                earlier.covers(phase)
-                    && later.covers(phase)
-                    && self.taker(first, phase) >= second
-                    && self.taker(second, phase) >= second
+            && earlier.covers(phase)
+            && later.covers(phase)
+            && self.taker(first, phase) >= second
+            && self.taker(second, phase) >= second
+    }
+
+    /// The later of two bindings whose profiles read who holds a prompt
+    /// by rows of their own for one model's requests: the first such pair
+    /// in the document's order, by the place of its later binding. `None`
+    /// where no two stand so. `named` holds, by a profile's place, what
+    /// the rows of each profile that reads holders are named by.
+    ///
+    /// A host keeps one table of a list's holders. The first of a model's
+    /// takers whose profile reads holders names it
+    /// ([`Engine::asked_holders`]): by its cap, its ruling, its reading of
+    /// the record and its test of a row. A request that another binding's
+    /// profile decides reads the same table. So two bindings that share a
+    /// request of a phase ([`Self::share_at`]) name there one such
+    /// profile, or two that are named alike ([`HoldersNamed`]), or the
+    /// validator refuses the document.
+    ///
+    /// A canary's profile counts for no model here. The engine takes a
+    /// canary only where its profile decides over the rows named for its
+    /// own binding's profile ([`Engine::decides_a_share`]), so it reads
+    /// the table that profile is named by.
+    ///
+    /// A profile that no binding names counts for no model either. A
+    /// request that names its profile ([`Engine::allow_override`]) is
+    /// decided under the document written with that name on its binding.
+    /// The validator asks that document this walk as it asks any: a name
+    /// that would stand a second such profile for its model is one the
+    /// binding cannot take.
+    pub(crate) fn second_holders(&self, named: &[Option<HoldersNamed>]) -> Option<usize> {
+        // The profile the binding at `at` resolves `phase` to, by its
+        // place, with its words: where it reads holders.
+        let reads = |at: usize, phase: Phase| {
+            let index = profile_index(&self.bindings[at], phase)?;
+            let by = named.get(usize::from(index))?.as_ref()?;
+            Some((index, by))
+        };
+        // Two profiles at the phase, each reads holders, by rows of its own.
+        let apart = |first: usize, second: usize, phase: Phase| {
+            let two = reads(first, phase).zip(reads(second, phase));
+            two.is_some_and(|((own, by), (other, as_named))| own != other && !by.alike(as_named))
+        };
+        (0..self.bindings.len()).find(|&second| {
+            (0..second).any(|first| {
+                let shared = |&phase: &Phase| {
+                    apart(first, second, phase) && self.share_at(first, second, phase)
+                };
+                PHASES.iter().any(shared)
             })
+        })
     }
 
     /// The place of the first binding that asks nothing, covers `phase`
@@ -371,7 +434,7 @@ impl<'a> BesideAPair<'a> {
     /// of the phase that binding would, so a binding behind it shares none
     /// of them. `usize::MAX` where no binding does. Found once and kept.
     fn taker(&self, at: usize, phase: Phase) -> usize {
-        let kept = &self.takers[at][usize::from(phase == Phase::Decode)];
+        let kept = &self.takers[at][slot(phase)];
         if let Some(found) = kept.get() {
             return found;
         }
@@ -384,6 +447,42 @@ impl<'a> BesideAPair<'a> {
         let found = found.unwrap_or(usize::MAX);
         kept.set(Some(found));
         found
+    }
+}
+
+/// What a host names the rows of a profile that reads who holds a prompt
+/// by, said ahead of the engine's build: the words the engine keeps of the
+/// profile once it is built ([`NamedBy`]), under the accounting time the
+/// validator tells it ([`Engine::accounts_within`]), and whether the
+/// validator marks the profile as one a key places
+/// ([`Engine::places_by_key`]).
+pub(crate) struct HoldersNamed {
+    by: NamedBy,
+    keyed: bool,
+}
+
+impl HoldersNamed {
+    /// The words of `profile`, under the accounting time `within`, and
+    /// under the key's mark where `keyed`.
+    pub(crate) fn of(profile: &Profile, within: u32, keyed: bool) -> Self {
+        let mut by = profile.named_by(RowTests::of(&profile.filters));
+        by.accounting = within;
+        Self { by, keyed }
+    }
+
+    /// Whether the two profiles are named the same rows of a list
+    /// ([`NamedBy::names_as`]), are held to one test of a row under any
+    /// cap, and stand under the key's mark both or neither.
+    ///
+    /// A host that holds a naming to its profile's test under any cap
+    /// hands a request the first taker's test of a row
+    /// ([`Engine::keeps_for`]), and that test answers nothing under the
+    /// key's mark. With one of the three apart, a request the second
+    /// profile decides would be named its holders by the first's filters.
+    fn alike(&self, other: &Self) -> bool {
+        self.by.names_as(&other.by)
+            && self.by.held.same_test(other.by.held)
+            && self.keyed == other.keyed
     }
 }
 
@@ -598,10 +697,11 @@ impl Engine {
     /// where no one binding takes the model's every request
     /// ([`Self::holders`]'s miss): the first of the bindings a request of
     /// `model` can take at `phase` whose profile reads who holds a prompt.
-    /// The validator leaves a document that matches by a request one such
-    /// profile, so the answer is that profile whichever binding names it
-    /// first. `None` where none of them reads holders, under a document
-    /// that states no request field, and for a model no binding names.
+    /// The validator leaves a model's requests one such profile, or
+    /// several that are named alike ([`BesideAPair::second_holders`]): the
+    /// answer names the rows of each, whichever binding names it first.
+    /// `None` where none of them reads holders, under a document that
+    /// states no request field, and for a model no binding names.
     #[cold]
     #[inline(never)]
     pub(super) fn asked_holders(

@@ -160,9 +160,10 @@ pub trait Journal: Send + Sync {
     /// call that arrives under no lock of the store. It follows
     /// each such write, and a call that wrote nothing may be followed by
     /// it too. What a journal wakes at its writes it wakes here, so no
-    /// writer and no reservation waits behind the wake; a journal that
-    /// wakes nobody leaves it empty. A journal that hands its writes on to
-    /// another hands this call on too, or the other's wake is never made.
+    /// writer and no issue of a lease waits behind the wake; a journal
+    /// that wakes nobody leaves it empty. A journal that hands its writes
+    /// on to another hands this call on too, or the other's wake is never
+    /// made.
     fn released(&self) {}
 
     /// The store restores a snapshot that stands at `at`: the journal starts

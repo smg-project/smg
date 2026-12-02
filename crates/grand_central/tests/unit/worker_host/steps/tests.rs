@@ -472,8 +472,9 @@ async fn a_row_already_draining_counts_as_drained_once_and_is_taken() {
     assert_eq!(removal.data.drained_workers.len(), 1);
     assert!(Arc::ptr_eq(&removal.data.drained_workers[0], &live));
     assert_eq!(f.store.epoch(), epoch);
+    assert!(f.objects.read_row_under(URL).is_some());
     f.remove().execute(&mut removal).await.expect("removed");
-    assert!(f.store.by_key(URL).is_none());
+    assert!(f.objects.read_row_under(URL).is_none());
 }
 
 /// A source that says gone and then found inside the settle window: the

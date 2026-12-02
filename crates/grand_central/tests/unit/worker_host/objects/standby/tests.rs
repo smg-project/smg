@@ -220,7 +220,7 @@ fn a_followed_write_that_takes_a_row_out_is_counted_until_its_objects_end() {
 
 /// A cut laid whole takes the holder's turn ahead of the store's write,
 /// by a restore and by a watch's snapshot. While another holds the turn
-/// the call waits there, and the store stands as it was. Behind the
+/// the call waits there, and no object stands for its row. Behind the
 /// turn the cut is laid, and its row has its object.
 #[test]
 fn a_cut_laid_whole_waits_for_the_holders_turn() {
@@ -242,7 +242,7 @@ fn a_cut_laid_whole_waits_for_the_holders_turn() {
                 Err(mpsc::RecvTimeoutError::Timeout),
                 "{name}"
             );
-            assert_eq!(store.by_key(A), None, "{name}: the cut waits");
+            assert!(standby.object(A).is_none(), "{name}: the cut waits");
             drop(turn);
             assert!(call.join().expect("the call ends"), "{name}");
         });

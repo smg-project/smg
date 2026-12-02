@@ -4457,8 +4457,8 @@ impl MemoryStore {
 /// leader issued keeps its lifetime on the new one, learned from the gateway's
 /// `Hello` pages, which restore exactly what they list and release what they
 /// omit). A gateway gone past its grace period releases every lease of its
-/// own. Reservations and pins are replicated; credits are rebuilt from
-/// `Hello`.
+/// own. A lease of the `reservation` kind and a pin are replicated; one of
+/// the `credit` kind is rebuilt from `Hello`.
 impl MemoryStore {
     /// The store's term: the leader's, from the elector; `0` before any.
     pub fn term(&self) -> u64 {

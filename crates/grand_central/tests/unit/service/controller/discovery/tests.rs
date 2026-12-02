@@ -363,7 +363,7 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     let mut config = valid();
     config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
     let serve = controller.serve(async {
@@ -373,7 +373,7 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
         let asked = until(SERVED, || (refused() > 0).then_some(())).await;
         // The registration's later reads are refused as its first was.
         time::sleep(PASS).await;
-        let row = store.by_key(&url);
+        let row = objects.read_row_under(&url);
         let _ = stop.send(());
         (asked, row)
     };
@@ -917,7 +917,7 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     let settings = DiscoverySettings::new(file.settings(), None, None)?;
     config.discovery = Some(settings.dialing_with(dial));
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
     let serve = controller.serve(async {
@@ -926,7 +926,7 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     let passes = async {
         // Two passes of the source, and the registration's first dial.
         time::sleep(PASS * 2).await;
-        let row = store.by_key(&url);
+        let row = objects.read_row_under(&url);
         let _ = stop.send(());
         row
     };

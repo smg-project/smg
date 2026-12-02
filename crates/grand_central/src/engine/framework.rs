@@ -94,7 +94,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Issuing, Stood};
 pub use keyed::PoolRows;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
-pub(crate) use request_match::{BesideAPair, HeaderAsked, RequestMatch, Tenant};
+pub(crate) use request_match::{BesideAPair, HeaderAsked, HoldersNamed, RequestMatch, Tenant};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would
@@ -9376,8 +9376,9 @@ impl Engine {
     /// ([`Self::affinity_rows_cap`]). One binding takes every request of the
     /// model and the phase, so a pool is decided by one profile and has one
     /// ruling. Where the model's first binding asks a fact of the request
-    /// the ruling is that of the one profile of its bindings that reads
-    /// who holds a prompt: a pool still has one.
+    /// the ruling is that of the first profile of its bindings that reads
+    /// who holds a prompt. The validator holds every such profile of them
+    /// to one ruling, so a pool still has one.
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         let (_, index, _) = self.holders(model, phase)?;
         self.named_by[usize::from(index)].rule
@@ -9578,7 +9579,7 @@ impl Engine {
     /// `selection_accounting_ttl_ms`. The pool's table reads the word
     /// once, beside the record's ([`Self::pool_record_for`]), and of the
     /// same profile ([`Self::holders`]): where the model's first binding
-    /// asks a fact of the request, the one of its bindings whose profile
+    /// asks a fact of the request, the first of its bindings whose profile
     /// reads who holds a prompt. A binding's shadow reads under no time.
     #[cfg(feature = "in-process")]
     pub(crate) fn accounting_for(&self, model: &str, phase: Phase) -> u32 {
@@ -9619,9 +9620,10 @@ impl Engine {
     /// is the profile's own, said once at the build: a decision reads it.
     ///
     /// For a model whose first binding asks a fact of the request the cap
-    /// is that of the one profile of its bindings that reads who holds a
-    /// prompt, as every word a host reads a list's table of holders by
-    /// is.
+    /// is that of the first profile of its bindings that reads who holds
+    /// a prompt, as every word a host reads a list's table of holders by
+    /// is. The validator holds every such profile of them to the same
+    /// words.
     pub fn affinity_rows_cap(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase)
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
@@ -9662,7 +9664,7 @@ impl Engine {
     /// Whether the requests of `model` at `phase` are named their holders
     /// by the request ([`Self::names_holders`]): no one binding takes the
     /// model's every request, and a binding its requests can take names
-    /// the profile that reads who holds a prompt ([`Self::holders`]). A
+    /// a profile that reads who holds a prompt ([`Self::holders`]). A
     /// host keeps that word of the model for a list
     /// ([`Self::list_word_at`]), and asks each request of it its own.
     #[cfg(any(test, feature = "in-process"))]
@@ -9834,11 +9836,13 @@ impl Engine {
 
     /// The place a question of a model's holders answers for: the binding
     /// that takes the model's every request ([`Self::resolve`]). Where the
-    /// model's first binding asks a fact of the request, it is the one of
-    /// the model's bindings whose profile reads who holds a prompt
+    /// model's first binding asks a fact of the request, it is the first
+    /// of the model's bindings whose profile reads who holds a prompt
     /// ([`Self::asked_holders`]): a host keeps one table of holders a list,
-    /// and reads it by that profile's cap, record and ruling. A request of
-    /// such a model is named its holders where its own profile reads them
+    /// and reads it by that profile's cap, record and ruling. Each such
+    /// profile of the model's bindings is named alike
+    /// ([`BesideAPair::second_holders`]). A request of such a model is named
+    /// its holders where its own profile reads them
     /// ([`Self::names_holders`]).
     #[inline]
     fn holders(&self, model: &str, phase: Phase) -> Option<(&Entry, u16, &Profile)> {
