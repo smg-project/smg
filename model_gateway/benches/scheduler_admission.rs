@@ -20,10 +20,12 @@
 //!   zero-depth queue, so `admit` fails the fast path and the immediate
 //!   enqueue rejects with `QueueFull`. The rejection hot path (a 429).
 //! - **preemption_victim_search** — capacity full of N pre-marked
-//!   (post-TTFT, non-preemptible) low-class inflights. A preempt-capable
-//!   admission scans the whole inflight registry looking for a victim,
-//!   finds none, and falls through to a `QueueFull` rejection. Isolates the
-//!   O(N) registry scan cost.
+//!   (post-TTFT, non-preemptible) low-class inflights; a preempt-capable
+//!   admission finds no victim and falls through to a `QueueFull`
+//!   rejection. `N` marks the first byte on the handle, so the admission
+//!   scans the whole registry (the O(N) scan cost); `permit_mark/N` marks
+//!   it through the permit, as the response body does, and the admission
+//!   answers from the per-class count without a scan.
 //! - **baseline_token_bucket** — `TokenBucket::try_acquire(1.0)` +
 //!   `return_tokens(1.0)`, the thing being replaced. Measured both
 //!   sync-direct and wrapped in `block_on`, so the per-iteration runtime
