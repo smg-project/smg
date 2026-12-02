@@ -927,8 +927,11 @@ fn a_later_inline_member_meets_the_member_an_earlier_one_added() {
     let wire = serde_json::to_value(&req).unwrap();
     let tools = wire["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "box");
     let members = tools[0]["tools"].as_array().unwrap();
     assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["name"], "b");
     assert_eq!(members[0]["description"], "kept");
+    assert_eq!(members[1]["name"], "a");
     assert_eq!(members[1]["description"], "second");
 }
