@@ -25,8 +25,8 @@
 //!
 //! This module is a child of the framework's because it reads private
 //! items of that module as they stand: the engine's fields `sessions`,
-//! `takers`, `profiles`, `keepers`, `hears` and `sent_alone`, its method
-//! `with_sends`,
+//! `takers`, `profiles`, `keepers`, `hears` and `one_whole_count`, its
+//! method `with_sends`,
 //! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
 //! and under `in-process` the engine's field `born`, its method
 //! `heard_on` and the method `profile` of [`StagePlace`].
@@ -195,7 +195,7 @@ impl Engine {
         let Some(first) = self.sent_credits.first() else {
             return;
         };
-        if self.sent_alone {
+        if self.one_whole_count {
             // One count that counts every send whole is the common
             // document: its record runs in line behind the caller's
             // telling. The word may be stale to no and never to yes: a

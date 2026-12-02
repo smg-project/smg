@@ -27,7 +27,12 @@ fn the_committed_schema_matches_the_spec_types() {
     let generated = PolicySpec::schema_json().expect("the schema serializes");
     let path = schema_path();
     if std::env::var_os("SMG_POLICY_SCHEMA_WRITE").is_some() {
-        fs::write(&path, &generated).expect("the schema file is writable");
+        // Written whole beside the file, then moved over it: the cases of
+        // this program that read the committed file take the old file or
+        // the new one, never one half written.
+        let whole = path.with_extension("json.tmp");
+        fs::write(&whole, &generated).expect("the schema's folder is writable");
+        fs::rename(&whole, &path).expect("the schema file is replaced whole");
         return;
     }
     let committed = fs::read_to_string(&path).unwrap_or_default();

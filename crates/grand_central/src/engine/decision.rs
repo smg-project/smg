@@ -601,13 +601,22 @@ pub enum OverlapSource {
     /// tokens for a request hashed by its token ids and characters for one
     /// hashed by its text, a host's marker in neither.
     Tree,
+    /// The head of the request a placement map its host lends holds for
+    /// the worker, under a hash index: the head's tokens of the request's
+    /// token ids, a host's marker in neither. It is stated for a count of
+    /// sends that credits a send's remainder, and under no other
+    /// document. It is no reading of a cache series: the classic policy
+    /// observes no match ratio under a hash index.
+    Map,
 }
 
 /// What a pick states of its first target: how much of the request the
 /// worker holds, of how much, and where the two counts were read. Under
-/// every source but a tree they are leading blocks of the request's
-/// blocks. A host observes its cache series from them: the share held is
-/// `blocks` over `of` under every source, and a miss reads zero of `of`.
+/// every source but a tree and a placement map they are leading blocks of
+/// the request's blocks. A host observes its cache series from them: the
+/// share held is `blocks` over `of` under every source, and a miss reads
+/// zero of `of`. A map's statement ([`OverlapSource::Map`]) is the one a
+/// host observes no series from.
 /// `of` is zero only where nothing is stated ([`Overlap::NONE`]): a request
 /// counts as one block at the least.
 ///
@@ -622,7 +631,10 @@ pub enum OverlapSource {
 /// request's pair, or a pick the binding's sessions rule keeps from the
 /// profile. A single request decided inside a placement map its host
 /// lends under a hash index states no share, as the classic policy
-/// observes no match ratio under that index.
+/// observes no match ratio under that index. Under a count of sends that
+/// credits a send's remainder its pick of a worker the head names states
+/// the head ([`OverlapSource::Map`]): the count reads how much of the
+/// prompt the worker holds from it, and a host observes no series from it.
 /// [`Engine::decide`](crate::engine::Engine::decide) itself states nothing.
 ///
 /// A request decided inside a tree its host lends is given the rows the
@@ -707,6 +719,19 @@ impl Overlap {
             OverlapSource::Tree
         };
         Self::halved(matched, of, source, margin_held)
+    }
+
+    /// The head of a request that a placement map its host lends holds for
+    /// the worker, as a pick of a worker the head named states it under a
+    /// count that credits a send's remainder ([`OverlapSource::Map`]):
+    /// `head` tokens of the request's `of` token ids. Halved as blocks are
+    /// ([`Self::halved`]). A head of nothing states nothing.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn in_map(head: u32, of: u32) -> Self {
+        if head == 0 {
+            return Self::NONE;
+        }
+        Self::halved(head, of, OverlapSource::Map, false)
     }
 
     /// `held` of `of` read from `source`, both counts halved together, by

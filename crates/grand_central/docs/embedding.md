@@ -55,6 +55,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A pair's first pick states the same of its prefill, which its first target names, from the prefills' column. It states nothing of its decode.
 - Nothing is stated for a pair's decode decided again, nor for an encode request's pair. An encode request that names a worker and is answered as a pair states what a pair does.
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
+- Under a hash index a single request decided inside a placement map its host lends states nothing. Under `spill.uncached_credit` its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`). A host observes no cache series from that source.
 - The word on the prefix margin stays `false`.
 - `Engine::decide` states nothing, and the controller's `Decide` answer does not carry it.
 

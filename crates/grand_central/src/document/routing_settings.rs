@@ -131,9 +131,8 @@ use crate::{
 /// which says the word ([`RoutingSettings::policy_document_in`]). The
 /// encode mode of many routers also leaves them out where the controller's
 /// check refuses the document of both families, whatever it refuses: a main
-/// prefix ring the view carries no block for and a main policy setting the
-/// build does not run are two such. The mode's own document is checked
-/// where it is applied.
+/// prefix ring the view carries no block for is one such. The mode's own
+/// document is checked where it is applied.
 /// Under the sticky override a gateway of many routers leaves a family out
 /// the same way in every mode, where the override places the main policy
 /// or a side of the pair: the controller's check refuses the document of

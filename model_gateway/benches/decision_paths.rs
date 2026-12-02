@@ -217,6 +217,11 @@
 //! `--balance-uncached-credit true` sets the policy's uncached credit the
 //! same way: a pick on a holder of the prompt is booked what is left to
 //! prefill.
+//! `--cache-index hash` puts the policy under its hash index, with heads
+//! that end at 256 and at 512 tokens, as the gateway's `--cache-index hash
+//! --cache-boundaries 256,512` does. Each path then decides inside the
+//! placement map of the prompts it sent, and a prompt of 1,024 tokens
+//! reaches both heads. `tree`, the default, leaves the tree index.
 //!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
@@ -252,7 +257,7 @@ use openai_protocol::{
 use smg::{
     app_context::AppContextBuilder,
     config::{
-        types::{PolicyConfig, RoutingMode},
+        types::{CacheIndexKind, PolicyConfig, RoutingMode},
         RouterConfig,
     },
     observability::metrics::{start_prometheus, PrometheusConfig},
@@ -356,6 +361,9 @@ struct Cell {
     /// The cache-aware policy's uncached credit; `false` books every pick
     /// its whole prompt.
     balance_uncached_credit: bool,
+    /// The cache-aware policy under its hash index, with heads that end at
+    /// 256 and at 512 tokens; `false` leaves it under its tree index.
+    hashed: bool,
 }
 
 fn cell() -> Cell {
@@ -387,6 +395,7 @@ fn cell() -> Cell {
         overlap_decay: 0.0,
         selection_accounting_ttl_ms: 0,
         balance_uncached_credit: false,
+        hashed: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -432,6 +441,13 @@ fn cell() -> Cell {
                 cell.selection_accounting_ttl_ms = value.parse().unwrap();
             }
             "--balance-uncached-credit" => cell.balance_uncached_credit = value.parse().unwrap(),
+            "--cache-index" => {
+                cell.hashed = match value.as_str() {
+                    "hash" => true,
+                    "tree" => false,
+                    other => panic!("no cache index {other}"),
+                }
+            }
             "--end" => {
                 cell.end = Some(match value.as_str() {
                     "passed" => Ended::Passed,
@@ -479,8 +495,8 @@ fn cell() -> Cell {
 fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
     // the ones the command line gives it with every switch left out, and
-    // its temperature, its decay, its accounting time and its uncached
-    // credit are the cell's.
+    // its temperature, its decay, its accounting time, its uncached credit
+    // and its index are the cell's.
     if name == "cache_aware" {
         let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
         if let PolicyConfig::CacheAware {
@@ -488,6 +504,8 @@ fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
             overlap_decay,
             selection_accounting_ttl_ms,
             balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut config
         {
@@ -495,6 +513,10 @@ fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
             *overlap_decay = cell.overlap_decay;
             *selection_accounting_ttl_ms = cell.selection_accounting_ttl_ms;
             *balance_uncached_credit = cell.balance_uncached_credit;
+            if cell.hashed {
+                *cache_index = CacheIndexKind::Hash;
+                *cache_boundaries = vec![256, 512];
+            }
         }
         return config;
     }

@@ -165,6 +165,7 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - A pair's pick states what its prefill holds and nothing of its decode. So a pair's placement observes once at most, where a classic pair can observe each `cache_aware` side.
 - An encode request decided with its items states none yet, so it observes nothing. One that names a worker and is answered as a pair states what a pair does.
 - Under a hash index a single request decided inside the placement map the gateway lends states no share. So the gateway observes nothing for it, as a classic hash decision observes none.
+- Under `spill.uncached_credit` such a request's pick of a holder states the head the map names, for the tally of sends (`OverlapSource::Map`). The gateway observes nothing from that source.
 - A pair under a hash index is lent no map. Where its prefill's profile reads cached blocks, its pick states its share by what the prefill's column holds. That is the engine's record of sent prefixes or the model's index of cache events. A classic hash pair observes none.
 - Such a pick states none where the sessions rule placed its prefill and states `rule_placed: untold`: that request is kept from the profile.
 - Where a lent tree's match names the chosen worker to the decision, the pick states the tree's own two numbers, so the gateway divides what a classic tree decision divides.

@@ -1613,7 +1613,9 @@ impl CliArgs {
     /// Its check refuses a prefix ring whose depth holds no whole block of
     /// the document's size, as under `--block-size 512`. It keys short a
     /// ring whose depth ends on none, as under `--block-size 100`. A depth
-    /// of whole blocks suits both.
+    /// of whole blocks suits both. Its check refuses the uncached credit
+    /// too (`--balance-uncached-credit`): its store keeps no pick's word of
+    /// what a worker holds.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
