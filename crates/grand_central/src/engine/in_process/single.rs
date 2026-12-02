@@ -528,6 +528,17 @@ pub(super) trait WholeDecision {
     /// tests it.
     const KEYED: bool = true;
 
+    /// Whether a retry under this form is decided by the records' decision
+    /// of one ([`records::decide_retried`]) where [`decide`] runs it out of
+    /// line ([`retried`]). The decision is the same: a retry the crate's
+    /// own rotation's draw leaves is asked no draw, and over a list at rest
+    /// it takes its set's turn with no record written. A form says so
+    /// where its own decision is the records' plain one
+    /// ([`records::decide`]) and its request may name a worker it tried. A
+    /// constant of the form: under a form that says nothing, [`decide`]
+    /// holds the one test of a retry it held and no code of that road.
+    const TURNS_RETRIES: bool = false;
+
     /// Whether the request is named who holds its prompt, where a binding
     /// of its phase reads them. Every form says so of its type but two,
     /// which say their request's own word ([`ByRequest`],
@@ -559,10 +570,19 @@ const fn keyed_first<W: WholeDecision>(_: &W) -> bool {
     W::KEYED
 }
 
+/// [`WholeDecision::TURNS_RETRIES`] of `whole`'s form. Each test of it is
+/// of a constant, and what stands behind it compiles to nothing under a
+/// form that says nothing of a retry.
+const fn turns_retries<W: WholeDecision>(_: &W) -> bool {
+    W::TURNS_RETRIES
+}
+
 /// The whole decision by the live profile alone.
 pub(super) struct WithoutShadow;
 
 impl WholeDecision for WithoutShadow {
+    const TURNS_RETRIES: bool = true;
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -588,6 +608,8 @@ impl WholeDecision for WithoutShadow {
 pub(super) struct ByRequest(pub(super) bool);
 
 impl WholeDecision for ByRequest {
+    const TURNS_RETRIES: bool = true;
+
     #[inline(always)]
     fn names_holders(&self) -> bool {
         self.0
@@ -648,7 +670,8 @@ impl WholeDecision for SecondByRequest {
 /// compiled once for a request that was not made and once for a made one,
 /// each with its one caller. With one instance for both, a made request's
 /// decision was called where it stood in line, 30 instructions a decision
-/// more.
+/// more. Bare facts name no worker tried ([`Made::bare`]), so the form
+/// says nothing of a retry ([`WholeDecision::TURNS_RETRIES`]).
 pub(super) struct Unmade;
 
 impl WholeDecision for Unmade {
@@ -693,8 +716,14 @@ impl WholeDecision for Unmade {
 ///
 /// A retry over a list where an engine holds several workers is decided
 /// with every worker of the engines it tried named as tried ([`retried`]).
-/// A first attempt pays one test for it, and a retry over any other list
-/// one more.
+/// A retry under a document whose every profile turns the crate's own
+/// rotation is decided there too, by the records' decision of a retry
+/// ([`records::decide_retried`]), under a form that says so
+/// ([`WholeDecision::TURNS_RETRIES`]): from the draw's floor up, and
+/// under it over a list at rest ([`PoolRecords::turns_a_retry`]). A first
+/// attempt pays one test for both, and a retry that takes neither road
+/// runs the code it ran behind two tests more. Under a form that says
+/// nothing of a retry the second road is not compiled.
 ///
 /// `late` is the request as the engine's own call made it, where that call
 /// asks ([`Loaded::decide_into`]): the lookup asks it for the prompt's
@@ -786,8 +815,22 @@ pub(super) fn decide(
         .unread(unread)
         .first_alone(first_alone);
     // A retry leaves every worker of the engines it tried: over a list
-    // where an engine holds several, its facts name them all.
-    let decision = if facts.tried.is_empty() || !records.has_ranks() {
+    // where an engine holds several, its facts name them all. And under a
+    // document whose every profile turns the crate's own rotation, a retry
+    // is decided by the records' own form for one, where the list says so
+    // ([`PoolRecords::turns_a_retry`]). Both stand out of line. The
+    // document's word is read in line and the list is asked by a cold
+    // call behind it: a retry under any other document comes to a first
+    // attempt's code behind no call, as it did. The form's word stands
+    // ahead of both and is a constant: a form that says nothing of a
+    // retry holds the first road's test alone.
+    let turned = || {
+        let engine = spec.engine();
+        engine.every_retry_turns() && records.turns_a_retry(engine, members.workers(), cx)
+    };
+    let decision = if facts.tried.is_empty()
+        || !(records.has_ranks() || (turns_retries(&whole) && turned()))
+    {
         by_facts::<false>(
             own, members, records, &live, facts, cx, maker, late, now, whole,
         )
@@ -818,7 +861,9 @@ pub(super) fn decide(
 /// [`decide`]'s. Each instance so has one caller, and the compiler keeps
 /// what a first attempt runs in line there. With one instance for both
 /// callers a first attempt's whole decision was called, 30 instructions a
-/// decision more.
+/// decision more. A retry's instance asks the records' decision of a
+/// retry under a form that says so ([`WholeDecision::TURNS_RETRIES`]),
+/// and no other instance holds it.
 ///
 /// `maker` is the request's own, a retry's too: the lookup that names a
 /// request's holders asks it for the request's entry in a lent tree or
@@ -884,7 +929,13 @@ fn by_facts<const RETRY: bool>(
                 !whole.names_holders() || !engine.needs_for(facts.model, facts.phase).affinity,
                 "a phase's needs hold the needs of each of its decisions"
             );
-            whole.decide(engine, records, workers, live, facts, cx)
+            // A retry's instance asks the records' decision of a retry,
+            // under a form that says so. Both words are constants.
+            if RETRY && turns_retries(&whole) {
+                records::decide_retried(engine, records, workers, live, facts, cx)
+            } else {
+                whole.decide(engine, records, workers, live, facts, cx)
+            }
         }
         // A profile whose stages read who holds the prompt is named its
         // rows from the gateway's own data, at the decision's instant
@@ -919,7 +970,13 @@ fn by_facts<const RETRY: bool>(
                 refused(&test, holders, cx.places, records, workers, live)
             },
             || now,
-            |facts| whole.decide(engine, records, workers, live, facts, cx),
+            |facts| {
+                if RETRY && turns_retries(&whole) {
+                    records::decide_retried(engine, records, workers, live, facts, cx)
+                } else {
+                    whole.decide(engine, records, workers, live, facts, cx)
+                }
+            },
         ),
     }
 }
@@ -1022,7 +1079,9 @@ fn handed_on(
     )
 }
 
-/// A retry's decision over a list where an engine holds several workers.
+/// A retry's decision, out of line: over a list where an engine holds
+/// several workers, and under a document whose every profile turns the
+/// crate's own rotation ([`decide`] says which retries come here).
 /// The request is decided ([`by_facts`]) by a copy of its facts whose tried
 /// workers are its own and every other worker of their engines, which the
 /// list's records name in one operation ([`PoolRecords::tried_engines`]).
@@ -1034,10 +1093,10 @@ fn handed_on(
 ///
 /// The workers stand in the calling thread's own list ([`TRIED`]), so a
 /// retry allocates nothing once the list has grown. Out of line and cold:
-/// a first attempt's path, and a retry's over a list with no such engine,
-/// hold one test of this and nothing else. The records' own answer is read
-/// here all the same: over a list with no such engine they hand no list
-/// back, and the copy names the request's own.
+/// a first attempt's path holds one test of this and nothing else, and so
+/// does the path of a retry that does not come here. The records' own
+/// answer is read here all the same: over a list with no such engine they
+/// hand no list back, and the copy names the request's own.
 #[cold]
 #[inline(never)]
 #[expect(

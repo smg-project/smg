@@ -897,3 +897,62 @@ fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
         }
     }
 }
+
+/// A labelled binding's requests keep to the workers that carry its labels
+/// over a list long enough for a draw, under each preset whose profile
+/// draws first: 16 workers and 64, of which every third carries the label.
+/// Such a request is held to places, so the host of the records asks no
+/// draw of it and writes its list whole. Every placement lands on a worker
+/// that carries the label. The rotation goes round all of them, the pick
+/// in the list's order takes the first, and the two that draw reach more
+/// than one. A retry that names the first of them tried lands on the
+/// others alone.
+#[test]
+fn a_labelled_bindings_requests_keep_to_its_workers_from_the_draws_floor_up() {
+    for preset in ["round_robin", "passthrough", "random", "power_of_two"] {
+        for size in [DRAW_FROM, 4 * DRAW_FROM] {
+            let mut document = PolicySpec::preset(preset).expect("a built-in preset");
+            document.generation = 1;
+            document.view.labels = vec!["tier=gold".to_owned()];
+            document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+            let engine = holding(&document);
+            let carries = |place: usize| place % 3 == 1;
+            let list: Arc<[Arc<dyn Worker>]> = (0..size)
+                .map(|place| {
+                    let labels: &[(&str, &str)] = if carries(place) {
+                        &[("tier", "gold")]
+                    } else {
+                        &[]
+                    };
+                    carrying(place, labels)
+                })
+                .collect();
+            let members = PublishedList::new(Arc::clone(&list));
+            let gold = BTreeSet::from_iter((0..size).filter(|&place| carries(place)));
+            let said = format!("{preset}, {size} workers");
+
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+            let took = (0..4 * size).map(|_| went(&list, engine.place(&request)).0);
+            let took = BTreeSet::from_iter(took);
+            assert!(took.is_subset(&gold), "{said}: {took:?}");
+            match preset {
+                "round_robin" => assert_eq!(took, gold, "{said}: the turns"),
+                "passthrough" => assert_eq!(took, BTreeSet::from([1]), "{said}"),
+                _ => assert!(took.len() > 1, "{said}: {took:?}"),
+            }
+
+            let tried = [worker_id(list[1].as_ref())];
+            let retry = PlaceRequest {
+                attempt: 1,
+                tried: &tried,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let took = (0..4 * size).map(|_| went(&list, engine.place(&retry)).0);
+            let took = BTreeSet::from_iter(took);
+            assert!(
+                took.is_subset(&gold) && !took.contains(&1),
+                "{said}, a retry: {took:?}"
+            );
+        }
+    }
+}

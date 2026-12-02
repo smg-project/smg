@@ -2216,6 +2216,19 @@ scorer and under another picker.
 - A pair's retry is widened the same way, each of its two lists by its own engines, and an
   encode request's over its three.
 
+Under a document whose every profile is the built-in `round-robin` alone, a single request's
+retry is asked no draw. Over a list whose every worker is available, no record is written and
+no worker is read for it. The workers it has not tried take their own rotation's turn, read off
+the list's fixed rows. Over any other list of 16 workers or more, every record is written at
+once and the full path decides. The answer is the full path's either way, to its targets and
+its trace.
+
+Every other retry is decided as a first attempt is, by the full path where its draw keeps
+nobody. That is a retry under a document that holds a profile of another kind, and one under 16
+workers over a list where a worker is not available. A retry held to places takes the full
+path. So does one whose host excludes a worker or states a veto, and one over a list of ranks.
+A `round-robin` profile that holds a scorer, or lists no `not-tried`, is of another kind too.
+
 A decision that panics is caught, counted and answered as refused. It never takes the host down.
 A stage that panics at a word of a lease, its issue among them, or at a change of membership is
 held and counted apart: the request keeps its decision and its lease, and a registration, a
