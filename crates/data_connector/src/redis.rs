@@ -1726,6 +1726,9 @@ impl ResponseStorage for RedisResponseStorage {
             .get(self.output_item_key(item_id))
             .await
             .map_err(ResponseStorageError::from_redis)?;
+        // `get_response` takes a pooled connection of its own: this one goes
+        // back first, so the lookup holds one connection at a time.
+        drop(conn);
         match response_id {
             Some(id) => self.get_response(&ResponseId(id)).await,
             None => Ok(None),
