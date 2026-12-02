@@ -1046,6 +1046,30 @@ async fn refuse_worker_writes(request: Request, next: axum::middleware::Next) ->
     (StatusCode::CONFLICT, Json(refusal)).into_response()
 }
 
+/// What a read of the loads is told on a gateway under a controller
+/// (`--grand-central-address`).
+pub(crate) const LOADS_UNDER_A_CONTROLLER: &str =
+    "This gateway is under a Grand Central controller (--grand-central-address): \
+     it polls no worker's load.";
+
+/// The code of that refusal. It stands beside [`WORKER_CONTROLLER_OWNED`].
+pub(crate) const LOADS_CONTROLLER_OWNED: &str = "LOADS_CONTROLLER_OWNED";
+
+/// `GET /loads` and its alias `GET /get_loads` on a gateway under a
+/// controller: 409 in the worker routes' own error body. Such a gateway
+/// follows the controller's worker list and polls no worker's load, so the
+/// routes' usual object would hold no load, for good. The two routes take
+/// this handler where they are built, under a controller's address alone.
+/// Any other gateway serves [`get_loads`] as it is. The alias answers behind
+/// its routes' authentication, as it always did.
+async fn refuse_loads() -> Response {
+    let refusal = WorkerErrorResponse {
+        error: LOADS_UNDER_A_CONTROLLER.to_owned(),
+        code: LOADS_CONTROLLER_OWNED.to_owned(),
+    };
+    (StatusCode::CONFLICT, Json(refusal)).into_response()
+}
+
 // ============================================================================
 // Tokenize / Detokenize Handlers
 // ============================================================================
@@ -1570,13 +1594,27 @@ pub fn build_apps(
                 })),
         );
 
+    // A gateway under a controller polls no worker's load, and its two loads
+    // routes answer the refusal. The handler is chosen here, under a
+    // controller's address alone, so any other gateway serves both routes
+    // as they were. Each route names its builder at its own call: the
+    // control plane's route list is checked against those calls.
+    let loads_refused = app_state.context.follows_controller();
+
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/engine_metrics", get(engine_metrics))
-        .route("/loads", get(get_loads))
+        .route(
+            "/loads",
+            if loads_refused {
+                get(refuse_loads)
+            } else {
+                get(get_loads)
+            },
+        )
         .route("/v1/models", get(v1_models))
         // The rest of the path: a self-hosted id usually carries a slash
         // (an organisation and a name), raw or percent-encoded.
@@ -1592,7 +1630,14 @@ pub fn build_apps(
         .route("/stop_profile", post(stop_profile))
         .route("/heap_profile", post(dump_heap_profile))
         // Deprecated alias of the public `/loads`.
-        .route("/get_loads", get(get_loads))
+        .route(
+            "/get_loads",
+            if loads_refused {
+                get(refuse_loads)
+            } else {
+                get(get_loads)
+            },
+        )
         .route("/parse/function_call", post(parse_function_call))
         .route("/parse/reasoning", post(parse_reasoning))
         .route("/policy/explain/{request_id}", get(policy_explain::get))

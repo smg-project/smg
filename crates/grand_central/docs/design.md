@@ -5063,6 +5063,8 @@ gateway.
 
 The list is the controller's. Under the option the gateway's admin routes refuse a worker
 write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.
+It polls no worker's load, so `GET /loads` and its alias `GET /get_loads` answer 409
+`LOADS_CONTROLLER_OWNED` in the same body.
 Its `/readiness` is not ready before the follower has taken the controller's first list whole.
 From then readiness is the registry's answer, also while the controller is away.
 A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does. The task on
