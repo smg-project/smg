@@ -507,7 +507,9 @@ picker is another rule: it tempers the combined score over every row the filters
 load is drawn too (section 3.5).
 
 **`--overlap-decay`.** Where the flag is above zero, the settings write it as the `decay` of
-that stage. A holder's match is then divided by one plus the decay times its backlog. The
+that stage under the tree index. Beside `--cache-index hash` they write none: classic's hash
+decision reads no decay there (`select_worker_hash`), and picks among a boundary's holders by
+expected wait. A holder's match is then divided by one plus the decay times its backlog. The
 backlog is the holder's waiting uncached tokens above the least among the holders that report,
 in blocks, over the request's blocks. It is classic's division, in its order of operations
 (`apply_overlap_decay`, `model_gateway/src/policies/cache_aware.rs`). The holders of the highest

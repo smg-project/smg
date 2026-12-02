@@ -437,6 +437,8 @@ pub enum PolicySettings {
         /// The KV usage of one worker past which affinity is given up.
         overload_token_usage_threshold: f32,
         /// The decay of an overlap score by the worker's waiting prefill.
+        /// The document carries it under the tree index alone: the
+        /// classic hash index reads no decay.
         overlap_decay: f32,
         /// The temperature of the pick. Zero takes the best candidate.
         selection_temperature: f32,

@@ -1320,3 +1320,102 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     let other = engine.place(&keyed).expect("a placement");
     assert_eq!(lists.places(&other), (0, 2), "the key's other pin");
 }
+
+/// A pair's side under a hash index reads the record of sent prefixes at
+/// the view's boundaries. Between two prefills that hold a conversation's
+/// deepest head a turn goes to the one with the least expected wait,
+/// whatever overlap decay the settings name: beside a hash index they
+/// write none. The quick holder waits on 10,000 tokens at 100,000 a
+/// second, a tenth of a second. The slow one waits on 2,000 at 1,000 a
+/// second, two seconds: the shorter backlog, which a decay written into
+/// the stage would rank first.
+///
+/// The classic policy picks among the live holders of the deepest boundary
+/// by expected wait, and reads no decay there (`select_worker_hash` and
+/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+#[tokio::test(start_paused = true)]
+async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
+    use crate::document::{
+        routing_settings::{ModeSettings, PolicySettings, RoutingSettings},
+        spec::IndexKind,
+    };
+    for decay in [0.0, 0.01, 1.0] {
+        let mut prefill = PolicySettings::of_label("cache_aware").expect("a policy of that name");
+        if let PolicySettings::CacheAware {
+            overlap_decay,
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut prefill
+        {
+            *overlap_decay = decay;
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![256];
+        }
+        let settings = RoutingSettings {
+            mode: ModeSettings::PrefillDecode {
+                prefill_policy: Some(prefill),
+                decode_policy: Some(PolicySettings::RoundRobin),
+            },
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings translate");
+        document.generation = 1;
+        let engine = hosted(engine_of(&document));
+        let lists = Lists::of(3, 2);
+        let classes = lists.every();
+        let send = |tokens: &[u32]| {
+            let request = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let mut placement = engine.place(&request).expect("a pair");
+            placement.sent(Side::Prefill);
+            placement.sent(Side::Decode);
+            lists.places(&placement).0
+        };
+        let said: Vec<u32> = (0..4_096).collect();
+        let quick = send(&said);
+        // The same prompt sent while its holder is away: a second prefill
+        // is written at the head.
+        lists.prefills[quick].set_status(WorkerStatus::NotReady);
+        let slow = send(&said);
+        assert_ne!(slow, quick, "a decay of {decay}");
+        lists.prefills[quick].set_status(WorkerStatus::Ready);
+        let reports: HashMap<_, _> = (0..3)
+            .map(|at| {
+                let (queued, rate) = if at == quick {
+                    (10_000, 100_000.0)
+                } else if at == slow {
+                    (2_000, 1_000.0)
+                } else {
+                    (50_000, 1_000.0)
+                };
+                let url = lists.prefills[at].url().to_owned();
+                let mut report = one_rank_load(queued, 0.1, rate);
+                for rank in &mut report.loads {
+                    rank.prefill_throughput = Some(rate);
+                }
+                (url, report)
+            })
+            .collect();
+        let mut channel = None;
+        let feed = TestFeed::attached_to(|loads| channel = loads);
+        feed.publish(&reports);
+        engine.set_loads(channel.expect("the feed's channel"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case holds the task's handle and ends the task"
+        )]
+        let task = tokio::spawn(engine.run());
+        // The task's first step takes the channel and keeps its snapshot.
+        sleep(Duration::from_millis(1)).await;
+        for turn in 0..8 {
+            assert_eq!(send(&said), quick, "a decay of {decay}, turn {turn}");
+        }
+        task.abort();
+    }
+}
