@@ -733,6 +733,9 @@ mod tests {
                 "fixie-ai/turntaking-pretraining-it-multilingual-3c",
                 "meta-llama/Llama-3.1-8B-Instruct",
             ),
+            ("openbmb/MiniCPM5-1B", "openbmb/MiniCPM5-2B"),
+            ("openbmb/MiniCPM5-1B-Base", "openbmb/MiniCPM5-2B-Base"),
+            ("openbmb/MiniCPM5-1B-SFT", "openbmb/MiniCPM5-2B-SFT"),
         ] {
             let format = for_model(group);
             assert!(format.is_some(), "{group}: not in the registry");
