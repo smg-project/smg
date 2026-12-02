@@ -8,6 +8,7 @@ use axum::{body::to_bytes, http::StatusCode, response::Response};
 use serde_json::Value;
 use tokio::time::timeout;
 
+mod classify_grpc_test;
 mod constraint_failure_test;
 mod decisions_grpc_test;
 mod embeddings_grpc_test;
