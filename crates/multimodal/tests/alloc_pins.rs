@@ -1221,3 +1221,96 @@ fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
         "two trims in a row free the shelved batch"
     );
 }
+
+fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
+    match &inputs.encoder_input {
+        EncoderInput::U8 { patches, .. } => patches.as_slice(),
+        _ => None,
+    }
+    .expect("a byte tensor in its own layout")
+}
+
+/// A batch of same-size images that stays bytes takes the storage of the tensor a sent
+/// request returned: against a call that finds none it allocates one buffer less, the
+/// tensor's own at the capacity its pool keeps, and it writes every byte of the storage
+/// it took, which held another image. One image and two, and one image whose batch is
+/// shorter than the pool's smallest class, which that class serves and keeps.
+#[test]
+fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let mut failures = Vec::new();
+    println!(
+        "size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
+    );
+    for (width, height, images, short) in [
+        (640_u32, 480_u32, 1_usize, false),
+        (640, 480, 2, false),
+        (256, 256, 1, true),
+    ] {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        // The same size with another value at every byte.
+        let other = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([
+                255 - (x % 256) as u8,
+                255 - (y % 256) as u8,
+                255 - ((x + y) % 256) as u8,
+            ])
+        }));
+        let list = vec![&image; images];
+        let others = vec![&other; images];
+        let run = || processor.preprocess(&list).expect("preprocess");
+        // Nothing idle in the byte pool for a call to take: the call a host makes on a
+        // period, twice in a row.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        // The bytes a call writes, out of storage of its own that is freed here.
+        let values = pixel_bytes(&run()).to_vec();
+        let tensor = values.len();
+        // The storage the next call takes held the other image: a byte that call leaves
+        // unwritten differs in every build profile.
+        sent(processor.preprocess(&others).expect("preprocess"));
+        let (second, with) = counted(run);
+        let same = pixel_bytes(&second) == values.as_slice();
+        // `second` holds the storage until it drops: the third call finds none.
+        let (third, without) = counted(run);
+        drop((second, third));
+        println!(
+            "{width}x{height}, {images} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if (tensor < buffer_pool::SMALLEST) != short {
+            failures.push(format!(
+                "{width}x{height}, {images}: a tensor of {tensor} bytes is on the other side of \
+                 the pool's smallest class"
+            ));
+        }
+        if !same {
+            failures.push(format!(
+                "{width}x{height}, {images}: the bytes differ on the storage it took"
+            ));
+        }
+        // A batch shorter than the smallest class is kept at that class's capacity.
+        let kept = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
+        if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
+            failures.push(format!(
+                "{width}x{height}, {images}: {} calls and {} bytes with the returned storage, \
+                 {} and {} without: the difference is not the tensor's one buffer of {kept} bytes",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a byte batch does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
+    );
+}

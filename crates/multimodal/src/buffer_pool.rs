@@ -30,14 +30,14 @@
 //! bound holds seven such pairs; at eight runtime threads the steady state
 //! is the in-flight count's worth of them.
 //!
-//! One producer takes its short buffers from the pool too: a decoded JPEG
-//! frame under [`SMALLEST`] is served from the lowest class (`take_kept`),
-//! where a zeroed allocation handed the 192 KiB frame of a 256x256 image 48
-//! fresh pages in every request. Such a frame holds the class's 256 KiB of
-//! capacity while its request runs; the pages past the frame stay untouched.
-//! The lowest class counts its idle buffers on their own, 256 of them at
-//! most, so the short frames of a burst take no room in the bound from the
-//! longer buffers.
+//! Two producers take their short buffers from the pool too: a decoded JPEG
+//! frame and a processor's batch of image bytes under [`SMALLEST`] are served
+//! from the lowest class (`take_kept`), where a zeroed allocation handed the
+//! 192 KiB frame of a 256x256 image 48 fresh pages in every request. Such a
+//! buffer holds the class's 256 KiB of capacity while its request runs; the
+//! pages past its length stay untouched. The lowest class counts its idle
+//! buffers on their own, 256 of them at most, so the short buffers of a burst
+//! take no room in the bound from the longer buffers.
 //!
 //! One pool for the process rather than one per thread: a buffer is taken on
 //! the thread that decodes or preprocesses and comes back from the thread
@@ -72,7 +72,8 @@ use image::DynamicImage;
 use crate::vision::scratch;
 
 /// The shortest buffer the pool serves. A shorter one is allocated as before,
-/// except a decoded JPEG frame, which this lowest class serves and keeps.
+/// except a decoded JPEG frame and a processor's batch of image bytes, which
+/// this lowest class serves and keeps.
 /// The smallest image wire a processor emits per request, a single 336x336
 /// tile in bfloat16 (677,376 bytes), sits in the 1 MiB class above this floor.
 /// The pool keeps at most 64 MiB of idle buffers of this lowest class,
@@ -150,7 +151,8 @@ fn class_capacity(len: usize) -> Option<usize> {
 }
 
 /// The capacity a buffer of `len` bytes will retain. A decoded JPEG frame
-/// under [`SMALLEST`] is the exception: it retains [`SMALLEST`].
+/// or a processor's batch of image bytes under [`SMALLEST`] is the exception:
+/// it retains [`SMALLEST`].
 pub fn allocation_capacity(len: usize) -> usize {
     class_capacity(len).unwrap_or(len)
 }
@@ -185,6 +187,13 @@ fn zeroed(len: usize) -> Result<Vec<u8>, TryReserveError> {
     })
 }
 
+/// An empty buffer with room for `capacity` bytes, or the allocator's refusal.
+fn reserved(capacity: usize) -> Result<Vec<u8>, TryReserveError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(capacity)?;
+    Ok(buf)
+}
+
 impl BufferPool {
     pub(crate) const fn new() -> Self {
         Self {
@@ -206,7 +215,12 @@ impl BufferPool {
     pub(crate) fn take(&self, len: usize) -> Vec<u8> {
         // A refused allocation ends the process, as before.
         let class = class_capacity(len);
-        let Ok(buf) = self.sized(len, class, |len| Ok::<_, Infallible>(vec![0u8; len]));
+        let Ok(buf) = self.sized(
+            len,
+            class,
+            |capacity| Ok::<_, Infallible>(Vec::with_capacity(capacity)),
+            |len| Ok(vec![0u8; len]),
+        );
         buf
     }
 
@@ -217,13 +231,18 @@ impl BufferPool {
     /// idle buffers once it is back, outside [`BOUND`].
     pub(crate) fn take_kept(&self, len: usize) -> Vec<u8> {
         let class = class_capacity(len.max(SMALLEST));
-        let Ok(buf) = self.sized(len, class, |len| Ok::<_, Infallible>(vec![0u8; len]));
+        let Ok(buf) = self.sized(
+            len,
+            class,
+            |capacity| Ok::<_, Infallible>(Vec::with_capacity(capacity)),
+            |len| Ok(vec![0u8; len]),
+        );
         buf
     }
 
     /// [`Self::take`] for a producer that reports a refused allocation.
     pub(crate) fn try_take(&self, len: usize) -> Result<Vec<u8>, TryReserveError> {
-        self.sized(len, class_capacity(len), zeroed)
+        self.sized(len, class_capacity(len), reserved, zeroed)
     }
 
     /// A buffer of `len` zero bytes, for a producer that may leave some of
@@ -245,20 +264,23 @@ impl BufferPool {
     }
 
     /// The buffer of the plain takes: `len` bytes out of `class` (the
-    /// capacity of the class that serves it) or, with none, allocated;
-    /// `fresh` allocates a zeroed one.
+    /// capacity of the class that serves it) or, with none, allocated.
+    /// `fresh` allocates an empty buffer with room for a class, `outside` a
+    /// zeroed one of a length no class serves, as before.
     fn sized<E>(
         &self,
         len: usize,
         class: Option<usize>,
         fresh: impl Fn(usize) -> Result<Vec<u8>, E>,
+        outside: impl Fn(usize) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<u8>, E> {
         let Some(capacity) = class else {
-            return fresh(len);
+            return outside(len);
         };
-        // A fresh buffer is a zeroed allocation of the whole class: the pages
-        // past `len` stay untouched, the ones below it are faulted in by the
-        // producer's first write, once in the buffer's life.
+        // A fresh buffer is a plain allocation of the whole class, cleared
+        // below over `len` alone: the pages past it stay untouched. Asked
+        // zeroed, an allocator that clears a region it hands out again by
+        // giving its pages back has the producer fault each of them in anew.
         let mut buf = match self.kept(capacity) {
             Some(buf) => buf,
             None => fresh(capacity)?,
