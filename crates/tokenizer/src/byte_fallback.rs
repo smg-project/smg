@@ -51,6 +51,11 @@ pub(crate) struct PieceTable {
 
 const WORD_MARKER: char = '\u{2581}';
 
+/// The first byte no UTF-8 character ends with: a character's last byte is
+/// an ASCII byte or a continuation byte, both below it. From it on stand the
+/// lead bytes and the bytes UTF-8 never holds.
+const FIRST_BYTE_NO_CHARACTER_ENDS_WITH: u8 = 0xC0;
+
 impl PieceTable {
     /// `None` unless the decoder is an optional `Replace(U+2581 -> " ")`,
     /// then `ByteFallback` and `Fuse`, then an optional `Strip(" ", 1, 0)`;
@@ -207,13 +212,16 @@ impl PieceTable {
 
     /// Whether the text [`Self::render`] gives ends in a replacement
     /// character whenever `id` is the last of the ids: a piece of text (or a
-    /// kept special token) whose own text ends in one. A byte token answers
+    /// kept special token) whose own text ends in one, or a byte token no
+    /// character ends with: the run it ends is not valid UTF-8 and renders
+    /// as one replacement character per byte. Any other byte token answers
     /// no: what its run renders depends on the run.
     pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         match self.piece(id) {
             Piece::Text => {}
             Piece::Special if !skip_special_tokens => {}
-            Piece::Absent | Piece::Special | Piece::Byte(_) => return false,
+            Piece::Byte(byte) => return byte >= FIRST_BYTE_NO_CHARACTER_ENDS_WITH,
+            Piece::Absent | Piece::Special => return false,
         }
         self.text_of(id).ends_with('\u{FFFD}')
     }
@@ -428,5 +436,48 @@ pub(crate) mod tests {
             PieceTable::build(&tokenizer).is_none(),
             "a byte-level decoder"
         );
+    }
+
+    #[test]
+    fn a_byte_no_character_ends_with_ends_every_window_in_a_replacement_character() {
+        // E6 and EF lead a character and FF stands in none; 97, A5, BF and BD
+        // continue a character and 41 is one: what their run renders depends
+        // on the run.
+        let bytes = [
+            (8, true),
+            (11, true),
+            (14, true),
+            (9, false),
+            (10, false),
+            (12, false),
+            (13, false),
+            (15, false),
+        ];
+        for strip in [false, true] {
+            let tokenizer = synthetic(strip);
+            let table = PieceTable::build(&tokenizer).expect("the shape is the supported one");
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            for (id, ends) in bytes {
+                for skip in [false, true] {
+                    assert_eq!(
+                        table.ends_in_replacement(id, skip),
+                        ends,
+                        "id {id} skip {skip}"
+                    );
+                }
+                if !ends {
+                    continue;
+                }
+                for round in 0..500 {
+                    let mut ids = random_ids(&mut state, round % 9);
+                    ids.push(id);
+                    for skip in [false, true] {
+                        let want = tokenizer.decode(&ids, skip).expect("decode");
+                        assert!(want.ends_with('\u{FFFD}'), "ids {ids:?} skip {skip}");
+                        assert_eq!(table.render(&ids, skip), want, "ids {ids:?} skip {skip}");
+                    }
+                }
+            }
+        }
     }
 }

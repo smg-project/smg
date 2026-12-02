@@ -4,24 +4,36 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::traits::{self, TokenIdType};
+use crate::{
+    sequence::Sequence,
+    traits::{self, TokenIdType},
+};
 
+/// The prompt ids a stream decodes behind: the text of its first token
+/// depends on the tokens before it.
 const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
 
 /// DecodeStream will keep the state necessary to produce individual chunks of
 /// strings given an input stream of token_ids
+///
+/// Each step is the step of a [`Sequence`]: the tokenizer's own incremental
+/// decoder where it has one, else its window step. Both read a window of the
+/// last ids alone, so a run of ids that add no text (special tokens the
+/// stream skips, bytes that never complete a character) costs each id its
+/// own step, not a decode of the run so far.
+///
+/// The decode of the last prompt ids is text already sent: the first token
+/// streams what the decode gains behind it, with the leading space it has
+/// behind the prompt. A character the prompt leaves open streams whole where
+/// the first tokens complete it; no other prompt byte reaches the text.
 pub struct DecodeStream {
-    /// The tokenizer used to decode token_ids
-    tokenizer: Arc<dyn traits::Tokenizer>,
+    /// The incremental decode of the stream, seeded with the end of the
+    /// prompt.
+    sequence: Sequence,
 
-    skip_special_tokens: bool,
-
-    /// A temporary buffer of the necessary token_ids needed
-    /// to produce valid string chunks
+    /// Every id of the stream, the prompt's first: what [`Self::tokens`]
+    /// hands out.
     all_token_ids: Vec<TokenIdType>,
-
-    prefix_offset: usize,
-    read_offset: usize,
 }
 
 impl DecodeStream {
@@ -30,15 +42,16 @@ impl DecodeStream {
         prompt_token_ids: &[TokenIdType],
         skip_special_tokens: bool,
     ) -> Self {
-        let num_input_tokens = prompt_token_ids.len();
-        let prompt_token_ids = prompt_token_ids.to_vec();
+        let context = prompt_token_ids
+            .len()
+            .saturating_sub(INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET);
         Self {
-            tokenizer,
-            skip_special_tokens,
-            all_token_ids: prompt_token_ids,
-            prefix_offset: num_input_tokens
-                .saturating_sub(INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET),
-            read_offset: num_input_tokens,
+            sequence: Sequence::behind_context(
+                tokenizer,
+                prompt_token_ids[context..].to_vec(),
+                skip_special_tokens,
+            ),
+            all_token_ids: prompt_token_ids.to_vec(),
         }
     }
 
@@ -47,34 +60,8 @@ impl DecodeStream {
     #[inline]
     pub fn step(&mut self, id: TokenIdType) -> Result<Option<String>> {
         self.all_token_ids.push(id);
-
-        let prefix_text = self.tokenizer.decode(
-            &self.all_token_ids[self.prefix_offset..self.read_offset],
-            self.skip_special_tokens,
-        )?;
-
-        let new_text = self.tokenizer.decode(
-            &self.all_token_ids[self.prefix_offset..],
-            self.skip_special_tokens,
-        )?;
-
-        if new_text.len() > prefix_text.len() && !new_text.ends_with("�") {
-            // Find the nearest char boundary at or before prefix_text.len()
-            // to avoid panicking on multi-byte UTF-8 sequences
-            let mut split_at = prefix_text.len();
-            while !new_text.is_char_boundary(split_at) && split_at > 0 {
-                split_at -= 1;
-            }
-
-            let new_text = new_text[split_at..].to_string();
-
-            self.prefix_offset = self.read_offset;
-            self.read_offset = self.all_token_ids.len();
-
-            Ok(Some(new_text))
-        } else {
-            Ok(None)
-        }
+        let text = self.sequence.append_token(id)?;
+        Ok((!text.is_empty()).then_some(text))
     }
 
     /// Process multiple tokens at once
@@ -93,28 +80,8 @@ impl DecodeStream {
 
     /// End the stream, returning complete text still held by the decoder.
     pub fn flush(&mut self) -> Result<Option<String>> {
-        if self.read_offset < self.all_token_ids.len() {
-            let mut token_ids = self.all_token_ids[self.read_offset..].to_vec();
-            let mut prefix = String::new();
-            let mut prefix_index = 0;
-            let remaining = self
-                .tokenizer
-                .finish_decode(
-                    &mut token_ids,
-                    &mut prefix,
-                    &mut prefix_index,
-                    self.skip_special_tokens,
-                )?
-                .into_text();
-
-            self.read_offset = self.all_token_ids.len();
-
-            if !remaining.is_empty() {
-                return Ok(Some(remaining));
-            }
-        }
-
-        Ok(None)
+        let remaining = self.sequence.finish()?;
+        Ok((!remaining.is_empty()).then_some(remaining))
     }
 
     /// Get all tokens processed so far

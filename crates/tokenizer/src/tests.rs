@@ -1388,6 +1388,174 @@ fn test_decode_stream_multibyte_char_boundary() {
     assert_eq!(result, Some("\u{1F389}".to_string()));
 }
 
+/// A run of ids that add no text costs a `DecodeStream` each id its own
+/// step. Special tokens the stream skips and bytes that never complete a
+/// character once had the whole run decoded again at every id: 2,000 of them
+/// read two million ids.
+#[test]
+fn decode_stream_steps_a_run_that_adds_no_text_without_reading_the_run_again() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use anyhow::Result;
+
+    use crate::{
+        huggingface::rendered_ids,
+        stream::DecodeStream,
+        traits::{DecodeStep, Encoding, IncrementalDecoder, SpecialTokens},
+        TokenizerTrait,
+    };
+
+    /// The fixture, counting the ids its whole decodes are handed. Every
+    /// step is the fixture's own, whose window renders count themselves.
+    struct Counted {
+        inner: Arc<dyn TokenizerTrait>,
+        decoded: AtomicU64,
+    }
+
+    impl Encoder for Counted {
+        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+            self.inner.encode(input, add_special_tokens)
+        }
+
+        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
+            self.inner.encode_batch(inputs, add_special_tokens)
+        }
+    }
+
+    impl Decoder for Counted {
+        fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+            self.decoded
+                .fetch_add(token_ids.len() as u64, Ordering::Relaxed);
+            self.inner.decode(token_ids, skip_special_tokens)
+        }
+
+        fn finish_decode(
+            &self,
+            ids: &mut Vec<u32>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+        ) -> Result<DecodeStep> {
+            self.inner
+                .finish_decode(ids, prefix, prefix_index, skip_special_tokens)
+        }
+
+        fn decode_step_reporting(
+            &self,
+            token_id: u32,
+            ids: &mut Vec<u32>,
+            prefix: &mut String,
+            prefix_index: &mut usize,
+            skip_special_tokens: bool,
+            eager: bool,
+        ) -> Result<DecodeStep> {
+            self.inner.decode_step_reporting(
+                token_id,
+                ids,
+                prefix,
+                prefix_index,
+                skip_special_tokens,
+                eager,
+            )
+        }
+
+        fn incremental_decoder(
+            &self,
+            skip_special_tokens: bool,
+        ) -> Option<Box<dyn IncrementalDecoder>> {
+            self.inner.incremental_decoder(skip_special_tokens)
+        }
+    }
+
+    impl TokenizerTrait for Counted {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            self.inner.get_special_tokens()
+        }
+        fn token_to_id(&self, token: &str) -> Option<u32> {
+            self.inner.token_to_id(token)
+        }
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            self.inner.id_to_token(id)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let fixture = byte_fallback_full_tokenizer(Vec::new());
+    let (word, invalid, special) = (1u32, 0xFF + 2, 258);
+    for (held, what) in [
+        (special, "skipped special tokens"),
+        (invalid, "bytes of no character"),
+    ] {
+        let mut ids = vec![word];
+        ids.resize(2001, held);
+        ids.push(word);
+        let counted = Arc::new(Counted {
+            inner: fixture.clone(),
+            decoded: AtomicU64::new(0),
+        });
+        let mut stream = DecodeStream::new(counted.clone(), &[], true);
+        let mut text = String::new();
+        let before = rendered_ids();
+        for &id in &ids {
+            text.extend(stream.step(id).unwrap());
+        }
+        let read = counted.decoded.load(Ordering::Relaxed) + rendered_ids() - before;
+        text.extend(stream.flush().unwrap());
+        assert_eq!(
+            text,
+            fixture.decode(&ids, true).unwrap(),
+            "{what}: the whole text"
+        );
+        assert_eq!(stream.tokens(), ids, "{what}: every id is kept");
+        assert!(
+            read <= 4 * ids.len() as u64,
+            "{what}: {read} ids read to step {} ids",
+            ids.len()
+        );
+    }
+}
+
+/// A character of two byte tokens costs the window step two renders: its
+/// lead byte, a byte no character ends with, is held with none. Each such
+/// character once cost three renders, nine ids where six are read.
+#[test]
+fn lead_byte_token_is_held_with_no_window_render() {
+    use crate::huggingface::rendered_ids;
+
+    const CHARACTERS: u64 = 1000;
+    let fixture = byte_fallback_full_tokenizer(Vec::new());
+    let (word, lead, last) = (1u32, 0xC3 + 2, 0xA9 + 2);
+    let mut ids = vec![word];
+    for _ in 0..CHARACTERS {
+        ids.extend([lead, last]);
+    }
+    let mut sequence = crate::sequence::Sequence::new_with_options(fixture.clone(), true);
+    let mut text = String::new();
+    let before = rendered_ids();
+    for &id in &ids {
+        text.push_str(&sequence.append_token(id).unwrap());
+    }
+    let rendered = rendered_ids() - before;
+    text.push_str(&sequence.finish().unwrap());
+    assert_eq!(text, fixture.decode(&ids, true).unwrap());
+    assert_eq!(
+        text.chars().filter(|&c| c == '\u{e9}').count() as u64,
+        CHARACTERS
+    );
+    // The word renders alone and as the first prefix; a character renders
+    // the window it completes (four ids at most) and its own two as the
+    // next prefix.
+    assert!(
+        rendered <= 6 * CHARACTERS + 2,
+        "{rendered} ids rendered to step {CHARACTERS} characters of two byte tokens"
+    );
+}
+
 /// The deltas of a stream through the public `Sequence` API, then its finish:
 /// what a client reads over a whole stream.
 fn sequence_deltas(
@@ -2787,4 +2955,400 @@ fn replacement_tokens_leave_every_step_as_it_was() {
         }
     }
     assert!(compared > 100_000, "{compared} steps compared");
+}
+
+/// The chunks of a [`crate::DecodeStream`] behind `prompt`: one a step, then
+/// the flush; a step that holds its token reads as the empty text.
+fn decode_stream_chunks(
+    tokenizer: &Arc<dyn crate::TokenizerTrait>,
+    prompt: &[u32],
+    steps: &[u32],
+    skip_special_tokens: bool,
+) -> Vec<String> {
+    let mut stream = crate::DecodeStream::new(tokenizer.clone(), prompt, skip_special_tokens);
+    let mut chunks: Vec<String> = steps
+        .iter()
+        .map(|&id| stream.step(id).unwrap().unwrap_or_default())
+        .collect();
+    chunks.push(stream.flush().unwrap().unwrap_or_default());
+    chunks
+}
+
+/// The piece-table fixture as a tokenizer: 1 `<s>`, 4 `▁hello`, 5 `▁world`,
+/// 8 9 10 the bytes of one three-byte character, 14 a byte no character
+/// holds, 15 the byte of `A`.
+fn piece_table_tokenizer(strip: bool) -> Arc<dyn crate::TokenizerTrait> {
+    use crate::byte_fallback::tests::synthetic;
+    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(synthetic(
+        strip,
+    )))
+}
+
+/// The text of the last five prompt ids is prompt text, whatever tokens
+/// spell it: the first token behind it streams its own text, with the
+/// leading space it has behind the prompt and no replacement character of a
+/// prompt byte. A plain seeded `Sequence` keeps the bytes of such a prompt as
+/// text still to come (five ids that begin inside a character, a prompt that
+/// ends inside one) or starts behind whole byte-token characters as at the
+/// start of a text; the stream does neither.
+#[test]
+fn decode_stream_first_token_behind_byte_tokens_of_the_prompt_is_its_own_text() {
+    for strip in [true, false] {
+        let table = piece_table_tokenizer(strip);
+        // A chain the piece table does not render; 259 is ` w`.
+        let extra = if strip {
+            vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})]
+        } else {
+            vec![]
+        };
+        let full = byte_fallback_full_with(extra, &[(" w", 259)]);
+        for skip in [true, false] {
+            for prompt in [
+                // The last five ids begin inside the first character.
+                vec![8, 9, 10, 8, 9, 10],
+                vec![4, 8, 9, 10, 8, 9, 10],
+                // Five ids of whole characters; one character alone; a start
+                // token and a character.
+                vec![8, 9, 10, 15, 15],
+                vec![8, 9, 10],
+                vec![1, 8, 9, 10],
+                // The prompt ends inside a character the stream does not
+                // complete.
+                vec![4, 8, 9],
+            ] {
+                assert_eq!(
+                    decode_stream_chunks(&table, &prompt, &[5], skip),
+                    [" world", ""],
+                    "prompt {prompt:?} strip={strip} skip={skip}"
+                );
+            }
+            for text in ["\u{65e5}\u{65e5}", "\u{e9}\u{65e5}", "\u{1f642}"] {
+                assert_eq!(
+                    decode_stream_chunks(&full, &byte_ids(text), &[259], skip),
+                    [" w", ""],
+                    "prompt {text:?} strip={strip} skip={skip}"
+                );
+            }
+            // A context that renders nothing: the first token starts the text.
+            let first = if strip && skip { "world" } else { " world" };
+            assert_eq!(
+                decode_stream_chunks(&table, &[1, 1, 1, 1, 1], &[5, 4], skip),
+                [first, " hello", ""],
+                "start tokens alone strip={strip} skip={skip}"
+            );
+        }
+    }
+}
+
+/// Where generated bytes join the bytes of the prompt, the stream is the
+/// window step and not the two decodes it once made. Behind five prompt ids
+/// that begin inside a character the run is lost, and each byte is its
+/// replacement character as it comes (the text is the same, sent earlier). A
+/// first id that completes the character a prompt ends in sends that
+/// character, which once was dropped with part of the next text. A byte no
+/// character holds behind whole byte-token characters of the prompt sends
+/// its own replacement character, not those of the prompt's bytes.
+#[test]
+fn decode_stream_bytes_behind_prompt_bytes_stream_by_the_window_step() {
+    for strip in [true, false] {
+        let table = piece_table_tokenizer(strip);
+        for skip in [true, false] {
+            assert_eq!(
+                decode_stream_chunks(&table, &[8, 9, 10, 8, 9, 10], &[8, 9, 10, 5], skip),
+                ["\u{FFFD}", "\u{FFFD}", "\u{FFFD}", " world", ""],
+                "strip={strip} skip={skip}"
+            );
+            assert_eq!(
+                decode_stream_chunks(&table, &[4, 8, 9], &[10, 5], skip),
+                ["\u{65e5}", " world", ""],
+                "strip={strip} skip={skip}"
+            );
+            assert_eq!(
+                decode_stream_chunks(&table, &[8, 9, 10, 15, 15], &[14, 5], skip),
+                ["", "\u{FFFD} world", ""],
+                "strip={strip} skip={skip}"
+            );
+        }
+    }
+}
+
+/// A prompt of byte tokens alone that ends inside a character leaves that
+/// character open, not lost: the ids that complete it send it, and the
+/// characters behind it stream as they do behind any other text. A whole
+/// character of the prompt ahead of the open one stays prompt text. Bytes
+/// that fail to complete the open character send their own replacement
+/// characters alone, with the next text, as behind a byte no character
+/// holds at the end of the prompt.
+#[test]
+fn decode_stream_completes_the_character_a_prompt_of_bytes_alone_leaves_open() {
+    for strip in [true, false] {
+        let table = piece_table_tokenizer(strip);
+        for skip in [true, false] {
+            let rows: [(&[u32], &[u32], &[&str]); 6] = [
+                (
+                    &[8, 9],
+                    &[10, 8, 9, 10, 8, 9, 10, 5],
+                    &[
+                        "\u{65e5}", "", "", "\u{65e5}", "", "", "\u{65e5}", " world", "",
+                    ],
+                ),
+                (&[8], &[9, 10, 5], &["", "\u{65e5}", " world", ""]),
+                (&[8, 9, 10, 8, 9], &[10, 5], &["\u{65e5}", " world", ""]),
+                (&[8, 9], &[14, 5], &["", "\u{FFFD} world", ""]),
+                (&[8, 9], &[5], &[" world", ""]),
+                (
+                    &[8, 9, 10, 15, 14],
+                    &[15, 15, 5],
+                    &["", "", "\u{FFFD}\u{FFFD} world", ""],
+                ),
+            ];
+            for (prompt, steps, want) in rows {
+                assert_eq!(
+                    decode_stream_chunks(&table, prompt, steps, skip),
+                    want,
+                    "prompt {prompt:?} steps {steps:?} strip={strip} skip={skip}"
+                );
+            }
+        }
+    }
+}
+
+/// The ids that complete a character the prompt leaves open leave no byte of
+/// it alone in the window: the byte-token characters behind it stream whole,
+/// behind a text token of the prompt, behind a whole byte-token character of
+/// it and behind a piece that ends in a literal replacement character.
+#[test]
+fn decode_stream_streams_byte_characters_behind_a_character_the_prompt_left_open() {
+    for strip in [true, false] {
+        let table = piece_table_tokenizer(strip);
+        for skip in [true, false] {
+            let rows: [(&[u32], &[u32], &[&str]); 3] = [
+                (
+                    &[4, 8, 9],
+                    &[10, 8, 9, 10, 5],
+                    &["\u{65e5}", "", "", "\u{65e5}", " world", ""],
+                ),
+                (
+                    &[4, 8, 9, 10, 8],
+                    &[9, 10, 5],
+                    &["", "\u{65e5}", " world", ""],
+                ),
+                (
+                    &[16, 8, 9],
+                    &[10, 8, 9, 10, 5],
+                    &["\u{65e5}", "", "", "\u{65e5}", " world", ""],
+                ),
+            ];
+            for (prompt, steps, want) in rows {
+                assert_eq!(
+                    decode_stream_chunks(&table, prompt, steps, skip),
+                    want,
+                    "prompt {prompt:?} steps {steps:?} strip={strip} skip={skip}"
+                );
+            }
+        }
+    }
+}
+
+/// The open character of the prompt stands pending in the window of the
+/// sequence itself, so a tokenizer that keeps the default step of the trait
+/// completes it as well. Its ids are bytes here, and a text that is no UTF-8
+/// renders one replacement character an id.
+#[test]
+fn decode_stream_completes_the_open_character_of_the_prompt_behind_the_default_step() {
+    struct ByteIds(crate::traits::SpecialTokens);
+
+    impl Encoder for ByteIds {
+        fn encode(&self, _input: &str, _add: bool) -> anyhow::Result<crate::traits::Encoding> {
+            Ok(crate::traits::Encoding::Plain(vec![]))
+        }
+        fn encode_batch(
+            &self,
+            inputs: &[&str],
+            add: bool,
+        ) -> anyhow::Result<Vec<crate::traits::Encoding>> {
+            inputs.iter().map(|text| self.encode(text, add)).collect()
+        }
+    }
+
+    impl Decoder for ByteIds {
+        fn decode(&self, ids: &[u32], _skip: bool) -> anyhow::Result<String> {
+            let bytes: Vec<u8> = ids.iter().map(|&id| id as u8).collect();
+            Ok(String::from_utf8(bytes).unwrap_or_else(|_| "\u{FFFD}".repeat(ids.len())))
+        }
+    }
+
+    impl crate::traits::Tokenizer for ByteIds {
+        fn vocab_size(&self) -> usize {
+            256
+        }
+        fn get_special_tokens(&self) -> &crate::traits::SpecialTokens {
+            &self.0
+        }
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            None
+        }
+        fn id_to_token(&self, _id: u32) -> Option<String> {
+            None
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(ByteIds(crate::traits::SpecialTokens::default()));
+    assert!(tokenizer.incremental_decoder(false).is_none());
+    assert_eq!(
+        decode_stream_chunks(&tokenizer, &[0x68, 0xe6, 0x97], &[0xa5, 0x21], false),
+        ["\u{65e5}", "!", ""]
+    );
+    assert_eq!(
+        decode_stream_chunks(
+            &tokenizer,
+            &[0xe6, 0x97],
+            &[0xa5, 0xe6, 0x97, 0xa5, 0x21],
+            false
+        ),
+        ["\u{65e5}", "", "", "\u{65e5}", "!", ""]
+    );
+}
+
+/// A literal replacement character the generated bytes complete is a
+/// character of the stream, not a replacement character the prompt text
+/// held for its open bytes: the stream sends it with the next text, behind
+/// one open byte and behind two. Open bytes that stay lost send nothing
+/// again.
+#[test]
+fn decode_stream_completes_a_literal_replacement_character_the_prompt_left_open() {
+    for strip in [true, false] {
+        let table = piece_table_tokenizer(strip);
+        for skip in [true, false] {
+            let rows: [(&[u32], &[u32], &[&str]); 5] = [
+                (&[4, 11, 12], &[13, 5], &["", "\u{FFFD} world", ""]),
+                (&[4, 11], &[12, 13, 5], &["", "", "\u{FFFD} world", ""]),
+                (&[11, 12], &[13, 5], &["", "\u{FFFD} world", ""]),
+                (&[4, 11, 12], &[5], &[" world", ""]),
+                (&[4, 11], &[5], &[" world", ""]),
+            ];
+            for (prompt, steps, want) in rows {
+                assert_eq!(
+                    decode_stream_chunks(&table, prompt, steps, skip),
+                    want,
+                    "prompt {prompt:?} steps {steps:?} strip={strip} skip={skip}"
+                );
+            }
+        }
+    }
+}
+
+/// An id that renders nothing behind the open bytes of the prompt (a special
+/// token the stream skips) leaves them pending all the same: the id that
+/// completes the character sends it, and the characters behind it stream
+/// whole.
+#[test]
+fn decode_stream_keeps_the_open_character_pending_behind_an_id_that_renders_nothing() {
+    for strip in [true, false] {
+        let table = piece_table_tokenizer(strip);
+        assert_eq!(
+            decode_stream_chunks(&table, &[8, 9, 1], &[10, 8, 9, 10, 8, 9, 10, 5], true),
+            ["\u{65e5}", "", "", "\u{65e5}", "", "", "\u{65e5}", " world", ""],
+            "strip={strip}"
+        );
+    }
+}
+
+/// The byte-level fixture as a tokenizer that decodes with a decoder of its
+/// own, and the id of a token of it.
+fn own_decoder_tokenizer() -> (Arc<dyn crate::TokenizerTrait>, impl Fn(&str) -> u32) {
+    use crate::byte_level::tests::byte_level_tokenizer;
+    let fixture = byte_level_tokenizer();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(fixture.clone()));
+    assert!(tokenizer.incremental_decoder(false).is_some());
+    (tokenizer, move |token: &str| {
+        fixture.token_to_id(token).unwrap()
+    })
+}
+
+/// A tokenizer's own decoder keeps back what the last prompt ids leave
+/// unfinished: the bytes of an open character, a byte no character holds, a
+/// literal replacement character. The decode of the prompt rendered them,
+/// so the stream sends nothing of them: not ahead of the first token, not
+/// behind bytes that fail to complete the character, not at a flush behind
+/// a token it skips.
+#[test]
+fn decode_stream_sends_nothing_of_what_its_own_decoder_keeps_of_the_prompt() {
+    use crate::byte_level::tests::{byte_token, SPECIAL};
+    let (tokenizer, id) = own_decoder_tokenizer();
+    let byte = |value: u8| id(&byte_token(value));
+    let (hello, world, special) = (id("hello"), id("\u{120}world"), id(SPECIAL));
+    // Two bytes of a three-byte character and of a four-byte one, a byte no
+    // character holds, a literal replacement character.
+    let open = [hello, byte(0xe6), byte(0x97)];
+    let open_four = [hello, byte(0xf0), byte(0x9f)];
+    let lost = [hello, byte(0xa5)];
+    let literal = [hello, id("\u{ef}\u{bf}\u{bd}")];
+    // A byte no character holds ahead of the bytes of an open character.
+    let lost_open = [hello, byte(0xa5), byte(0xe6), byte(0x97)];
+    for skip in [true, false] {
+        for prompt in [&open[..], &lost[..], &literal[..]] {
+            assert_eq!(
+                decode_stream_chunks(&tokenizer, prompt, &[world], skip),
+                [" world", ""],
+                "prompt {prompt:?} skip={skip}"
+            );
+        }
+        // Bytes that do not complete the open character.
+        assert_eq!(
+            decode_stream_chunks(&tokenizer, &open, &[byte(0xff), world], skip),
+            ["", "\u{FFFD} world", ""],
+            "skip={skip}"
+        );
+        assert_eq!(
+            decode_stream_chunks(&tokenizer, &open_four, &[byte(0x99), world], skip),
+            ["", " world", ""],
+            "skip={skip}"
+        );
+    }
+    for prompt in [&open[..], &lost[..], &literal[..], &lost_open[..]] {
+        assert_eq!(
+            decode_stream_chunks(&tokenizer, prompt, &[special], true),
+            ["", ""],
+            "prompt {prompt:?}"
+        );
+    }
+}
+
+/// A first token that completes the character the prompt ends in sends that
+/// character behind a tokenizer's own decoder as well: once it was dropped.
+/// A byte no character holds ahead of it in the prompt is not sent again.
+#[test]
+fn decode_stream_completes_the_open_character_of_the_prompt_behind_its_own_decoder() {
+    use crate::byte_level::tests::byte_token;
+    let (tokenizer, id) = own_decoder_tokenizer();
+    let byte = |value: u8| id(&byte_token(value));
+    let open = [id("hello"), byte(0xe6), byte(0x97)];
+    let lost_open = [id("hello"), byte(0xa5), byte(0xe6), byte(0x97)];
+    for skip in [true, false] {
+        for prompt in [&open[..], &lost_open[..]] {
+            assert_eq!(
+                decode_stream_chunks(&tokenizer, prompt, &[byte(0xa5), id("\u{120}world")], skip),
+                ["\u{65e5}", " world", ""],
+                "prompt {prompt:?} skip={skip}"
+            );
+        }
+        // A character that shares its first byte with the replacement
+        // character: the sent text leaves by characters, not by bytes.
+        assert_eq!(
+            decode_stream_chunks(
+                &tokenizer,
+                &[id("hello"), byte(0xef), byte(0xbc)],
+                &[byte(0x81), id("\u{120}world")],
+                skip
+            ),
+            ["\u{ff01}", " world", ""],
+            "skip={skip}"
+        );
+    }
 }

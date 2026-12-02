@@ -1716,10 +1716,11 @@ impl HuggingFaceTokenizer {
     }
 
     /// Whether a window's text ends in a replacement character whenever `id`
-    /// is its last id: a token whose own text ends in one, by the table the
-    /// window renders from. A vocabulary without a table answers no (its
-    /// decoder chain decides what a token's text becomes), and so does a
-    /// byte token (what its run renders depends on the run).
+    /// is its last id: a token whose own text ends in one or a byte token no
+    /// character ends with, by the table the window renders from. A
+    /// vocabulary without a table answers no (its decoder chain decides what
+    /// a token's text becomes), and so does a byte token a character can end
+    /// with (what its run renders depends on the run).
     fn ends_window_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
         if let Some(table) = &self.pieces {
             return table.ends_in_replacement(id, skip_special_tokens);
@@ -2748,8 +2749,9 @@ impl HuggingFaceTokenizer {
                 && self.ends_window_in_replacement(id, skip_special_tokens)
                 && !step_renders_every_token()
             {
-                // The token's own text ends in a replacement character, so
-                // the window's text ends in one with it: the full step
+                // The token's own text ends in a replacement character, or
+                // it is a byte no character ends with (its run cannot be
+                // valid), so the window's text ends in one with it: the full step
                 // renders the window, holds it as a possibly incomplete
                 // character and returns with the id taken and nothing else
                 // changed. Taken here without the render, a run of such
