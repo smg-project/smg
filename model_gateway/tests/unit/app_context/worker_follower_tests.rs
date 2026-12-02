@@ -1037,6 +1037,12 @@ fn matching_the_tenant(tenant: &str) -> String {
     )
 }
 
+/// A spec whose first binding is scoped to the decode phase and names a
+/// shadow by one profile, with a binding behind it that takes every
+/// request. A gateway asks a single request at the `single` phase alone, so
+/// it would load that shadow and never run it.
+const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n  beside:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\", phase: [decode]}\n  profile: default\n  shadow: beside\n- match: {model: \"*\"}\n  profile: default\n";
+
 /// A pushed spec is checked over the table the start checks its own spec
 /// over (`RouterConfig::stage_table`). So a spec that matches by a tenant
 /// is taken from a push as a start takes it: this gateway states every
@@ -1045,6 +1051,10 @@ fn matching_the_tenant(tenant: &str) -> String {
 /// resolves to is refused as a start refuses it, by the table's judge. The
 /// controller holds the gateway's words, and the spec before stands. The
 /// answer is one over the stock table and over a host's own.
+///
+/// A spec whose shadow by one profile stands outside the `single` phase is
+/// refused the same, in the words a start refuses it by: the table's judge
+/// says them at a push too.
 ///
 /// A judge the host's table brought stays ahead of the gateway's: a pushed
 /// spec it refuses is refused in the host's words, and the gateway's own
@@ -1136,6 +1146,22 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         assert_eq!(
             refusal,
             "bindings[0].match.tenant = header:acme is not a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`"
+        );
+        assert_eq!(in_force(&app), standing);
+
+        // A shadow by one profile outside the `single` phase: this gateway
+        // would load it and never run it. Its start refuses such a spec,
+        // and the judge of its table refuses the push in the same words.
+        std::fs::write(file.path(), SHADOW_OUTSIDE_THE_SINGLE_PHASE)
+            .expect("the spec with the shadow is written");
+        let shadows = |acks: &[GatewayAckRow]| match acks {
+            [row] if !row.accepted && row.error.contains("shadow") => Some(row.error.clone()),
+            _ => None,
+        };
+        let refusal = acks_the_controller_holds(control, "the shadow's refusal", shadows).await;
+        assert_eq!(
+            refusal,
+            "bindings[0].shadow: a shadow outside the single phase is not in this build"
         );
         assert_eq!(in_force(&app), standing);
 

@@ -331,7 +331,7 @@ impl RouterConfig {
     /// one, with the gateway's five words. It lends its ring, asks the
     /// engine by its placing calls alone and holds a binding's requests to
     /// its labels ([`Self::hosted_stages`]), it states a request's caller,
-    /// and it judges a caller's match.
+    /// and it judges a caller's match and a shadow's phase.
     ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). It states
@@ -341,11 +341,15 @@ impl RouterConfig {
     /// its `match.priority` and a canary's `tenants` are checked over the
     /// two.
     ///
-    /// The table's judge refuses a binding that matches by a caller no
-    /// request of this gateway has, ahead of the document's own check
-    /// (`callers_matched`). It rides the table, so it is asked at every
-    /// check over it. A judge that `own` brought stays and is asked first,
-    /// and the gateway's behind it ([`StageRegistry::judged_also_by`]).
+    /// The table's judge refuses two things ahead of the document's own
+    /// check. One is a binding that matches by a caller no request of this
+    /// gateway has (`callers_matched`). The other is a shadow by one
+    /// profile that this gateway would load and never run: it asks a single
+    /// request at the `single` phase alone ([`PolicySpec::shadows_run`]).
+    /// The judge rides the table, so it is asked at every check over it: a
+    /// spec a controller pushes is refused as a start's is. A judge that
+    /// `own` brought stays and is asked first, and the gateway's behind it
+    /// ([`StageRegistry::judged_also_by`]).
     ///
     /// Every table this process checks a document over is made here: the
     /// start's, the one the maker of later specs keeps, the one a
@@ -362,7 +366,10 @@ impl RouterConfig {
         } else {
             stages
         };
-        stages.judged_also_by(move |document| Self::callers_matched(document, trusted, scheduler))
+        stages.judged_also_by(move |document| {
+            Self::callers_matched(document, trusted, scheduler)?;
+            document.shadows_run()
+        })
     }
 
     /// Validates the document over `stages`, with the gateway's own
@@ -377,12 +384,15 @@ impl RouterConfig {
     /// the pair's first decision and beside its decode decided again. The
     /// shadow of a single request's binding whose phase list is not empty
     /// and leaves out `single` would load and never run, and it is refused
-    /// as not in this build ([`PolicySpec::shadows_run`]).
+    /// as not in this build ([`PolicySpec::shadows_run`]). That check is
+    /// made here over any table, behind the document's own.
     ///
-    /// Over a table of [`Self::stage_table`] a binding that matches by a
+    /// Over a table of [`Self::stage_table`] the table's judge speaks ahead
+    /// of the document's own check. It refuses a binding that matches by a
     /// caller no request of this gateway has, or whose canary lists such a
-    /// tenant, is refused ahead of the document's own check, by the
-    /// field's path, its value and the reason: the table's judge says so.
+    /// tenant, by the field's path, its value and the reason. It refuses
+    /// such a shadow too. So a document that holds that shadow and a fault
+    /// of the document's own check is refused there by its shadow.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
@@ -715,6 +725,10 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/callers.rs"]
 mod callers;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/shadows.rs"]
+mod shadows;
 
 #[cfg(test)]
 mod tests {

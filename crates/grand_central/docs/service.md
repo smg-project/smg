@@ -316,7 +316,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - At its shutdown the gateway leaves the service behind its drain. It ends its reader and its link and waits for both, so the service reads the session's end then.
 - A pushed spec also rules how the gateway pairs and whether its routes shed: its `plans.pd-pair.pairing` and its bindings' `shed_when_all_vetoed`. Where the bindings differ on the shed word, the routes steer.
 - A pushed `view.block_size` moves the page of the trees the gateway lends its engine. A push of another size lets go of every such tree, token and string, and each model starts from an empty tree. A spec of the size in force moves nothing.
-- A pushed spec's shadow profile on a single request's binding, where the match leaves the `single` phase out, is loaded and never runs. A gateway's start refuses such a spec, and a push does not.
+- A pushed spec's shadow profile on a single request's binding, where the match leaves the `single` phase out, would be loaded and never run. The gateway refuses that push in the words its start refuses such a spec by.
+- Behind a refused push the gateway's own engine keeps the spec it ran, and the service decides under the new one, until it pushes a spec the gateway takes. The service logs the refusal, and its spec read call lists it.
 - A pushed spec with a binding that lists labels (`match.labels`) is taken: the gateway holds labels.
 - Under such a spec the service holds a request the gateway asks it for to the labels. The gateway's own engine holds one it decides itself.
 - A push that changes a model's `index` entry lets go of that model's trees of the old size or cadence. The model starts from an empty tree. Another model that keeps the old numbers keeps its trees.
@@ -375,7 +376,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 **`Session`.**
 
-- Start with `Hello` naming the caller and a protocol range containing 1 or 2.
+- Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 - `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none. It leaves needs and hashing unset.
 - A new session replaces the earlier one for that gateway. Hello can restore vetoes.
 - The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. A session welcomed ahead of the spec's bytes is pushed them when they arrive. It waits for no `SpecAck`.
