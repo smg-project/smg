@@ -831,10 +831,12 @@ fn an_allowed_entry_is_prefixed_only_where_a_member_alone_holds_its_name() {
         ("first_member", "functions.first_member"),
         ("passed_member", "functions.passed_member"),
     ];
-    // The eight names alone make a list that searches the members; with nine
-    // more names nothing declares, the list holds 17 names and reads the
-    // members once for all of them.
-    for padding in [0, 9] {
+    // The eight names alone make a list that searches the members. With more
+    // names nothing declares, the list reads the members once: nine more ask
+    // 14 names no bare declaration holds, compared one by one; twelve ask 17,
+    // one found through the set and the last two members one by one; twenty
+    // ask 25, and the members run out while the set still holds them.
+    for padding in [0, 9, 12, 20] {
         let padded = (0..padding).map(|index| format!("undeclared_{index}"));
         let asked: Vec<String> = ENTRIES
             .iter()
