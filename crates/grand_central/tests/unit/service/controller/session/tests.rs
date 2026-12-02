@@ -62,7 +62,7 @@ use crate::{
             self, completed::Class, controller_frame, gateway_frame::Frame,
             grand_central_client::GrandCentralClient,
         },
-        protocol::frame_ranges::VETOES_MAX,
+        protocol::{frame_ranges::VETOES_MAX, PAGE_NAMED},
     },
     store::{LeaseState, LookOutcome, MemoryStore},
     tracking::lease::LeaseId,
@@ -1364,6 +1364,71 @@ async fn a_new_leader_restores_the_leases_its_gateways_pages_list_ahead_of_its_w
     assert_eq!(load(), 2);
 }
 
+/// A stream that is let go once its pages are restored, ahead of its
+/// `Welcome`, leaves those leases on file: its gateway's dial read no
+/// welcome inside its wait. The gateway's next hello pages the same leases.
+/// Its `Welcome` counts them as held, and each still books its worker
+/// once.
+#[tokio::test]
+async fn a_stream_let_go_ahead_of_its_welcome_leaves_its_restored_leases_for_the_next_hello() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let pages = || {
+        let said = |id: u64| proto::LeaseAssertion {
+            worker_id: served.0,
+            dispatched: true,
+            ..single(id)
+        };
+        paged(0, vec![said(1), said(2)], true)
+    };
+    let load = || objects.object_of(served).expect("its object").load();
+    let state =
+        |id: u64| MemoryStore::get(&bed.store, gateway, LeaseId(id)).map(|record| record.state);
+    let on_file = || {
+        [1, 2]
+            .into_iter()
+            .all(|id| matches!(state(id), Some(LeaseState::Dispatched { .. })))
+    };
+
+    // The first stream reads no frame: its gateway's wait for the welcome
+    // ran out, and it lets the stream go behind the restore.
+    let gone = open(bed.addr).await;
+    gone.send(counting(2)).await;
+    gone.send(pages()).await;
+    let restored = async {
+        while !on_file() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), restored)
+        .await
+        .expect("the pages are restored");
+    drop(gone);
+
+    let mut session = open(bed.addr).await;
+    session.send(counting(2)).await;
+    session.send(pages()).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (2, 0));
+    assert!(on_file(), "the leases stand as the first stream left them");
+    assert_eq!(load(), 2, "each lease books its worker once");
+    assert_eq!(MemoryStore::live(&bed.store, gateway), 2);
+}
+
 /// What ends a stream that owes its pages: a frame of another kind, a
 /// wait past the deadline, a `Hello` that counts past the bound, a page
 /// that reads wrong and a floor above the term on a page. None makes a
@@ -1431,6 +1496,11 @@ async fn a_stream_that_owes_its_pages_is_ended_by_name_and_restores_nothing() {
             session.send(frame).await;
         }
         assert_eq!(session.status().await, (code, why.to_owned()));
+        // The page that reads wrong alone is refused in words that begin
+        // with the page's name: a link tells a refusal of its pages from
+        // one behind them by that word.
+        let named = why.starts_with(PAGE_NAMED);
+        assert_eq!(named, code == Code::InvalidArgument, "{why}");
         assert!(!bed.present(Instant::now()), "{why}");
         assert_eq!(MemoryStore::live(&bed.store, gateway), 0, "{why}");
     }

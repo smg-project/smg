@@ -1544,12 +1544,13 @@ pub struct Constraints<'a> {
     /// session of protocol 2 or later, the placing call's
     /// (`InProcess::place_asked`) and a handle's own ask
     /// (`DecisionGuard::asked`): the controller issues the prefill alone.
-    /// Over a session of protocol 1 the frame states none, and the
-    /// controller issues both sides at the first ask. The decode is asked
-    /// again over the link by a call that waits: the placing call's two
-    /// halves (`Placement::decode_asked`, then `decode_placed`), or a
-    /// handle's own call (`DecisionGuard::asked_decode`). The engine's own
-    /// call on a linked handle answers that the side was not chosen.
+    /// Over a session welcomed on a version the hello did not offer the
+    /// frame states none, and the controller issues both sides at the
+    /// first ask. The decode is asked again over the link by a call that
+    /// waits: the placing call's two halves (`Placement::decode_asked`,
+    /// then `decode_placed`), or a handle's own call
+    /// (`DecisionGuard::asked_decode`). The engine's own call on a linked
+    /// handle answers that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that

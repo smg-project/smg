@@ -69,13 +69,16 @@ use crate::{
         decision::{Target, Targets},
         view::{fingerprint, Session, WorkerId},
     },
-    service::{proto, protocol::frame_ranges::MAX_REQUEST_ID},
+    service::{
+        proto,
+        protocol::{
+            frame_ranges::{HELLO_LEASES, MAX_REQUEST_ID},
+            PAGED_FROM, PAGE_NAMED,
+        },
+    },
     store::{GatewayId, Hand, LeaseRecord, LeaseState, Listed, MemoryStore, PickRecord},
     tracking::lease::{Dispatch, Lease, LeaseId, LeaseKind, ReleaseReason, Said, DISPATCH_TTL},
 };
-
-/// The first protocol version whose sessions take pages.
-const PAGED_FROM: u32 = 3;
 
 /// The leases a `Hello` counts at most: twice the decisions a gateway's
 /// decide streams hold unanswered at once. No store bounds a gateway's
@@ -84,6 +87,9 @@ const PAGED_FROM: u32 = 3;
 /// many pins at most: a pin is kept nowhere, and its bound ends the pages
 /// a stream can owe.
 pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
+
+// A link lists its leases up to the bound the two sides hold alike.
+const _: () = assert!(LEASES_MAX == HELLO_LEASES);
 
 /// The leases one step of a restore lays ([`Pages::steps`]): the session
 /// lets its thread go between two steps.
@@ -159,7 +165,9 @@ impl Pages {
     ///
     /// The page lists past the `Hello`'s counts, lists nothing and is not
     /// the last, or holds an assertion that reads wrong: nothing of it is
-    /// kept.
+    /// kept. Each such status is `INVALID_ARGUMENT` in words that begin
+    /// with the page's name ([`PAGE_NAMED`]): a link tells a refusal of its
+    /// pages by them.
     pub(crate) fn page(&mut self, page: &proto::HelloPage) -> Result<(), Status> {
         let more = |held: u32, listed: usize| {
             held.saturating_add(u32::try_from(listed).unwrap_or(u32::MAX))
@@ -170,14 +178,14 @@ impl Pages {
         );
         if listed.0 > self.counted.0 || listed.1 > self.counted.1 {
             return Err(Status::invalid_argument(format!(
-                "HelloPage lists past its Hello's counts: {} leases of {} and {} pins of {}",
+                "{PAGE_NAMED} lists past its Hello's counts: {} leases of {} and {} pins of {}",
                 listed.0, self.counted.0, listed.1, self.counted.1
             )));
         }
         if listed == self.listed && !page.last {
-            return Err(Status::invalid_argument(
-                "HelloPage lists no lease and no pin and is not the last",
-            ));
+            return Err(Status::invalid_argument(format!(
+                "{PAGE_NAMED} lists no lease and no pin and is not the last"
+            )));
         }
         let mut singles = Vec::with_capacity(page.leases.len());
         for (at, said) in page.leases.iter().enumerate() {
@@ -204,7 +212,7 @@ impl Pages {
 /// list. `None` for a lease this build reads and does not restore.
 fn asserted(at: usize, said: &proto::LeaseAssertion) -> Result<Option<Asserted>, Status> {
     let wrong = |field: &str, why: &str| {
-        Status::invalid_argument(format!("HelloPage.leases[{at}].{field} {why}"))
+        Status::invalid_argument(format!("{PAGE_NAMED}.leases[{at}].{field} {why}"))
     };
     let none = "names none this version knows";
     let Some(lease) = said.lease.as_ref() else {

@@ -1,10 +1,12 @@
+// The leases a link holds for its host, and the pages its hello sends.
+mod leases;
+
 use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 
-use prost::Message as _;
 use tokio::time::{advance, timeout};
 
 use super::*;
@@ -77,8 +79,17 @@ impl Peer {
     }
 
     /// Opens the next session of `link` as a redial does past its
-    /// dial, and holds the controller's ends of it.
+    /// dial, and holds the controller's ends of it. The replica's `Leader`
+    /// answer offers the version its welcome picks.
     fn session(link: Link, endpoint: Endpoint, told: Welcome) -> Self {
+        let offered = told.protocol;
+        Self::offered(link, endpoint, told, offered)
+    }
+
+    /// As [`Self::session`], at a replica whose `Leader` answer offers the
+    /// protocol version `offered` as its newest, whatever its welcome
+    /// picks: behind one address the two can be replicas of two builds.
+    pub(crate) fn offered(link: Link, endpoint: Endpoint, told: Welcome, offered: u32) -> Self {
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (controller, session) = mpsc::unbounded_channel();
@@ -86,7 +97,7 @@ impl Peer {
         let shared = &link.shared;
         let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
         let number = seat.session;
-        let first = shared.hello(GATEWAY, floor);
+        let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
         let readers = shared
@@ -1006,7 +1017,7 @@ async fn a_closed_queue_leaves_the_end_to_its_reader() {
         assert!(matches!(
             peer.link.ended().as_deref(),
             Some(Error::Status(status))
-                if status.code() == tonic::Code::Unavailable
+                if status.code() == Code::Unavailable
                     && status.message() == "the stream was reset"
         ));
     }
@@ -1070,10 +1081,10 @@ async fn check_end(session: bool, closed: Option<bool>) {
     let said = match (session, closed, &*ended) {
         (_, Some(clean), Error::Status(status)) => {
             let (code, message) = match (clean, session) {
-                (true, true) => (tonic::Code::Ok, SESSION_ENDED),
-                (true, false) => (tonic::Code::Ok, DECIDE_ENDED),
-                (false, true) => (tonic::Code::Unavailable, "session ended"),
-                (false, false) => (tonic::Code::Unavailable, "decide ended"),
+                (true, true) => (Code::Ok, SESSION_ENDED),
+                (true, false) => (Code::Ok, DECIDE_ENDED),
+                (false, true) => (Code::Unavailable, "session ended"),
+                (false, false) => (Code::Unavailable, "decide ended"),
             };
             status.code() == code && status.message() == message
         }
@@ -1694,12 +1705,21 @@ fn veto_frame(worker: u64, kind: gateway_veto::Kind, for_micros: u32) -> gateway
 /// past its dial, and answers its seat beside the frames it sends: its
 /// hello first, then its queue.
 fn opening(link: &Link) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
+    opening_under(link, 0)
+}
+
+/// [`opening`] at a replica whose `Leader` answer offers the protocol
+/// version `offered` as its newest.
+fn opening_under(
+    link: &Link,
+    offered: u32,
+) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (request, _) = mpsc::unbounded_channel();
     let endpoint = Endpoint::from_static(NOWHERE);
     let shared = &link.shared;
     let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
-    let first = shared.hello(GATEWAY, floor);
+    let first = shared.hello(GATEWAY, floor, offered);
     let frames = Box::pin(shared.session_frames(seat.session, first, reports));
     (seat, frames)
 }
