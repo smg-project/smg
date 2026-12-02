@@ -674,9 +674,14 @@ impl StageRegistry {
     /// host that reads the sources by the model states no key for that
     /// model, and the rule would pin nothing.
     ///
-    /// The standalone controller does not say the word. Each client states
-    /// its frame's key, and the controller cannot say that the key was
-    /// read off the request's own binding.
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the key its
+    /// client's frame states, and the controller derives none. So the word
+    /// is each client's to keep. `InProcess::place_asked` keeps it: the
+    /// call reads a frame's key off the binding that takes the request. A
+    /// client that reads the sources by the model states no key for a
+    /// model whose first binding asks such a fact, and the controller pins
+    /// no request of that model.
     ///
     /// [`AppliedSpec::key_sources_of`]: crate::document::AppliedSpec::key_sources_of
     /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for

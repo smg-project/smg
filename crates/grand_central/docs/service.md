@@ -377,6 +377,11 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A request's tenant and priority band are the ones its frame states (`RequestFacts.tenant`, `.priority`), and a binding can [match by them](policy-spec.md#the-tenant-and-the-priority-band). The service checks no caller: a frame's tenant is what its client's own check resolved.
 - A client that states no tenant is of no tenant, and one that states no band is in band 0. A binding by a tenant takes none of its requests, and each goes to the next binding that takes it.
 - The controller pushes such a spec too. A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
+- A request's session key is the one its frame states (`RequestFacts.session_key`). The controller derives none. Under a spec that matches on a fact of the request, a [sessions rule](policy-spec.md#sessions) pins a request by that key, under the binding that takes the request.
+- So a client owes one thing: the key it states is read by the sources of the binding that takes the request. `InProcess::place_asked` does that.
+- A client that reads the sources by the model states no key for a model whose first binding matches on such a fact. The controller pins no request of that model, and says no word of it.
+- The controller pushes such a spec too. A host whose catalog does not say `keying_by_binding` refuses the push by the rule's path, with a warning, and its own engine keeps the spec it ran before.
+- That host still asks the controller. Its frames state the key its kept spec reads, or none where that spec names no key source. The controller pins a frame by the key it states, under its own spec's rule, and pins none that states no key.
 
 **A request's end.** A `Completed` frame on `Session` ends the side of the lease it names. The controller also records it on the served worker's circuit breaker, under a lease on file and under a gateway's own id.
 
