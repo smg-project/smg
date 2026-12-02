@@ -1,6 +1,8 @@
 //! What a host asks of the holder for the objects it builds: a host-local
 //! row's checks off, each row's overload thresholds, its document's
-//! overload switch, and its own names for models.
+//! overload switch, its own names for models, and its breaker settings.
+
+use smg_worker::health::circuit_breaker::CircuitState;
 
 use super::*;
 
@@ -143,9 +145,11 @@ fn engine_row(engine_id: Option<&str>) -> Replica {
     replica
 }
 
-/// The KV transfer engine id the table's row of A states.
+/// The KV transfer engine id A's row states: the one its object was
+/// built with. The store keeps no row of a member its holder wrote,
+/// and the row the holder reads back states the id in force.
 fn engine_id_stated(replica: &Replica) -> Option<String> {
-    replica.row(A).facts.labels.get("kv_engine_id").cloned()
+    replica.at(A).metadata().spec.kv_engine_id.clone()
 }
 
 /// The tell behind a probe of A's object that passed at `probed`: the
@@ -482,7 +486,10 @@ fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
         let registry = Arc::clone(replica.objects.registry());
         replica.objects = Arc::new(Objects::new(registry).with_overload_thresholds(defaults));
         let row = replica.write(facts(A, 1));
-        let before = replica.store.row(row).expect("the row");
+        let before = replica
+            .objects
+            .told_row(&replica.store, row)
+            .expect("the row");
         assert_eq!(before.status, WorkerStatus::Pending);
         // The driver's move, with no word to the table.
         replica.at(A).set_status(ObjectStatus::Ready);
@@ -492,7 +499,10 @@ fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
             .objects
             .state_overload_switch(store, false, &|| leads);
         assert_eq!(laid, 1);
-        let after = replica.store.row(row).expect("the row");
+        let after = replica
+            .objects
+            .told_row(&replica.store, row)
+            .expect("the row");
         let object = replica.at(A).status();
         if leads {
             assert_eq!(after.status, WorkerStatus::Ready, "the table is told");
@@ -745,4 +755,88 @@ fn a_lay_again_keeps_the_hosts_aliases_on_a_card() {
     assert_eq!(registry.get_by_model("an-alias").len(), 1);
     let resolved = registry.resolve_model_alias("an-alias");
     assert_eq!(resolved.as_deref(), Some("m"));
+}
+
+/// The breaker settings `object` was built with.
+fn breaker_settings(object: &Arc<dyn Worker>) -> CircuitBreakerConfig {
+    let object = object.as_any().downcast_ref::<BasicWorker>();
+    object.expect("a holder's object").circuit_breaker_config()
+}
+
+/// How many failed ends in a row, from here, open `object`'s breaker.
+fn opens_after(object: &Arc<dyn Worker>) -> u32 {
+    let mut failures = 0;
+    while object.circuit_breaker_state() == CircuitState::Closed {
+        assert!(failures < 64, "the breaker never opened");
+        object.record_outcome(502);
+        failures += 1;
+    }
+    failures
+}
+
+/// A replica whose holder the host handed `settings` for its objects'
+/// breakers.
+fn handed_breaker(settings: CircuitBreakerConfig) -> Replica {
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    replica.objects = Arc::new(Objects::new(registry).with_circuit_breaker(settings));
+    replica
+}
+
+/// A host hands the holder its own breaker settings, and each object is
+/// built with them: its breaker opens at the host's count of failures in a
+/// row.
+#[test]
+fn an_objects_breaker_takes_the_hosts_settings() {
+    let hosts = CircuitBreakerConfig {
+        failure_threshold: 7,
+        success_threshold: 3,
+        timeout_duration: Duration::from_secs(45),
+        window_duration: Duration::from_secs(90),
+    };
+    let replica = handed_breaker(hosts.clone());
+    replica.write(facts(A, 1));
+    let object = replica.at(A);
+    assert_eq!(breaker_settings(&object), hosts);
+    assert_eq!(opens_after(&object), 7);
+}
+
+/// A holder that was handed no breaker settings builds each object on the
+/// worker crate's default, as before: five failures in a row open it.
+#[test]
+fn with_no_settings_handed_an_objects_breaker_runs_on_the_worker_crates_default() {
+    let replica = Replica::new();
+    replica.write(facts(A, 1));
+    let object = replica.at(A);
+    assert_eq!(breaker_settings(&object), CircuitBreakerConfig::default());
+    assert_eq!(opens_after(&object), 5);
+}
+
+/// A row that changes in place is laid again by the holder's one builder,
+/// under the same breaker settings. So the object laid in its place keeps
+/// the standing one's breaker: failures counted ahead of a relabel count
+/// behind it, and a breaker that stands open stays open.
+#[test]
+fn a_lay_again_keeps_a_standing_breaker_under_the_hosts_settings() {
+    let hosts = CircuitBreakerConfig {
+        failure_threshold: 3,
+        ..CircuitBreakerConfig::default()
+    };
+    let replica = handed_breaker(hosts.clone());
+    replica.write(facts(A, 1));
+    let standing = replica.at(A);
+    standing.record_outcome(502);
+    standing.record_outcome(502);
+
+    // The row's labels move: its object is laid again.
+    replica.write(labelled(A, 1, "gold"));
+    let again = replica.at(A);
+    let labels = again.metadata().spec.labels.clone();
+    assert_eq!(labels.get("tier").map(String::as_str), Some("gold"));
+    assert_eq!(breaker_settings(&again), hosts);
+    assert_eq!(opens_after(&again), 1, "the two failures ahead of the lay");
+
+    replica.write(labelled(A, 1, "silver"));
+    let open = replica.at(A).circuit_breaker_state();
+    assert_eq!(open, CircuitState::Open, "over a second lay");
 }

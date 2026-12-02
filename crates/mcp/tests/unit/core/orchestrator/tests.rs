@@ -106,6 +106,53 @@ fn only_side_effect_free_tools_are_replayed() {
     assert!(McpOrchestrator::replayable(&entry));
 }
 
+/// A string argument whose schema says integer or number is sent as the
+/// number it spells: an integer text within 64 bits as that integer, any
+/// other text as a float where it is finite. A text that spells no finite
+/// number stays the string it was.
+#[test]
+fn a_string_argument_becomes_the_number_it_spells() {
+    let schema = serde_json::json!({
+        "properties": {
+            "count": { "type": "integer" },
+            "ratio": { "type": "number" },
+            "label": { "type": "string" },
+        }
+    });
+    let schema = schema.as_object().expect("an object");
+    let sent = |key: &str, text: &str| {
+        let mut args = serde_json::json!({ key: text });
+        McpOrchestrator::coerce_arg_types(&mut args, schema);
+        args[key].take()
+    };
+    let json = |text: &str| serde_json::from_str::<Value>(text).expect("a JSON value");
+
+    for key in ["count", "ratio"] {
+        // An integer text is that integer, not a float, to its last digit.
+        for text in ["42", "-7", "9007199254740993", "18446744073709551615"] {
+            assert_eq!(sent(key, text).to_string(), text, "{key}");
+        }
+        // A float text is a float.
+        assert_eq!(sent(key, "4.5"), json("4.5"));
+        assert_eq!(sent(key, "1e3"), json("1000.0"));
+        // No finite number: the string stays.
+        for text in [
+            "NaN",
+            "inf",
+            "-inf",
+            "1e999",
+            " 42",
+            "0x2A",
+            "",
+            "forty-two",
+        ] {
+            assert_eq!(sent(key, text), Value::String(text.to_string()), "{key}");
+        }
+    }
+    // What the schema calls a string is not read as a number.
+    assert_eq!(sent("label", "42"), json("\"42\""));
+}
+
 #[test]
 fn a_tool_listed_read_only_or_idempotent_is_replayable() {
     // The server's own hints, as tools/list carries them, decide replay

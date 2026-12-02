@@ -827,6 +827,42 @@ fn the_command_line_refuses_what_it_cannot_read() {
     assert!(refuses(&["--log-level", "loud"]));
 }
 
+/// What a start sets once says the recorder's word: a worker's gauge builds
+/// its key ahead of it and keeps its handle behind it. The word is the
+/// process's, so the case runs itself again as a process of its own, and no
+/// other case of this binary runs behind the word.
+#[test]
+fn what_a_start_sets_once_says_the_recorders_word() {
+    use std::{env, process::Command};
+
+    use smg_worker::metrics::handles::keep_handles;
+
+    const NAME: &str =
+        "service::controller::run::tests::what_a_start_sets_once_says_the_recorders_word";
+    const ALONE: &str = "SMG_GRAND_CENTRAL_START_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let this = env::current_exe().expect("this executable");
+        let child = Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the start's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        // One case ran there: a name that runs none passes too.
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    assert!(!keep_handles(), "a gauge builds its key ahead of the start");
+    super::set_once(&parse(&[]));
+    assert!(keep_handles(), "the start says the recorder's word");
+}
+
 /// A blocking call that has not returned does not hold the run's end:
 /// the serve's answer is back inside five seconds, where a dropped
 /// runtime waits on the call without end.
@@ -1194,6 +1230,68 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
         ),
         Err(other) => panic!("the file was refused as {other}"),
         Ok(_) => panic!("the file's document does not run"),
+    }
+}
+
+/// A start ends on the refusal's words where its document states a pair's
+/// plan beside a match on a fact of the request. A controller finds a
+/// pair's binding by its model alone, and the catalog its bind keeps says
+/// so: neither a spec store whose newest generation is such a document nor
+/// a spec file that holds one starts. The same pair starts with no such
+/// match, and the match starts over bindings of one profile.
+#[tokio::test]
+async fn a_pairs_plan_beside_a_match_on_the_request_ends_the_start() {
+    const WORDS: &str = "bindings[0].plan: a plan of several sides in a document that matches by a fact of the request is not in this build";
+    let dir = tempfile::tempdir().expect("a directory");
+    let head =
+        "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n";
+    let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
+    let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
+    let paired = format!("{head}{long}    {pair}  - {pair}");
+    let start = |source: SpecSource| {
+        let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+        bind(config, StageRegistry::builtin(), &[], source)
+    };
+
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).expect("the directory");
+    std::fs::write(store.join("00000000000000000004.yaml"), &paired).expect("the file");
+    match start(SpecSource::Store(store.clone())).await {
+        Err(
+            refused @ Error::SpecStore {
+                source: StoreRefused::Rejected { generation: 4, .. },
+                ..
+            },
+        ) => assert_eq!(
+            refused.to_string(),
+            format!("the spec store {}: generation 4: {WORDS}", store.display())
+        ),
+        Err(other) => panic!("the store was refused as {other}"),
+        Ok(_) => panic!("the store's newest generation does not run"),
+    }
+    let file = dir.path().join("spec.yaml");
+    std::fs::write(&file, &paired).expect("the file");
+    match start(SpecSource::File(file.clone())).await {
+        Err(
+            refused @ Error::SpecFile {
+                source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
+                ..
+            },
+        ) => assert_eq!(
+            refused.to_string(),
+            format!("the spec file {}: {WORDS}", file.display())
+        ),
+        Err(other) => panic!("the file was refused as {other}"),
+        Ok(_) => panic!("the file's document does not run"),
+    }
+
+    for served in [
+        format!("{head}  - {pair}"),
+        format!("{head}{long}    profile: p\n  - profile: q\n"),
+    ] {
+        std::fs::write(&file, &served).expect("the file");
+        let started = start(SpecSource::File(file.clone())).await;
+        assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 }
 

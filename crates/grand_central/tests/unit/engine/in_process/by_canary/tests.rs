@@ -165,6 +165,25 @@ fn a_canary_decides_the_seeds_its_draw_takes() {
     assert!(turned.iter().all(|&turns| turns > 0), "{turned:?}");
 }
 
+/// A canary names its profile as its binding does: under the `single` plan
+/// by `profile`, or by `profiles` with the key `single`. The two spellings
+/// decide alike, each over a list of its own: every seed on the same side,
+/// by the same pick.
+#[test]
+fn a_canary_named_under_profiles_decides_as_one_named_by_profile() {
+    let mut spelled = document(20, "");
+    let canary = serde_json::json!({ "profiles": { "single": "next" }, "percent": 20 });
+    spelled.bindings[0].canary = serde_json::from_value(canary).ok();
+    assert!(spelled.bindings[0].canary.is_some(), "the canary reads");
+    let spelled = AppliedSpec::validate(&spelled).expect("the document validates");
+    let engines = [engine(20, ""), InProcess::new(spelled)];
+    let lists = [list(), list()].map(PublishedList::new);
+    for seed in 0..200 {
+        let decide = |at: usize| whole(&engines[at], &lists[at], stated(seed, None));
+        assert_eq!(decide(0), decide(1), "seed {seed}");
+    }
+}
+
 /// A request that carries a session key is the canary's by its key, at
 /// every seed: a session stays on one side. The share is of the keys.
 #[test]
@@ -1203,6 +1222,41 @@ fn a_canary_that_shows_its_rows_is_taken_where_it_reads_what_the_binding_is_hand
         own_rows
     );
     assert_eq!(answer("cache_aware", &alone, "cache_aware", &alone), None);
+}
+
+/// A pair's canary profile shows its rows to no plugin yet. The validator
+/// refuses one that would by its side's path, on either side, and takes
+/// the same profile less the stage.
+#[test]
+fn a_pairs_canary_profile_that_shows_its_rows_is_refused_by_its_sides_path() {
+    let (stages, ..) = shown_stages();
+    let stages = stages.following_first_decisions();
+    let answer = |side: &str, shows: bool| {
+        let document = PolicySpec::pair_presets("least_load", "least_load");
+        let mut document = document.expect("the pair presets");
+        let mut next = document.profiles[side].clone();
+        if shows {
+            next.filter.push("shown".into());
+        }
+        document.profiles.insert("zz-next".into(), next);
+        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(share).ok();
+        assert!(document.bindings[0].canary.is_some());
+        document.generation = 1;
+        match AppliedSpec::validate_in(&document, &stages, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+            Ok(_) => None,
+            Err(other) => panic!("refused as {other:?}"),
+        }
+    };
+    for side in ["prefill", "decode"] {
+        let refused = Some((
+            format!("bindings[0].canary.profiles.{side}"),
+            "a canary profile that shows its rows to a plugin",
+        ));
+        assert_eq!(answer(side, true), refused, "{side}");
+        assert_eq!(answer(side, false), None, "{side}");
+    }
 }
 
 /// Under a document that matches by a fact of the request, a request is

@@ -694,8 +694,8 @@ fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
     assert_eq!([refused(1), refused(3)], [behind, ahead], "a member's");
     // The row leaves around the holder: the object stands, and neither
     // the standing world nor the store's table lists its worker.
-    let row = store.row(worker).expect("the row");
-    store.remove(worker, row.revision).expect("removed");
+    let row = objects.read_row(worker).expect("the row");
+    store.remove_handed(row).expect("removed");
     assert_eq!([refused(1), refused(3)], [behind, ahead], "no member's");
     assert_eq!(refused(2), Some(LeaseRefused::NoMember));
     assert_eq!(store.live(GATEWAY), 0, "a lease went on file");
@@ -726,8 +726,8 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
         // The row leaves around the holder while the decision holds its
         // world: that world lists the worker, and the store's lookup does
         // no more.
-        let row = store.row(worker).expect("the row");
-        store.remove(worker, row.revision).expect("removed");
+        let row = objects.read_row(worker).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert!(world.lists(worker), "the decision's world");
         assert!(!store.lists(worker), "the store lists it");
         assert_eq!(load_of(&objects, worker), 0, "a lease books the count");

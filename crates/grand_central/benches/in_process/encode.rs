@@ -19,8 +19,10 @@
 //! place_held` state a route's rule with the one call (the bench's `ruled`
 //! file). Under `place_ruled` the rule takes every worker: the first
 //! decision places, and the rule is asked of its picks alone. Under
-//! `place_held` it is asked of the pair's two lists as well. It is asked
-//! of no encoder under either.
+//! `place_held` it is asked of the pair's two lists as well. In a cell
+//! either of whose pair's pickers takes turns it is asked of the two
+//! lists ahead of the first decision, under both entries. It is asked of
+//! no encoder under either.
 //!
 //! A cell named `encode_held_...` holds its request to places of each of
 //! the three lists: every worker of the list, as a gateway states the

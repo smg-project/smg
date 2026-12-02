@@ -486,7 +486,7 @@ fn the_lent_lists_and_the_holders_classes_pick_the_one_pair_of_one_fleet() {
             .objects
             .upsert(&replica.store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        let row = replica.store.by_key(url).expect("a row");
+        let row = replica.objects.read_row_under(url).expect("a row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);

@@ -40,50 +40,67 @@ pub(super) fn split(
     {
         return None;
     }
-    let mut groups: Vec<ImageGroup> = Vec::new();
+    let mut owners: Vec<(Arc<dyn Worker>, Vec<usize>)> = Vec::new();
     for (index, assignment) in assignments.iter().enumerate() {
         if assignment.item_index != index {
             return None;
         }
-        let group = groups.iter().position(|group| {
-            group.worker.url() == assignment.worker.url()
-                && group.worker.dp_rank() == assignment.worker.dp_rank()
+        let owner = owners.iter().position(|(worker, _)| {
+            worker.url() == assignment.worker.url()
+                && worker.dp_rank() == assignment.worker.dp_rank()
         });
-        if let Some(group) = group {
-            groups[group].indices.push(index);
+        if let Some(owner) = owner {
+            owners[owner].1.push(index);
         } else {
-            groups.push(ImageGroup {
-                worker: assignment.worker.clone(),
-                indices: vec![index],
-                request: request.clone(),
-            });
+            owners.push((assignment.worker.clone(), vec![index]));
         }
     }
-    if groups.len() < 2 {
+    if owners.len() < 2 {
         return None;
     }
-    for group in &mut groups {
-        let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+    // The request is copied once, whole: an item carries its whole `url` (a
+    // `data:` url is the payload), so a copy per group would copy every
+    // payload once per encoder. The ids and the text of that copy are dropped
+    // and its items taken out; each group then gets the ids it keeps and its
+    // own items, moved.
+    let mut rest = original.clone();
+    let vllm::generate_request::Input::Tokenized(rest_input) = rest.input.as_mut()? else {
+        return None;
+    };
+    rest_input.original_text = String::new();
+    rest_input.input_ids = Vec::new();
+    let mut items = std::mem::take(&mut rest.media_refs.as_mut()?.items);
+    let mut groups = Vec::with_capacity(owners.len());
+    let last = owners.len() - 1;
+    for (turn, (worker, indices)) in owners.into_iter().enumerate() {
+        // The last group takes what is left itself.
+        let mut child = if turn == last {
+            std::mem::take(&mut rest)
+        } else {
+            rest.clone()
+        };
+        let vllm::generate_request::Input::Tokenized(child_input) = child.input.as_mut()? else {
             return None;
         };
-        let vllm::generate_request::Input::Tokenized(input) = child.input.as_mut()? else {
-            return None;
-        };
-        input.original_text.clear();
         let mut index = 0;
-        input.input_ids.retain(|&token| {
+        let mut ids = Vec::with_capacity(input.len() - items.len() + indices.len());
+        ids.extend(input.iter().copied().filter(|&token| {
             if token != anchor {
                 return true;
             }
-            let keep = group.indices.binary_search(&index).is_ok();
+            let keep = indices.binary_search(&index).is_ok();
             index += 1;
             keep
-        });
-        let mut index = 0;
-        child.media_refs.as_mut()?.items.retain(|_| {
-            let keep = group.indices.binary_search(&index).is_ok();
-            index += 1;
-            keep
+        }));
+        child_input.input_ids = ids;
+        child.media_refs.as_mut()?.items = indices
+            .iter()
+            .map(|&item| std::mem::take(&mut items[item]))
+            .collect();
+        groups.push(ImageGroup {
+            worker,
+            indices,
+            request: ProtoGenerateRequest::Vllm(child),
         });
     }
     Some(groups)

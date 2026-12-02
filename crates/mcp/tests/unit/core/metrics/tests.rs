@@ -117,3 +117,21 @@ fn test_all_tool_latencies() {
     let latencies = metrics.all_tool_latencies();
     assert_eq!(latencies.len(), 2);
 }
+
+#[test]
+fn a_tool_held_again_keeps_its_latency_stats() {
+    let metrics = McpMetrics::new();
+    let tool = QualifiedToolName::new("server", "tool");
+    metrics.record_call_end(&tool, true, 100);
+
+    // `held` is read while the entry is locked: no record lands between
+    // that read and the removal.
+    metrics.forget_tool_latency_unless(&tool, || {
+        assert!(metrics.tool_latencies.try_get(&tool).is_locked());
+        true
+    });
+    assert!(metrics.tool_latency(&tool).is_some());
+
+    metrics.forget_tool_latency_unless(&tool, || false);
+    assert!(metrics.tool_latency(&tool).is_none());
+}

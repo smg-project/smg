@@ -290,6 +290,22 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         let refused = bound(binding, &named(sides)).validate().err();
         assert_eq!(refused, Some(lacking), "{sides}");
     }
+    // A canary's profile of a side is held to the same, by its own path,
+    // over a catalog that takes a pair's canary. Under a rule that covers
+    // the side it stands.
+    let says = StageRegistry::builtin().following_first_decisions();
+    for (sides, side) in [(r#"["decode"]"#, "prefill"), (r#"["prefill"]"#, "decode")] {
+        let canary = format!(r#""canary":{{"profiles":{{"{side}":"sticky"}},"percent":5}}"#);
+        let binding = format!("{plain},{canary}");
+        let lacking = SpecError::NotInBuild {
+            path: format!("bindings[0].canary.profiles.{side}"),
+            what: BY_RULE_ON_A_SIDE_LEFT_OUT,
+        };
+        let refused = bound(&binding, &named(sides)).validate_in(&says, &[]);
+        assert_eq!(refused.err(), Some(lacking), "{sides}");
+        let covered = bound(&binding, "").validate_in(&says, &[]);
+        assert_eq!(covered.err(), None, "{side}");
+    }
     assert_eq!(
         BY_RULE_ON_A_SIDE_LEFT_OUT,
         "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out",

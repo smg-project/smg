@@ -1046,6 +1046,43 @@ pub struct ShedWordDiffers {
     pub word: bool,
 }
 
+/// One of the two words of an `overload` block that a host reads once for
+/// its process ([`PolicySpec::overload_words`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OverloadWord {
+    /// The switch ([`OverloadSpec::enabled`]).
+    Enabled,
+    /// The shed word ([`OverloadSpec::shed_when_all_vetoed`]).
+    ShedWhenAllVetoed,
+}
+
+impl OverloadWord {
+    /// The word's name, as a document spells the block's field.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::ShedWhenAllVetoed => "shed_when_all_vetoed",
+        }
+    }
+}
+
+/// The first binding of a document that says another word of its
+/// `overload` block than the first one does
+/// ([`PolicySpec::overload_words`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OverloadWordDiffers {
+    /// Its place among the document's bindings, counted from zero.
+    pub at: usize,
+    /// The word it differs on. A binding that differs on both is named by
+    /// [`OverloadWord::Enabled`].
+    pub field: OverloadWord,
+    /// The word it says there, by its block or by the block's default.
+    pub word: bool,
+}
+
 /// The first of `bindings` whose word, as `says` reads it, is another than
 /// the first one's: its place and its word. None where they say one word,
 /// and under no binding. The one walk of the two words of an `overload`
@@ -1321,15 +1358,30 @@ pub struct KeySourceSpec {
 
 /// A second profile deciding a share of the binding's requests, the
 /// deciding profile named in the decision's trace. Exactly one of
-/// `percent`, `tenants` and `header` chooses the share. This build decides
-/// the canary of a binding of one profile in a host's own process, and
-/// refuses every other canary by its path.
+/// `percent`, `tenants` and `header` chooses the share. Its profiles are
+/// named as its binding's own are: under the `single` plan by `profile`, or
+/// by `profiles` with the key `single`, and by side under a plan of several
+/// sides. This build decides the canary of a binding of one profile, and a
+/// `pd-pair` binding's in a host's own process, and refuses every other
+/// canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CanarySpec {
-    /// The profile deciding the canary's share.
+    /// The profile deciding the canary's share under the `single` plan,
+    /// where `profiles` does not name it. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
+    /// The profiles deciding the canary's share, as a binding's own
+    /// `profiles` names them: by side under a plan of several sides, and
+    /// by the key `single` under the `single` plan. A side left out is
+    /// decided by the binding's profile for that side.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub profiles: BTreeMap<String, String>,
     /// A share in a hundred, 1 to 100: of the binding's routing keys, and
     /// of its requests that carry none. A key's requests all fall on one
     /// side while the share stands.
@@ -1726,6 +1778,17 @@ pub struct PolicySpec {
     pub explain: ExplainSpec,
 }
 
+/// The sentence of `fault`, a binding's refusal for the form of its
+/// profiles, less the binding it names ("binding 2: "): a canary's
+/// refusal for the same form says it behind the canary's path
+/// ([`SpecError::CanaryProfiles`]).
+fn sentence_of(fault: &SpecError) -> String {
+    let said = fault.to_string();
+    let sentence = said.trim_start_matches("binding ");
+    let sentence = sentence.trim_start_matches(|c: char| c.is_ascii_digit());
+    sentence.trim_start_matches([':', ' ']).to_owned()
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SpecError {
@@ -1804,6 +1867,15 @@ pub enum SpecError {
     BadStage { path: String, reason: String },
     #[error("{path}: {what} is not in this build")]
     NotInBuild { path: String, what: &'static str },
+    /// A field this build takes where the bindings one model's requests can
+    /// take state it alike. `other` is the place of an earlier binding that
+    /// takes requests of the same model and states another.
+    #[error("{path}: {what} is not in this build: it differs from that of bindings[{other}], which takes requests of the same model")]
+    NotAlikeInBuild {
+        path: String,
+        what: &'static str,
+        other: usize,
+    },
     #[error("{path}: header {name:?} is on the deny-list")]
     DeniedHeader { path: String, name: String },
     #[error("{path}: header {name:?} is not in view.headers")]
@@ -1816,6 +1888,12 @@ pub enum SpecError {
     UnknownProfileAt { path: String, name: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
+    /// A canary whose profiles are written in a form its binding's plan
+    /// does not take. `fault` is the refusal a binding's own profiles get
+    /// in that form, and the canary's says its sentence behind the canary's
+    /// path.
+    #[error("{path}: {}", sentence_of(.fault))]
+    CanaryProfiles { path: String, fault: Box<SpecError> },
     #[error("index {model:?}: a hash index needs view.boundaries")]
     HashIndexNeedsBoundaries { model: String },
     #[error("{path}: {reason}")]
@@ -1882,6 +1960,7 @@ impl SpecError {
             Self::BadField { path, .. }
             | Self::BadStage { path, .. }
             | Self::NotInBuild { path, .. }
+            | Self::NotAlikeInBuild { path, .. }
             | Self::DeniedHeader { path, .. }
             | Self::HeaderNotAllowed { path, .. }
             | Self::LabelNotListed { path, .. }
@@ -1889,6 +1968,12 @@ impl SpecError {
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
             | Self::Reserved { path, .. } => path.clone(),
+            // The field the binding's own refusal names, under the canary.
+            Self::CanaryProfiles { path, fault } => {
+                let own = fault.field_path();
+                let field = own.split_once(']').map_or("", |(_, field)| field);
+                format!("{path}{field}")
+            }
             Self::Plugin { name, field, .. } => format!("plugins.{name}{field}"),
             Self::UnknownPreset(_) | Self::NoCanonicalForm(_) => String::new(),
         }
@@ -2077,6 +2162,78 @@ impl PolicySpec {
             Some((at, word)) => Err(ShedWordDiffers { at, word }),
             None => Ok(sheds(self.bindings.first())),
         }
+    }
+
+    /// The two words of the bindings' `overload` blocks that a host reads
+    /// once for its process, in the block's own order: the switch
+    /// ([`OverloadSpec::enabled`]), then the shed word
+    /// ([`OverloadSpec::shed_when_all_vetoed`]). A binding with no
+    /// `overload` block says the block's defaults, and so does a document
+    /// with no binding.
+    ///
+    /// One walk of the bindings reads both words. Where a binding differs
+    /// on the shed word alone ahead of one that differs on the switch, the
+    /// earlier one is named.
+    ///
+    /// # Errors
+    ///
+    /// The first binding that says another word than the first one does
+    /// ([`OverloadWordDiffers`]). It names one of the two words
+    /// ([`OverloadWord`]): the switch where the binding differs on both.
+    /// What a host makes of such a document is the host's rule.
+    pub fn overload_words(&self) -> Result<(bool, bool), OverloadWordDiffers> {
+        let stock = OverloadSpec::default();
+        let mut blocks = self
+            .bindings
+            .iter()
+            .map(|binding| binding.overload.as_ref().unwrap_or(&stock));
+        let first = blocks.next().unwrap_or(&stock);
+        for (at, block) in (1..).zip(blocks) {
+            if block.enabled != first.enabled {
+                let (field, word) = (OverloadWord::Enabled, block.enabled);
+                return Err(OverloadWordDiffers { at, field, word });
+            }
+            if block.shed_when_all_vetoed != first.shed_when_all_vetoed {
+                let field = OverloadWord::ShedWhenAllVetoed;
+                let word = block.shed_when_all_vetoed;
+                return Err(OverloadWordDiffers { at, field, word });
+            }
+        }
+        Ok((first.enabled, first.shed_when_all_vetoed))
+    }
+
+    /// Whether every shadow that one profile names would run under a host
+    /// that asks a lone request at the `single` phase alone. Under such a
+    /// host a binding's shadow by one profile, whose phase list is not
+    /// empty and leaves out `single`, would load and never run.
+    ///
+    /// The engine itself asks such a shadow at whichever phase a lone
+    /// request is asked in. So this crate's validator takes the document,
+    /// and no check of the crate calls this: a document another host takes
+    /// stands as it stood.
+    ///
+    /// # Errors
+    ///
+    /// [`SpecError::NotInBuild`], by the path of the first such binding's
+    /// shadow.
+    pub fn shadows_run(&self) -> Result<(), SpecError> {
+        for (index, binding) in self.bindings.iter().enumerate() {
+            let phases = &binding.matcher.phase;
+            let what = match binding.shadow {
+                // A shadow named by one profile is a single request's. A
+                // pair's binding names every phase of its plan or none, so
+                // its shadows by side are reached where its pair is decided.
+                Some(ShadowSpec::Profile(_))
+                    if !phases.is_empty() && !phases.contains(&Phase::Single) =>
+                {
+                    "a shadow outside the single phase"
+                }
+                _ => continue,
+            };
+            let path = format!("bindings[{index}].shadow");
+            return Err(SpecError::NotInBuild { path, what });
+        }
+        Ok(())
     }
 
     /// Whether the document binds a plan for a family of requests, named

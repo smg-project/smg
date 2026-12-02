@@ -499,13 +499,28 @@ fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
 /// A choice's output logprob rows as the JSON text an event writes for them:
 /// the list serde writes for the rows, kept whole. A chunk's rows go in ahead
 /// of the closing bracket, each through the call an event made for it, so the
-/// text is extended in step and never rewritten (a cumulative chunk starts it
-/// over), as [`EscapedText`] keeps the text of the same event.
-struct LogprobRowsText(BytesMut);
+/// text is extended in step and never rewritten, as [`EscapedText`] keeps the
+/// text of the same event. A cumulative chunk repeats the rows before its own:
+/// [`Self::replace`] reads them against the kept ones and writes the rest.
+struct LogprobRowsText {
+    text: BytesMut,
+    /// The rows of `text` as cumulative chunks brought them, each the bits of
+    /// its logprob and its token id: what the next such chunk is read
+    /// against, 8 bytes a row.
+    kept: Vec<(u32, u32)>,
+    /// The length of `text` when `kept` last held its rows: rows a delta
+    /// chunk appends since are not in `kept`.
+    kept_text_len: usize,
+}
 
 impl Default for LogprobRowsText {
     fn default() -> Self {
-        Self(BytesMut::from(&b"[]"[..]))
+        let text = BytesMut::from(&b"[]"[..]);
+        Self {
+            kept_text_len: text.len(),
+            text,
+            kept: Vec::new(),
+        }
     }
 }
 
@@ -515,24 +530,68 @@ impl LogprobRowsText {
         #[cfg(test)]
         LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.len()));
         // The text ends in the list's closing bracket: the rows take its place.
-        self.0.truncate(self.0.len().saturating_sub(1));
+        self.text.truncate(self.text.len().saturating_sub(1));
         for row in rows {
-            if self.0.len() > 1 {
-                self.0.extend_from_slice(b",");
+            if self.text.len() > 1 {
+                self.text.extend_from_slice(b",");
             }
-            push_json(FrameSink(&mut self.0), row);
+            push_json(FrameSink(&mut self.text), row);
         }
-        self.0.extend_from_slice(b"]");
+        self.text.extend_from_slice(b"]");
+    }
+
+    /// Make the list the rows of `chunk`, a cumulative chunk: every row of
+    /// its choice so far. The rows the list holds are compared with the
+    /// chunk's first rows, which allocates nothing and writes no number, and
+    /// only the rows behind them are written, each in the shape
+    /// [`utils::convert_generate_output_logprobs`] gives a row. A chunk that
+    /// is shorter than the list or differs from it in a row starts the list
+    /// over, so the text is always the one a rewrite of every row gives.
+    fn replace(&mut self, chunk: ProtoOutputLogProbs<'_>) {
+        let mut rows = chunk.positions();
+        let repeated = self.text.len() == self.kept_text_len
+            && self.kept.iter().all(|kept| {
+                rows.next()
+                    .is_some_and(|row| (row.logprob.to_bits(), row.token_id) == *kept)
+            });
+        if !repeated {
+            self.clear();
+            rows = chunk.positions();
+        }
+        #[cfg(test)]
+        let kept_before = self.kept.len();
+        // The text ends in the list's closing bracket: the rows take its place.
+        self.text.truncate(self.text.len().saturating_sub(1));
+        for row in rows {
+            self.push_row(&[Some(f64::from(row.logprob)), Some(f64::from(row.token_id))]);
+            self.kept.push((row.logprob.to_bits(), row.token_id));
+        }
+        self.text.extend_from_slice(b"]");
+        self.kept_text_len = self.text.len();
+        #[cfg(test)]
+        LOGPROB_ROWS_WRITTEN
+            .with(|written| written.set(written.get() + self.kept.len() - kept_before));
+    }
+
+    /// Write `row` behind the rows of the open list, through the call an
+    /// event made for it.
+    fn push_row<R: Serialize + ?Sized>(&mut self, row: &R) {
+        if self.text.len() > 1 {
+            self.text.extend_from_slice(b",");
+        }
+        push_json(FrameSink(&mut self.text), row);
     }
 
     /// Start the list over, its room kept.
     fn clear(&mut self) {
-        self.0.clear();
-        self.0.extend_from_slice(b"[]");
+        self.text.clear();
+        self.text.extend_from_slice(b"[]");
+        self.kept.clear();
+        self.kept_text_len = self.text.len();
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.text
     }
 }
 
@@ -1494,15 +1553,16 @@ impl StreamingProcessor {
                         // Handle output logprobs by the stream's chunk semantics:
                         // cumulative chunks replace, delta chunks accumulate.
                         if let Some(output_logprobs) = chunk.output_logprobs() {
-                            let converted =
-                                utils::convert_generate_output_logprobs(output_logprobs);
                             let rows = accumulated_output_logprobs.entry(index).or_default();
-                            if !chunk.chunk_semantics().is_delta() {
+                            if chunk.chunk_semantics().is_delta() {
+                                // Delta - extend existing logprobs
+                                rows.extend(&utils::convert_generate_output_logprobs(
+                                    output_logprobs,
+                                ));
+                            } else {
                                 // Cumulative - replace
-                                rows.clear();
+                                rows.replace(output_logprobs);
                             }
-                            // Delta - extend existing logprobs
-                            rows.extend(&converted);
                         }
 
                         // The streaming response chunk with the accumulated logprobs

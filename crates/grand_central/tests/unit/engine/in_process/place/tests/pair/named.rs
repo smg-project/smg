@@ -1396,3 +1396,39 @@ fn a_pair_held_to_the_decode_it_names_books_it_with_its_prefill() {
         "the decode named behind a prefill of another profile"
     );
 }
+
+/// A pair that names its worker is not held ahead of its first ask, under
+/// a picker that takes turns too: its count asked the rule. Here the
+/// prefills' side reads the number and the decodes turn, over one prefill
+/// and one decode, and the rule refuses the prefill. The count asks the
+/// rule of the two workers and counts no prefill, so the call goes on as
+/// one that names no worker. Its first decision picks the two, the rule is
+/// asked of both and refuses the prefill, and it is asked of the prefill
+/// once more behind that decision: five calls, and the request is shed
+/// under the rule's name. Held ahead, the prefill would be asked a sixth
+/// time.
+#[test]
+fn a_pair_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let prefill = lists.prefills[0].url();
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        worker.url() != prefill
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    assert_eq!((placed(engine, &lists, &request), asked.get()), (ruled, 5));
+}

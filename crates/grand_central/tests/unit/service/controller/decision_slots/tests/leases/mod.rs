@@ -309,7 +309,7 @@ async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
             priority: Some(7),
             ..WorkerPatch::default()
         };
-        let moved = store.patch(worker, late, read.revision);
+        let moved = store.patch_handed(read.clone(), late);
         assert!(moved.is_some(), "the write around the holder");
         let removed = objects.remove(&store, worker, read.revision);
         assert_eq!(removed, None, "the store took the removal");

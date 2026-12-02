@@ -101,7 +101,10 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
         .submit_and_wait(found(&url), WAIT)
         .await
         .expect("the registration");
-    let row = store.by_key(&url).expect("the worker's row");
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("the worker's row");
     assert!(
         matches!(&row.maker, Registrant::Provider(by) if by.provider() == "discovery"),
         "{:?}",
@@ -118,7 +121,11 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     let leaving = queue.submit_and_wait(gone, WAIT);
     let draining = async {
         loop {
-            match store.by_key(&url).map(|row| row.status) {
+            match jobs
+                .objects
+                .told_row_under(&store, &url)
+                .map(|row| row.status)
+            {
                 Some(WorkerStatus::Draining) => break true,
                 None => break false,
                 Some(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -128,7 +135,7 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     let (left, drained) = tokio::join!(leaving, draining);
     left.expect("the removal");
     assert!(drained, "the row left with no drain");
-    assert!(store.by_key(&url).is_none());
+    assert!(jobs.objects.read_row_under(&url).is_none());
     assert!(jobs.registry.get_by_url(&url).is_none());
 }
 
@@ -145,7 +152,10 @@ async fn a_registrations_row_is_ready_when_its_job_answers() {
         .submit_and_wait(found(&url), WAIT)
         .await
         .expect("the registration");
-    let row = store.by_key(&url).expect("the worker's row");
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("the worker's row");
     assert!(row.facts.health.probes, "its checks are on");
     assert_eq!(row.status, WorkerStatus::Ready);
     let object = jobs.registry.get_by_url(&url).expect("the row's object");
@@ -205,7 +215,7 @@ async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
         .objects
         .upsert(&store, stated(own.clone(), &own, 0, 1), found_before);
     assert!(laid.is_some(), "a discovery's row");
-    let before = (store.epoch(), store.by_key(&plain));
+    let before = (store.epoch(), jobs.objects.read_row_under(&plain));
     assert!(before.1.is_some());
 
     for url in [&plain, &ranked] {
@@ -220,7 +230,7 @@ async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
         (0, 0),
         "a worker was dialed"
     );
-    assert_eq!((store.epoch(), store.by_key(&plain)), before);
+    assert_eq!((store.epoch(), jobs.objects.read_row_under(&plain)), before);
 
     // No row stands at the third address, and the fourth's row is the
     // discovery's own: each registration dials.

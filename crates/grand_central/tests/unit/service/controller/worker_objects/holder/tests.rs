@@ -149,7 +149,7 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
         };
         holder.tell_status(&store, &id, revision, (old, new), &|| true)
     };
-    let table = || store.row(row).map(|row| row.status);
+    let table = || holder.told_row(&store, row).map(|row| row.status);
     let statuses = || (table(), object().status());
     // The first move, told.
     assert!(tell(probe(true)).moved().is_some());

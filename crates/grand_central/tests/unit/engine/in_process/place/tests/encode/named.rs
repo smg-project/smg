@@ -1606,3 +1606,38 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
         assert_eq!(pair, Ok((place, place)), "by reference, {place}");
     }
 }
+
+/// An encode request that names its worker is not held ahead of its first
+/// ask, under a picker that takes turns too: its count asked the rule.
+/// Here the prefills' side reads the number and the decodes turn, over one
+/// worker a list, and the rule refuses the prefill. The count asks the
+/// rule of the prefill and of the decode and counts no prefill, so the
+/// call goes on as one that names no worker: the rule is asked of the
+/// first decision's pick and of the prefill once more behind it, and the
+/// request is shed under the rule's name. Held ahead, the prefill would be
+/// asked once more.
+#[test]
+fn an_encode_request_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let three = Three::of([1, 1, 1], |_, _| false);
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        worker_id(worker) != three.id(0, 0)
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        admits: Some(&rule),
+        ..carrying(three.lists((&[PLAIN; 1], &[1; 1])), &headers)
+    };
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    assert_eq!(
+        (placed(engine, &three, &request, 1), asked.get()),
+        (ruled, 5)
+    );
+}

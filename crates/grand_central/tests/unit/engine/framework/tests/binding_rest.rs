@@ -4,9 +4,12 @@
 //! decision runs and by nothing else of its document.
 
 use super::*;
-use crate::document::{
-    spec::{Assignment, ShadowSpec},
-    PRESETS,
+use crate::{
+    document::{
+        spec::{Assignment, ShadowSpec},
+        PRESETS,
+    },
+    stages::registry::StageRegistry,
 };
 
 /// The model of the binding a case asks about, and the other binding's.
@@ -199,6 +202,41 @@ fn a_binding_whose_shadow_scores_does_not_rest() {
     };
     assert!(shadowed("random").rows_stand_under(MINE, || false));
     assert!(!shadowed("least_load").rows_stand_under(MINE, || false));
+}
+
+/// A pair its binding's canary takes runs the canary's side profiles, so
+/// each joins the binding's word. A binding whose canary reads no count
+/// rests as before, and one whose canary scores on a side does not. The
+/// engine's byte is read again there: beside a single binding that
+/// scores, every pair binding stood and no pair looked its binding up, so
+/// a pair under that canary would rest on the word of the others.
+#[test]
+fn a_binding_whose_canary_scores_does_not_rest() {
+    let canaried = |preset: &str| {
+        let scored = PolicySpec::preset("least_load").expect("a built-in preset");
+        let mut document = joined(scored, "round_robin");
+        let twin = PolicySpec::preset(preset).expect("a built-in preset");
+        let twin = twin.profiles[preset].clone();
+        document.profiles.insert("twin".into(), twin);
+        let canary = serde_json::json!({ "profiles": { "decode": "twin" }, "percent": 5 });
+        document.bindings[1].canary = serde_json::from_value(canary).ok();
+        assert!(document.bindings[1].canary.is_some(), "the canary reads");
+        let says = StageRegistry::builtin().following_first_decisions();
+        let engine = document.validate_in(&says, &[]).expect("validates");
+        let words = (engine.rows_stand, engine.some_stand);
+        (engine, words)
+    };
+    let (rests, words) = canaried("random");
+    assert_eq!(rests.by_binding, ByBinding::Pairs);
+    assert_eq!(words, (false, [true; 2]));
+    assert!(rests.rows_stand_under(OTHER, || false));
+    let (scores, words) = canaried("least_load");
+    assert_eq!(scores.by_binding, ByBinding::None);
+    assert_eq!(words, (false, [false; 2]));
+    assert!(
+        !scores.rows_stand_under(OTHER, || false),
+        "its canary's decode side scores"
+    );
 }
 
 /// A binding's own rule and its own pickers say how its sides are

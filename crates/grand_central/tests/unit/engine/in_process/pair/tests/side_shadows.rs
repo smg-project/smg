@@ -138,7 +138,7 @@ fn stock(live: [&str; 2], next: [Option<&str>; 2], (prefills, decodes): (usize, 
 /// ([`InProcess::shadow_counts`]), where a side that names no shadow has
 /// no count. A decode decided again counts apart ([`again_kinds`]), and
 /// the singles' table counts in no case here.
-fn side_kinds(host: &Host) -> [[u64; 4]; 2] {
+pub(super) fn side_kinds(host: &Host) -> [[u64; 4]; 2] {
     side_kinds_of(host, 0)
 }
 
@@ -163,7 +163,7 @@ fn side_kinds_of(host: &Host, binding: u32) -> [[u64; 4]; 2] {
 /// The engine's counts of the decode's shadow beside the first binding's
 /// decodes decided again, as a host is told them: agreed, another target,
 /// another outcome, skipped.
-fn again_kinds(host: &Host) -> [u64; 4] {
+pub(super) fn again_kinds(host: &Host) -> [u64; 4] {
     again_kinds_of(host, 0)
 }
 
@@ -183,7 +183,7 @@ fn again_kinds_of(host: &Host, binding: u32) -> [u64; 4] {
 /// millisecond behind `now`: `first` is the pair `asks` leased at `now`
 /// for a request that sends its decode later, and `held` the target the
 /// pair holds.
-fn decode_again(
+pub(super) fn decode_again(
     host: &Host,
     asks: &Asks<'_>,
     (first, held): (&DecideOutcome, &Target),
@@ -256,7 +256,7 @@ fn said_behind(
         None,
         now,
         &mut request,
-        held,
+        (held, None),
         |_| None,
         overlap::no_list,
         |_| true,
@@ -743,7 +743,7 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
 
 /// A sessions rule on the pair's binding, with no cap, that leaves a new
 /// session to each side's profile.
-fn sticky(document: &mut PolicySpec) {
+pub(super) fn sticky(document: &mut PolicySpec) {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
     let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
@@ -1098,7 +1098,7 @@ fn taken_by_the_call(host: &Host) -> Vec<(usize, Option<WorkerId>)> {
             None,
             now,
             &mut request,
-            None,
+            (None, None),
             |_| None,
             overlap::no_list,
             |_| true,

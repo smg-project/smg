@@ -13,7 +13,7 @@
 //! document keeps the lookup it had: a lookup that finds its binding in a
 //! table or on a walk runs nothing of this file.
 //!
-//! Two questions are asked of such a document:
+//! Three questions are asked of such a document:
 //!
 //! - **By a request** ([`Engine::entry_of`]): the first binding that names
 //!   the request's model and the phase and whose every field holds for it.
@@ -24,9 +24,19 @@
 //!   model no binding names. What a host must feed such a model is the
 //!   union over the bindings its requests can take ([`Engine::reads_for`]),
 //!   and no pick alone decides its place ([`Engine::place_for`]).
+//! - **Of a pair's model alone** ([`Engine::first_taker`]): the first
+//!   binding that names the model and the phase, whether it asks or not. A
+//!   document's check holds the bindings one model's requests can take to
+//!   one plan, and under the `pd-pair` plan to one decode profile and one
+//!   overload block ([`BesideAPair`]). So the first of them answers
+//!   what a pair is asked ahead of its request's facts: whether a phase is
+//!   a side of a pair, and which profile decides a decode again. A pair's
+//!   first decision is found by its request, as a single request's is.
+
+use std::cell::Cell;
 
 use super::{
-    profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
+    profile_index, slot, Binding, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
 use crate::{
     document::spec::Needs,
@@ -231,6 +241,36 @@ impl ByModel {
             self.taker(bindings, facts, phase)
         })
     }
+
+    /// A miss's answer to a question the bindings a model's requests can
+    /// take answer alike: the place of the first binding that names `model`
+    /// and `phase`, whatever it asks of a request. `None` under a document
+    /// that states no request field: its table held every binding.
+    ///
+    /// Cold and out of line, as [`Self::unasked`] is.
+    #[cold]
+    #[inline(never)]
+    fn first_named(&self, bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
+        if self.asked.is_empty() {
+            return None;
+        }
+        first(bindings, model, phase)
+    }
+
+    /// The first binding a request of `model` can take at `phase`
+    /// ([`Engine::first_taker`]), by this table. Out of line, as the lookup
+    /// of a model alone is ([`Self::entry`]).
+    #[inline(never)]
+    fn first_taker<'a>(
+        &self,
+        bindings: &'a [Entry],
+        model: &str,
+        phase: Phase,
+    ) -> Option<&'a Entry> {
+        let miss = || self.first_named(bindings, model, phase);
+        let at = self.find_or(bindings, model, phase, miss)?;
+        bindings.get(at)
+    }
 }
 
 /// The place of the first of `bindings` that names `model` and `phase`,
@@ -238,6 +278,101 @@ impl ByModel {
 fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
     let mut bindings = bindings.iter();
     bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+}
+
+/// Which two of a document's bindings one request can be taken by, where a
+/// plan of several sides stands among the two ([`Self::share`]).
+///
+/// Two bindings take requests of one model at one phase where their
+/// patterns share a model, both cover the phase, and the earlier asks a
+/// fact of the request: a request it does not take goes on to the later.
+/// The phases are a pair's two. A binding ahead of the later that asks
+/// nothing, covers the phase and names every model of either takes each
+/// such request first: the two then share none there.
+///
+/// A host asks what a pair's plan decides of a model alone, ahead of a
+/// request's facts, and a decode decided after its prefill asks no fact.
+/// So a document's check holds each two that share a request to state
+/// those words alike ([`Engine::first_taker`]).
+///
+/// The check asks two bindings at a time and keeps no list of them. The
+/// binding that takes a binding's requests first is found once a binding
+/// and kept ([`Self::taker`]), so no two bindings read the bindings ahead
+/// of them again.
+pub(crate) struct BesideAPair<'a> {
+    bindings: &'a [Binding],
+    /// What each binding asks of a request, place for place.
+    asked: &'a [RequestMatch],
+    /// The places of the bindings that ask nothing, in the document's order.
+    unasking: Vec<usize>,
+    /// [`Self::taker`]'s answer for each binding at a pair's two phases,
+    /// once it is asked.
+    takers: Vec<[Cell<Option<usize>>; 2]>,
+}
+
+impl<'a> BesideAPair<'a> {
+    /// The question over `bindings`, where `asked` is what each asks of a
+    /// request, place for place.
+    pub(crate) fn of(bindings: &'a [Binding], asked: &'a [RequestMatch]) -> Self {
+        let asks = |at: &usize| asked.get(*at).is_some_and(|asks| !asks.asks_nothing());
+        Self {
+            bindings,
+            asked,
+            unasking: (0..bindings.len()).filter(|at| !asks(at)).collect(),
+            takers: vec![Default::default(); bindings.len()],
+        }
+    }
+
+    /// Whether the binding at `at` asks a fact of the request.
+    pub(crate) fn asks(&self, at: usize) -> bool {
+        let asked = self.asked.get(at);
+        asked.is_some_and(|asks| !asks.asks_nothing())
+    }
+
+    /// The last place a binding can stand at and share a request with the
+    /// one at `first`: behind the bindings that take the requests of both
+    /// of a pair's phases first, the binding at `first` shares none.
+    pub(crate) fn reach(&self, first: usize) -> usize {
+        let decode = self.taker(first, Phase::Decode);
+        self.taker(first, Phase::Prefill).max(decode)
+    }
+
+    /// Whether one request can be taken by the binding at `first` and by
+    /// the one at `second`, a later place, where a plan of several sides
+    /// stands among the two.
+    pub(crate) fn share(&self, first: usize, second: usize) -> bool {
+        let (earlier, later) = (&self.bindings[first], &self.bindings[second]);
+        let pairs = |binding: &Binding| matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
+        self.asks(first)
+            && (pairs(earlier) || pairs(later))
+            && earlier.shares_a_model(later)
+            && [Phase::Prefill, Phase::Decode].into_iter().any(|phase| {
+                earlier.covers(phase)
+                    && later.covers(phase)
+                    && self.taker(first, phase) >= second
+                    && self.taker(second, phase) >= second
+            })
+    }
+
+    /// The place of the first binding that asks nothing, covers `phase`
+    /// and names every model of the binding at `at`: it takes each request
+    /// of the phase that binding would, so a binding behind it shares none
+    /// of them. `usize::MAX` where no binding does. Found once and kept.
+    fn taker(&self, at: usize, phase: Phase) -> usize {
+        let kept = &self.takers[at][usize::from(phase == Phase::Decode)];
+        if let Some(found) = kept.get() {
+            return found;
+        }
+        let own = &self.bindings[at];
+        let takes = |ahead: &&usize| {
+            let ahead = &self.bindings[**ahead];
+            ahead.covers(phase) && ahead.names_every_model_of(own)
+        };
+        let found = self.unasking.iter().find(takes).copied();
+        let found = found.unwrap_or(usize::MAX);
+        kept.set(Some(found));
+        found
+    }
 }
 
 impl Engine {
@@ -324,6 +459,29 @@ impl Engine {
             None => {
                 let mut bindings = self.bindings.iter();
                 bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
+            }
+        }
+    }
+
+    /// The first binding a request of `model` can take at `phase`: the
+    /// model's own binding where one takes its every request
+    /// ([`Self::entry`]), and else the first that names the model and the
+    /// phase, which asks a fact of the request. It answers a question of a
+    /// model alone where every binding the model's requests can take
+    /// answers it alike. A document's check holds a model's pair bindings
+    /// to that: one plan, one decode profile and one word for a pool the
+    /// overload veto empties. Their prefill profiles differ, and no
+    /// question of a prefill profile is answered here.
+    ///
+    /// Under a document that states no request field it is the lookup of
+    /// a model alone, instruction for instruction, as [`Self::entry_of`]
+    /// is.
+    pub(super) fn first_taker(&self, model: &str, phase: Phase) -> Option<&Entry> {
+        match &self.by_model {
+            Some(by_model) => by_model.first_taker(&self.bindings, model, phase),
+            None => {
+                let mut bindings = self.bindings.iter();
+                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
             }
         }
     }

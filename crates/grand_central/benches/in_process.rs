@@ -48,6 +48,7 @@
 //! under a document that names one. `--canary N` names a copy of the
 //! cell's profile as its binding's canary, for `N` in a hundred of the
 //! cell's requests: no request of the cell is then answered by one pick.
+//! Under a pair's cell the canary names a copy of each side's profile.
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cell `round_robin` one pick among them answers
@@ -754,6 +755,15 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The pick of two's pair behind a binding that asks a prompt's size:
+    // each turn's pair is asked by its draws under the binding its request
+    // takes, past the one that asks.
+    Cell {
+        name: "pair_power_of_two_by_size",
+        document: || pair_by_size("power_of_two"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "pair_power_of_two_requests",
         document: pair_two_by_requests,
@@ -798,10 +808,52 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The round-robin pair behind a pair's binding of another model, whose
+    // prefill profile reads each worker's load. No binding asks a fact of
+    // the request: each pair rests by the word of its model's binding. It
+    // pays what a document one profile of which reads the load asks of
+    // every pair, and `pair_round_robin_past_least_load` is counted
+    // against it.
+    Cell {
+        name: "pair_round_robin_beside_least_load",
+        document: pair_beside_least_load,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    // The round-robin pair behind a binding that asks a prompt's size: each
+    // turn's pair is decided whole under the binding its request takes.
+    Cell {
+        name: "pair_round_robin_by_size",
+        document: || pair_by_size("round_robin"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "pair_round_robin_later",
         document: || pair::of("round_robin"),
         request: pair::later,
+        ..Cell::PLAIN
+    },
+    // The same pair with its decode decided again behind the prefill's
+    // dispatch: that call asks no fact of its request, and runs the decode
+    // profile of the first binding the model's requests can take.
+    Cell {
+        name: "pair_round_robin_later_by_size",
+        document: || pair_by_size("round_robin"),
+        request: pair::later,
+        ..Cell::PLAIN
+    },
+    // The round-robin pair behind a binding that asks a prompt's size for a
+    // prefill profile that reads each worker's load. The two bindings
+    // differ in whether their pair's rows stand with no read of a worker
+    // object, and each pair rests by the word of the binding its request
+    // takes: no turn's pair reads a worker object. Counted against
+    // `pair_round_robin_beside_least_load`, the same two profiles under no
+    // match, and `pair_round_robin_by_size`, whose two bindings both stand.
+    Cell {
+        name: "pair_round_robin_past_least_load",
+        document: pair_past_least_load,
+        request: pair::request,
         ..Cell::PLAIN
     },
     // A pair under the document of three sides, its encode side under the
@@ -1009,6 +1061,50 @@ fn drawn_by_size() -> PolicySpec {
     let sized = &mut document.bindings[0];
     sized.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
+    document
+}
+
+/// The document of the three cells named `pair_..._by_size`: the pair
+/// document of the preset `name` behind a binding that takes the model's
+/// prompts of a million tokens and more for a second prefill profile, a
+/// copy of the preset's. No turn of a cell is that long: the preset's own
+/// binding takes each pair, past the one that asks. Both bindings name the
+/// preset's decode profile.
+fn pair_by_size(name: &str) -> PolicySpec {
+    let mut document = pair::of(name);
+    let prefill = document.profiles.get("prefill").cloned();
+    let prefill = prefill.expect("the pair's prefill profile");
+    document.profiles.insert("long".to_owned(), prefill);
+    let mut long = document.bindings[0].clone();
+    long.profiles
+        .insert("prefill".to_owned(), "long".to_owned());
+    long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
+    document.bindings.insert(0, long);
+    document
+}
+
+/// The `pair_round_robin_past_least_load` cell's document: the round-robin
+/// pair document behind a binding that takes the model's prompts of a
+/// million tokens and more for the prefill profile of the `least_load`
+/// pair, whose scorer reads each worker's load. No turn of the cell is that
+/// long: the round-robin binding takes each pair, past the one that asks.
+fn pair_past_least_load() -> PolicySpec {
+    let mut document = pair_by_size("round_robin");
+    let scored = pair::of("least_load").profiles.remove("prefill");
+    let scored = scored.expect("the pair's prefill profile");
+    document.profiles.insert("long".to_owned(), scored);
+    document
+}
+
+/// The `pair_round_robin_beside_least_load` cell's document: that of
+/// `pair_round_robin_past_least_load` with its first binding asking nothing
+/// and naming another model. No turn of the cell is that model's: the
+/// round-robin binding takes each pair by its model alone.
+fn pair_beside_least_load() -> PolicySpec {
+    let mut document = pair_past_least_load();
+    let other = &mut document.bindings[0].matcher;
+    other.prompt_tokens = None;
+    "another-model".clone_into(&mut other.model);
     document
 }
 

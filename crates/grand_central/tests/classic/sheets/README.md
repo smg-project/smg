@@ -51,6 +51,9 @@ minimum-tokens policy gives each request after each thing its rank cache is hand
 One sheet records round robin's turns under a request's own rule: `ruled_turns.json` holds where the gateway
 places one round of requests again and again, the requests that state a rule beside those that state none.
 
+One sheet records those turns for a pair: `ruled_pair_turns.json` holds where the gateway's pair placement puts
+one round of pairs again and again, the pairs that state a rule beside those that state none.
+
 Four sheets record no policy: each holds one of the gateway's hard demands, what a request must have of the worker
 that takes it, kept before any policy runs. `retry_wire.json` holds the runtime and the transport a retry stays on,
 `media_refs.json` where a request's forwarded media references and its pixel media may go, `context_window.json`
@@ -79,6 +82,7 @@ crates/grand_central/tests/classic/sheets/
   cache_aware.json
   sticky_override.json
   ruled_turns.json
+  ruled_pair_turns.json
   retry_wire.json          one sheet per hard demand of a request
   media_refs.json
   context_window.json
@@ -97,6 +101,7 @@ model_gateway/src/         the gateway's recorders, each a test module beside th
   routers/common/classic_pair_select_rows/classic_pair_sticky_rows.rs       pair_sticky.json
   routers/common/classic_pair_select_rows/classic_sticky_families_rows.rs   sticky_families.json
   routers/common/classic_pair_select_rows/classic_ruled_turn_rows.rs        ruled_turns.json
+  routers/common/classic_pair_select_rows/classic_ruled_pair_turn_rows.rs   ruled_pair_turns.json
   policies/bucket/classic_bucket_rows.rs                                    bucket.json
   routers/grpc/common/stages/request_execution/classic_sticky_rank_rows.rs  sticky_rank.json
   routers/grpc/common/stages/worker_selection/classic_hard_demand_rows.rs   retry_wire.json
@@ -109,6 +114,9 @@ crates/worker/src/         the worker crate's recorders, test modules beside the
   load/monitor/classic_overload_rows.rs                                     overload.json
   load/monitor/classic_minimum_tokens_rows.rs                               minimum_tokens.json
 ```
+
+One recorder is kept with the gateway's unit tests: `classic_ruled_pair_turn_rows.rs` stands at the same path
+under `model_gateway/tests/unit/`, and its parent mounts it from there.
 
 ## A sheet
 
@@ -434,6 +442,18 @@ pool, which is the pool's order and no rule of the policy.
   for share and rotation for rotation: every set of a round's requests whose recorded workers go round one
   rotation goes round the same rotation in the replay, from whichever of its workers it starts at.
 
+`ruled_pair_turns.json` holds a seventh kind, a round of pairs placed again and again:
+
+- **pair turn row:** a prefill pool and a decode pool under `round_robin` on both sides (`workers`, the two
+  counts, the prefills' first). Every prefill pairs with every decode, and no worker holds a request. `down`
+  names the workers that are not ready, a pool each, where a row states one. A request of the round (`round`)
+  states no rule, or a rule of its own that refuses the workers at the places `refused` names, the prefills'
+  and then the decodes'. The row records the pairs its first twelve rounds went to (`first`, a round a line,
+  a pair by its prefill's place and its decode's) and, of each request of the round, how many of the row's
+  rounds each worker of each pool took (`shares`). Nothing draws, and the recorder runs each row twenty times,
+  as it runs a turn row. Each row's pools and round are sized so that every share is whole wherever a rotation
+  starts. The replay holds a row share for share and rotation for rotation, a pool at a time.
+
 The rows of `sticky_override.json` are sequence rows and five drawn rows in the manual sheet's shape, taken through
 the routing-key override: the policy registry's own selection with the override on. A row names the policy under
 the override (`policy`) and the sticky map's assignment mode (`assignment`). Each worker has the requests the router
@@ -477,6 +497,7 @@ directory. The sha256 is of the file as committed.
 | `cache_aware.json` | cache aware in single placement, under each of its three matchers: a holder kept, the count gate and its spill, its factor under the command line's defaults, a margin under its floor, a miss, a match at the threshold, a holder tried or not usable, the two KV gates, a request that ends, the blocks a worker stores and removes, a selection temperature over holders of one depth and of several, an overlap decay over holders with a backlog, an accounting time over a dispatch no worker reported yet, the uncached credit over a holder of the whole prompt, a holder of a part of it and a spill | `0b32fe727eb9b43098f64b29c3a001b03de9ac15` | 59: 53 sequence, 6 drawn | `4bcbac1bd76c60984011952bc6dc1daa593b77528f542865baab20a48a0e9616` | `classic_cache_aware_rows.rs` |
 | `sticky_override.json` | the routing-key override over a policy that reads no key: a pin under the cap and under its model, a key seen first under the map's modes and under `delegate`, each pin order after a failover, and at the cap a pin that follows, a pick on the pinned worker again, a pick on a worker at the cap, every worker at the cap, no other worker routable; a request with no key beside a pinned key under `delegate`, over round robin, random, power of two and cache-aware | `c75b44dee16c6b1d7c1f070be1494e96923ec12b` | 22: 17 sequence, 5 drawn | `033535cbd1d5e450d841c742178a9ebbf0db917b4cf768c38797f8cd74db6d54` | `classic_sticky_override_rows.rs` |
 | `ruled_turns.json` | round robin under a request's own rule: ruled requests in a row, a rule that refuses the first worker and one that refuses the last, plain requests beside a ruled one, a rule that takes every worker, two rules, a rule that takes one worker, a rule over five workers | `dff3ce8ab0dd005f17cba68aa4a6f5442395e775` | 8 turn rows | `065e14bee0a0d9ab163ab5fe5ca8dbff2b0861c4cff94250fbffed94095c55de` | `classic_ruled_turn_rows.rs` |
+| `ruled_pair_turns.json` | round robin's turns of a pair under a request's own rule: ruled pairs in a row on each pool, a rule that refuses the first worker and one that refuses the last, plain pairs beside a ruled one, a rule that takes every worker, a rule that narrows both pools, two rules, a rule that takes one worker of each pool, a rule over five decodes, a worker the rule takes that is not ready | `943e7a38df052f1df4334169003746235338cc14` | 15 pair turn rows | `ed2ad78e253187288b71cf3916e3fe16d37eab9eb129c64b4dad7b9bad38018a` | `classic_ruled_pair_turn_rows.rs` |
 
 ## Recording
 
@@ -507,6 +528,7 @@ The overload and minimum-tokens sheets' recorders are tests of the worker crate:
 | `pair_sticky.json` | `classic_pair_select_rows::classic_pair_sticky_rows` |
 | `sticky_families.json` | `classic_pair_select_rows::classic_sticky_families_rows` |
 | `ruled_turns.json` | `classic_pair_select_rows::classic_ruled_turn_rows` |
+| `ruled_pair_turns.json` | `classic_pair_select_rows::classic_ruled_pair_turn_rows` |
 | `overload.json` | `load::monitor::classic_overload_rows` |
 | `bucket.json` | `policies::bucket::classic_bucket_rows` |
 | `minimum_tokens.json` | `load::monitor::classic_minimum_tokens_rows` |
@@ -537,6 +559,9 @@ gateway's selection of one worker and a pair by the pair's placement; one of its
 ruled-turn sheet's recorder is a sixth child, which that filter runs too. It takes the bed's model and its
 writer alone: its pool is single workers under a fresh `round_robin` registry, each request is placed by the
 gateway's selection of one worker, and a rule is that selection's own candidate filter. The
+ruled-pair-turn sheet's recorder is a seventh child, which that filter runs too. It takes the bed whole: two
+pools under `round_robin` on both sides, each request placed by the pair placement, and a rule is that
+placement's own candidate filter. The
 overload sheet's recorder is a child of the load monitor's module, so each step enters the monitor
 through the monitor's own functions and the verdict is read off the worker the monitor wrote it on. The bucket
 sheet's recorder is a child of the policy's own module and stands in that policy's directory: the adjustment and
@@ -701,6 +726,11 @@ fails once the reason no longer holds.
   a set at a worker of its own, as a fresh classic policy does.
   The sheet's pools are healthy and its requests are single. It records no worker that is not ready, no
   request held to a wire, and no pair or encode request under a rule.
+- `ruled_pair_turns.json`: none. All 15 rows replay, through the one call of a host in process, on three
+  roads: as a pair under the `round_robin` pair presets, and as an encode request under the encode presets,
+  with no item and with one. A rotation is held from whichever of its workers it starts at.
+  The rule of every row takes a worker of each pool. The sheet records no rule that takes no worker of a
+  pool, no request held to a wire, and no worker over its thresholds.
 - `context_window.json`: every row replays.
 - `constraint_decider.json`: owed whole. No module replays this sheet yet, and the replay names it as owed
   until the change that brings its module.

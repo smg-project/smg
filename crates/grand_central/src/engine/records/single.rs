@@ -13,10 +13,48 @@ use smg_worker::{identity::basic::Worker, runtime::published_word};
 
 use super::{vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
-    decision::Decision,
-    framework::{Drawn, Engine, Scratch},
+    decision::{Decision, Target},
+    framework::{AloneProfile, Drawn, Engine, Scratch},
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
+
+/// The first target of [`decide`]'s plain draw under `profile`, for a plain
+/// request that states no constraint ([`Engine::pick_drawn`]): the rows the
+/// draw asks about are written as [`PoolRecords::draw`] writes them, and no
+/// decision is made. `None` where the draw names no pick: [`decide`]
+/// answers then, by the same facts. Its caller asks it of a list of two
+/// rows or more, every worker of which stands, that holds no engine's
+/// ranks: there no row is refused, and the draw's pick is [`decide`]'s.
+pub(crate) fn pick_drawn(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        let unsaid = pool.facts(live, false);
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::new(pool, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
+        let target = engine.pick_drawn(
+            profile,
+            facts,
+            &unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            scratch,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
 
 impl PoolRecords {
     /// [`decide`]'s plain draw over the list ([`Engine::decide_drawn`]):

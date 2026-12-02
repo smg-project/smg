@@ -245,7 +245,7 @@ impl Replica {
         let holder = self.workers.holder();
         let written = holder.upsert(&self.store, facts, Registrant::Control);
         let row = written.expect("the store takes the write").id();
-        let standing = self.store.row(row).expect("the row");
+        let standing = holder.read_row(row).expect("the row");
         holder.connect_row(&self.store, row, standing.revision);
     }
 

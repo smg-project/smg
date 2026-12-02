@@ -23,7 +23,9 @@ use super::{
 use crate::{
     engine::{
         decision::KEPT,
-        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant},
+        framework::{
+            BesideAPair, Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant,
+        },
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -556,6 +558,16 @@ struct BindingContext<'a> {
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`StageRegistry::holding_labels`).
     holds_labels: bool,
+    /// Whether the host finds a pair's binding by the request it decides
+    /// ([`StageRegistry::finds_pairs_by_request`]).
+    pairs_by_request: bool,
+    /// The profiles that read who holds a prompt, by name, in a document
+    /// a binding of which matches by a fact of the request. Empty in every
+    /// other document.
+    holders: &'a [&'a str],
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision ([`StageRegistry::following_first_decisions`]).
+    follows_first_decisions: bool,
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -756,40 +768,95 @@ const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt in a document that matches by a fact of the request";
+const EPD_BESIDE_A_REQUEST_MATCH: &str =
+    "the epd plan in a document that matches by a fact of the request";
+const TENANT_MATCH_UNDER_A_PAIR: &str = "a tenant match on a binding of the pd-pair plan";
+const PRIORITY_MATCH_UNDER_A_PAIR: &str = "a priority match on a binding of the pd-pair plan";
+const HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH: &str =
+    "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
+const OVERRIDE_UNDER_A_PAIR: &str =
+    "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request";
+const SESSIONS_UNDER_A_PAIR: &str =
+    "a sessions rule on a binding of the pd-pair plan in a document that matches by a fact of the request";
+const CANARY_UNDER_A_PAIR: &str =
+    "a canary on a binding of the pd-pair plan in a document that matches by a fact of the request";
+
+/// What this build lacks where the bindings one model's requests can take
+/// differ in a field beside a pair's plan ([`check_pairs_alike`]), as a
+/// refusal prints it behind the field's path.
+const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
+const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
+const OVERLOAD_BY_REQUEST: &str =
+    "an overload block chosen by a fact of the request under the pd-pair plan";
+
+/// What this build lacks for the plan `plan` of a binding in a document
+/// that matches by a fact of the request, as the refusal prints it. `None`
+/// where the build decides the plan there: the plan of one profile, and
+/// the `pd-pair` plan under a host that finds a pair's binding by the
+/// request it decides (`by_request`). A host that finds it by the model
+/// alone refuses every plan of several sides, in the words it always did.
+/// The `epd` plan's encode pass asks its binding of the model alone under
+/// every host.
+fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&'static str> {
+    match plan {
+        PlanName::Single => None,
+        PlanName::PdPair | PlanName::Epd if !by_request => Some(PLAN_BESIDE_A_REQUEST_MATCH),
+        PlanName::PdPair => None,
+        PlanName::Epd => Some(EPD_BESIDE_A_REQUEST_MATCH),
+    }
+}
 
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
-/// of the model alone: a pair's lists, a routing key's sources and a
-/// shadow's word. So each of the three is refused there, by its own path,
-/// on every binding of the document. A canary is taken: the engine asks it
-/// of a request where the decision finds the request's binding. The
-/// binding a named profile stands in is found by the request too, where
-/// the call that takes a name places it (`InProcess::place_overriding`),
-/// so a binding may let a request name its profile beside a match.
+/// of the model alone: a routing key's sources and a shadow's word. So each
+/// of the two is refused there, by its own path, on every binding of the
+/// document, and so is a plan of several sides this build does not decide
+/// there ([`plan_lacks_beside_request_match`]). A canary is taken: the
+/// engine asks it of a request where the decision finds the request's
+/// binding. The binding a named profile stands in is found by the request
+/// too, where the call that takes a name places it
+/// (`InProcess::place_overriding`), so a binding of one profile may let a
+/// request name its profile beside a match.
 ///
 /// A sessions rule is taken under a host that says it keys a request by
-/// the request's own binding (`keys_by_binding`, the catalog's word:
-/// [`StageRegistry::keying_by_binding`]). The engine reads the rule's pin
-/// where the decision finds the request's binding, and such a host reads
-/// the sources of the request's key off that binding too
+/// the request's own binding (`keys_by_binding` of the context, the
+/// catalog's word: [`StageRegistry::keying_by_binding`]). The engine reads
+/// the rule's pin where the decision finds the request's binding, and such
+/// a host reads the sources of the request's key off that binding too
 /// (`AppliedSpec::key_sources_of`). A host that does not say the word may
 /// key a request by its model alone, and would pin no such request of a
 /// model whose first binding asks a fact: the rule is refused there, by
 /// its own path.
+///
+/// A binding of the `pd-pair` plan is decided there, by the request's own
+/// binding at its first decision. Four things stand refused on it. A match
+/// by a tenant or a priority band: no shipped host both states that fact
+/// and finds a pair's binding by its request. A side whose profile reads
+/// who holds a prompt (`holders` of the context): a host asks a pair's
+/// holders of its model alone. A profile a request names: the document
+/// held for a name writes it on that one binding's decode side, where the
+/// bindings one model's requests can take name one decode profile
+/// ([`check_pairs_alike`]). And a sessions rule, under a host that keys by
+/// the request's binding too: a decode decided again asks the first
+/// binding its model's requests can take, whose rule may be another.
+///
+/// A canary stands refused on it too, by the canary's path. A pair's
+/// canary decides both of the pair's decisions, and that later decode
+/// asks the canary of the first binding its model's requests can take,
+/// which may be another binding's, or none.
 fn note_beside_request_match(
     b: &BindingSpec,
+    cx: &BindingContext<'_>,
     at: &At,
-    keys_by_binding: bool,
     deferred: &mut Deferred,
 ) {
+    let plan = b.plan.unwrap_or_default();
+    if let Some(lacks) = plan_lacks_beside_request_match(plan, cx.pairs_by_request) {
+        deferred.note(at.field("plan"), lacks);
+    }
     let beside = [
-        (
-            "plan",
-            b.plan.unwrap_or_default() != PlanName::Single,
-            PLAN_BESIDE_A_REQUEST_MATCH,
-        ),
         (
             "routing_key",
             b.routing_key.is_some(),
@@ -797,7 +864,7 @@ fn note_beside_request_match(
         ),
         (
             "sessions",
-            b.sessions.is_some() && !keys_by_binding,
+            b.sessions.is_some() && !cx.keys_by_binding,
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
@@ -807,6 +874,101 @@ fn note_beside_request_match(
             deferred.note(at.field(field), what);
         }
     }
+    if plan != PlanName::PdPair {
+        return;
+    }
+    let matcher = at.sub("match");
+    if cx.stated.tenants && b.matcher.tenant.is_some() {
+        deferred.note(matcher.field("tenant"), TENANT_MATCH_UNDER_A_PAIR);
+    }
+    if cx.stated.priorities && b.matcher.priority.is_some() {
+        deferred.note(matcher.field("priority"), PRIORITY_MATCH_UNDER_A_PAIR);
+    }
+    for (side, profile) in &b.profiles {
+        if cx.holders.contains(&profile.as_str()) {
+            let path = at.sub("profiles").field(side);
+            deferred.note(path, HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH);
+        }
+    }
+    if b.profile_override == Override::Allowed {
+        deferred.note(at.field("override"), OVERRIDE_UNDER_A_PAIR);
+    }
+    // Under a host that does not key by the request's binding the rule is
+    // noted above, in the words of every plan.
+    if b.sessions.is_some() && cx.keys_by_binding {
+        deferred.note(at.field("sessions"), SESSIONS_UNDER_A_PAIR);
+    }
+    if b.canary.is_some() {
+        deferred.note(at.field("canary"), CANARY_UNDER_A_PAIR);
+    }
+}
+
+/// Holds the bindings one request can be taken by to state alike what a
+/// host asks of a pair ahead of a request's facts, where a pair's plan
+/// stands among them ([`BesideAPair`]): one plan, and under the
+/// `pd-pair` plan one decode profile and one overload block. A model's
+/// pair bindings then differ in their `match` and their prefill profile
+/// alone, and the first of them answers for each such question.
+///
+/// A field that differs is refused by its path on the later binding, with
+/// the place of the earlier one. `specs` and `bindings` are the document's
+/// bindings and the built ones, place for place, and `asked` what each
+/// asks of a request.
+///
+/// Each binding's three words get one number, so one compare tells two
+/// bindings that state them alike. Two that differ are asked whether one
+/// request can be taken by both, and no list of them is kept. So a
+/// document of many bindings that ask is checked in little time.
+fn check_pairs_alike(
+    specs: &[BindingSpec],
+    bindings: &[Binding],
+    asked: &[RequestMatch],
+) -> Result<(), SpecError> {
+    let overload = |b: &BindingSpec| b.overload.clone().unwrap_or_default();
+    let mut stated = Vec::new();
+    let mut numbers = Vec::with_capacity(specs.len());
+    for b in specs {
+        let words = (
+            b.plan.unwrap_or_default(),
+            b.profiles.get("decode"),
+            overload(b),
+        );
+        let known = stated.iter().position(|kept| *kept == words);
+        numbers.push(known.unwrap_or_else(|| {
+            stated.push(words);
+            stated.len() - 1
+        }));
+    }
+    let beside = BesideAPair::of(bindings, asked);
+    for (first, earlier) in specs.iter().enumerate() {
+        if !beside.asks(first) {
+            continue;
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach(first).min(specs.len() - 1);
+        for second in first + 1..=last {
+            if numbers[first] == numbers[second] || !beside.share(first, second) {
+                continue;
+            }
+            let later = &specs[second];
+            let at = At::new(format!("bindings[{second}]"));
+            let differs = |path, what| {
+                let other = first;
+                Err(SpecError::NotAlikeInBuild { path, what, other })
+            };
+            if earlier.plan.unwrap_or_default() != later.plan.unwrap_or_default() {
+                return differs(at.field("plan"), PLAN_BY_REQUEST);
+            }
+            if earlier.profiles.get("decode") != later.profiles.get("decode") {
+                let path = at.sub("profiles").field("decode");
+                return differs(path, DECODE_PROFILE_BY_REQUEST);
+            }
+            if overload(earlier) != overload(later) {
+                return differs(at.field("overload"), OVERLOAD_BY_REQUEST);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A binding's overload block names no number, with its switch on or off:
@@ -994,12 +1156,76 @@ fn check_routing_key(
     Ok(())
 }
 
-fn check_canary(canary: &CanarySpec, cx: &BindingContext<'_>, at: &At) -> Result<(), SpecError> {
-    if !cx.profiles.contains_key(canary.profile.as_str()) {
-        return Err(SpecError::UnknownProfileAt {
-            path: at.field("profile"),
-            name: canary.profile.clone(),
-        });
+/// The profile a canary names for each side of its binding's plan, with
+/// the path that names it: the one side of the `single` plan first, else
+/// the prefill's and the decode's. A side left out of a plan of several
+/// sides is `None`: the binding's own profile decides it.
+type CanarySides<'a> = [Option<(&'a str, String)>; 2];
+
+/// The canary's profiles by side, read by the rule of its binding's own
+/// ([`resolve_plan`]): one `profile`, or `profiles.single`, under the
+/// `single` plan, and `profiles` by side under a plan of several sides.
+/// A form the plan does not take is refused in the sentence the binding's
+/// own profiles get for it, behind the canary's path
+/// ([`SpecError::CanaryProfiles`]).
+///
+/// A canary that names no `profiles` is the one a document wrote before
+/// that key stood, and its refusals keep their kinds. Its one `profile`
+/// is checked by name under every plan, the empty name of a canary that
+/// names none among them. Under a plan of several sides this build lacks
+/// it ([`canary_lacks`]).
+fn canary_sides<'a>(
+    canary: &'a CanarySpec,
+    plan: PlanName,
+    index: usize,
+    at: &At,
+) -> Result<CanarySides<'a>, SpecError> {
+    let fault = |fault| SpecError::CanaryProfiles {
+        path: at.0.clone(),
+        fault: Box::new(fault),
+    };
+    for side in canary.profiles.keys() {
+        let side = side.clone();
+        if !SIDES.contains(&side.as_str()) {
+            return Err(fault(SpecError::UnknownSide { index, side }));
+        }
+        if !plan.sides().contains(&side.as_str()) {
+            let plan = plan.name();
+            return Err(fault(SpecError::SideNotInPlan { index, plan, side }));
+        }
+    }
+    let named = |side: &str| {
+        let profile = canary.profiles.get(side)?;
+        Some((profile.as_str(), at.sub("profiles").field(side)))
+    };
+    let alone = canary.profiles.is_empty();
+    let one = (canary.profile.as_str(), at.field("profile"));
+    match (plan, (alone || !one.0.is_empty()).then_some(one)) {
+        (PlanName::Single, Some(_)) if !alone => Err(fault(SpecError::ProfileTwice { index })),
+        (PlanName::Single, one) => Ok([one.or_else(|| named("single")), None]),
+        (_, Some(one)) if alone => Ok([Some(one), None]),
+        (_, Some(_)) => Err(fault(SpecError::ProfileUnderPlan {
+            index,
+            plan: plan.name(),
+        })),
+        (_, None) => Ok([named("prefill"), named("decode")]),
+    }
+}
+
+fn check_canary(
+    canary: &CanarySpec,
+    plan: PlanName,
+    cx: &BindingContext<'_>,
+    at: &At,
+) -> Result<(), SpecError> {
+    for (name, path) in canary_sides(canary, plan, cx.index, at)?
+        .into_iter()
+        .flatten()
+    {
+        if !cx.profiles.contains_key(name) {
+            let name = name.to_owned();
+            return Err(SpecError::UnknownProfileAt { path, name });
+        }
     }
     let forms = usize::from(canary.percent.is_some())
         + usize::from(!canary.tenants.is_empty())
@@ -1044,11 +1270,23 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
 
 /// What this build lacks for the canary of the binding `b`, by the path
 /// that asks it: `None` for the canary of a binding of one profile, in
-/// any host. A canary by tenants is taken under a host that states each
-/// request's tenant ([`StageRegistry::stating_tenants`]), as a binding's
-/// `match.tenant` is. The engine takes that canary where its profile
-/// decides over what the binding's own is handed
-/// ([`Engine::decides_a_share`]).
+/// any host, and for a `pd-pair` binding's in a host that hands a decode
+/// decided again its pair's first decision. A canary by tenants is taken
+/// under a host that states each request's tenant
+/// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
+/// The engine takes a canary where its profiles decide over what the
+/// binding's own are handed ([`Engine::decides_a_share`],
+/// [`Engine::decides_a_pairs_share`]).
+///
+/// A pair's canary decides both of the pair's decisions, so a decode
+/// decided again follows its first decision. A host says that it hands
+/// that decode the first decision
+/// ([`StageRegistry::following_first_decisions`]). Under any other, the
+/// stock table's among them, a pair's canary is not in the build.
+///
+/// A canary of one `profile` under a plan of several sides is in no build.
+/// A document wrote it so before a canary named its sides, and it is
+/// refused as it was, by the canary's path.
 fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -1058,10 +1296,14 @@ fn canary_lacks(
     if !canary.tenants.is_empty() && !cx.stated.tenants {
         return Some((at.field("tenants"), "a canary by tenants"));
     }
-    if b.plan.unwrap_or_default() != PlanName::Single {
-        return Some((at.0.clone(), "a canary under a pair plan"));
-    }
-    None
+    let lacks = match b.plan.unwrap_or_default() {
+        PlanName::Single => return None,
+        _ if canary.profiles.is_empty() => "a canary of one profile under a pair plan",
+        PlanName::Epd => "a canary under the epd plan",
+        PlanName::PdPair if cx.follows_first_decisions => return None,
+        PlanName::PdPair => "a canary under the pd-pair plan",
+    };
+    Some((at.0.clone(), lacks))
 }
 
 /// The position of the shadow profile `name`, written at `at`: a
@@ -1164,7 +1406,7 @@ fn check_binding_rules(
     };
     if let Some(canary) = &b.canary {
         let at = at.sub("canary");
-        check_canary(canary, cx, &at)?;
+        check_canary(canary, b.plan.unwrap_or_default(), cx, &at)?;
         // A shadow is asked beside the requests the binding's own profile
         // decides: a canary of every request would leave it none.
         if b.shadow.is_some() && canary.percent == Some(100) {
@@ -1300,7 +1542,7 @@ fn check_binding(
     held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
-        note_beside_request_match(b, &at, cx.keys_by_binding, deferred);
+        note_beside_request_match(b, cx, &at, deferred);
     }
     let mut built = resolve_plan(b, cx, shadow)?;
     // A picker that leaves the placement to a sessions rule places a side
@@ -1323,11 +1565,22 @@ fn check_binding(
         // itself: on a side the rule's `sides` leaves out no rule would
         // place its requests. The built picker answers, as under the plan
         // with an encode side above.
+        // A canary's profile of the side is held to the same.
+        let canary = b.canary.as_ref().map(|canary| &canary.profiles);
         for (decode, side) in [(false, "prefill"), (true, "decode")] {
-            let by_rule = (b.profiles.get(side))
-                .is_some_and(|name| cx.by_assignment.contains(&name.as_str()));
-            if by_rule && !rule.sides.covers(decode) {
+            let by_rule = |name: &String| cx.by_assignment.contains(&name.as_str());
+            if rule.sides.covers(decode) {
+                continue;
+            }
+            if b.profiles.get(side).is_some_and(by_rule) {
                 deferred.note(at.sub("profiles").field(side), BY_RULE_ON_A_SIDE_LEFT_OUT);
+            }
+            if canary
+                .and_then(|sides| sides.get(side))
+                .is_some_and(by_rule)
+            {
+                let at = at.sub("canary").sub("profiles");
+                deferred.note(at.field(side), BY_RULE_ON_A_SIDE_LEFT_OUT);
             }
         }
         needs.active_sessions |= rule.assignment == Assignment::MinGroup;
@@ -1572,9 +1825,9 @@ impl PolicySpec {
             signals: &signal_columns,
             plugins: &plugins,
         };
-        // The profiles that read who holds a prompt, counted where a
+        // The profiles that read who holds a prompt, by name, kept where a
         // binding matches by a fact of the request.
-        let mut holders = 0_u32;
+        let mut holders = Vec::new();
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) =
                 check_profile(name, profile, &self.view, from, &mut depth, |settings| {
@@ -1592,8 +1845,8 @@ impl PolicySpec {
             if matches_requests && reads.ring {
                 deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
             } else if matches_requests && reads.affinity {
-                holders += 1;
-                if holders > 1 {
+                holders.push(name.as_str());
+                if holders.len() > 1 {
                     let path = format!("profiles.{name}");
                     deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
                 }
@@ -1625,11 +1878,17 @@ impl PolicySpec {
         let mut live_profiles = BTreeSet::new();
         if has_shadows {
             live_profiles.extend(self.bindings.iter().flat_map(|binding| {
+                // A canary names one profile, or its profiles by side: the
+                // one name is empty where it names sides.
+                let canary = binding.canary.iter().flat_map(|canary| {
+                    let one = Some(&canary.profile).filter(|name| !name.is_empty());
+                    one.into_iter().chain(canary.profiles.values())
+                });
                 binding
                     .profile
                     .iter()
                     .chain(binding.profiles.values())
-                    .chain(binding.canary.iter().map(|canary| &canary.profile))
+                    .chain(canary)
                     .map(String::as_str)
             }));
         }
@@ -1654,6 +1913,9 @@ impl PolicySpec {
                 keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 holds_labels: catalog.holds_labels(),
+                pairs_by_request: catalog.finds_pairs_by_request(),
+                holders: &holders,
+                follows_first_decisions: catalog.follows_first_decisions(),
             };
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
@@ -1687,6 +1949,11 @@ impl PolicySpec {
             self.bindings.len(),
             "every binding is built once the deferred check has passed"
         );
+        // Each built binding stands at its place in the document, so the
+        // rule reads a binding's fields off the document by that place.
+        if matches_requests {
+            check_pairs_alike(&self.bindings, &bindings, &asked)?;
+        }
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
             bindings.push(Binding {
@@ -1737,24 +2004,42 @@ impl PolicySpec {
                 engine.hold_to_labels(at, mask);
             }
         }
-        // A canary this build takes is one of a binding of one profile:
-        // the deferred check above passed every other. The engine takes
-        // it where its profile decides over what the binding's own is
-        // handed, and says what it lacks where it does not.
+        // A canary this build takes is one of a binding of one profile or
+        // of a `pd-pair` binding: the deferred check above passed every
+        // other. The engine takes it where its profiles decide over what
+        // the binding's own are handed, and says what it lacks where they
+        // do not, by the side that lacks it.
         for (at, binding) in self.bindings.iter().enumerate() {
-            let canary = binding.canary.as_ref();
-            let taken = canary.and_then(|canary| {
-                let profile = *positions.get(canary.profile.as_str())?;
-                Some((profile, canary_by(canary, &self.view)?))
-            });
-            if let Some((profile, by)) = taken {
-                engine
-                    .decides_a_share(at, profile, by)
-                    .map_err(|what| SpecError::NotInBuild {
-                        path: format!("bindings[{at}].canary.profile"),
-                        what,
-                    })?;
-            }
+            let Some(canary) = &binding.canary else {
+                continue;
+            };
+            let plan = binding.plan.unwrap_or_default();
+            let path = At::new(format!("bindings[{at}].canary"));
+            let (Ok(sides), Some(by)) = (
+                canary_sides(canary, plan, at, &path),
+                canary_by(canary, &self.view),
+            ) else {
+                continue;
+            };
+            let place = |side: usize| {
+                let (name, _) = sides[side].as_ref()?;
+                positions.get(name).copied()
+            };
+            let taken = if plan == PlanName::Single {
+                place(0).map_or(Ok(()), |profile| {
+                    engine
+                        .decides_a_share(at, profile, by)
+                        .map_err(|what| (0, what))
+                })
+            } else {
+                engine.decides_a_pairs_share(at, [place(0), place(1)], by)
+            };
+            taken.map_err(|(side, what)| SpecError::NotInBuild {
+                path: sides[side]
+                    .as_ref()
+                    .map_or(path.0, |(_, path)| path.clone()),
+                what,
+            })?;
         }
         Ok((engine, depth, signal_columns))
     }

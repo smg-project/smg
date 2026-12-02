@@ -1148,13 +1148,37 @@ thread_local! {
 /// Records with `seq > since`, oldest first, at most `limit`.
 pub(crate) fn records_since(since: u64, limit: usize) -> Vec<RequestRecord> {
     let guard = records().lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .1
-        .iter()
-        .filter(|r| r.seq > since)
-        .take(limit)
-        .cloned()
-        .collect()
+    page_since(&guard.1, since, limit)
+}
+
+/// [`records_since`] on `ring`, whose lock is the caller's. The ring is
+/// ascending by `seq` (`push_record` numbers a record under that lock and
+/// only the front leaves), so a search finds where the page starts: the
+/// records ahead of the cursor are not read one by one.
+fn page_since(ring: &VecDeque<RequestRecord>, since: u64, limit: usize) -> Vec<RequestRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // A cursor older than the front starts there, as a first page does; any
+    // other is found by a search.
+    let first = if ring.front().is_some_and(|record| record.seq > since) {
+        0
+    } else {
+        ring.partition_point(|record| {
+            #[cfg(test)]
+            PAGE_START_READS.set(PAGE_START_READS.get() + 1);
+            record.seq <= since
+        })
+    };
+    ring.range(first..).take(limit).cloned().collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The records the search of `page_since` read on this thread. A test
+    /// reads it to pin that a page far into the ring is found by a search,
+    /// not by a walk of the records ahead of it.
+    static PAGE_START_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn push_record(mut record: RequestRecord) {
@@ -3652,6 +3676,74 @@ fn ewma(prev: f64, sample: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page of the request records starts at its cursor: a search finds
+    /// the first record behind it, however many the ring holds, and the page
+    /// is the one a walk from the oldest record gives.
+    #[test]
+    fn a_page_of_the_records_starts_at_its_cursor_however_many_are_held() {
+        let record = |seq: u64| RequestRecord {
+            seq,
+            request_id: String::new(),
+            worker: String::new(),
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            restored_tokens: 0,
+            oracle_tokens: 0,
+            queued_ms: 0.0,
+            running_at_admit: 0,
+            waiting_at_admit: 0,
+            admitted_unix_ms: 0,
+        };
+        let mut reads = Vec::new();
+        for held in [1_000_u64, 64_000] {
+            // The ring as `push_record` leaves it once fifty records left
+            // its front: the numbers 51 to `last`.
+            let last = held + 50;
+            let mut ring = VecDeque::new();
+            for seq in 1..=last {
+                if seq > held {
+                    ring.pop_front();
+                }
+                ring.push_back(record(seq));
+            }
+            // The first page of a cursor older than the ring, the last page
+            // whole and cut short, the empty page behind the last record,
+            // and a page of none.
+            for (cursor, limit, searched) in [
+                (0, 100, false),
+                (last - 100, 100, true),
+                (last - 100, 3, true),
+                (last, 100, true),
+                (last / 2, 0, false),
+            ] {
+                PAGE_START_READS.set(0);
+                let page: Vec<u64> = page_since(&ring, cursor, limit)
+                    .iter()
+                    .map(|r| r.seq)
+                    .collect();
+                reads.push((searched, PAGE_START_READS.get()));
+                let walked: Vec<u64> = ring
+                    .iter()
+                    .map(|r| r.seq)
+                    .filter(|&seq| seq > cursor)
+                    .take(limit)
+                    .collect();
+                assert_eq!(page, walked, "the page behind {cursor} of {held} records");
+            }
+        }
+        // A cursor older than the ring and a page of none start with no
+        // search. A search by halves reads at least one record, and under
+        // 24 of a full ring (500,000).
+        assert!(
+            reads.iter().all(|&(searched, read)| if searched {
+                (1..24).contains(&read)
+            } else {
+                read == 0
+            }),
+            "the starts of the pages read {reads:?} records"
+        );
+    }
 
     /// The arrival of a request reads the engines of the process for the
     /// oracle off the shared list and asks `fleet_engines` for no copy of it,

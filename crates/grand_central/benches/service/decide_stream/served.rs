@@ -22,6 +22,7 @@ use smg_grand_central::{
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
     worker_host::{Members, Objects},
 };
+use smg_worker::metrics::handles;
 use tokio::{runtime, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, Request};
 
@@ -271,6 +272,11 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, shape: Shape) {
 
 /// Serves a controller over the shape's fleet; returns once it leads.
 pub(super) fn serve(shape: Shape) -> Served {
+    // The stock process's word at its start: it installs no recorder of the
+    // process, and a worker object keeps the handle of its gauge. A row
+    // counted without it builds a key at each lease, which that process
+    // does not.
+    handles::recorder_installed();
     let (ready, bound) = std_mpsc::channel();
     let thread = thread::Builder::new()
         .name("controller".to_owned())

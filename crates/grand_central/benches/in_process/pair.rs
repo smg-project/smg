@@ -8,7 +8,15 @@
 //! each side's end. A request that states the later decode has it decided again
 //! behind the prefill's dispatch (`pair_round_robin_later`). The cell
 //! `pair_round_robin_three_sided` places the same pair under a document of
-//! three sides, whose encode side places nothing of a pair.
+//! three sides, whose encode side places nothing of a pair. A cell named
+//! `pair_..._by_size` places its pair behind a binding that asks a prompt's
+//! size, which no turn meets: each pair's binding is found by its request,
+//! and a decode decided again by the first binding of the pair's model.
+//! The cell `pair_round_robin_past_least_load` gives that binding a prefill
+//! profile that reads each worker's load: the two bindings differ in
+//! whether their rows stand, and each pair rests by its own binding's word.
+//! `pair_round_robin_beside_least_load` places the same two profiles under
+//! no match: the binding of that prefill profile names another model.
 //!
 //! `pair_sessions` places a pair of a session that comes back, under the
 //! rule a gateway's routing settings write for the sticky override
@@ -832,6 +840,20 @@ pub(super) fn runs(run: &Run) -> bool {
             shadows.insert(side, twin);
         }
         document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+    }
+    if run.canary != 0 {
+        // A copy of each side's profile, as the binding's canary by side,
+        // for `--canary N` in a hundred of the cell's pairs.
+        let mut twins = Vec::new();
+        for (side, live) in document.bindings[0].profiles.clone() {
+            let twin = format!("twin-{side}");
+            let profile = document.profiles[&live].clone();
+            document.profiles.insert(twin.clone(), profile);
+            twins.push(format!(r#""{side}":"{twin}""#));
+        }
+        let (sides, percent) = (twins.join(","), run.canary);
+        let canary = format!(r#"{{"profiles":{{{sides}}},"percent":{percent}}}"#);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.refused == Refused::Overload {
         for worker in decodes.iter() {

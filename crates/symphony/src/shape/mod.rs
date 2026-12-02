@@ -64,6 +64,8 @@ pub use layout::{
 };
 use matcher::reads_through;
 pub use matcher::{Match, Matcher, Suffix, Verdict, HOLD_CAP};
+#[cfg(test)]
+pub(crate) use params::STEPS;
 pub(crate) use read::Values;
 pub use read::{Duplicates, Inferred, Schema, ValueParser, ValueRead};
 

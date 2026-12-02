@@ -645,6 +645,8 @@ impl Bed {
                 None,
                 wire,
                 &[],
+                placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
             ) {
                 Ok(worker) => worker,
                 Err(miss) => {

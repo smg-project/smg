@@ -65,7 +65,7 @@ fn a_decision_in_flight_across_a_gain_holds_the_vetoed_worker_back() {
     // worker serves the new model.
     let held = store.snapshot();
     for worker in [beside, vetoed] {
-        let mut facts = store.row(worker).expect("the row").facts;
+        let mut facts = objects.read_row(worker).expect("the row").facts;
         facts.models.push(ADDED.to_owned());
         let written = objects.upsert(&store, facts, Registrant::Control);
         assert_eq!(written.expect("the store takes the write").id(), worker);
@@ -86,9 +86,11 @@ fn a_decision_inside_a_write_that_takes_a_model_off_holds_the_vetoed_worker_back
     store.gateway_veto(GATEWAY, vetoed, Some(now + Duration::from_secs(60)));
     // The store's half of the write alone: the registry keeps the object
     // that serves the model until the holder's put.
-    let mut facts = store.row(vetoed).expect("the row").facts;
+    let before = objects.read_row(vetoed).expect("the row");
+    let mut facts = before.facts.clone();
     facts.models = vec![ADDED.to_owned()];
-    assert_eq!(store.upsert(facts).id(), vetoed);
+    let written = store.upsert_handed(facts, before);
+    assert_eq!(written.map(|change| change.id()), Some(vetoed));
     let named = answered(&store, &store.snapshot(), &objects, MODEL, now);
     assert_eq!(named, BTreeSet::from([singles[1], singles[2]]));
 }
@@ -176,7 +178,7 @@ fn a_named_ask_inside_the_removal_of_a_vetoed_worker_counts_past_it_once() {
         };
         let written = objects.upsert(store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        let row = store.row(id).expect("the row");
+        let row = objects.read_row(id).expect("the row");
         objects.connect_row(store, id, row.revision);
         (key, id)
     };
@@ -239,7 +241,7 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     };
     let written = objects.upsert(&store, facts, Registrant::Control);
     let late = written.expect("the store takes the write").id();
-    let row = store.row(late).expect("the row");
+    let row = objects.read_row(late).expect("the row");
     objects.connect_row(&store, late, row.revision);
     let now = Instant::now();
     store.gateway_veto(GATEWAY, late, Some(now + Duration::from_secs(60)));
