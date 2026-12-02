@@ -444,7 +444,7 @@ impl SpecialTokenFrame {
 /// L1 cache implementation with special-token-boundary prefix matching
 pub struct L1Cache {
     /// Sharded maps for concurrent access
-    /// Key: Blake3 hash of bytes[0..boundary]
+    /// Key: the chained blake3 key of a boundary (see `Self::boundary_seeds`)
     /// Value: Cached token IDs for that prefix
     shards: Vec<Arc<DashMap<Blake3Hash, CachedPrefix>>>,
     /// The key of every entry, for uniform eviction sampling. Also the lock
@@ -531,12 +531,59 @@ impl L1Cache {
         seeds
     }
 
+    /// The matcher of an entry point that encodes, with the seeds it stores
+    /// under. The matcher splits where the encoder splices exactly
+    /// ([`SpecialTokenBoundaries::for_encoder`]), while
+    /// [`Self::longest_prefix_match`] has no encoder and walks every special
+    /// token. A key names every boundary before its own, so where the encoder
+    /// drops a token the keys are chained over the boundaries the lookup
+    /// walks, and a seed stays at each one the encoder splices at: the lookup
+    /// finds what these entry points stored.
+    fn seeds_for_encoder<E: Encoder + ?Sized>(
+        input: &str,
+        tokenizer: &E,
+        special_tokens: &[&str],
+        add_special_tokens: bool,
+    ) -> (SpecialTokenBoundaries, PrefixSeeds) {
+        let splices =
+            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
+        if SpecialTokenBoundaries::distinct(special_tokens).len() == splices.strings.len() {
+            // No token dropped: the lookup's matcher finds the same boundaries.
+            let seeds = Self::boundary_seeds(input, &splices, add_special_tokens);
+            return (splices, seeds);
+        }
+        let mut exact = splices.find(input).into_iter().peekable();
+        if exact.peek().is_none() {
+            return (splices, Vec::new());
+        }
+        // Each boundary of `splices` is one of `lookup` too: a dropped token
+        // that can take a kept token's place in a match is a pattern of both
+        // matchers, and one that cannot changes no match of the kept tokens.
+        let lookup = SpecialTokenBoundaries::new(special_tokens);
+        let seeds: PrefixSeeds = Self::boundary_seeds(input, &lookup, add_special_tokens)
+            .into_iter()
+            .filter_map(|walked| {
+                let (_, special) = exact.next_if(|&(end, _)| end == walked.end)?;
+                Some(Seed { special, ..walked })
+            })
+            .collect();
+        debug_assert!(
+            exact.peek().is_none(),
+            "a boundary the lookup does not walk"
+        );
+        (splices, seeds)
+    }
+
     /// Try to find the longest prefix match at special token boundaries
     /// Returns (cached_tokens, byte_offset) if found
     ///
     /// Uses pre-computed tokens cached during insertion.
     /// Returns the shared `Arc<[TokenIdType]>` directly — the caller splices suffix
     /// tokens into an exact-capacity buffer instead of cloning the cached prefix.
+    ///
+    /// A key names the boundaries before its own: a prefix is found under the
+    /// `special_tokens` it was stored with, and under another list only where
+    /// both give the same boundaries up to its end.
     pub fn longest_prefix_match(
         &self,
         input: &str,
@@ -607,9 +654,8 @@ impl L1Cache {
         special_tokens: &[&str],
         add_special_tokens: bool,
     ) -> anyhow::Result<()> {
-        let special_tokens =
-            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
-        let seeds = Self::boundary_seeds(input, &special_tokens, add_special_tokens);
+        let (special_tokens, seeds) =
+            Self::seeds_for_encoder(input, tokenizer, special_tokens, add_special_tokens);
 
         if seeds.is_empty() {
             return Ok(());
@@ -640,9 +686,8 @@ impl L1Cache {
         } else {
             None
         };
-        let special_tokens =
-            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
-        let seeds = Self::boundary_seeds(input, &special_tokens, add_special_tokens);
+        let (special_tokens, seeds) =
+            Self::seeds_for_encoder(input, tokenizer, special_tokens, add_special_tokens);
         self.populate_with_seeds(
             input,
             &seeds,
@@ -1741,6 +1786,92 @@ mod tests {
         // either: the dropped token still consumes the text it matches (one
         // boundary fewer where the tokenizer would split, never a wrong one).
         assert_eq!(ends(matcher.find("a</think>b /think c")), vec![17]);
+    }
+
+    /// The entry points that encode split where the encoder splices exactly;
+    /// the lookup has no encoder and walks every special token. A key names
+    /// every boundary before its own, so a prefix stored behind a token the
+    /// encoder dropped is found only where both sides chain over the same
+    /// boundaries: behind `<w>`, which is plain text to the encoder's matcher,
+    /// and behind `</think>`, which it matches to hide the `/think` inside.
+    #[test]
+    fn a_lookup_finds_a_prefix_stored_behind_a_token_the_encoder_dropped() {
+        let rows: [(&dyn Encoder, &[&str], &str, usize); 2] = [
+            (
+                &WholeWordSpecial,
+                &["<w>", "<|im_end|>"],
+                "ab<w>cd<|im_end|>ef",
+                17,
+            ),
+            (
+                &ThinkTokensEndOnly,
+                &["/think", "</think>"],
+                "a</think>b /think c",
+                17,
+            ),
+        ];
+        for (encoder, specials, input, end) in rows {
+            let prefix = encoder.encode(&input[..end], false).unwrap();
+            let whole = encoder.encode(input, false).unwrap();
+
+            let inserted = L1Cache::new(1 << 20);
+            inserted
+                .insert_at_boundaries(input, encoder, specials, false)
+                .unwrap();
+            let populated = L1Cache::new(1 << 20);
+            let encoding = populated
+                .populate_and_encode(input, encoder, specials, false)
+                .unwrap();
+            assert_eq!(encoding.token_ids(), whole.token_ids(), "{input:?}");
+
+            for (stored_by, cache) in [
+                ("insert_at_boundaries", inserted),
+                ("populate_and_encode", populated),
+            ] {
+                assert_eq!(cache.len(), 1, "{stored_by} of {input:?}");
+                let (tokens, offset) = cache
+                    .longest_prefix_match(input, specials, false)
+                    .unwrap_or_else(|| panic!("{stored_by} of {input:?}: the prefix is found"));
+                assert_eq!(offset, end, "{stored_by} of {input:?}");
+                assert_eq!(&tokens[..], prefix.token_ids(), "{stored_by} of {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_splices_at_no_listed_token_stores_nothing() {
+        let cache = L1Cache::new(1 << 20);
+        cache
+            .insert_at_boundaries("ab<w>cd", &WholeWordSpecial, &["<w>"], false)
+            .unwrap();
+        assert!(cache.is_empty());
+        assert!(cache
+            .longest_prefix_match("ab<w>cd", &["<w>"], false)
+            .is_none());
+    }
+
+    /// A key names the boundaries before its own, so it names the special
+    /// tokens that made them: a lookup that lists one more token finds a
+    /// stored prefix up to the first place that token occurs, not behind it.
+    #[test]
+    fn a_lookup_listing_another_special_token_matches_up_to_its_first_occurrence() {
+        let cache = L1Cache::new(1 << 20);
+        let stored_with = ["<|im_end|>"];
+        let first = "a<|im_end|>b";
+        let both = "a<|im_end|>b|c<|im_end|>d";
+        for input in [first, both] {
+            cache
+                .insert_at_boundaries(input, &WholeWordSpecial, &stored_with, false)
+                .unwrap();
+        }
+        let offset_under = |specials: &[&str]| {
+            cache
+                .longest_prefix_match(both, specials, false)
+                .map(|(_, offset)| offset)
+        };
+        assert_eq!(offset_under(&stored_with), Some(24));
+        // `|` occurs once on its own, between the two stored boundaries.
+        assert_eq!(offset_under(&["<|im_end|>", "|"]), Some(11));
     }
 
     #[test]
