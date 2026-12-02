@@ -426,6 +426,7 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
 | A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` binding with `sessions`, in any host. | `bindings[N].sessions` |
+| A `pd-pair` binding with a `canary`, in any host. | `bindings[N].canary` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
 | Two such `pd-pair` bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
