@@ -1253,11 +1253,15 @@ impl McpOrchestrator {
         self.metrics
             .record_call_end(&qualified, succeeded, duration_ms);
         // A dynamic server's stats leave with its last pooled connection: a
-        // call that ends behind that eviction keeps none.
+        // call that ends behind that eviction keeps none. The lookup is read
+        // again with the entry locked: a tool that is held again keeps its
+        // stats.
         if entry.category == ToolCategory::Dynamic
             && !self.tool_inventory.holds(&entry.qualified_name)
         {
-            self.metrics.forget_tool_latency(&qualified);
+            self.metrics.forget_tool_latency_unless(&qualified, || {
+                self.tool_inventory.holds(&entry.qualified_name)
+            });
         }
         result
     }
@@ -1666,13 +1670,26 @@ impl McpOrchestrator {
                 .is_some_and(|t| matches!(t, "number" | "integer"));
 
             if should_be_number {
-                if let Some(s) = val.as_str() {
-                    if let Ok(num) = s.parse::<f64>() {
-                        *val = serde_json::json!(num);
-                    }
+                if let Some(number) = val.as_str().and_then(Self::number_from_text) {
+                    *val = Value::Number(number);
                 }
             }
         }
+    }
+
+    /// The JSON number a string argument spells. An integer text within 64
+    /// bits keeps its exact value; any other text is a float only where it
+    /// is finite. `None` leaves the argument the string it was.
+    fn number_from_text(text: &str) -> Option<serde_json::Number> {
+        if let Ok(integer) = text.parse::<i64>() {
+            return Some(integer.into());
+        }
+        if let Ok(integer) = text.parse::<u64>() {
+            return Some(integer.into());
+        }
+        text.parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
     }
 
     /// Apply argument mapping for tool calls.

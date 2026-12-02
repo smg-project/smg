@@ -1168,7 +1168,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
             ..Target::default()
         });
         let first = *prefill.first().expect("a prefill");
-        targets.pair_under(&first, verdict, prefill.placing());
+        targets.pair_under(&first, verdict, prefill.placing(), false);
         Decision::Pick(Pick {
             targets,
             ..Pick::default()

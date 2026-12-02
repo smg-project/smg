@@ -41,13 +41,19 @@ fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.row(id)), status(door.row(id))),
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id))
+        ),
         (pending, pending)
     );
     assert_eq!(store.epoch(), epoch);
     door.deregister(&operator(), under(TERM + 1), &drain)
         .expect("draining");
-    assert_eq!(status(store.row(id)), Some(WorkerStatus::Draining));
+    assert_eq!(
+        status(door.objects.told_row(&store, id)),
+        Some(WorkerStatus::Draining)
+    );
 }
 
 /// A connect signal goes with the word of its call's term too. This
@@ -70,7 +76,10 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
     let status = |row: Option<WorkerRow>| row.map(|row| row.status);
     let pending = Some(WorkerStatus::Pending);
     assert_eq!(
-        (status(store.row(id)), status(door.row(id))),
+        (
+            status(door.objects.told_row(&store, id)),
+            status(door.row(id))
+        ),
         (pending, pending)
     );
     assert_eq!(store.epoch(), 1, "the registration's write alone");
@@ -86,7 +95,10 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         .register(&operator(), under(TERM), &again)
         .expect("unmoved");
     assert_eq!(row_of(&ended), row);
-    assert_eq!((status(store.row(id)), store.epoch()), (pending, 1));
+    assert_eq!(
+        (status(door.objects.told_row(&store, id)), store.epoch()),
+        (pending, 1)
+    );
     // One admitted under the term the log leads sends the signal, and
     // as it waits it answers the row behind it: ready, with no row
     // written and no life made.
@@ -99,14 +111,14 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (ready.id, ready.revision, ready.status),
         (row.id, row.revision, proto::WorkerStatus::Ready as i32)
     );
-    let stored = store.row(id).expect("the row");
+    let stored = door.objects.told_row(&store, id).expect("the row");
     assert_eq!(
         (stored.status, stored.revision),
         (WorkerStatus::Ready, row.revision)
     );
     assert_eq!(status(door.row(id)), Some(WorkerStatus::Ready));
     assert_eq!(
-        (store.epoch(), store.all_rows().1.len()),
+        (store.epoch(), door.objects.all_rows(&store).1.len()),
         (2, 1),
         "the status alone"
     );
@@ -128,7 +140,7 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
 fn a_change_in_place_whose_call_lost_its_term_writes_nothing() {
     let (store, door, _) = lost_its_lead_at(0, &ask(unchecked(URL), Mode::Add));
     MemoryStore::set_term(store.as_ref(), TERM + 2);
-    let stood = store.by_key(URL).expect("the row");
+    let stood = door.objects.read_row_under(URL).expect("the row");
     let relabelled = || {
         let labelled = proto::WorkerSpec {
             labels: [("tier".to_owned(), "gold".to_owned())].into(),
@@ -143,10 +155,10 @@ fn a_change_in_place_whose_call_lost_its_term_writes_nothing() {
         (refused.code(), refused.message()),
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
-    assert_eq!(store.row(stood.id).as_ref(), Some(&stood));
+    assert_eq!(door.objects.read_row(stood.id).as_ref(), Some(&stood));
     door.register(&operator(), under(TERM + 2), &relabelled())
         .expect("in place");
-    let ready = store.row(stood.id).expect("the row");
+    let ready = door.objects.told_row(&store, stood.id).expect("the row");
     assert_eq!(
         (ready.status, ready.revision, ready.facts.labels.len()),
         (WorkerStatus::Ready, stood.revision + 1, 1)
@@ -164,7 +176,10 @@ fn a_replicas_own_drain_whose_term_ended_is_refused_as_not_leading() {
     ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM))
         .found_one(&maker, URL, &|_| found_facts())
         .expect("registered");
-    let row = store.by_key(URL).expect("the registered row");
+    let row = door
+        .objects
+        .read_row_under(URL)
+        .expect("the registered row");
     let (seen, epoch) = (standing(&row), store.epoch());
     let taken = Arc::clone(&store);
     let hosted = ReplicaMembershipWriter::new(door, operator(), move || {
@@ -177,7 +192,10 @@ fn a_replicas_own_drain_whose_term_ended_is_refused_as_not_leading() {
             super::super::LEADS_NO_TERM.to_owned()
         ))
     );
-    assert_eq!((store.by_key(URL), store.epoch()), (Some(row), epoch));
+    assert_eq!(
+        (hosted.door.objects.read_row_under(URL), store.epoch()),
+        (Some(row), epoch)
+    );
 }
 
 /// The holder's two public entries hand a word that always holds, as
@@ -195,7 +213,7 @@ fn the_holders_public_connect_signal_and_drain_write_under_no_term() {
     );
     let (id, revision) = (WorkerId(row.id), row.revision);
     MemoryStore::set_term(store.as_ref(), TERM + 1);
-    let status = || store.row(id).map(|row| row.status);
+    let status = || door.objects.told_row(&store, id).map(|row| row.status);
     door.connect_row(id, revision, TERM);
     assert!(!door.drain_row(id, revision, TERM));
     assert_eq!(status(), Some(WorkerStatus::Pending));

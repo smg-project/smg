@@ -1,5 +1,7 @@
 //! The cases of a request with a pair's two lists.
 
+mod by_request;
+mod canary;
 mod decode_again;
 mod named;
 mod no_block;
@@ -10,6 +12,7 @@ pub(super) mod rows;
 mod ruled;
 pub(super) mod trace_rows;
 mod trees;
+mod turns;
 mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -320,7 +323,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     let pair = lists.under(&classes, &Open);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut call = Call::default();
-    let first = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let first = ask::<true>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(first, Ok(None)), "no target holds");
     assert_eq!(
         call.missed,
@@ -336,7 +339,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
             ("released CommitFailed".to_owned(), lists.decode_id(0)),
         ]
     );
-    let second = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let second = ask::<true>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     let second = second.expect("an answer").expect("a placement");
     assert_eq!(lists.places(&second), (1, 0), "the decode is named again");
     drop(second);
@@ -352,7 +355,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
         decode.set_status(WorkerStatus::NotReady);
     }
     let mut call = Call::default();
-    let third = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let third = ask::<true>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(third, Ok(None)));
     assert_eq!(call.missed, [lists.decode_id(0), lists.decode_id(1)]);
 
@@ -360,7 +363,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     // the prefill every target of the decision names joins once.
     lists.prefills[0].set_status(WorkerStatus::NotReady);
     let mut call = Call::default();
-    let fourth = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let fourth = ask::<true>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(fourth, Ok(None)));
     assert_eq!(
         call.missed,
@@ -371,7 +374,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     // told to leave decode 1 out, it names the prefill and decode 0.
     let mut call = Call::default();
     call.missed.push(lists.decode_id(1));
-    let fifth = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let fifth = ask::<true>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(fifth, Ok(None)));
     assert_eq!(
         call.missed,
@@ -426,7 +429,7 @@ fn no_pair_crosses_the_classes_its_caller_states() {
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     lists.decodes[0].set_status(WorkerStatus::NotReady);
     let mut call = Call::default();
-    let held = ask(keeps.loaded(), &request, &pair, &request.lists, &mut call);
+    let held = ask::<true>(keeps.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(held, Ok(None)), "prefill 0 has no other partner");
     assert_eq!(call.missed, [lists.decode_id(0)]);
 }

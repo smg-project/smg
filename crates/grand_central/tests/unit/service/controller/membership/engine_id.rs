@@ -30,7 +30,7 @@ fn engine_reports(
     id: &str,
     term: u64,
 ) -> WorkerRow {
-    let row = store.by_key(key).expect("the row");
+    let row = door.objects.read_row_under(key).expect("the row");
     let held = door.objects.object(row.id).expect("the row's object");
     let worker = door.objects.registry().get(&held).expect("it stands");
     assert!(worker.refresh_kv_engine_id(Some(id.to_owned())));
@@ -40,7 +40,7 @@ fn engine_reports(
         laid.is_some_and(|laid| laid != probed),
         "the row is written"
     );
-    let written = store.by_key(key).expect("the row");
+    let written = door.objects.told_row_under(store, key).expect("the row");
     assert_eq!(engine_id(&written), Some(id));
     written
 }
@@ -82,7 +82,11 @@ fn a_registration_call_stated_again_silent_of_the_engine_id_answers_the_row_unmo
         Some(&"engine-1".to_owned())
     );
     assert_eq!(store.epoch(), epoch, "the store tells no event");
-    assert_eq!(store.by_key(URL), Some(row), "the row keeps its revision");
+    assert_eq!(
+        door.objects.told_row_under(&store, URL),
+        Some(row),
+        "the row keeps its revision"
+    );
     kept();
 }
 
@@ -99,7 +103,7 @@ fn a_registration_call_in_place_silent_of_the_engine_id_keeps_the_rows() {
 
     let told = upsert(tiered(spec(URL), "silver")).expect("in place");
     assert!(matches!(told.event, Some(Event::Relabelled(_))), "{told:?}");
-    let silver = store.by_key(URL).expect("the row");
+    let silver = door.objects.read_row_under(URL).expect("the row");
     assert_eq!((silver.id, silver.revision), (row.id, row.revision + 1));
     let tier = silver.facts.labels.get("tier").map(String::as_str);
     assert_eq!(
@@ -113,7 +117,7 @@ fn a_registration_call_in_place_silent_of_the_engine_id_keeps_the_rows() {
         .labels
         .insert(LABEL.to_owned(), "engine-2".to_owned());
     upsert(stated).expect("in place");
-    let another = store.by_key(URL).expect("the row");
+    let another = door.objects.read_row_under(URL).expect("the row");
     assert_eq!(engine_id(&another), Some("engine-2"));
     assert_eq!(built_with(&door, &another).as_deref(), Some("engine-2"));
 }
@@ -133,7 +137,10 @@ fn a_replacing_call_silent_of_the_engine_id_takes_its_own_labels_whole() {
         .register(&operator(), under(TERM), &gold(Mode::Replace))
         .expect("replaced");
     assert!(matches!(told.event, Some(Event::Replaced(_))), "{told:?}");
-    let next = store.by_key(URL).expect("the next life's row");
+    let next = door
+        .objects
+        .read_row_under(URL)
+        .expect("the next life's row");
     assert_ne!(next.id, row.id);
     assert_eq!(engine_id(&next), None);
     assert_eq!(built_with(&door, &next), None);
@@ -170,7 +177,10 @@ fn a_registration_call_of_several_ranks_silent_of_the_engine_id_keeps_each_ranks
 
     upsert("silver").expect("in place");
     for ((key, id), row) in keys.iter().zip(ids).zip(&rows) {
-        let silver = store.by_key(key).expect("the rank's row");
+        let silver = door
+            .objects
+            .told_row_under(&store, key)
+            .expect("the rank's row");
         assert_eq!((silver.id, silver.revision), (row.id, row.revision + 1));
         assert_eq!(engine_id(&silver), Some(id));
         assert_eq!(built_with(&door, &silver).as_deref(), Some(id));
@@ -200,6 +210,14 @@ fn an_add_called_again_over_a_rank_a_probe_wrote_the_engine_id_onto_lays_the_res
         ),
         "{made:?}"
     );
-    assert_eq!(store.by_key(&format!("{URL}@0")).as_ref(), Some(&first));
-    assert_eq!((store.epoch(), store.all_rows().1.len()), (epoch + 2, 3));
+    assert_eq!(
+        door.objects
+            .told_row_under(&store, &format!("{URL}@0"))
+            .as_ref(),
+        Some(&first)
+    );
+    assert_eq!(
+        (store.epoch(), door.objects.all_rows(&store).1.len()),
+        (epoch + 2, 3)
+    );
 }

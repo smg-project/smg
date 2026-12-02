@@ -16,7 +16,10 @@ use tokio::sync::broadcast::Receiver;
 #[cfg(feature = "controller")]
 pub(crate) use super::write::tests::{on_let_go, Replica as JournaledReplica};
 use super::*;
-pub(crate) use super::{status::tests::stand, write::tests::lay_standing};
+pub(crate) use super::{
+    status::tests::stand,
+    write::tests::{keep_rows, lay_standing},
+};
 use crate::{
     store::{
         GatewayId, MembershipChange, MemoryStore, Overload, Registrant, WorkerFacts, WorkerPatch,
@@ -113,6 +116,12 @@ impl Replica {
         lay_standing(&self.objects, &self.store);
     }
 
+    /// Have the store keep the rows its holder wrote: a case's writes
+    /// around the holder are decided over them from here.
+    fn keep_rows(&self) {
+        keep_rows(&self.objects, &self.store);
+    }
+
     /// What the registry told since the last call, in its order.
     fn told(&mut self) -> Vec<(&'static str, ObjectId)> {
         told(&mut self.events)
@@ -134,8 +143,12 @@ impl Replica {
         self.objects.registry().get_id_by_url(url).expect("an id")
     }
 
+    /// The row under `url`: the one the store kept, where a writer
+    /// around the holder laid it, and else the one the holder states.
     fn row(&self, url: &str) -> WorkerRow {
-        self.store.by_key(url).expect("a row")
+        let kept = self.store.by_key(url);
+        let row = kept.or_else(|| self.objects.told_row_under(&self.store, url));
+        row.expect("a row")
     }
 
     /// A patch through the holder.
@@ -152,18 +165,30 @@ impl Replica {
         assert!(removed.is_some());
     }
 
-    /// Another writer's patch: the store's own entry, around the holder.
+    /// Another writer's patch, around the holder: the store's own entry
+    /// over a row the store kept, and over a member the holder wrote the
+    /// entry that is handed the row the holder states.
     fn patch_around(&self, url: &str, patch: WorkerPatch) {
-        let row = self.row(url);
-        let change = self.store.patch(row.id, patch, row.revision);
-        assert_eq!(change, Some(MembershipChange::Relabelled { id: row.id }));
+        let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
+        let id = row.id;
+        let change = if kept {
+            self.store.patch(id, patch, row.revision)
+        } else {
+            self.store.patch_handed(row, patch)
+        };
+        assert_eq!(change, Some(MembershipChange::Relabelled { id }));
     }
 
-    /// Another writer's removal: the store's own entry, around the
-    /// holder.
+    /// Another writer's removal, around the holder, as
+    /// [`Self::patch_around`] writes a patch.
     fn remove_around(&self, url: &str) {
-        let row = self.row(url);
-        assert!(self.store.remove(row.id, row.revision).is_some());
+        let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
+        let removed = if kept {
+            self.store.remove(row.id, row.revision)
+        } else {
+            self.store.remove_handed(row)
+        };
+        assert!(removed.is_some());
     }
 
     fn tier(&self, url: &str) -> Option<String> {
@@ -257,7 +282,7 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
             ..facts(key, 1)
         };
         let id = replica.write(stated);
-        let row = replica.store.row(id).expect("the registered row");
+        let row = replica.objects.read_row(id).expect("the registered row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);
@@ -381,7 +406,7 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
         panic!("the first registration is a join: {wrote:?}");
     };
     // Its checks are on: its connect signal makes the first life ready.
-    let row = replica.store.row(first).expect("the registered row");
+    let row = replica.objects.read_row(first).expect("the registered row");
     replica
         .objects
         .connect_row(&replica.store, first, row.revision);

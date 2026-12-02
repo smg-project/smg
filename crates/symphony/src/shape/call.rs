@@ -2389,6 +2389,71 @@ mod tests {
         );
     }
 
+    /// A key is found among the keys written before it in one step once they are many: the
+    /// steps of the search are the walk of the few keys the list holds and one a later parameter.
+    /// A reader that keeps the first of two refuses a key written again wherever its first
+    /// stands: in the list, among the keys moved into the set, or past the list. A reader that
+    /// writes a key again is asked first, and its call searches no key.
+    #[test]
+    fn a_key_is_found_among_the_keys_written_before_it_in_one_step() {
+        use crate::{
+            shape::STEPS,
+            testing::{arguments, drive_to, malformed},
+        };
+
+        let format =
+            table(tagged(closed_by_tag(), Pattern::default())).reads_values_with(Arc::new(Strict));
+        // One call of `parameters` parameters and then `more`, through the engine in one piece:
+        // its arguments and what was refused.
+        let read = |format: &Format, parameters: usize, more: &str| {
+            let members: String = (0..parameters)
+                .map(|at| format!("<k=k{at}>1</k>"))
+                .collect();
+            let output = format!("<c>{members}{more}</c>");
+            let events = drive_to(
+                &mut Engine::new(format.clone(), tools()),
+                "",
+                &[output.as_str()],
+                EngineFinish::Stop,
+            );
+            let written: serde_json::Value =
+                serde_json::from_str(&arguments(&events)).expect("the arguments");
+            (written, malformed(&events))
+        };
+        let steps: Vec<usize> = [125, 1_000, 8_000]
+            .into_iter()
+            .map(|parameters| {
+                STEPS.with(|steps| steps.set(0));
+                let (written, refused) = read(&format, parameters, "");
+                assert_eq!(
+                    written.as_object().map(|members| members.len()),
+                    Some(parameters)
+                );
+                assert!(refused.is_empty(), "{refused:?}");
+                STEPS.with(|steps| steps.get())
+            })
+            .collect();
+        // `LISTED` (64) by value: each count is its parameters and 64 * 63 / 2 = 2_016 more.
+        assert_eq!(steps, [2_141, 3_016, 10_016]);
+
+        let plain = table(tagged(closed_by_tag(), Pattern::default()));
+        STEPS.with(|steps| steps.set(0));
+        let (_, refused) = read(&plain, 2, "<k=k0>2</k>");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(STEPS.with(|steps| steps.get()), 0);
+
+        for (parameters, key) in [(2, 0), (200, 0), (200, 199)] {
+            let again = format!("<k=k{key}>2</k>");
+            let (written, refused) = read(&format, parameters, &again);
+            assert_eq!(written[format!("k{key}")], "1", "k{key} of {parameters}");
+            assert_eq!(
+                refused,
+                [(again, MalformedReason::KeyWrittenTwice)],
+                "k{key} of {parameters}"
+            );
+        }
+    }
+
     #[test]
     fn tokens_given_back_are_counted_in_the_outputs_order() {
         let format = table(named(Pattern::default()));
@@ -2451,5 +2516,55 @@ mod tests {
             ],
             "the given-back terminal's token counts where its first byte is shown"
         );
+    }
+
+    /// What a parameter leaves behind it stays within a piece: a call handed in one delta is
+    /// taken in pieces, so the bytes split off behind its parameters grow with the call. Its
+    /// arguments read as they do piece by piece.
+    #[test]
+    fn what_a_parameter_leaves_behind_it_stays_within_a_piece() {
+        use crate::{
+            shape::params::BEHIND,
+            testing::{arguments, drive},
+        };
+
+        let format = table(tagged(closed_by_tag(), Pattern::default()));
+        // One call through the engine in the pieces given: its arguments.
+        let read = |pieces: &[&str]| {
+            arguments(&drive(
+                &mut Engine::new(format.clone(), tools()),
+                "",
+                pieces,
+            ))
+        };
+        let behind: Vec<usize> = [500, 2_000, 8_000]
+            .into_iter()
+            .map(|parameters| {
+                let members: String = (0..parameters)
+                    .map(|at| format!("<k=k{at}>€</k>"))
+                    .collect();
+                let output = format!("<c>{members}</c>");
+                let mut pieces = Vec::new();
+                let mut rest = output.as_str();
+                while !rest.is_empty() {
+                    let (piece, after) = rest.split_at(rest.floor_char_boundary(1_000));
+                    pieces.push(piece);
+                    rest = after;
+                }
+                let in_pieces = read(&pieces);
+                BEHIND.with(|behind| behind.set(0));
+                let in_one = read(&[output.as_str()]);
+                let behind = BEHIND.with(|behind| behind.get());
+                assert_eq!(in_one, in_pieces, "{parameters} parameters");
+                let written: serde_json::Value =
+                    serde_json::from_str(&in_one).expect("the arguments");
+                assert_eq!(
+                    written.as_object().map(|members| members.len()),
+                    Some(parameters)
+                );
+                behind
+            })
+            .collect();
+        assert_eq!(behind, [1_891_966, 7_964_158, 32_754_942]);
     }
 }

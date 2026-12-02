@@ -181,15 +181,21 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request or on its gRPC routes. The pair router's token count and a pair's later decode are not asked either. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription and a pair.
+- An SMG gateway that asks a standalone service for an encode request or a gRPC pair. The pair router's token count and a pair's later decode are not asked either. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription and a pair.
+- An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt.
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
 - A binding that lists labels (`match.labels`) in an SMG gateway, and one under `pd-pair` or `epd` in any host. The standalone service takes the field, and so does a host whose stage catalog says that it holds labels.
-- A match on a prompt size, a header, a tenant or a priority beside four things. A spec with one is refused if it also has a pair plan, a routing key, a shadow or a `consistent-hash` scorer.
-- A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
+- A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
+- A pair plan beside such a match, outside one case. A `pd-pair` binding can match on a prompt size or a header where the engine runs in its host's own process. The `epd` plan, the standalone service, and a tenant, a priority or `override: allowed` on a pair's binding stay refused.
+- A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile and one `overload` block. They differ in `match` and in the prefill profile.
+- A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one, and a pair's side cannot name it.
+- A sessions rule on a `pd-pair` binding beside such a match. Every host refuses it.
 - A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` on a pair. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
+- A `canary` under `epd`. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
+- A pair's `canary` in an SMG gateway and in the standalone service. Each refuses a spec that writes one. A host that links the library can run it, once its stage catalog says that a later decode is handed its pair's first decision.
+- A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
 - `--balance-uncached-credit` beside `--cache-index hash`, and the credit in the standalone service. Neither states what a worker holds of a prompt yet, and each refuses the setting. A gateway under the tree index runs it.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.

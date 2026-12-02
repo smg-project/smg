@@ -32,12 +32,14 @@ use crate::{
     },
 };
 
+mod canary;
 mod drawn;
 mod side_shadows;
 mod vetoed;
 
 mod affinity;
 mod binding_rest;
+mod by_request;
 mod decode_again;
 mod kept_rows;
 mod leases;

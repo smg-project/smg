@@ -1,6 +1,6 @@
 # Run the service
 
-Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker on its regular HTTP router. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+Grand Central's standalone service is one binary. A gateway you host asks it for a worker over gRPC. The stock gateway decides in its own process. Under `--grand-central-address` it follows the service's worker list, runs the policy spec the service pushes, and asks the service for a single request's worker. This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 The [README](../README.md#as-a-standalone-service) has the short start. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
@@ -250,7 +250,7 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role.
 - Behind a spec applied later, the leader's discovery states that word again for the rows it made. A row whose word moved is written once in place, with its id. Each replica then starts the worker's stream again: with its cache events, or with its load records alone.
 - The apply is answered ahead of those writes. Until the pass reaches a row, the row shows its old word. A new leader passes when its discovery starts. A row that a `RegisterWorker` call registered keeps the word its call stated.
-- Each such pass runs once more one check interval later, and then no more. So a row that a pass left, or did not read, waits one check interval. The pass's log line says whether one more follows: `once_more`.
+- Each such pass runs once more one check interval later, and then no more. A row the first pass left, or did not read, waits that interval. One the second leaves waits for the next spec applied or the next start. The log line says whether one more follows: `once_more`.
 - A data-parallel worker stands as one row a rank, and its rank 0 row holds the engine's one stream. The pass turns the rows above rank 0 on before the rank 0 row, and off after it. So a stream starts only once every rank's row takes its events.
 - Each such write lays the worker's object again, as any write in place does. The leader probes the worker at once, and drops its last load report and asks again. A spec that moves every found worker's word does so for each of them.
 - A found gRPC worker's row states a context window: the widest its model cards state, where each card states one above 0. A worker on another wire, or with a card that states none, states none of its own.
@@ -287,7 +287,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so. The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
-- Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. It waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
+- Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. Its gRPC routes ask for a first attempt. Each waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
 - A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue. A pick is placed where a target holds and its prefill has a slot.
 - A pair that must wait for a prefill's slot is the gateway's own. The service's pick is given up as a failed commit, and the gateway's own engine decides the pair at the queue's head. That pair tells the service nothing.
@@ -295,7 +295,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone. The gateway does not ask the service for that decode again yet. It sends the decode the answer named, and the service books it at that send.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
-- An encode request, a request on the gRPC routes and the pair router's token count are not asked yet. The gateway's own engine decides each. So it does the pair of the pair router's deep health probe.
+- An encode request, a pair on the gRPC routes and the pair router's token count are not asked yet. The gateway's own engine decides each. So it does the pair of the pair router's deep health probe.
+- On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
 - A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
@@ -311,6 +312,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`. A request such a worker does not answer inside the request timeout ends in 504.
+- A worker of the list takes the gateway's own breaker settings, as a worker it registers does: `--cb-failure-threshold`, `--cb-success-threshold`, `--cb-timeout-duration-secs`, `--cb-window-duration-secs` and `--disable-circuit-breaker`. With none stated, 10 failures in a row open its breaker for 60 seconds.
+- The service keeps a breaker of its own for each worker, by [its own numbers](#what-each-call-does). No option of a gateway reaches that one, so two breakers judge one worker.
 - The gateway presents no client certificate to a worker of the list and calls it with no key. `--client-cert-path` and `--client-key-path` reach no such worker, and `--api-key` is no such worker's key.
 - A worker of the list on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The list states no HTTP version, and the gateway probes none.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
@@ -373,7 +376,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - It accepts an encode request that carries its items (`DecideRequest.encode`).
 - It accepts a prefill or a decode request that its plan pairs no side of.
 - A frame's model is read as the worker registry reads a request's. The wildcard `unknown` names every model's workers: a host states it for a request that names no model. A frame whose name nobody serves is shed `NoEndpoints`.
-- For a body it streams through unread, an SMG gateway states the one model its workers name, and the wildcard where they name none.
+- For a request that names no model, typed or streamed through unread, an SMG gateway's regular HTTP router states the one model its workers name. Where they name none, or more than one, it states the wildcard.
 - A `single` binding's canary decides its requests there too, by the key, the seed, the tenant and the headers the frame carries: see [a canary profile](policy-spec.md#a-canary-profile).
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.

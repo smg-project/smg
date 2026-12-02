@@ -2,9 +2,11 @@
 //! chooses its worker with no engine and under Grand Central, what a set-up
 //! nobody can take is answered, and how long a session keeps its placement.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::http::header::RETRY_AFTER;
 use openai_protocol::model_card::ModelCard;
-use smg_grand_central::document::{AppliedSpec, PolicySpec};
+use smg_grand_central::document::{AppliedSpec, OverloadSpec, PolicySpec};
 use smg_worker::test_support::no_health_check;
 
 use super::{tests::streaming_router, *};
@@ -49,11 +51,26 @@ fn two_realtime_and_one_plain() -> Router {
     router(vec![worker(A, true), worker(B, true), worker(PLAIN, false)])
 }
 
+/// Hands `router` an engine over `document`.
+fn spec_on(router: &Router, document: &PolicySpec) {
+    let spec = AppliedSpec::validate(document).expect("a valid document");
+    engine_on(&router.policy_registry, spec);
+}
+
 /// Hands `router` an engine over a stock preset.
 fn preset_on(router: &Router, preset: &str) {
-    let document = PolicySpec::preset(preset).expect("a stock preset");
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
-    engine_on(&router.policy_registry, spec);
+    spec_on(router, &PolicySpec::preset(preset).expect("a stock preset"));
+}
+
+/// Hands `router` an engine over a spec whose one binding names [`MODEL`].
+/// A request stated under another name finds no plan there, where a stock
+/// preset binds every model.
+fn the_models_binding_on(router: &Router) {
+    const BINDS_THE_MODEL: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"m"},"profile":"p"}]}"#;
+    let document: PolicySpec = serde_json::from_str(BINDS_THE_MODEL).expect("a policy document");
+    spec_on(router, &document);
 }
 
 /// The registered worker at `url`.
@@ -201,7 +218,8 @@ async fn a_worker_with_no_model_cards_takes_its_own_models_set_ups_under_the_eng
 /// A set-up that names its model by an alias, as a WebSocket upgrade or a
 /// WebRTC call may, lands on the model's worker with no engine and under
 /// Grand Central: the engine places it over the list of the model's own
-/// name.
+/// name, by the binding of that name. The spec here binds the model by its
+/// own name alone: a set-up asked under the alias itself finds no plan.
 #[tokio::test]
 async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
     const ALIAS: &str = "m-latest";
@@ -218,9 +236,111 @@ async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
     assert_eq!(handle.expect("a realtime worker").url(), A);
 
     let on = aliased();
-    preset_on(&on, "round_robin");
+    the_models_binding_on(&on);
     let handle = on.select_realtime_worker(ALIAS, None).await;
     assert_eq!(handle.expect("a realtime worker").url(), A);
+}
+
+/// Where every worker of the model is over the overload thresholds and the
+/// gateway sheds, a set-up is refused with the shed's own 503, with no
+/// engine and under Grand Central. A gateway that sheds says so in its
+/// document too, and its engine decides under that word.
+#[tokio::test]
+async fn a_set_up_of_an_overloaded_pool_is_shed_with_no_engine_and_under_the_engine() {
+    let overloaded = || {
+        let router = router(vec![worker(A, true), worker(B, true)]);
+        for url in [A, B] {
+            let worker = at(&router, url);
+            assert!(router.worker_registry.set_worker_overloaded(&worker, true));
+        }
+        router.worker_registry.set_overload_shed(true);
+        router
+    };
+    let on = overloaded();
+    let mut sheds = PolicySpec::preset("round_robin").expect("a stock preset");
+    let mut overload = OverloadSpec::default();
+    overload.shed_when_all_vetoed = true;
+    sheds.bindings[0].overload = Some(overload);
+    spec_on(&on, &sheds);
+    for router in [overloaded(), on] {
+        let shed = refusal(&router, MODEL).await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&shed),
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        );
+    }
+}
+
+/// A decision the engine refuses is a set-up's 500 under the engine's own
+/// code, as it is any single request's. With no engine there is none to
+/// refuse, and the set-up is placed.
+#[tokio::test]
+async fn a_set_up_the_engine_refuses_to_decide_is_a_500_under_its_own_code() {
+    let router = two_realtime_and_one_plain();
+    let placed = router.select_realtime_worker(MODEL, None).await;
+    assert!(placed.is_ok(), "with no engine nothing refuses");
+    Refusing::Faulted.single_on(&router.policy_registry);
+    let faulted = refusal(&router, MODEL).await;
+    assert_eq!(faulted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        extract_error_code_from_response(&faulted),
+        placement::DECISION_FAILED_CODE
+    );
+}
+
+/// A loopback stub that answers every request one model list, and the count
+/// of the requests it saw.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn model_lists() -> (String, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    let app = axum::Router::new().fallback(move || {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (
+                [(CONTENT_TYPE, "application/json")],
+                r#"{"object":"list","data":[{"id":"another","object":"model"}]}"#,
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), asked)
+}
+
+/// A set-up nobody can take is answered at once under Grand Central. With
+/// no engine a miss asks each external worker its model list and looks
+/// again. Under the engine nobody is asked.
+#[tokio::test]
+async fn a_set_up_that_misses_asks_no_model_list_under_the_engine() {
+    let (external, asked) = model_lists().await;
+    let missing = || {
+        let external = BasicWorkerBuilder::new(external.as_str())
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .health_config(no_health_check())
+            .model(ModelCard::new("another"));
+        router(vec![worker(PLAIN, false), external.build()])
+    };
+    let asked = || asked.load(Ordering::SeqCst);
+
+    let none = refusal(&missing(), MODEL).await;
+    assert_eq!(none.status(), StatusCode::NOT_FOUND);
+    assert_eq!(asked(), 1, "with no engine a miss asks the list once");
+
+    let router = missing();
+    preset_on(&router, "round_robin");
+    let shed = refusal(&router, MODEL).await;
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(asked(), 1, "under the engine nobody is asked");
 }
 
 /// A session keeps its placement to its end. Under Grand Central the

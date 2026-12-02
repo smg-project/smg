@@ -1615,11 +1615,11 @@ impl Format {
     /// where they start with different bytes, by each anchor's first byte in the prompt's tail
     /// alone, where a generation prompt holds its anchor. No match crosses a place that no
     /// anchor the scan would take crosses, so the scan starts at such a place at or before the
-    /// one found and its matches are the whole scan's. A prompt dense in the anchors' one byte
-    /// near its end is scanned from its start, as is one whose tail holds none of the anchors
-    /// that start with different bytes: each anchor's next occurrence is searched for again only
-    /// once the matches have passed it, so the prompt costs one pass per anchor. An anchor with
-    /// no text never matches.
+    /// one found and its matches are the whole scan's. A prompt whose last anchor stands behind
+    /// more places of the anchors' one byte than the passes from its start would cost is scanned
+    /// from its start, as is one whose tail holds none of the anchors that start with different
+    /// bytes: each anchor's next occurrence is searched for again only once the matches have
+    /// passed it, so the prompt costs one pass per anchor. An anchor with no text never matches.
     fn last_anchor(&self, prompt: &str) -> Option<(usize, &Anchor)> {
         let bytes = prompt.as_bytes();
         let anchors = || self.anchors.iter().filter(|anchor| !anchor.text.is_empty());
@@ -1648,14 +1648,16 @@ impl Format {
                 break 'last in_tail;
             }
             // A place that starts no anchor costs about as much as 384 bytes of one anchor's
-            // pass from the start: once the places read so far stand denser than one in 384
-            // bytes an anchor, past an anchor's length from the end, the passes cost less.
+            // pass from the start, and the passes read the whole prompt wherever its last
+            // anchor stands: the walk yields to them once the places read so far cost what
+            // they would. It then costs at most twice the passes, and a prompt that ends some
+            // places behind its last anchor (a message the prompt left open) pays those places.
+            let yields = bytes.len() * self.anchors.len() / 384;
             for (passed, at) in memchr::memrchr_iter(first, bytes).enumerate() {
                 if taken(at).is_some() {
                     break 'last Some(at);
                 }
-                let back = bytes.len() - at;
-                if back > longest && passed > back * self.anchors.len() / 384 {
+                if passed > yields {
                     break 'last None;
                 }
             }
@@ -3379,7 +3381,10 @@ mod tests {
             &["aab", "aba", "a"],
         ];
         // Frames that hold no anchor, some of characters of several bytes, and one dense in the
-        // letter most anchors start with.
+        // letter most anchors start with. Behind the long head the walk from the prompt's end
+        // reads several places of that letter before it yields: it passes the three of the one
+        // tail and finds the anchor in the text, and yields among the fourteen of the other.
+        let long = "-".repeat(1536);
         let frames = [
             ("", ""),
             ("", "-----"),
@@ -3387,6 +3392,8 @@ mod tests {
             ("｜", "｜｜｜｜"),
             ("", "｜｜｜｜｜｜｜｜｜｜｜"),
             ("a-", "-a-a-a-a-a-a-a-a-"),
+            (long.as_str(), "-a-a-a-"),
+            (long.as_str(), "-a-a-a-a-a-a-a-a-a-a-a-a-a-a-"),
         ];
         for anchors in tables {
             let format = anchors.iter().fold(

@@ -503,8 +503,8 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
         assert_eq!(pairs_of(&decision), [(p, d)], "its one pair");
         // The row leaves around the holder while the decision holds its
         // world.
-        let row = store.row(d).expect("the row");
-        store.remove(d, row.revision).expect("removed");
+        let row = objects.read_row(d).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert!(!store.lists(d), "the store lists it");
         assert!(world.lists(d), "the decision's world");
         assert_eq!(load_of(&objects, d), 0, "a chosen side books a count");

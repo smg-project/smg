@@ -41,11 +41,11 @@
 //! every other, by the canary's path.
 
 use super::{
-    placed_by, slot, Engine, HeadPlaces, HeaderAsked, Marks, Plan, ShadowRows, Tenant, CANARIES,
-    PHASES,
+    live_sides, placed_by, side_reads_another_column, slot, Engine, HeadPlaces, HeaderAsked, Marks,
+    Plan, ShadowRows, Tenant, CANARIES, PAIR_CANARIES, PHASES,
 };
 #[cfg(feature = "in-process")]
-use super::{Drawn, Scratch};
+use super::{rest_under, ByBinding, Drawn, DrawnPair, Scratch};
 #[cfg(feature = "in-process")]
 use crate::engine::{
     decision::Decision,
@@ -53,9 +53,19 @@ use crate::engine::{
 };
 use crate::{
     document::spec::{Assignment, Needs},
-    engine::view::RequestFacts,
+    engine::{
+        decision::PairSide,
+        view::{Phase, RequestFacts},
+    },
     Draw,
 };
+
+/// What a canary profile may not read, as the validator prints each ahead
+/// of "is not in this build": rows of its own, and a ring by its own place.
+const ROWS_OF_ITS_OWN: &str = "a canary profile that reads affinity rows of its own";
+const RING_OF_ITS_OWN: &str = "a canary profile that reads a hash ring by a place of its own";
+/// What a pair's canary profile may not do, printed the same way.
+const ROWS_TO_A_PLUGIN: &str = "a canary profile that shows its rows to a plugin";
 
 /// What a decision's entry reads of its binding's canary, as the form of
 /// the entries' body ([`Engine::decide_as`]): nothing here, and the
@@ -85,8 +95,14 @@ pub(crate) enum CanaryBy {
 /// decides, and what the build derived for its decisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Canary {
-    /// The canary profile's position.
+    /// The canary profile's position. Of a pair's binding, the profile
+    /// that decides the prefill side of a pair the canary takes: the
+    /// binding's own where the canary names none for that side.
     pub(super) profile: u16,
+    /// Of a pair's binding, the profile that decides the decode side of a
+    /// pair the canary takes, by the same rule. `None` under a binding of
+    /// one profile.
+    pub(super) decode: Option<u16>,
     /// The requests of the binding it decides.
     by: CanaryBy,
     /// The assignment that places a request the canary decides
@@ -102,6 +118,12 @@ impl Canary {
     /// The canary profile's place among the engine's profiles.
     pub(super) fn at(&self) -> usize {
         usize::from(self.profile)
+    }
+
+    /// The profiles that decide the two sides of a pair the canary takes:
+    /// the prefill's, then the decode's.
+    pub(super) fn sides(&self) -> [u16; 2] {
+        [self.profile, self.decode.unwrap_or(self.profile)]
     }
 
     /// Whether the canary decides the request of `facts`.
@@ -127,6 +149,24 @@ impl Canary {
             }
             CanaryBy::Tenants(tenants) => tenants.iter().any(|tenant| tenant.is(facts.tenant)),
             CanaryBy::Header(header) => header.carried_by(facts),
+        }
+    }
+
+    /// Whether the canary decides a pair's decode decided again, as it
+    /// decided the pair's first decision ([`Self::takes`]). A key, a
+    /// tenant and a header are this call's request's, the same at both. A
+    /// request with no key fell to a share by its first decision's seed:
+    /// `first_seed`, which opens the canary's stream here and no other
+    /// draw of this call. A caller that holds no first decision hands
+    /// none, and the binding's own profile decides such a request: a
+    /// second draw would put a pair on both sides.
+    #[inline]
+    pub(super) fn takes_again(&self, facts: &RequestFacts<'_>, first_seed: Option<u64>) -> bool {
+        let unkeyed_share = matches!(self.by, CanaryBy::Share(_)) && facts.session_key.hash == 0;
+        match first_seed {
+            _ if !unkeyed_share => self.takes(facts),
+            Some(seed) => self.takes(&RequestFacts { seed, ..*facts }),
+            None => false,
         }
     }
 }
@@ -210,17 +250,10 @@ impl Engine {
         let unnamed = match rows {
             ShadowRows::Unnamed => true,
             ShadowRows::Same if !unheld && (!named || alike) => false,
-            _ => return Err("a canary profile that reads affinity rows of its own"),
+            _ => return Err(ROWS_OF_ITS_OWN),
         };
-        let reads = |at: usize| self.profile_needs.get(at).is_some_and(|needs| needs.ring);
-        let heads = |at: usize| {
-            self.head_places
-                .get(at)
-                .filter(|own| **own != HeadPlaces::Unread)
-        };
-        let cut = matches!((heads(second), heads(live)), (Some(own), Some(live)) if own != live);
-        if reads(second) && (!reads(live) || cut || marks(second).ring_apart(marks(live))) {
-            return Err("a canary profile that reads a hash ring by a place of its own");
+        if self.rings_apart(live, second) {
+            return Err(RING_OF_ITS_OWN);
         }
         let declared = binding
             .sessions
@@ -240,6 +273,7 @@ impl Engine {
         if let Some(entry) = self.bindings.get_mut(at) {
             entry.canary = Some(Canary {
                 profile,
+                decode: None,
                 by: share,
                 placing,
                 unnamed,
@@ -249,25 +283,204 @@ impl Engine {
         Ok(())
     }
 
-    /// The canary of the binding at `at`, in the spec's order: `None`
-    /// where the binding names none. A host reads it where it reads the
-    /// binding's shadow word ([`Self::shadow_at`]), by the one lookup of
-    /// the binding.
+    /// Whether the profile at `second` reads a hash ring by another place
+    /// than the profile at `live` states on it: a canary's profile beside
+    /// the binding's own, which states the request's place. A `live` that
+    /// reads no ring states none.
+    fn rings_apart(&self, live: usize, second: usize) -> bool {
+        let marks = |at: usize| self.marks.get(at).copied().unwrap_or_default();
+        let reads = |at: usize| self.profile_needs.get(at).is_some_and(|needs| needs.ring);
+        let heads = |at: usize| {
+            self.head_places
+                .get(at)
+                .filter(|own| **own != HeadPlaces::Unread)
+        };
+        let cut = matches!((heads(second), heads(live)), (Some(own), Some(live)) if own != live);
+        reads(second) && (!reads(live) || cut || marks(second).ring_apart(marks(live)))
+    }
+
+    /// Makes the profiles at `sides` the canary of the `pd-pair` binding
+    /// at `at`: the prefill side's and the decode side's, each `None`
+    /// where the canary leaves that side to the binding's own profile. It
+    /// decides the pairs of the binding that `share` names
+    /// ([`Canary::takes`]): both sides at a pair's first decision
+    /// ([`Self::decide_pair`]), and the decode side decided again
+    /// ([`Self::decide_decode_held`]). The validator calls it, as it calls
+    /// [`Self::decides_a_share`] for a binding of one profile.
+    ///
+    /// A side's canary profile decides over what the binding's own profile
+    /// of that side is handed, by the tests of a binding of one profile, a
+    /// side at a time. It shows its rows to no plugin. A pair names no
+    /// rows, and a side's pool carries one column, its live profile's: the
+    /// canary's reads that column or none, as the side's shadow would
+    /// ([`side_reads_another_column`]). And it reads a hash ring only by
+    /// the place its side's own profile states. The needs of its stages
+    /// join the needs of its side's phase, and a picker of it that leaves
+    /// the placement to an assignment places its side
+    /// ([`Self::places_side`]).
+    ///
+    /// # Errors
+    ///
+    /// The side, `0` the prefill's and `1` the decode's, with what this
+    /// build does not decide of its profile, as the validator prints it
+    /// behind that side's path. The engine is left as it was.
+    pub(crate) fn decides_a_pairs_share(
+        &mut self,
+        at: usize,
+        sides: [Option<u16>; 2],
+        share: CanaryBy,
+    ) -> Result<(), (usize, &'static str)> {
+        let entry = self.bindings.get(at);
+        debug_assert!(
+            entry.is_some_and(|entry| entry.binding.plan == Plan::PdPair),
+            "binding {at} is not a built binding of a prefill and a decode"
+        );
+        let Some(binding) = entry.map(|entry| &entry.binding) else {
+            return Ok(());
+        };
+        let lives = live_sides(binding);
+        let marks = |at: u16| self.marks.get(usize::from(at)).copied();
+        let mut placed = false;
+        for (side, second) in [PairSide::Prefill, PairSide::Decode].into_iter().zip(sides) {
+            let Some(second) = second else {
+                continue;
+            };
+            let own = marks(second).unwrap_or_default();
+            let (needs, named) = (&self.profile_needs, &self.named_by);
+            let live = usize::from(lives[side.index()]);
+            if own.scoped() {
+                return Err((side.index(), ROWS_TO_A_PLUGIN));
+            }
+            if side_reads_another_column(binding, side, second, named, needs) {
+                return Err((side.index(), ROWS_OF_ITS_OWN));
+            }
+            if self.rings_apart(live, usize::from(second)) {
+                return Err((side.index(), RING_OF_ITS_OWN));
+            }
+            placed |= own.by_assignment();
+        }
+        let decided = [sides[0].unwrap_or(lives[0]), sides[1].unwrap_or(lives[1])];
+        for (phase, profile) in [Phase::Prefill, Phase::Decode].into_iter().zip(decided) {
+            let needs = self.profile_needs.get(usize::from(profile));
+            let mut needs = needs.copied().unwrap_or_default();
+            needs.headers |= matches!(share, CanaryBy::Header(_));
+            let fed = &mut self.phase_needs[slot(phase)];
+            *fed = fed.or(needs);
+        }
+        // The profiles of a pair the canary takes join the binding's word
+        // of its rows ([`Self::rows_stand_under`]): such a pair reads what
+        // they read, placed as the binding's rule places by their pickers.
+        #[cfg(feature = "in-process")]
+        let rests = {
+            let declared = binding
+                .sessions
+                .map_or(Assignment::Delegate, |rule| rule.assignment);
+            let assigned = |at: &u16| marks(*at).is_some_and(|marks| marks.by_assignment());
+            let placing = placed_by(declared, decided.iter().any(assigned));
+            rest_under(&self.reads_no_count, decided.map(usize::from), [placing])
+        };
+        if let Some(entry) = self.bindings.get_mut(at) {
+            entry.sides_placed |= placed;
+            // The binding's words of its own pair were written of its own
+            // profiles. A pair its canary may take is asked by no draw of
+            // its sides: a draw is the binding's own profiles'.
+            #[cfg(feature = "in-process")]
+            {
+                entry.pair_drawn = DrawnPair::No;
+                entry.stands = entry.stands.map(|stands| stands && rests);
+            }
+            entry.canary = Some(Canary {
+                profile: decided[0],
+                decode: Some(decided[1]),
+                by: share,
+                placing: Assignment::Delegate,
+                unnamed: false,
+            });
+            self.seat_flags |= PAIR_CANARIES;
+        }
+        // The document's word of its pair bindings was read before this
+        // one named a canary. Where the canary's profiles took the
+        // binding's rest away it is read again: under a document every
+        // pair of which stood no pair is asked its binding, and a pair of
+        // this one would rest on the others' word. A document that stands
+        // whole says so of every profile, the canary's among them.
+        #[cfg(feature = "in-process")]
+        if !self.rows_stand && !rests {
+            let pairs = self.bindings.iter();
+            let pairs = pairs.filter(|entry| entry.binding.plan != Plan::Single);
+            let some = pairs.fold([false; 2], |some, entry| {
+                [some[0] | entry.stands[0], some[1] | entry.stands[1]]
+            });
+            // This binding no longer stands: the pairs differ, or none does.
+            self.some_stand = some;
+            self.by_binding = match some {
+                [false, false] => ByBinding::None,
+                _ => ByBinding::Asked,
+            };
+        }
+        // So was its word of the pairs asked by their draws, of each kind:
+        // it is read again less this binding's.
+        #[cfg(feature = "in-process")]
+        if self.pairs_drawn {
+            let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
+            self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
+            self.pairs_drawn = self.pairs_drawn_in != [false; 2];
+        }
+        Ok(())
+    }
+
+    /// Whether the canary of the pair's binding at `at`, in the spec's
+    /// order, decides the pair of `facts`: as [`Self::decide_pair`] asks it
+    /// under the request's own seed, and as a decode decided again follows
+    /// it under its first decision's ([`Canary::takes_again`]). A host asks
+    /// it for the pair's shadows: a pair the canary decides asks none, as a
+    /// single request its canary decides asks none.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pair_canary_takes(
+        &self,
+        at: u32,
+        facts: &RequestFacts<'_>,
+        seed: Option<&u64>,
+    ) -> bool {
+        let entry = self.bindings.get(at as usize);
+        let canary = entry.and_then(|entry| entry.canary.as_ref());
+        canary.is_some_and(|canary| canary.takes_again(facts, seed.copied()))
+    }
+
+    /// The canary of the binding at `at`, in the spec's order, where it is
+    /// one of a binding of one profile: `None` where the binding names
+    /// none. A host reads it where it reads the binding's shadow word
+    /// ([`Self::shadow_at`]), by the one lookup of the binding. A pair's
+    /// canary decides its pairs alone ([`Self::decide_pair`]): a request of
+    /// one side that is asked by itself reads none here.
     pub(crate) fn canary_at(&self, at: u32) -> Option<&Canary> {
-        self.bindings.get(at as usize)?.canary.as_ref()
+        let canary = self.bindings.get(at as usize)?.canary.as_ref();
+        canary.filter(|canary| canary.decode.is_none())
+    }
+
+    /// The profile, by position, that runs the decode side of a pair the
+    /// canary of the pair binding of `model` decides: `None` where that
+    /// binding names no canary. A host labels the decode side of such a
+    /// pair by it ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn canary_decode(&self, model: &str) -> Option<u16> {
+        Some(self.pair_entry(model)?.canary.as_ref()?.sides()[1])
     }
 
     /// `needs` with the needs of the profile of `canary`, a binding's: a
-    /// decision of the binding's place may be that profile's. A canary by
-    /// a header reads the request's headers too. One test under a binding
-    /// that names none.
+    /// decision of the binding's place may be that profile's, and under a
+    /// pair's canary either side's. A canary by a header reads the
+    /// request's headers too. One test under a binding that names none.
     #[inline]
     pub(super) fn with_canary_needs(&self, canary: Option<&Canary>, needs: Needs) -> Needs {
         let Some(canary) = canary else {
             return needs;
         };
-        let own = self.profile_needs.get(canary.at());
-        let mut needs = own.map_or(needs, |own| needs.or(*own));
+        let of = |at: usize| self.profile_needs.get(at).copied().unwrap_or_default();
+        let mut needs = needs.or(of(canary.at()));
+        if let Some(decode) = canary.decode {
+            needs = needs.or(of(usize::from(decode)));
+        }
         needs.headers |= matches!(canary.by, CanaryBy::Header(_));
         needs
     }
@@ -290,9 +503,17 @@ impl Engine {
         let Some(canary) = canary else {
             return (needs, marks);
         };
-        let own = self.marks.get(canary.at()).copied().unwrap_or_default();
-        let needs = self.with_canary_needs(Some(canary), needs);
-        (needs, marks.with_scope_of(own).with_reports_of(own))
+        let of = |at: usize| self.marks.get(at).copied().unwrap_or_default();
+        let own = of(canary.at());
+        let marks = marks.with_scope_of(own).with_reports_of(own);
+        // A pair's canary holds a profile a side. Neither shows its rows
+        // ([`Self::decides_a_pairs_share`]): the decode's adds its word of
+        // a late report alone.
+        let decode = canary.decode.map(|decode| of(usize::from(decode)));
+        (
+            self.with_canary_needs(Some(canary), needs),
+            decode.map_or(marks, |decode| marks.with_reports_of(decode)),
+        )
     }
 
     /// [`Self::decide`] for a request its binding's canary decides

@@ -1647,7 +1647,7 @@ fn placed(prefill: Option<RulePlaced>, decode: Option<RulePlaced>) -> Decision {
     let prefill = side(prefill, &[1]);
     let mut targets = side(decode, &[101, 102]);
     let first = *prefill.first().expect("a prefill");
-    targets.pair_under(&first, SessionVerdict::None, prefill.placing());
+    targets.pair_under(&first, SessionVerdict::None, prefill.placing(), false);
     Decision::Pick(Pick {
         targets,
         ..Pick::default()

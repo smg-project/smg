@@ -71,19 +71,12 @@ use crate::{
 
 /// The start's one line for the families of requests that the policy
 /// document in force binds no plan for (`RouterConfig::left_out`). Each
-/// record is said once: its families by the names a document spells their
-/// plans with, then the routing settings' refusal where the record holds
-/// one. The code is the one such a request is answered.
+/// record is said once, in the Grand Central crate's own form: its
+/// families by the names a document spells their plans with, then the
+/// routing settings' refusal where the record holds one. The code is the
+/// one such a request is answered.
 fn left_out_line(left: &[LeftOut]) -> String {
-    let record = |record: &LeftOut| {
-        let plans: Vec<&str> = record.plans.iter().map(|plan| plan.name()).collect();
-        let plans = plans.join(", ");
-        match &record.refusal {
-            Some(refusal) => format!("{plans} ({refusal})"),
-            None => plans,
-        }
-    };
-    let records: Vec<String> = left.iter().map(record).collect();
+    let records: Vec<String> = left.iter().map(ToString::to_string).collect();
     format!(
         "the policy spec in force binds no plan for the requests that need these plans: {}. Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
         records.join("; ")
@@ -1241,13 +1234,7 @@ impl AppContextBuilder {
         if config.policy_spec.is_none() && entries.any(|entry| entry.kind == IndexKind::Hash) {
             let block = spec.block_size().max(1);
             let most = u32::try_from(spec.max_block_hashes()).unwrap_or(u32::MAX);
-            let past: Vec<u32> = document
-                .view
-                .boundaries
-                .iter()
-                .copied()
-                .filter(|boundary| boundary / block > most)
-                .collect();
+            let past = spec.boundaries_past_hashes();
             if !past.is_empty() {
                 let reach = u64::from(most) * u64::from(block);
                 tracing::warn!(
@@ -1479,9 +1466,12 @@ impl AppContextBuilder {
             // card, as its registration settings reach a registered one's.
             // A followed worker that dials over HTTP takes its client from a
             // cache of this gateway's settings, less its client certificate.
+            // Its breaker takes the settings a registered worker's takes: the
+            // registration settings' own, the off switch inside them.
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
                 .with_model_aliases(config.model_aliases.clone())
+                .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::new(WorkerHttpClientCache::new(
                     config.followed_worker_http_client_settings(),
                 )));

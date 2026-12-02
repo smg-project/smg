@@ -106,16 +106,28 @@ impl Told {
     }
 }
 
-/// What two stores must agree on: the epoch, and each row's id, facts,
-/// status and revision. An admission instant crosses as an age.
-fn held(store: &MemoryStore) -> (u64, Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>) {
-    let (epoch, mut rows) = store.all_rows();
+/// What a controller's side and a watcher must agree on: the epoch,
+/// and each row's id, facts, status and revision. An admission instant
+/// crosses as an age.
+type Held = (u64, Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>);
+
+fn plain((epoch, mut rows): (u64, Vec<WorkerRow>)) -> Held {
     rows.sort_by_key(|row| row.id.0);
-    let rows = rows
-        .into_iter()
-        .map(|row| (row.id, row.facts, row.status, row.revision))
-        .collect();
-    (epoch, rows)
+    let rows = rows.into_iter();
+    let rows = rows.map(|row| (row.id, row.facts, row.status, row.revision));
+    (epoch, rows.collect())
+}
+
+/// What the controller's side of these cases holds. Its rows are
+/// written through its store's own entries, which keep them.
+fn held(store: &MemoryStore) -> Held {
+    plain(store.all_rows())
+}
+
+/// What a watcher holds. Its store keeps no row the watch told: the
+/// holder the watcher writes through states each.
+fn watched(watcher: &Watcher<Members>) -> Held {
+    plain(watcher.objects().all_rows(watcher.store()))
 }
 
 /// A watcher of `store` over a holder of its own, which copies no
@@ -125,12 +137,13 @@ fn over(store: Arc<MemoryStore>) -> Watcher<Members> {
     Watcher::new(store, Arc::new(objects))
 }
 
-/// The watcher's worker objects state the rows its store holds, each
-/// read back from its object, and no other object stands. Nothing
-/// follows the store here: the watcher's own writes laid them.
+/// The watcher's worker objects state the rows its holder cuts, each
+/// read back from its object in the status the watch told, and no
+/// other object stands. Nothing follows the store here: the watcher's
+/// own writes laid them.
 #[track_caller]
 fn laid(watcher: &Watcher<Members>) {
-    let (_, mut rows) = watcher.store().all_rows();
+    let (_, mut rows) = watcher.objects().all_rows(watcher.store());
     rows.sort_by_key(|row| row.id.0);
     let objects = watcher.objects();
     let read = |row: &WorkerRow| {
@@ -152,7 +165,7 @@ fn watching(told: &Told, rows: usize) -> Watcher<Members> {
     for page in told.pages(rows) {
         assert_eq!(watcher.take(&page, Instant::now()), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
     laid(&watcher);
     watcher
 }
@@ -171,7 +184,7 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let mut follows = |told: &mut Told, change: MembershipChange, before: Option<&WorkerRow>| {
         let event = told.event(change, before);
         assert_eq!(watcher.take(&event, now), Ok(()), "{change:?}");
-        assert_eq!(held(watcher.store()), held(&told.store), "{change:?}");
+        assert_eq!(watched(&watcher), held(&told.store), "{change:?}");
         laid(&watcher);
     };
 
@@ -205,7 +218,7 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let needs = Event::Needs(proto::NeedsSummary::default());
     let needs = worker_wire::event(needs, told.seq, MemoryStore::epoch(&told.store), TERM);
     assert_eq!(watcher.take(&needs, now), Ok(()));
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
 
     assert_eq!(watcher.snapshots(), 1, "the tail alone behind one snapshot");
     let request = watcher.request();
@@ -241,7 +254,7 @@ fn a_change_that_does_not_land_loses_the_place_and_a_snapshot_restores_it() {
     for page in told.pages(2) {
         assert_eq!(watcher.take(&page, now), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
     laid(&watcher);
     assert!(
         Arc::ptr_eq(&stood, &object(&watcher)),
@@ -374,7 +387,7 @@ fn the_controllers_word_and_an_event_out_of_its_order_lose_the_place() {
     let word = worker_wire::start_again(Position::default());
     assert_eq!(watcher.take(&word, now), Err(WatchPositionLost::Required));
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(watcher.store()), held(&told.store), "the rows stand");
+    assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
 }
 
 /// A stream cut inside a snapshot starts the snapshot again, and a row
@@ -393,7 +406,7 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
     for page in told.pages(2) {
         assert_eq!(watcher.take(&page, now), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
 
     let blank = proto::WorkerSnapshot {
         workers: vec![proto::WorkerRow::default()],
@@ -409,7 +422,7 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
         matches!(lost, Err(WatchPositionLost::Unread { .. })),
         "{lost:?}"
     );
-    assert_eq!(held(watcher.store()), held(&told.store), "the rows stand");
+    assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
     let later = told.pages(8);
     assert_eq!(
         watcher.take(&later[0], now),
@@ -426,7 +439,7 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
         "{lost:?}"
     );
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(watcher.store()), held(&told.store), "the rows stand");
+    assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
 }
 
 /// A stream that lost the place is let go: the pages it goes on to
@@ -442,7 +455,7 @@ fn a_stream_that_lost_the_place_tells_nothing_more() {
     let now = Instant::now();
     let mut watcher = over(Arc::new(MemoryStore::new()));
     told.store.upsert(facts("grpc://10.0.0.4:8000", 1));
-    let before = held(watcher.store());
+    let before = watched(&watcher);
     let pages = told.pages(1);
     let blank = proto::WorkerSnapshot {
         workers: vec![proto::WorkerRow::default()],
@@ -460,13 +473,13 @@ fn a_stream_that_lost_the_place_tells_nothing_more() {
         assert_eq!(watcher.take(page, now), Err(WatchPositionLost::Order));
     }
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(watcher.store()), before, "the rows stand");
+    assert_eq!(watched(&watcher), before, "the rows stand");
 
     assert_eq!(watcher.request().resume_seq, 0);
     for page in &pages {
         assert_eq!(watcher.take(page, now), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
 }
 
 /// The watcher loses its place when the store's journal refuses a
@@ -485,7 +498,7 @@ fn a_snapshot_a_stores_journal_refuses_loses_the_place() {
         Err(WatchPositionLost::Apart)
     );
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(&store).1, Vec::new(), "the store stays empty");
+    assert_eq!(watched(&watcher).1, Vec::new(), "no row stands");
     assert!(watcher.objects().is_empty(), "and no object is laid");
 }
 
@@ -511,10 +524,10 @@ fn a_place_not_past_the_last_and_an_epoch_held_already_lose_the_place() {
     let now = Instant::now();
     let lost =
         |watcher: &mut Watcher<Members>, event: &proto::WorkerEvent, by: WatchPositionLost| {
-            let rows = held(watcher.store());
+            let rows = watched(watcher);
             assert_eq!(watcher.take(event, now), Err(by));
             assert_eq!(watcher.at(), None);
-            assert_eq!(held(watcher.store()), rows, "the rows stand");
+            assert_eq!(watched(watcher), rows, "the rows stand");
             laid(watcher);
             assert_eq!(watcher.request().resume_seq, 0);
         };

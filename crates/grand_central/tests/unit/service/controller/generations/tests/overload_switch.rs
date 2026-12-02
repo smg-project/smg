@@ -143,8 +143,8 @@ fn register(store: &MemoryStore, holder: &Objects<Members>, url: &str) -> Worker
 }
 
 /// The status the table holds for `row`.
-fn told(store: &MemoryStore, row: WorkerId) -> WorkerStatus {
-    store.row(row).expect("the row").status
+fn told(store: &MemoryStore, holder: &Objects<Members>, row: WorkerId) -> WorkerStatus {
+    holder.told_row(store, row).expect("the row").status
 }
 
 /// The object that stands under `url`.
@@ -180,10 +180,14 @@ fn an_applied_document_states_its_overload_switch_on_the_holder() {
 
     // A health driver's move whose telling finds the object replaced.
     unbound.set_status(ObjectStatus::Ready);
-    assert_eq!(told(&store, row), WorkerStatus::Pending);
+    assert_eq!(told(&store, &holder, row), WorkerStatus::Pending);
     yaml(&door, switched(Some(false), Some(false))).expect("every binding off");
     assert_eq!(stated(&holder, a), none, "stated when the apply returns");
-    assert_eq!(told(&store, row), WorkerStatus::Ready, "and settled");
+    assert_eq!(
+        told(&store, &holder, row),
+        WorkerStatus::Ready,
+        "and settled"
+    );
     let off = object(&holder, a);
     assert_eq!(off.status(), ObjectStatus::Ready);
     // The same word under another document lays nothing.
@@ -278,9 +282,9 @@ fn a_followed_generation_states_its_overload_switch_on_the_holder() {
     let elector = election();
     let (store, holder, standby) = stating_under(Some(elector.fence()));
     let row = register(&store, &holder, a);
-    let revision = store.row(row).expect("the row").revision;
+    let revision = holder.read_row(row).expect("the row").revision;
     holder.connect_row(&store, row, revision);
-    assert_eq!(told(&store, row), WorkerStatus::Ready);
+    assert_eq!(told(&store, &holder, row), WorkerStatus::Ready);
     let before = object(&holder, a);
     before.increment_load();
     before.set_status(ObjectStatus::NotReady);
@@ -290,7 +294,11 @@ fn a_followed_generation_states_its_overload_switch_on_the_holder() {
     assert!(!Arc::ptr_eq(&before, &after), "laid again");
     assert_eq!(stated(&holder, a), none);
     assert_eq!(holder.registry().get_id_by_url(a), id, "the same id");
-    assert_eq!(told(&store, row), WorkerStatus::Ready, "no row is written");
+    assert_eq!(
+        told(&store, &holder, row),
+        WorkerStatus::Ready,
+        "no row is written"
+    );
     assert_eq!((after.status(), after.load()), (ObjectStatus::Ready, 1));
     // Its leader's next generation says on again.
     yaml(&leader, switched(None, None)).expect("a changed document");

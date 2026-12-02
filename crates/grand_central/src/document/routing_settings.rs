@@ -674,6 +674,21 @@ pub struct LeftOut {
     pub refusal: Option<RoutingSettingsError>,
 }
 
+/// A record as one line for a person: its families by the names a document
+/// spells their plans with, then the settings' refusal in parentheses where
+/// the record holds one. A host that decides reads [`LeftOut::plans`] and
+/// [`LeftOut::refusal`], not this text.
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plans: Vec<&str> = self.plans.iter().map(|plan| plan.name()).collect();
+        let plans = plans.join(", ");
+        match &self.refusal {
+            Some(refusal) => write!(f, "{plans} ({refusal})"),
+            None => f.write_str(&plans),
+        }
+    }
+}
+
 /// The families of requests, each by the narrowest plan that binds it, in
 /// the order [`RoutingSettings::left_out`] answers them.
 const FAMILIES: [PlanName; 3] = [PlanName::Single, PlanName::PdPair, PlanName::Epd];

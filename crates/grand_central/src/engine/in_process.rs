@@ -890,6 +890,32 @@ impl InProcess {
         document::samples_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Whether some decision of one of `phases` places by a ring under the
+    /// document in force
+    /// ([`needs_for_phase`](crate::engine::Engine::needs_for_phase)): for a
+    /// host that lends a model's ring with a request, and reads none where
+    /// no decision of the request needs one. A request names the phases it
+    /// is decided in: a ring that another phase's profile alone needs is
+    /// not read for it, as the encode side's is not for a pair. The whole
+    /// document's word is read first: where no profile places by a ring it
+    /// is the one read, and no phase is asked. Each is one word, read with
+    /// no counted reference of the document.
+    ///
+    /// The answer is of the document in force when it is read. A placement
+    /// that follows can run under a newer one.
+    #[must_use]
+    pub fn needs_ring(&self, phases: &[Phase]) -> bool {
+        self.with_spec(|spec| {
+            if !spec.needs().ring {
+                return false;
+            }
+            let engine = spec.engine();
+            phases
+                .iter()
+                .any(|&phase| engine.needs_for_phase(phase).ring)
+        })
+    }
+
     /// The number of the document in force, which no other applied
     /// document of the process has. A list's value is made under it
     /// and read under it alone ([`Self::members_of`]). Read of the
@@ -1707,6 +1733,96 @@ impl Loaded<'_, '_> {
         let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
         single::issued_bare(self, decision, &request, now, whole);
         sample::whole(self, made, &request, now, whole.as_ref(), None);
+    }
+
+    /// The first target of the decision the bare facts `facts` are given
+    /// over `members` at `now` ([`Self::decide_bare_at`]), with no request
+    /// made and nothing else of that decision kept: the seed is the one
+    /// `facts` state, and the instant is written into them. For a place
+    /// under `profile`, whose decision of such a request is its picker's
+    /// draw of two rows, as every single place is under the document that
+    /// asks it ([`document::SingleFirst::Drawn`]).
+    ///
+    /// Over a list of two workers or more that stands and states no
+    /// engine's ranks, the draw alone is asked
+    /// ([`records::pick_drawn`](super::records::pick_drawn)):
+    /// its two rows are written, scored and ordered, and no decision is
+    /// made. With every row kept the draw's pick of a seed is the whole
+    /// pass's at any size, so it is asked under the size a decision asks
+    /// its own draw from too ([`Engine::drawn_for`]): that size weighs a
+    /// draw against a pass, and here the draw stands against a whole
+    /// decision. A list of one worker has no second row to draw. Over
+    /// every other list, and where the draw names no worker, the decision
+    /// itself answers by the same facts ([`Self::first_decided`]).
+    ///
+    /// The loads are the ones a request that gives none is decided by: the
+    /// newest the task keeps, under a document that reads them.
+    ///
+    /// # Errors
+    ///
+    /// What the decision says where it names no worker
+    /// ([`Self::first_decided`]).
+    pub(super) fn place_drawn(
+        self,
+        members: &PoolMembers,
+        profile: AloneProfile,
+        facts: &mut super::view::RequestFacts<'_>,
+        now: Instant,
+    ) -> Result<super::decision::Target, place::Unplaced> {
+        let spec = &self.document.spec;
+        let engine = spec.engine();
+        let records = members.records(spec, &self.clock);
+        let (workers, rows) = (members.workers(), records.len());
+        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let live = super::records::Live::at(engine, &self.clock, now, loads, None)
+            .turning(&members.rotation.0);
+        facts.now_micros = live.now_micros();
+        let drawn = rows >= 2
+            && !records.has_ranks()
+            && records.stands(workers, smg_worker::runtime::published_word());
+        if drawn {
+            let target =
+                super::records::pick_drawn(engine, records, profile, workers, &live, facts);
+            if let Some(target) = target {
+                return Ok(target);
+            }
+        }
+        self.first_decided(records, workers, live, facts)
+    }
+
+    /// The first target of the whole decision of `facts` over `records`,
+    /// the records of `workers`, read as `live` says
+    /// ([`records::decide`](super::records::decide)): what the decision
+    /// over a request's bare facts names first ([`Self::decide_bare_at`]),
+    /// by its whole pass or by its own draw. The decision is told what the
+    /// call's first ask of a request that states no rule tells it: nobody
+    /// reads its best rows where the document keeps none, and its first
+    /// target alone is read ([`single::decide`]).
+    ///
+    /// Out of line: a draw that names its worker runs none of it.
+    ///
+    /// # Errors
+    ///
+    /// The decision's shed or its queue ([`place::picked`]), and
+    /// [`place::Unplaced::NoWorkers`] for a pick that names no target.
+    #[inline(never)]
+    fn first_decided(
+        self,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: super::records::Live<'_>,
+        facts: &mut super::view::RequestFacts<'_>,
+    ) -> Result<super::decision::Target, place::Unplaced> {
+        let document = self.document;
+        let live = live
+            .unread(!document.reads_best_rows())
+            .first_alone(document.fronts_first_asks);
+        let cx = super::view::Constraints::default();
+        let engine = document.spec.engine();
+        let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
+        let first = place::picked(&decision)?.targets.as_slice().first();
+        first.copied().ok_or(place::Unplaced::NoWorkers)
     }
 
     /// The decision's pass: the place it answers, or its whole decision

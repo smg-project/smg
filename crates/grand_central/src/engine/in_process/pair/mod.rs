@@ -549,14 +549,15 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         let counted = SessionCountedUnder::default;
         // No maker names an entry in a tree here: no tree is asked for.
-        // The caller is handed the decision and may read its trace.
+        // The caller is handed the decision and may read its trace. The
+        // entry is handed a target and no first decision.
         self.decide_sides::<false>(
             engine,
             sides,
             loads,
             now,
             request,
-            held,
+            (held, None),
             |_| None,
             overlap::no_list,
             |_| true,
@@ -616,7 +617,7 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
-        held: Option<&Target>,
+        (held, first_seed): (Option<&Target>, Option<&u64>),
         token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
@@ -693,8 +694,11 @@ impl<'a> PairLists<'a> {
             // The rows are filled with no read of a worker object where
             // both lists are wholly available and the host states no veto
             // beside either. The decode asked again writes one prefill: it
-            // takes the prefills' kept answer and asks no prefill.
-            let stands = spec.engine().rows_stand_under(facts.model, || false);
+            // takes the prefills' kept answer and asks no prefill. The
+            // word is the binding's this decision runs under: the one its
+            // request takes, and for the decode asked again the first of
+            // the model's pair bindings.
+            let stands = spec.engine().pair_rows_stand(facts, held.is_some());
             let mut live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
@@ -948,11 +952,13 @@ impl<'a> PairLists<'a> {
                     }
                     (Some(held), None) => {
                         let (side, pool) = ((cx, decode_side), &decode_facts);
+                        let held = (held, first_seed);
                         decide_decode_records(engine, facts, side, pool, pools, held, scratch)
                     }
                     // The decode's shadow alone: the prefill ran already.
                     (Some(held), Some(said)) => {
                         let (side, pool) = ((cx, decode_side), &decode_facts);
+                        let held = (held, first_seed);
                         decide_decode_shadowed(
                             loaded, facts, side, pool, pools, held, scratch, said,
                         )
@@ -1446,7 +1452,7 @@ fn decide_decode_records(
     (cx, side): (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    held: &Target,
+    (held, first_seed): Held<'_>,
     scratch: &mut Scratch,
 ) -> Decision {
     let prefill = held.id;
@@ -1459,8 +1465,8 @@ fn decide_decode_records(
             generation: pool.generation,
             ..PoolFacts::default()
         };
-        let no_lists = PairPools::default();
-        return engine.decide_decode(&facts, &none, no_lists, prefill, None, cx, scratch);
+        let (no_lists, held) = (PairPools::default(), (prefill, None, first_seed));
+        return engine.decode_again(&facts, &none, no_lists, held, cx, scratch);
     }
     let listed = || pools.prefills.iter().any(|row| row.id == prefill);
     if let Some((reason, stage)) = not_decided(cx).filter(|_| listed()) {
@@ -1472,13 +1478,22 @@ fn decide_decode_records(
         return shed(ShedReason::NoEndpoints, stage, facts.seed, pool.generation)
             .of_side(PairSide::Decode);
     }
-    let first = first_decode(held);
+    let held = (prefill, first_decode(held), first_seed);
     if side.states_nothing() {
-        return engine.decide_decode(&facts, pool, pools, prefill, first, cx, scratch);
+        return engine.decode_again(&facts, pool, pools, held, cx, scratch);
     }
     let decode_cx = side.of(cx);
-    engine.decide_decode(&facts, pool, pools, prefill, first, &decode_cx, scratch)
+    engine.decode_again(&facts, pool, pools, held, &decode_cx, scratch)
 }
+
+/// What a decode decided again holds of its pair: the target the pair
+/// holds, and the seed of the pair's first decision where its caller holds
+/// that decision, a guard's call. Under a binding that names a canary the
+/// decode follows that decision by it
+/// ([`Engine::decide_decode_held`]). The seed is handed where it lies in
+/// that decision and read under a canary alone: a pair whose binding
+/// names none pays the hand-on of one word.
+pub(super) type Held<'a> = (&'a Target, Option<&'a u64>);
 
 /// The decode the pair's first decision named, of `held`, the target the
 /// pair holds: its worker and its rank, as the decode decided again is
@@ -1604,8 +1619,10 @@ pub(super) fn decide<'p>(
     // A host's own maker hashes its request itself, and its caller is
     // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
+    // The entry is handed a target and no first decision.
+    let held = (target, None);
     decide_with(
-        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, None, false,
+        own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, None, false,
     )
 }
 
@@ -1624,7 +1641,7 @@ fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    target: Option<&Target>,
+    held: (Option<&Target>, Option<&u64>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
@@ -1649,7 +1666,7 @@ fn decide_with<'p, 'h>(
     let kind = request.facts.hash_kind;
     if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         return lists.decide_sides::<true>(
-            own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
+            own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
             unread,
         );
     }
@@ -1657,7 +1674,7 @@ fn decide_with<'p, 'h>(
     // with none comes here never, since a list's word never goes down.
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
-        own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said, unread,
+        own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
     )
 }
 
@@ -1783,12 +1800,15 @@ pub(super) fn decided<'p, 'h>(
     lends: Lends<'_>,
     unread: bool,
 ) -> DecideOutcome {
+    // A guard's decode call holds its pair's decision: the target taken,
+    // and the seed a canary's share was drawn by ([`Held`]).
     let target = held.map(|held| held.target);
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
+    let pair = (target, held.map(|held| &held.decision.trace().seed));
     let decision = decide_with(
-        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, room, unread,
+        own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
     );
     if shadowed {
         count_sides(own, said, held.is_some());

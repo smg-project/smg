@@ -176,7 +176,7 @@ impl Bed {
         };
         let objects = self.workers.objects();
         objects.upsert(&self.store, facts, Registrant::Control)?;
-        self.store.by_key(url)
+        objects.read_row_under(url)
     }
 
     async fn stop(&mut self) -> Result<(), Box<dyn Error>> {
@@ -226,16 +226,19 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
     let discovery = controller.discovery.as_ref().expect("configured discovery");
     assert!(Arc::ptr_eq(&discovery.fence, &controller.fence()));
     assert!(discovery.host.jobs().is_some(), "the bind hands no queue");
-    let store = controller.store();
+    let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
     let serve = controller.serve(async {
         let _ = stopped.await;
     });
     let passes = async {
-        let found = until(SERVED, || store.by_key(&url)).await;
+        let found = until(SERVED, || workers.read_row_under(&url)).await;
         let dropped = file.publish(&[]);
-        let gone = until(SERVED, || store.by_key(&url).is_none().then_some(())).await;
+        let gone = until(SERVED, || {
+            workers.read_row_under(&url).is_none().then_some(())
+        })
+        .await;
         let _ = stop.send(());
         (found, dropped, gone)
     };
@@ -320,7 +323,7 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
         Some(Credential::for_test(KEY)),
     )?);
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let _store = controller.store();
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
@@ -328,7 +331,7 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
         let _ = stopped.await;
     });
     let passes = async {
-        let found = until(SERVED, || store.by_key(&url)).await;
+        let found = until(SERVED, || objects.read_row_under(&url)).await;
         let _ = stop.send(());
         found
     };
@@ -866,7 +869,7 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
     let settings = DiscoverySettings::new(file.settings(), None, None)?;
     config.discovery = Some(settings.dialing_with(dial));
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let _store = controller.store();
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
@@ -874,7 +877,7 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
         let _ = stopped.await;
     });
     let passes = async {
-        let found = until(SERVED, || store.by_key(&url)).await;
+        let found = until(SERVED, || objects.read_row_under(&url)).await;
         // The row's object dials its worker by itself here.
         let object = found
             .as_ref()
@@ -1015,9 +1018,9 @@ async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Resul
     let followed = Arc::new(MemoryStore::new());
     let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
     let settings = WorkerFollowerSettings::of(address.to_string(), None, "gateway-a".to_owned());
-    let keeper = LinkKeeper::start(settings, Arc::clone(&followed), objects, || {});
+    let keeper = LinkKeeper::start(settings, Arc::clone(&followed), Arc::clone(&objects), || {});
     let ready = || {
-        let row = followed.by_key(&url);
+        let row = objects.told_row_under(&followed, &url);
         row.filter(|row| row.status == WorkerStatus::Ready)
     };
     let first = until(SERVED, ready).await;

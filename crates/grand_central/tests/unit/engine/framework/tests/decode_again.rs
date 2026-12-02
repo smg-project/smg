@@ -493,3 +493,117 @@ fn a_decode_a_retry_just_tried_still_partners_its_prefill() {
         assert_eq!(decodes_of(&decision), [0], "{decision:?}");
     }
 }
+
+/// A decode decided again under a canary by a share, for a request with no
+/// key. The entry that is handed the seed of the pair's first decision
+/// opens the canary's stream by it, whatever seed the call's own request
+/// states. The entry that is handed none draws nothing: the binding's own
+/// decode profile decides. About half of the seeds fall to a share of fifty.
+#[test]
+fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
+    let profiles = vec![least_requests_profile(), least_requests_profile()];
+    let mut engine = Engine::new(profiles, vec![pair_binding()], 1, Needs::default());
+    let canary = engine.decides_a_pairs_share(0, [Some(1); 2], CanaryBy::Share(50));
+    assert_eq!(canary, Ok(()));
+    let (prefills, decodes) = (classed_rows(&[1]), classed_rows(&[1, 1]));
+    let pools = || PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let (pool, cx, held) = (PoolFacts::default(), Constraints::default(), prefills[0].id);
+    let mut scratch = Scratch::new();
+    let drawn = |seed: u64| Draw::for_stage(seed, "canary").next_u64() % 100 < 50;
+    let mut taken = 0;
+    for first in 0..64 {
+        // The call's own request states a seed of the other side.
+        let own = (first + 1..).find(|&own| drawn(own) != drawn(first));
+        let facts = RequestFacts {
+            seed: own.expect("a seed of the other side"),
+            ..request(0)
+        };
+        let scratch = &mut scratch;
+        let followed =
+            engine.decide_decode_held(&facts, &pool, pools(), held, None, first, &cx, scratch);
+        let under = u16::from(drawn(first));
+        assert_eq!(followed.trace().profile, under, "first seed {first}");
+        let alone = engine.decide_decode(&facts, &pool, pools(), held, None, &cx, scratch);
+        assert_eq!(alone.trace().profile, 0, "no first seed, behind {first}");
+        taken += u32::from(drawn(first));
+    }
+    assert!(
+        (16..=48).contains(&taken),
+        "{taken} of 64 seeds at a share of 50"
+    );
+}
+
+/// What a decode decision of a model reads holds the decode profile of its
+/// pair's canary: that profile's needs, in the decision's reads and in the
+/// model's decode row, and its word of a stage that may refuse by a report
+/// of leases. So it does where a decode binding stands ahead of the
+/// pair's: the pair's side carries its canary. A request of one side that
+/// is asked by itself reads no canary.
+#[test]
+fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
+    #[derive(Debug)]
+    struct Counted;
+
+    impl Filter for Counted {
+        fn name(&self) -> &'static str {
+            "counted"
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                loads: true,
+                ..Needs::default()
+            }
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.in_flight(c) == 0
+        }
+    }
+
+    // The canary's decode profile alone reads the reports, and holds a
+    // stage that says nothing of what it refuses by.
+    let profiles = || {
+        let reporting = Profile {
+            filters: vec![Box::new(Counted)],
+            ..least_requests_profile()
+        };
+        vec![least_requests_profile(), reporting]
+    };
+    let ahead = || Binding {
+        phases: vec![Phase::Decode],
+        ..single_binding()
+    };
+    let prefill_alone = || Binding {
+        phases: vec![Phase::Prefill],
+        ..pair_binding()
+    };
+    // The pair's binding alone, then behind a decode binding, then one
+    // that covers the prefill phase alone behind that binding.
+    let shapes = [
+        vec![pair_binding()],
+        vec![ahead(), pair_binding()],
+        vec![ahead(), prefill_alone()],
+    ];
+    for bindings in shapes {
+        let at = bindings.len() - 1;
+        let mut engine = Engine::new(profiles(), bindings, 1, Needs::default());
+        let reads = |engine: &Engine| {
+            let (needs, _, by_reports) = engine.reads_for("m", Phase::Decode);
+            let rows = engine.needs_rows();
+            let row = rows.iter().find(|(_, phase, _)| *phase == Phase::Decode);
+            let row = row.is_some_and(|(_, _, needs)| needs.loads);
+            [needs.loads, by_reports, row]
+        };
+        assert_eq!(reads(&engine), [false; 3], "binding {at}");
+        let canary = engine.decides_a_pairs_share(at, [None, Some(1)], CanaryBy::Share(50));
+        assert_eq!(canary, Ok(()));
+        assert_eq!(reads(&engine), [true; 3], "binding {at}");
+        let at = u32::try_from(at).expect("a small place");
+        assert!(engine.canary_at(at).is_none(), "a side asked by itself");
+    }
+}

@@ -579,7 +579,8 @@ where
         // The gateway's frames, without waiting, until one is the reader's
         // own to answer. A place one of them takes is polled for its end
         // before the stream sleeps. The side is asked where it woke the
-        // stream, or where a poll left it with a frame unread.
+        // stream, where a poll left it with a frame unread, or where the
+        // runtime's budget refused it.
         if this.inbound.is_some() && this.frames.due() {
             this.frames.slept = false;
             while this.own.is_none() {
@@ -608,8 +609,8 @@ where
         // own, and its budget runs: it leaves first. The reader's answer
         // waits, and no further frame is read while it does, so a run of
         // requests answered here never holds a decision back. The queue is
-        // asked where its side woke the stream, or where its last poll
-        // found an answer.
+        // asked where its side woke the stream, where its last poll found
+        // an answer, or where the runtime's budget refused it.
         if this.answers.due() {
             let mut side = Context::from_waker(&this.answers.waker);
             match this.decided.poll_recv(&mut side) {

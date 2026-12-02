@@ -17,6 +17,10 @@
 //! So is one under `passthrough`: the rule is asked on of the list in its
 //! order behind the pick it refused, as far as the last worker, which is
 //! the request's place, and no decision is made again.
+//! So is a pair or an encode request under a pair's binding either of
+//! whose pickers takes turns. Its rule is asked of both of the pair's
+//! lists ahead of its first decision, under every entry that states one,
+//! and that decision is made among the workers the rule takes.
 //!
 //! `--entry place_but_first`: the one call asked with a rule that refuses
 //! the first worker of each list and no other. Under a picker that takes

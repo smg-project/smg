@@ -17,6 +17,8 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
+mod pairs;
+
 /// A document of the three profiles `first`, `second` and `third`, in
 /// that order of their names, under `bindings`. `first` reads load
 /// reports, and the others read nothing a host feeds.
@@ -516,14 +518,17 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it: a
-/// plan of several sides, a routing key and a shadow, and a profile that
-/// reads a hash ring. Each of the four request fields is such a match, a
-/// tenant and a band under a host that states them. A document that
-/// states no request field takes each of them as before. A canary is
-/// taken beside such a match, and one under a pair's plan is still refused
-/// by the canary's own word. A sessions rule is taken beside such a match
-/// over a catalog that says its host keys a request by the request's own
-/// binding, and refused by its path over any other.
+/// routing key and a shadow, and a profile that reads a hash ring. Each of
+/// the four request fields is such a match, a tenant and a band under a
+/// host that states them. A document that states no request field takes
+/// each of them as before. A canary is taken beside such a match. One of
+/// one profile under a pair's plan is still refused by the canary's own
+/// word. A pair's that names its sides is refused by its own path too: by
+/// the canary's own word where the catalog does not take it, and as a
+/// pair's canary beside such a match where it does. A sessions rule is
+/// taken beside such a match over a catalog that says its host keys a
+/// request by the request's own binding, and refused by its path over any
+/// other. A plan of several sides has its own cases ([`pairs`]).
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -533,11 +538,6 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     };
     let beside = |binding: &str| refused(&format!("{sized},{binding}"));
     for (binding, path, what) in [
-        (
-            r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"}}"#,
-            "bindings[1].plan",
-            "a plan of several sides in a document that matches by a fact of the request",
-        ),
         (
             r#"{"profile":"second","routing_key":{"sources":[{"header":"x-routing-key"}]}}"#,
             "bindings[1].routing_key",
@@ -574,8 +574,8 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         let word = engine.list_word_at(at, "m", Phase::Single);
         assert_eq!(word, Some(Engine::SECOND_BY_REQUEST), "{bindings}");
     }
-    // A canary under a pair's plan beside the size is refused by the
-    // canary's own word, the first one noted of its binding.
+    // A canary of one profile under a pair's plan beside the size is
+    // refused by the canary's own word, the first one noted of its binding.
     let paired = concat!(
         r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
         r#""canary":{"profile":"third","percent":5}}"#
@@ -584,7 +584,33 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         beside(paired),
         (
             "bindings[1].canary".to_owned(),
-            "a canary under a pair plan"
+            "a canary of one profile under a pair plan"
+        )
+    );
+    // A pair's canary that names its sides is taken under `pd-pair` over a
+    // catalog that says a later decode's word. Beside the size it is
+    // refused by its own path: there as a pair's canary beside a request
+    // match, and by its own word elsewhere.
+    let sided = concat!(
+        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profiles":{"decode":"third"},"percent":5}}"#
+    );
+    let says = StageRegistry::builtin().following_first_decisions();
+    assert!(document(sided).validate_in(&says, &[]).is_ok());
+    let over = document(&format!("{sized},{sided}")).validate_in(&says, &[]);
+    let beside_a_match = SpecError::NotInBuild {
+        path: "bindings[1].canary".to_owned(),
+        what: concat!(
+            "a canary on a binding of the pd-pair plan in a document that matches by a fact of ",
+            "the request"
+        ),
+    };
+    assert_eq!(over.err(), Some(beside_a_match));
+    assert_eq!(
+        beside(sided),
+        (
+            "bindings[1].canary".to_owned(),
+            "a canary under the pd-pair plan"
         )
     );
     // By whichever of the four fields the document matches.

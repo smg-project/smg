@@ -127,6 +127,7 @@ A host built with `worker-host` can keep a worker object for each membership row
 - A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
 - A host that dials workers hands the holder its own HTTP clients with `Objects::with_http_clients`. Each object that dials over HTTP then takes its client from them: the host's request timeout, its idle timeout and its TLS settings. A client certificate in them is presented to every such worker.
 - A gRPC worker's object and one of the host-local wire take no client from them. The stock controller hands none: its discovery's workers take its found clients, and a worker a `RegisterWorker` call registered keeps the worker crate's own.
+- A host with breaker settings of its own hands the holder those settings with `Objects::with_circuit_breaker`. Each object is then built with them, and one laid in a standing object's place keeps that object's breaker. The stock controller hands none: its objects run on the worker crate's default.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
 - A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
 - A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
@@ -354,8 +355,12 @@ The lists below take the rows in that order.
 
 - An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
+- The store keeps each row that call lays, and reads it back at the row's next change.
 - That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
-- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then reads no row of its own table for that write. A host that writes a row this way writes every later change of that row this way too.
+- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then keeps no row of that member: its revision and its status alone. A host that writes a row this way writes every later change of that row this way too.
+- A member written that way takes no change through `MemoryStore::follow`: the store kept no row to read back, and the change is not written. A status of it by that call is written where the store tells no journal, and not where it tells one.
+- A snapshot that drops such a member (`MemoryStore::restore_from`, `MemoryStore::watch_from`) files nothing of it, and its key's session pins leave at once. The rows a snapshot lays are kept, until `follow_handed` writes over them.
+- A snapshot can hold such a member's key again under a new id, as for a worker that restarted. The key's session pins leave then too: the store kept no row to tell the worker by.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.
@@ -444,3 +449,12 @@ These calls belong to a host's own code, not to a spec.
 - Over a pair's two lists, or an encode request's three, the one name decides the prefill side and the decode side. The placement keeps it: `Placement::decode_again` goes by the same profile, and the host hands the name once.
 - For such a binding `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs. A host that feeds what they say feeds a named request too.
 - A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.
+
+**A pair's canary.**
+
+- A host says that it hands a pair's later decode the pair's first decision where it validates a spec: its catalog is `StageRegistry::builtin().following_first_decisions()`. Over any other catalog the validator refuses a `canary` on a `pd-pair` binding.
+- A host that places through `InProcess::place` keeps the word there: `Placement::decode_again` asks the decode with the decision the placement holds. A guard's own decode call does the same.
+- A host that decides over its own lists hands the first decision's seed to `Engine::decide_decode_held`.
+- `Engine::decide_decode` and `PairLists::decide` are handed no first decision. A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on either does not say the word.
+- A pair says whether the canary decided it in its decode byte: `DecodePlacing::under_canary`. A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.
+- [The policy spec](policy-spec.md#a-canary-profile) has the rules.

@@ -59,8 +59,11 @@ pub(super) fn held(document: &mut PolicySpec, at: usize) {
 /// `document` as a host that holds a binding's labels applies it: its
 /// catalog says so, and takes a document that lists none as the stock
 /// catalog does. What a cell validates by whose host adds no stage; a
-/// host's own catalog says the word beside its stages.
+/// host's own catalog says the word beside its stages. It says too that a
+/// later decode is handed its pair's first decision, as a cell's guard
+/// does: a pair's cell takes a canary by that word (`--canary N`).
 pub(super) fn applied(document: &PolicySpec) -> AppliedSpec {
     let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = catalog.following_first_decisions();
     AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }

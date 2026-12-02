@@ -48,7 +48,7 @@ fn rings_bed() -> (Bed, [Vec<WorkerId>; 2]) {
     let generation = generation.expect("the model's members");
     let listed = [Role::Prefill, Role::Decode].map(|role| {
         let lent = objects.lent(&generation, role);
-        let member = |url: &str| bed.store.by_key(url);
+        let member = |url: &str| bed.reads.objects.read_row_under(url);
         let ids = lent
             .workers
             .iter()

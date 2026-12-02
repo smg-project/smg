@@ -406,7 +406,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     // What the leases on file book on each worker, as its object counts it.
     let booked = || {
         [p, d, e].map(|id| {
-            let row = store.row(id).expect("the row");
+            let row = objects.read_row(id).expect("the row");
             let object = objects.registry().get_by_url(&row.facts.key);
             object.expect("its object").load()
         })
