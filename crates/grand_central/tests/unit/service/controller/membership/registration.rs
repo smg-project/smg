@@ -321,7 +321,7 @@ fn an_upsert_of_equal_facts_writes_nothing_and_answers_the_row_unmoved() {
 
 #[test]
 fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
-    let (store, door) = door();
+    let (_, door) = door();
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("registered");
     let first = numbered(URL, 0);
@@ -365,7 +365,7 @@ fn an_upsert_changes_a_standing_row_in_place_or_makes_a_new_incarnation() {
         (numbered(URL, 2).0, life(TERM, 2), 1)
     );
     assert_eq!(replaced.old.map(|old| old.id), Some(first.0));
-    assert_eq!(store.row(first), None);
+    assert_eq!(door.objects.read_row(first), None);
 
     // The models alone, then the wire alone, then what the worker
     // states for a request's hard demands alone, then whether it takes
