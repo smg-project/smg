@@ -187,7 +187,7 @@ A host can add stages of its own in three ways:
 - A match on a prompt size, a header, a tenant or a priority beside four things. A spec with one is refused if it also has a pair plan, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
 - A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
-- `admission` on a binding.
+- `admission` on a binding. [A design](docs/admission.md) is proposed for it.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` on a pair. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
 - `--balance-uncached-credit` beside `--cache-index hash`, and the credit in the standalone service. Neither states what a worker holds of a prompt yet, and each refuses the setting. A gateway under the tree index runs it.
