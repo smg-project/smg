@@ -1253,11 +1253,15 @@ impl McpOrchestrator {
         self.metrics
             .record_call_end(&qualified, succeeded, duration_ms);
         // A dynamic server's stats leave with its last pooled connection: a
-        // call that ends behind that eviction keeps none.
+        // call that ends behind that eviction keeps none. The lookup is read
+        // again with the entry locked: a tool that is held again keeps its
+        // stats.
         if entry.category == ToolCategory::Dynamic
             && !self.tool_inventory.holds(&entry.qualified_name)
         {
-            self.metrics.forget_tool_latency(&qualified);
+            self.metrics.forget_tool_latency_unless(&qualified, || {
+                self.tool_inventory.holds(&entry.qualified_name)
+            });
         }
         result
     }
