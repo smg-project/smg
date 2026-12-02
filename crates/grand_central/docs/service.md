@@ -292,7 +292,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load. A parent gateway that registered it as a worker counts each load poll of it as failed.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
-- Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so. The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
+- Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so.
+- The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states. The gateway's 404 ends with that name.
 - Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. Its gRPC routes ask for a first attempt. Each waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
 - The ask states the caller's tenant under a spec that matches by a tenant, and the band under one that matches by a band. The tenant crosses as the fingerprint of the gateway's key, never as its text ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
