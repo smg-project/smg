@@ -46,7 +46,7 @@ use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 use super::{
-    found::{as_built, engine_of},
+    found::{as_built, engine_of, untold_engine_id},
     kv_tables::KvTables,
     membership_writer::RowRevision,
     object::{
@@ -1182,8 +1182,11 @@ impl<G: Generation> Objects<G> {
     ///
     /// Where the row states another id, or none, its writer's word stands.
     /// The object holds the row's id in a state of its own, with the mark
-    /// as it stands at the lay: its next probe that passes reads the
-    /// engine again, and the tell writes what that read finds.
+    /// as it stands at the lay. It is marked too where the standing object
+    /// holds an id no row states ([`untold_engine_id`]): that id leaves
+    /// with the object, and no tell would write it. A marked object's next
+    /// probe that passes reads the engine again, and the tell writes what
+    /// that read finds.
     fn build_in_place(&self, row: &WorkerRow) -> Arc<dyn Worker> {
         let standing = self.object_of(row.id);
         let standing = standing
@@ -1197,7 +1200,10 @@ impl<G: Generation> Objects<G> {
         if object.kv_engine_id() == in_force {
             object.share_kv_engine_state(standing);
         } else {
-            object.set_kv_engine_id_confirmed(standing.kv_engine_id_confirmed());
+            // An id in force that no row states leaves with the standing
+            // object: the engine is read again for it.
+            let owed = !standing.kv_engine_id_confirmed() || untold_engine_id(standing).is_some();
+            object.set_kv_engine_id_confirmed(!owed);
         }
         Arc::new(object)
     }
