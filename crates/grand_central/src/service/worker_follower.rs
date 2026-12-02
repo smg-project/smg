@@ -37,7 +37,10 @@ use tokio::{
     task::JoinHandle,
     time::sleep,
 };
-use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+use tonic::{
+    transport::{Certificate, ClientTlsConfig, Endpoint, Identity},
+    Code,
+};
 use tracing::warn;
 
 use super::client::PushReader;
@@ -46,6 +49,7 @@ use crate::{
     engine::InProcess,
     service::{
         client::{plain, Error, Link},
+        protocol::SESSION_REPLACED,
         watcher::{WatchStreamEnd, Watcher},
     },
     stages::StageRegistry,
@@ -94,7 +98,8 @@ pub struct WorkerFollowerSettings {
     pub tls: Option<Tls>,
     /// The name the gateway states to the controller. The controller holds
     /// one session under a name: a newer session replaces the one before
-    /// it.
+    /// it. Two gateways that state one name end each other's session in
+    /// turn, and each keeper's retry warning says so, with the name.
     pub gateway_id: String,
 }
 
@@ -444,6 +449,7 @@ impl LinkKeeper {
     ///
     /// Each call hands a cell of its own over the same link: a second call
     /// is a second cell, and the keeper empties both.
+    #[must_use]
     pub fn under_controller<G: Generation>(
         &mut self,
         objects: Arc<Objects<G>>,
@@ -534,15 +540,33 @@ const REDIRECTS: u32 = 2;
 /// replica that does not lead named one, and fewer than [`REDIRECTS`] were
 /// followed since the watch last held a place.
 fn named_leader(error: &DialError, followed: u32) -> Option<&str> {
-    let told = match error {
-        DialError::Client(told) => told,
-        DialError::Session(ended) => ended.as_ref(),
-        DialError::File { .. } | DialError::Endpoint(_) => return None,
-    };
-    let Error::NotLeader(leader) = told else {
+    let Some(Error::NotLeader(leader)) = of_client(error) else {
         return None;
     };
     (!leader.is_empty() && followed < REDIRECTS).then_some(leader.as_str())
+}
+
+/// The client's own error in `error`: a dial's, or the end of a session as
+/// its link kept it. None where a TLS file or the endpoint failed.
+fn of_client(error: &DialError) -> Option<&Error> {
+    match error {
+        DialError::Client(told) => Some(told),
+        DialError::Session(ended) => Some(ended.as_ref()),
+        DialError::File { .. } | DialError::Endpoint(_) => None,
+    }
+}
+
+/// Whether `error` is the end of a session that a newer session under the
+/// gateway's name took the place of: the controller's `ABORTED`, in the
+/// controller's own words ([`SESSION_REPLACED`]). Another gateway states
+/// this one's name, and each ends the other's session where it dials. The
+/// words tell it: a controller answers `ABORTED` for other ends too. A
+/// controller whose build says other words reads as any other end.
+fn replaced(error: &DialError) -> bool {
+    let Some(Error::Status(status)) = of_client(error) else {
+        return false;
+    };
+    status.code() == Code::Aborted && status.message() == SESSION_REPLACED
 }
 
 /// The keeper's loop. Each turn dials `link`'s next session and follows the
@@ -574,7 +598,19 @@ async fn run<G: Generation>(
             redirect = Some(leader.to_owned());
             continue;
         }
-        warn!(address, error = %with_sources(&error), ?delay, "Retrying the controller's worker watch");
+        if replaced(&error) {
+            warn!(
+                address,
+                gateway_id = %settings.gateway_id,
+                error = %with_sources(&error),
+                ?delay,
+                "Retrying the controller's worker watch: another gateway states this gateway's \
+                 name to the controller, and each ends the other's session in turn. Give each \
+                 gateway a name of its own: an SMG gateway's is its host name and its listen port"
+            );
+        } else {
+            warn!(address, error = %with_sources(&error), ?delay, "Retrying the controller's worker watch");
+        }
         sleep(delay).await;
         delay = next_delay(delay);
         redirect = None;

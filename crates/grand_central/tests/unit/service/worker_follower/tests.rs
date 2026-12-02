@@ -23,12 +23,12 @@ use tokio::{
 use tonic::{
     service::Routes,
     transport::{server::TcpIncoming, Certificate, Channel, Identity, Server, ServerTlsConfig},
-    Request,
+    Request, Status,
 };
 
 use super::{
-    named_leader, next_delay, with_sources, ClientIdentity, DialError, Error, LinkKeeper, PemFile,
-    Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
+    named_leader, next_delay, replaced, with_sources, ClientIdentity, DialError, Error, LinkKeeper,
+    PemFile, Tls, WorkerFollower, WorkerFollowerSettings, FIRST_RETRY, REDIRECTS,
 };
 use crate::{
     document::operator::test_support::Logged,
@@ -40,6 +40,7 @@ use crate::{
             PRINCIPAL_ENTRY,
         },
         proto::{self, grand_central_client::GrandCentralClient, worker_event::Event},
+        protocol::SESSION_REPLACED,
     },
     store::{MemoryStore, WorkerStatus},
     worker_host::{Members, Objects},
@@ -230,6 +231,21 @@ fn a_named_leader_is_followed_at_once_twice_and_then_waited_for() {
         "a replica that names none"
     );
     assert_eq!(named_leader(&DialError::from(Error::NoCredit), 0), None);
+}
+
+/// The end of a session that a newer one under the gateway's name replaced
+/// is the controller's `ABORTED` in the controller's own words, as a dial
+/// answers it and as a link kept it. `ABORTED` in other words, those words
+/// under another code and an end that is no status are other ends.
+#[test]
+fn a_replaced_session_is_told_by_the_controllers_code_and_its_words() {
+    let ended = |status: Status| DialError::from(Error::Status(Box::new(status)));
+    assert!(replaced(&ended(Status::aborted(SESSION_REPLACED))));
+    let kept = Error::Status(Box::new(Status::aborted(SESSION_REPLACED)));
+    assert!(replaced(&DialError::Session(Arc::new(kept))), "as kept");
+    assert!(!replaced(&ended(Status::aborted("the term ended"))));
+    assert!(!replaced(&ended(Status::unavailable(SESSION_REPLACED))));
+    assert!(!replaced(&DialError::from(Error::LinkEnded)));
 }
 
 #[test]
@@ -897,4 +913,47 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
             && !retries[0].contains("address=\"\""),
         "unexpected retries: {retries:?}"
     );
+}
+
+/// Two keepers state one name to a served controller. Each hello takes the
+/// place of the session before it, which the controller ends in its own
+/// words, and the keeper whose session ended says in its retry's warning
+/// that another gateway states its name: the standing line's words first,
+/// then the cause, with the name. A keeper alone under its name says no
+/// such line.
+#[tokio::test]
+async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
+    let lines = Logged::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // A second subscriber stays registered beside it, as above.
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _kept = tracing::subscriber::set_default(subscriber);
+    // The warnings so far that name another gateway.
+    let said = || {
+        let kept = lines.0.lock();
+        let text = String::from_utf8_lossy(&kept);
+        let named = text
+            .lines()
+            .filter(|line| line.contains("another gateway states this gateway's name"));
+        named.map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let serving = Serving::start().await;
+    let (first, _) = keeping(settings(serving.address), &Arc::new(MemoryStore::new()));
+    until("the first keeper's snapshot", || first.has_first_snapshot()).await;
+    assert!(said().is_empty(), "one keeper under its name");
+    let (second, _) = keeping(settings(serving.address), &Arc::new(MemoryStore::new()));
+    until("a replaced keeper's warning", || !said().is_empty()).await;
+    let line = said().remove(0);
+    let standing = "Retrying the controller's worker watch: another gateway";
+    assert!(line.contains(standing), "{line}");
+    assert!(line.contains("gateway_id=test-gateway"), "{line}");
+    assert!(line.contains(SESSION_REPLACED), "{line}");
+    first.stop().await;
+    second.stop().await;
+    serving.stop().await;
 }

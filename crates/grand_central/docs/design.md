@@ -4834,7 +4834,8 @@ and its listen port, as `gateway-7c9f4-30000`. With no `HOSTNAME`, under port 0,
 whole is no name a controller takes, it states a random one. Two gateways that state one name
 end each other's session in turn, each with `ABORTED`, "a newer session of this gateway took
 this one's place". That is one host name and one port on two machines, or on two processes of
-one host that overlap. No option names a gateway.
+one host that overlap. Each gateway's retry warning says so, with its name. No option names a
+gateway.
 
 The list is the controller's. Under the option the gateway's admin routes refuse a worker
 write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.
