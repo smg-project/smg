@@ -144,9 +144,11 @@ pub enum ApprovalOutcome {
 pub struct ApprovalManager {
     policy_engine: Arc<PolicyEngine>,
     pending: DashMap<ApprovalKey, PendingApproval>,
-    /// The creation time and key of the pending approvals, in creation
-    /// order. One timeout holds for all of them, so this is also the order
-    /// in which they expire: eviction reads the heads alone.
+    /// The creation time and key of each approval eviction has not passed
+    /// yet, in creation order. One timeout holds for all of them, so this
+    /// is also the order in which they expire: eviction reads the heads
+    /// alone. A decided or cancelled approval leaves only as the head, so
+    /// the queue holds at most the approvals created inside one timeout.
     creation_order: Mutex<VecDeque<(Instant, ApprovalKey)>>,
     audit_log: Arc<AuditLog>,
     approval_timeout: Duration,
@@ -324,8 +326,8 @@ impl ApprovalManager {
             read += 1;
             if now.duration_since(*created_at) < timeout {
                 // Not expired: where its approval is gone (decided or
-                // cancelled) the head leaves all the same, so the queue
-                // does not hold what the map no longer holds.
+                // cancelled) the head leaves all the same. A gone approval
+                // behind a pending head stays until that head leaves.
                 if self.pending.contains_key(key) {
                     break;
                 }
