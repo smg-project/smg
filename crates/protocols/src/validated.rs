@@ -254,12 +254,15 @@ fn deserialize_detail(message: &str) -> (Option<Cow<'_, str>>, &str) {
         Some((head, mut reason)) if is_path(head) => {
             // A reader that read a buffered value itself (an item's message,
             // a message's part) puts the path it tracked in front of the
-            // reason, under serde's: the two fold into one path.
+            // reason, under serde's: the two fold into one path, extended in
+            // place.
             let mut path = Cow::Borrowed(head);
             while !opens_a_reason(reason) {
                 match reason.split_once(": ") {
                     Some((inner, rest)) if is_path(inner) => {
-                        path = Cow::Owned(format!("{path}.{inner}"));
+                        let folded = path.to_mut();
+                        folded.push('.');
+                        folded.push_str(inner);
                         reason = rest;
                     }
                     _ => break,
