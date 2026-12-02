@@ -579,3 +579,131 @@ async fn a_cut_custom_tool_call_reads_incomplete_on_the_terminal_event_and_the_s
         );
     }
 }
+
+/// Calls of one turn whose deltas interleave: every delta lands on
+/// the item of its own call, every closing event holds the kept item of its
+/// output index, and the output holds each call whole in the order the calls
+/// opened.
+#[tokio::test]
+async fn interleaved_tool_calls_keep_their_own_events_and_output() {
+    const CALLS: usize = 32;
+    let mut chunks = Vec::new();
+    for call in 0..CALLS {
+        chunks.push(chunk(
+            json!({"tool_calls": [{"index": call, "id": format!("call_{call}"), "type": "function",
+                "function": {"name": format!("tool_{call}"), "arguments": ""}}]}),
+            None,
+        ));
+        chunks.push(chunk(
+            json!({"tool_calls": [{"index": call, "function": {"arguments": "{\"n\":"}}]}),
+            None,
+        ));
+    }
+    // The second halves arrive behind every opening, the last call first.
+    for call in (0..CALLS).rev() {
+        chunks.push(chunk(
+            json!({"tool_calls": [{"index": call, "function": {"arguments": format!("{call}}}")}}]}),
+            None,
+        ));
+    }
+    chunks.push(chunk(json!({}), Some("tool_calls")));
+    let (events, output) = stream(json!({"model": "test-model", "input": "hi"}), &chunks).await;
+
+    let output = output.as_array().unwrap();
+    assert_eq!(output.len(), CALLS);
+    for (call, item) in output.iter().enumerate() {
+        assert_eq!(item["type"], "function_call");
+        assert_eq!(item["call_id"], format!("call_{call}"));
+        assert_eq!(item["name"], format!("tool_{call}"));
+        assert_eq!(item["arguments"], format!("{{\"n\":{call}}}"));
+        assert_eq!(item["status"], "completed");
+    }
+
+    let mut streamed = vec![String::new(); CALLS];
+    for event in &events {
+        if event["type"] == "response.function_call_arguments.delta" {
+            let at = usize::try_from(event["output_index"].as_u64().unwrap()).unwrap();
+            assert_eq!(event["item_id"], output[at]["id"]);
+            streamed[at].push_str(event["delta"].as_str().unwrap());
+        }
+    }
+    for (call, text) in streamed.iter().enumerate() {
+        assert_eq!(*text, format!("{{\"n\":{call}}}"));
+    }
+
+    let done: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .collect();
+    assert_eq!(done.len(), CALLS);
+    for event in done {
+        let at = usize::try_from(event["output_index"].as_u64().unwrap()).unwrap();
+        assert_eq!(event["item"], output[at]);
+    }
+}
+
+/// Calls whose chat indices open out of order and leave gaps: every delta
+/// lands on the item of its own call, an index no open call holds opens a
+/// call of its own, and the output holds each call whole in the order the
+/// calls opened.
+#[tokio::test]
+async fn tool_calls_of_any_index_order_keep_their_own_events_and_output() {
+    // The chat indices in the order their calls open: two calls stand at
+    // their own index (1 and 3), the others do not.
+    const OPENED: [u32; 6] = [4, 1, 9, 3, 0, 7];
+    let mut chunks = Vec::new();
+    for index in OPENED {
+        chunks.push(chunk(
+            json!({"tool_calls": [{"index": index, "id": format!("call_{index}"), "type": "function",
+                "function": {"name": format!("tool_{index}"), "arguments": ""}}]}),
+            None,
+        ));
+        chunks.push(chunk(
+            json!({"tool_calls": [{"index": index, "function": {"arguments": "{\"n\":"}}]}),
+            None,
+        ));
+    }
+    // The second halves arrive behind every opening, the lowest index first.
+    let mut sorted = OPENED;
+    sorted.sort_unstable();
+    for index in sorted {
+        chunks.push(chunk(
+            json!({"tool_calls": [{"index": index, "function": {"arguments": format!("{index}}}")}}]}),
+            None,
+        ));
+    }
+    chunks.push(chunk(json!({}), Some("tool_calls")));
+    let (events, output) = stream(json!({"model": "test-model", "input": "hi"}), &chunks).await;
+
+    let output = output.as_array().unwrap();
+    assert_eq!(output.len(), OPENED.len());
+    for (item, index) in output.iter().zip(OPENED) {
+        assert_eq!(item["type"], "function_call");
+        assert_eq!(item["call_id"], format!("call_{index}"));
+        assert_eq!(item["name"], format!("tool_{index}"));
+        assert_eq!(item["arguments"], format!("{{\"n\":{index}}}"));
+        assert_eq!(item["status"], "completed");
+    }
+
+    let mut streamed = vec![String::new(); OPENED.len()];
+    for event in &events {
+        if event["type"] == "response.function_call_arguments.delta" {
+            let at = usize::try_from(event["output_index"].as_u64().unwrap()).unwrap();
+            assert_eq!(event["item_id"], output[at]["id"]);
+            streamed[at].push_str(event["delta"].as_str().unwrap());
+        }
+    }
+    for (text, index) in streamed.iter().zip(OPENED) {
+        assert_eq!(*text, format!("{{\"n\":{index}}}"));
+    }
+
+    let done: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.done")
+        .collect();
+    assert_eq!(done.len(), OPENED.len());
+    for event in done {
+        let at = usize::try_from(event["output_index"].as_u64().unwrap()).unwrap();
+        assert_eq!(event["item"], output[at]);
+    }
+}
