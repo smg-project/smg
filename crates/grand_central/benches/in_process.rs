@@ -462,6 +462,10 @@ const CELLS: &[Cell] = &[
         request: session,
         ..Cell::PLAIN
     },
+    // The hash ring's document with a keyed request: at the engine's entry
+    // its host states where the key stands on the ring it lends. Asked by
+    // the one call (`--entry place_keyed`) the key travels in a header map
+    // and the engine asks the lent ring where it stands.
     Cell {
         name: "consistent_hashing",
         document: || preset("consistent_hashing"),
@@ -609,6 +613,16 @@ const CELLS: &[Cell] = &[
         document: || preset("least_load"),
         ..Cell::PLAIN
     },
+    // The manual preset with a request that states a routing key, one of
+    // 1,024 in turn: its rule follows the key's pin. Asked by the one call
+    // (`--entry place_keyed`) the key travels in a header map of its own,
+    // as a gateway states it, and the engine reads the header itself.
+    Cell {
+        name: "manual",
+        document: || preset("manual"),
+        request: keyed,
+        ..Cell::PLAIN
+    },
     // The manual preset with a request that states no key: its rule places
     // no such request.
     Cell {
@@ -734,6 +748,15 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // A pair gateway's document under the `manual` policy, as the crate's
+    // translation writes it, with a pair's plain request: it states no key,
+    // so its rule places no such pair and each side's own stages do.
+    Cell {
+        name: "pair_manual",
+        document: pair::manual,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     // Two presets more on both sides of a pair, each with a pair's plain
     // request: the bucket rule and `passthrough`.
     Cell {
@@ -769,6 +792,22 @@ const CELLS: &[Cell] = &[
         name: "pair_power_of_two_sessions",
         document: || pair::kept_over("power_of_two"),
         request: pair::returning,
+        ..Cell::PLAIN
+    },
+    // The `prefix_hash` preset on both sides of a pair. Asked by the one
+    // call (`--entry place`) its host lends one ring of both sides with
+    // each request, as a gateway lends its model's: each side ranks its own
+    // workers along it from the place the prompt's head stands at. That
+    // place is the stand-in's own, the head's size: a ring a gateway keeps
+    // hashes the head to another one. So the cell counts every function of
+    // such a pair but the ring's ranking and the pick over its ranks, which
+    // read by where the head stands: a change of those two is counted on a
+    // gateway's own ring.
+    Cell {
+        name: "pair_prefix_hash",
+        document: || pair::of("prefix_hash"),
+        behind: pair::lends_ring,
+        request: pair::request,
         ..Cell::PLAIN
     },
     // A pair whose two sides draw under `random`. Each side's draw is its
@@ -880,6 +919,9 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `prefix_hash` preset with a keyed request, by the engine's entry
+    // or by the one call with the key in a header map (`--entry
+    // place_keyed`), as the `consistent_hashing` cell.
     Cell {
         name: "prefix_hash",
         document: || preset("prefix_hash"),
@@ -1229,7 +1271,8 @@ fn retried(seed: u64) -> Request<'static> {
     request
 }
 
-/// The routing keys a keyed cell's callers send, one a turn by its seed.
+/// The routing keys a keyed cell's callers send: one a turn by its seed at
+/// the engine's entry, and one a request in turn by the one call.
 const KEYS: u64 = 1_024;
 
 /// The ring a host lends with a keyed request: the list's addresses in the
@@ -1851,9 +1894,21 @@ fn main() {
             return;
         }
         if run.entry == place::KEYED {
-            measure(&run, &host, upkeep, publish, converted, |seed| {
+            // A cell under a sessions rule states its sessions' keys. A
+            // keyed cell that made none states the run's own, each in a
+            // header map, and lends its ring where its document reads one:
+            // the ring on which a key stands at its own number.
+            if keeps_sessions() {
+                measure(&run, &host, upkeep, publish, converted, |seed| {
+                    ask(beside);
+                    place::keyed(&host, session_key(seed))
+                });
+                return;
+            }
+            let ring = place::lent_by_number(&host);
+            measure(&run, &host, upkeep, publish, converted, |_| {
                 ask(beside);
-                place::keyed(&host, session_key(seed))
+                place::keyed_by_map(&host, ring)
             });
             return;
         }

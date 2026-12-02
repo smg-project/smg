@@ -1295,7 +1295,7 @@ lends the engine in the same type **[built]**.
 | Structure | Written by | Read by classic | Read by the engine |
 |---|---|---|---|
 | a model's worker list | the registry, at each membership change | yes | yes, the same list |
-| the worker object's state | health checker, load monitor, load guard (on a controller, the leases on file), outcomes | yes | yes, at each decision, and once more for each worker of a target the placement call tests behind the pick; the rows of a pair's decision and of an encode request's are filled with no read of it where every worker of their lists has published that it is available and no stage reads a count; every other decision over a list whose workers have all published so writes its rows ready too, and reads each count of the worker's own state |
+| the worker object's state | health checker, load monitor, load guard (on a controller, the leases on file), outcomes | yes | yes, at each decision, and once more for each worker of a target the placement call tests behind the pick; the rows of a pair's decision and of an encode request's are filled with no read of it where every worker of their lists has published that it is available and no stage reads a count; every other decision over a list whose workers have all published so writes its rows ready too, and reads each count of the worker's own state; a read of one record (a key's holder, a decode's held prefill) reads its worker's object, and so does the follow of a key's settled pin on the short path |
 | `LoadSnapshot` | the load monitor | `least_load`, `cache_aware`, `power_of_two` | yes, the latest snapshot; a controller's deciding thread gives it with each request, where the document keeps no report |
 | the index of cache events | the workers' event streams | `cache_aware` | yes, through `CacheIndex`; a controller lends its engine the index in its worker host's KV tables (`worker_host/kv_read.rs`) |
 | the two trees | the deciding policy: classic's, or the engine inside the tree's walk | `cache_aware` | the host's own trees, lent: the token tree **[built]**, the string tree **[built]** |
@@ -1912,6 +1912,17 @@ The pick is the `random` picker's draws (the table below): they come from the ca
 sequence, where the assignment's draw on the full path reads the decision's seed. Under any other
 assignment such a request takes the full path.
 
+At such a place a request that states a key takes the short path too while its key's pin stands. The
+place allows it where the rule holds no cap. The document allows it where it keeps no sample and
+nothing beside the session table takes a lease event. The one call for a request
+(`InProcess::place`) derives the key ahead of the request's making and reads the key's pins. It
+follows the first pin whose worker stands in the list and reads eligible, the worker the full path
+follows. It follows only a *settled* key: one that holds a pin and no claim, so that a dispatch on
+its pin would write nothing in the table. The key is renewed as the full path's follow renews it. No
+request is built, no pick is written and no lease exists: the placement names the key and owes
+nothing. A key that is not settled, a pin that is not eligible and a host's own maker take the full
+path, where the rule places the request under a lease.
+
 A profile that one pick decides under no rule is decided by one pick under a sessions rule too,
 for a request that states no key of the rule, where its binding names no shadow and no canary.
 The rule places no such request: it pins a key and counts a key's requests,
@@ -1998,7 +2009,7 @@ scorer and under another picker.
    read, no lease exists, and the host owes the engine nothing more. Where the session table alone
    takes them, that is all too once the worker picked reads ready a second time: the table is
    told nothing of such a pick, whose binding states no sessions rule or whose request states no
-   key.
+   key. A settled key's pin followed on the short path is such a pick too.
 
    The one call for a request (`InProcess::place`) asks that pick ahead of its own maker, so that
    nothing of the request is gathered for it. It does so where one pick decides every single place
@@ -2314,7 +2325,8 @@ request the one call decides with no request made (section 5.6) has none: its pl
 send. `sent` counts that send in every count of sends in force, by the function a lease's
 dispatch counts it by, with the same worker, rank, instant and size. Every other pick of such a
 document has a lease. Where the session table alone takes one, a pick the table is told nothing
-of has none, a request with no session key among them. The short path's pick is one of them where
+of has none, a request with no session key among them, and so has a request that follows its
+key's settled pin on the short path. The short path's pick is one of them where
 its worker reads ready a second time, and has a lease where it does not (section 5.6). A pair's
 first pick has one where a stage or a count of sends takes a lease event, where the session table
 takes one and the request states a session key, or where its request states a later decode. An

@@ -101,7 +101,7 @@ use crate::{
         decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{AloneAsks, Engine, RowTest},
+        framework::{AloneAsks, AloneProfile, Engine, RowTest},
         lease_events,
         records::{self, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -192,7 +192,13 @@ pub(super) enum Ahead {
 /// of that assignment ([`Loaded::pick_assigned`]), for a request whose maker
 /// says it states no key of the rule
 /// ([`RequestMaker::states_session_key`]): a request that states a key is
-/// made and decided by its rule, as before. At a place whose hash ring
+/// its rule's. Where the place lets such a request follow its key's pin
+/// ahead of a making ([`AloneAsks::SessionKeyOrPin`]), the request the
+/// engine's own call states (`late`) is asked for the place of that pin's
+/// worker ([`Loaded::follow_ahead`]), and a place it answers is the short
+/// path's as any other. Where it answers none, where a host's own maker
+/// hands no such request, and at any other place, the request is made and
+/// decided by its rule, as before. At a place whose hash ring
 /// ranks no row for a request with no key it is the same draws, for a
 /// request whose maker says it states no session's key and then no
 /// client's value ([`RequestMaker::states_client_key`]): a request that
@@ -224,10 +230,15 @@ pub(super) fn alone(
     maker: &(impl RequestMaker + ?Sized),
     plain: Plain,
     members: &PoolMembers,
+    late: Option<&Made<'_, '_>>,
 ) -> Ahead {
-    alone_by(own, maker.model(), plain, members, |spec, by_client| {
+    let states_key = |spec: &AppliedSpec, by_client| {
         maker.states_session_key(spec) || (by_client && maker.states_client_key(spec))
-    })
+    };
+    // What the follow reads is held by value: nothing of the caller's is
+    // borrowed for it.
+    let follow = move |profile| own.follow_ahead(late?, profile, members);
+    alone_by(own, maker.model(), plain, members, states_key, follow)
 }
 
 /// [`alone`] by what a request states, for a caller that holds no maker of
@@ -239,6 +250,14 @@ pub(super) fn alone(
 /// ([`super::place`]) answers yes, so a request of such a place is handed
 /// to its decision: that call picks under a document none of whose places
 /// asks a key.
+///
+/// `follow` answers the place of the worker a request that states a key
+/// follows with no request made, for the profile it is handed, and `None`
+/// where the request is to be made. It is asked at a place that lets such
+/// a request follow its key's pin ([`AloneAsks::SessionKeyOrPin`]) and
+/// nowhere else. [`alone`] answers it by the request the engine's own call
+/// states ([`Loaded::follow_ahead`]). A caller that holds no such request
+/// answers `None`, and its code holds nothing of the follow.
 #[inline]
 pub(super) fn alone_by(
     own: Loaded<'_, '_>,
@@ -246,6 +265,7 @@ pub(super) fn alone_by(
     plain: Plain,
     members: &PoolMembers,
     states_key: impl FnOnce(&AppliedSpec, bool) -> bool,
+    follow: impl FnOnce(AloneProfile) -> Option<AlonePick>,
 ) -> Ahead {
     debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
     // The whole pass declines such a list by name.
@@ -284,8 +304,23 @@ pub(super) fn alone_by(
         //
         // Both places end in one call of the draws. Two calls of them
         // stand out of line, 19 instructions a pick.
-        AloneAsks::SessionKey | AloneAsks::RingKey => {
-            if states_key(spec, asks == AloneAsks::RingKey) {
+        AloneAsks::SessionKey | AloneAsks::SessionKeyOrPin | AloneAsks::RingKey => {
+            // The ring's place is told from the rule's two ahead of the
+            // maker's word, where the arms part: each asks its own word,
+            // and a ring's request runs no test of a rule's kind.
+            if asks == AloneAsks::RingKey {
+                if states_key(spec, true) {
+                    return Ahead::Made;
+                }
+            } else if states_key(spec, false) {
+                // A key of the rule: the rule's own request. It follows
+                // its key's pin ahead of a making where the place lets it
+                // and the pin stands, and is made where it does not.
+                if asks == AloneAsks::SessionKeyOrPin {
+                    if let Some(pick) = follow(profile) {
+                        return Ahead::Place(pick);
+                    }
+                }
                 return Ahead::Made;
             }
             let Some(position) = own.pick_assigned(members, eligible) else {

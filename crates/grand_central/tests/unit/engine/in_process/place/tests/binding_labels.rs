@@ -55,7 +55,7 @@ fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
 
 /// Six workers. Those at 0, 1 and 4 carry `tier=gold`, and those at 0, 2,
 /// 4 and 5 a `zone`: the one at 4 the zone `c`.
-fn six() -> Arc<[Arc<dyn Worker>]> {
+pub(super) fn six() -> Arc<[Arc<dyn Worker>]> {
     let labels: [&[(&str, &str)]; 6] = [
         &[("tier", "gold"), ("zone", "a")],
         &[("tier", "gold")],
@@ -72,7 +72,7 @@ fn six() -> Arc<[Arc<dyn Worker>]> {
 
 /// The engine of `document` under a host that holds a binding's labels
 /// and hands the engine the profile a request names, as its catalog says.
-fn holding(document: &PolicySpec) -> &'static InProcess {
+pub(super) fn holding(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin().holding_labels().naming_profiles();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))

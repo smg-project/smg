@@ -13,7 +13,10 @@
 //! `--entry place_keyed` asks the one call for a plain cell whose request
 //! carries a key ([`keyed`]): the request states the key under the header
 //! a sessions rule reads, and the engine derives it, as it does for a
-//! gateway's request.
+//! gateway's request. A cell under a sessions rule states its sessions'
+//! keys. A keyed cell that made no sessions states one of 1,024 keys of the
+//! run's own, in the header map a gateway hands the engine, and lends its
+//! ring where its document reads one ([`keyed_by_map`]).
 //!
 //! Every request of a plain cell states its prompt's entry in a token tree
 //! ([`Prompt::entry`]), as a host that lends one states it for each
@@ -27,17 +30,23 @@
 
 use std::{
     borrow::Cow,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        OnceLock,
+    },
 };
 
+use http::{HeaderMap, HeaderValue};
 use smg_grand_central::{
     document::MANUAL_SESSION_HEADER,
-    engine::{Identity, PlaceRequest, PromptEntry, TokenKey, WorkerLists},
-    policies::consistent_hashing::LentRing,
+    engine::{Identity, PlaceRequest, PromptEntry, TokenKey, WorkerId, WorkerLists},
+    policies::consistent_hashing::{Head, LentRing},
     tracking::{Outcome, Placement, Side, TransportClass},
 };
 
-use super::{by_answer, conversations, handed, pair, ruled, worded, Host, Run, MODEL, RING};
+use super::{
+    by_answer, conversations, handed, pair, ruled, worded, Host, ListOrder, Run, KEYS, MODEL, RING,
+};
 
 /// The prompt a request by the one call states: 1,024 token ids, the size
 /// the plain request states.
@@ -88,8 +97,8 @@ static KEYED_ASKED: AtomicBool = AtomicBool::new(false);
 /// Whether `run` asks the one call of `host`'s cell. The call here states a
 /// model, a list and a prompt's size, and under [`KEYED`] a routing key: a
 /// cell whose request carries a key is asked through that entry and no
-/// other, and the run stops on a cell of the other kind. So it does under
-/// [`KEYED`] on a cell that made no sessions: the keys are theirs.
+/// other, and the run stops on a cell of the other kind. Under [`KEYED`] a
+/// cell that made no sessions is given the run's own keys ([`maps`]).
 pub(super) fn asked(run: &Run, host: &Host) -> bool {
     let states_key = run.entry == KEYED;
     let asks = matches!(
@@ -104,12 +113,12 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
         host.plain.is_some() && keyed == states_key,
         "the place entry takes a plain cell whose request carries no key, and place_keyed one that carries one"
     );
-    // The keys such a run states are its cell's sessions' own: a keyed
-    // cell under no sessions rule made none, and is refused by name here.
-    assert!(
-        !states_key || super::keeps_sessions(),
-        "place_keyed takes a cell under a sessions rule: its sessions name the keys"
-    );
+    // The keys such a run states are its cell's sessions' own. A keyed
+    // cell under no sessions rule made none: it states the run's own keys,
+    // each in a header map made here, ahead of the first request.
+    if states_key && !super::keeps_sessions() {
+        MAPS.get_or_init(maps);
+    }
     ASKED.store(true, Ordering::Relaxed);
     KEYED_ASKED.store(states_key, Ordering::Relaxed);
     true
@@ -187,6 +196,114 @@ pub(super) fn keyed(host: &Host, key: &str) -> Option<u32> {
         request.prompt.tokens = Some(&PROMPT);
         request.prompt.entry = Some(&Whole);
         request.headers = &headers;
+        request
+    };
+    let mut answer = host.engine.place(&request);
+    let placement = answer.as_mut().ok()?;
+    if placement.owes_events() {
+        said(placement);
+    }
+    Some(0)
+}
+
+/// The headers of a keyed cell that made no sessions, one map a routing
+/// key ([`keyed_by_map`]).
+static MAPS: OnceLock<Vec<HeaderMap>> = OnceLock::new();
+
+/// The run's header maps: one for each of the run's keys ([`KEYS`]), with
+/// the key under the header the stock sessions rule reads
+/// ([`MANUAL_SESSION_HEADER`]) and nothing else. A key reads
+/// `session-NNNNNN`, the form and the length a gateway's bench states: a
+/// hash of the key reads each of its letters.
+fn maps() -> Vec<HeaderMap> {
+    let one = |key: u64| {
+        let mut headers = HeaderMap::new();
+        let value = HeaderValue::from_str(&format!("session-{key:06}"));
+        headers.insert(MANUAL_SESSION_HEADER, value.expect("a header's value"));
+        headers
+    };
+    (0..KEYS).map(one).collect()
+}
+
+/// The number `text` ends in, the digits at its end, and none where it
+/// ends in no digit. A run's keys end in their own numbers
+/// (`session-000123`).
+fn numbered(text: &str) -> Option<u64> {
+    let digits = text.bytes().rev().take_while(u8::is_ascii_digit).count();
+    text[text.len() - digits..].parse().ok()
+}
+
+/// The run's ring as a keyed cell that made no sessions lends it
+/// ([`lent_by_number`]): the stand-in's list and its walks ([`ListOrder`]),
+/// with a key standing at its own number. The engine asks the ring where a
+/// key stands, by the one call, and the stand-in answers the first entry
+/// for every key: here the keys of a run spread over the list, and nothing
+/// is hashed for one. A head of text that ends in digits stands at their
+/// number too: under a document whose head is the key's text, the heads
+/// spread as the keys do. Every other head stands at its size, as on the
+/// stand-in. The cells that stood before this ring are lent the stand-in
+/// itself, and count as they did.
+#[derive(Debug)]
+struct ByNumber(&'static ListOrder);
+
+impl LentRing for ByNumber {
+    fn position(&self, key: &str) -> u64 {
+        numbered(key).unwrap_or(0)
+    }
+
+    fn head_position(&self, head: Head<'_>) -> Option<u64> {
+        match head {
+            Head::Text(text) => Some(numbered(text).unwrap_or(text.len() as u64)),
+            Head::Tokens(_) => self.0.head_position(head),
+        }
+    }
+
+    fn walk(&self, position: u64, take: &mut dyn FnMut(&str) -> bool) {
+        self.0.walk(position, take);
+    }
+
+    fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
+        self.0.walk_ids(position, take);
+    }
+}
+
+/// The ring `host` lends with each keyed request of a cell that made no
+/// sessions ([`keyed_by_map`]): the run's ring with its keys by number
+/// ([`ByNumber`]) under a cell whose document reads one, and none under
+/// any other document.
+pub(super) fn lent_by_number(host: &Host) -> Option<&'static dyn LentRing> {
+    static NUMBERED: OnceLock<ByNumber> = OnceLock::new();
+    let reads = host.engine.spec().needs().ring;
+    let ring = RING.get().filter(|_| reads)?;
+    Some(NUMBERED.get_or_init(|| ByNumber(ring)))
+}
+
+/// How many requests [`keyed_by_map`] made so far: the next one's number.
+static TURNS: AtomicU64 = AtomicU64::new(0);
+
+/// One keyed request by the one call of a cell that made no sessions: the
+/// model, the list, a prompt of the plain request's size and the header
+/// map of the turn's key ([`maps`]), with the dispatch and the end said of
+/// a placement that owes them. A gateway hands the engine its request's
+/// header map so, and the engine reads the key's header there and derives
+/// the key itself. It lends `ring` ([`lent_by_number`]): a document that
+/// places a key by a ring asks it where the key stands. The call answers a
+/// worker and no place of the list, so the place this says is the first.
+///
+/// The keys come in turn, by the request's own number and not by a turn's
+/// seed: the run's first requests then meet every key, each once, as a
+/// gateway's bench gives its keys. A seed's mix leaves a few keys unmet
+/// past a short run's first requests, and under a rule that pins a key
+/// each one met late is a whole decision among the counted ones.
+pub(super) fn keyed_by_map(host: &Host, ring: Option<&'static dyn LentRing>) -> Option<u32> {
+    let maps = MAPS.get().expect("the run's header maps");
+    let turn = TURNS.fetch_add(1, Ordering::Relaxed);
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        request.headers = &maps[(turn % KEYS) as usize];
+        request.ring = ring;
         request
     };
     let mut answer = host.engine.place(&request);

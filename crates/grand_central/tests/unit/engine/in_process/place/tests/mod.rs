@@ -7,6 +7,7 @@ mod binding_labels;
 mod by_answer;
 mod encode;
 mod first_ask;
+mod followed_pin;
 mod kept_names;
 mod lent_ring;
 mod lent_ring_shadows;
