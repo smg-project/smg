@@ -924,6 +924,9 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
 /// batch of more than [`BLOCKING_ADMIT_STEPS`] steps is admitted in a
 /// blocking section where the runtime has worker threads to take the tasks
 /// of this one; a runtime of one thread has none and admits in place.
+/// The loop that calls this runs as a spawned task of the runtime: on a
+/// runtime with worker threads one of them polls it, and there a blocking
+/// section is allowed.
 fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
     sink: &S,
     id: S::Id,
