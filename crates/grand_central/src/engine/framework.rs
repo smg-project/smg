@@ -5620,6 +5620,25 @@ impl Held {
     }
 }
 
+/// What a pair's first decision reads of who holds its request's prompt at
+/// the prefill ([`Engine::prefill_holders`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefillHolders {
+    /// The prefills' column is its phase's to fill, and the pick states
+    /// nothing: the request's own prefill profile reads no holder.
+    Unstated,
+    /// The column is filled, and the pick states what its prefill holds:
+    /// the request's own prefill profile reads who holds the prompt.
+    Stated,
+    /// No column of the prefills is read, the pick states nothing and
+    /// nothing is kept of where the prompt went. The request is named no
+    /// holder there: another prefill profile of its model reads the
+    /// list's one table ([`Engine::asked_prefill_holders`]). A decode
+    /// decided again reads no prefill either.
+    Unnamed,
+}
+
 /// How a binding's shadow reads the rows its live decision was handed
 /// ([`Engine::shadow_for`]). A host names rows for the live profile by
 /// what that profile says it is named by ([`NamedBy`]). They are the
@@ -9026,8 +9045,9 @@ impl Engine {
     /// choose among the model's pair bindings: a pair's decision finds its
     /// binding by its request there ([`Self::pair_entry_of`]), and what a
     /// host asks here of the model alone is answered as for a model with
-    /// no pair binding. The engine over worker lists asks it, and no other
-    /// build does.
+    /// no pair binding. A side's reading of who holds a prompt is asked
+    /// apart there ([`Self::side_named_by`]). The engine over worker lists
+    /// asks it, and no other build does.
     #[cfg(any(test, feature = "in-process"))]
     fn pair_binding(&self, model: &str) -> Option<&Binding> {
         self.pair_entry(model).map(|entry| &entry.binding)
@@ -9484,10 +9504,16 @@ impl Engine {
 
     /// What the build kept of the profile that decides `side` of `model`'s
     /// pair: the side's profile of the model's pair binding
-    /// ([`Self::pair_binding`]).
-    #[cfg(feature = "in-process")]
+    /// ([`Self::pair_binding`]). Where a request's facts choose among the
+    /// model's pair bindings, it is the profile that answers for the side
+    /// ahead of a request ([`Self::asked_side`]): a list keeps one table,
+    /// and each of those profiles that reads holders is named alike.
+    #[cfg(any(test, feature = "in-process"))]
     fn side_named_by(&self, model: &str, side: Phase) -> Option<&NamedBy> {
-        let index = profile_index(self.pair_binding(model)?, side)?;
+        let index = match self.pair_binding(model) {
+            Some(binding) => profile_index(binding, side)?,
+            None => self.asked_side(model, side)?,
+        };
         self.named_by.get(usize::from(index))
     }
 
@@ -9535,10 +9561,8 @@ impl Engine {
         // the phase resolves to. Its word is its own: the single decision
         // over the pool is no reader of the record.
         let side = (phase == Phase::Decode)
-            .then(|| self.pair_binding(model))
-            .flatten()
-            .and_then(|binding| profile_index(binding, Phase::Decode))
-            .and_then(|index| self.named_by.get(usize::from(index)));
+            .then(|| self.side_named_by(model, Phase::Decode))
+            .flatten();
         if side.is_some_and(|by| by.sent) {
             return Some(false);
         }
@@ -9594,9 +9618,7 @@ impl Engine {
     /// pair binding, and for a phase its plan has no side for.
     #[cfg(feature = "in-process")]
     pub(crate) fn side_accounting(&self, model: &str, side: Phase) -> u32 {
-        self.pair_binding(model)
-            .and_then(|binding| profile_index(binding, side))
-            .and_then(|index| self.named_by.get(usize::from(index)))
+        self.side_named_by(model, side)
             .map_or(0, |by| by.accounting)
     }
 
@@ -9639,6 +9661,26 @@ impl Engine {
     pub(crate) fn profile_reads_affinity(&self, model: &str, phase: Phase) -> bool {
         self.holders(model, phase)
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+    }
+
+    /// What a pair's first decision of the request of `facts` reads of who
+    /// holds the prompt at the prefill ([`PrefillHolders`]): whether the
+    /// prefill profile that decides the request reads affinity by its own
+    /// stages, as [`Self::profile_reads_affinity`] says of a model's. One
+    /// binding takes the model's every request under most documents, and
+    /// its profile answers. Where a request's facts choose the binding,
+    /// the request's own does ([`Self::asked_prefill_holders`]). A pair
+    /// asks it once, where a binding of the prefill phase reads holders
+    /// ([`Self::needs_for_phase`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {
+        match self.resolve(facts.model, Phase::Prefill) {
+            Some((_, index, _)) if self.profile_needs[usize::from(index)].affinity => {
+                PrefillHolders::Stated
+            }
+            Some(_) => PrefillHolders::Unstated,
+            None => self.asked_prefill_holders(facts),
+        }
     }
 
     /// Whether a count of sends of this engine credits a send's remainder

@@ -147,7 +147,7 @@ impl overlap::CacheIndexes for Indexes {
 /// `pair_alone`, the pair's decode profile reads sent prefixes alone
 /// (`source: predictor`) and the binding ahead reads cache events too.
 /// Where not, the two stand the other way round.
-fn decode_binding_ahead(pair_alone: bool) -> PolicySpec {
+pub(super) fn decode_binding_ahead(pair_alone: bool) -> PolicySpec {
     use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
 
     let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
@@ -176,7 +176,13 @@ fn decode_binding_ahead(pair_alone: bool) -> PolicySpec {
 /// the word of the binding ahead, which is never the pair's decode
 /// profile's here.
 fn decodes_with_blocks(pair_alone: bool) -> Host {
-    let host = host_of(decode_binding_ahead(pair_alone), 4, 4);
+    blocks_for_decodes(decode_binding_ahead(pair_alone), pair_alone)
+}
+
+/// [`decodes_with_blocks`] under `document`, which states the binding
+/// ahead and the pair's two profiles as [`decode_binding_ahead`] does.
+pub(super) fn blocks_for_decodes(document: PolicySpec, pair_alone: bool) -> Host {
+    let host = host_of(document, 4, 4);
     let spec = host.engine.spec();
     let engine = spec.engine();
     assert_eq!(
@@ -995,7 +1001,7 @@ fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
 
 /// How many entries each of the calling thread's two columns shows, the
 /// prefills' first, as its last decision of a pair left them.
-fn column_lengths() -> [usize; 2] {
+pub(super) fn column_lengths() -> [usize; 2] {
     BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
         columns.each_ref().map(|column| column.rows().len())
@@ -1076,7 +1082,7 @@ fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
 /// Asserts that under `host` a prompt's decode stays while its prefills
 /// take their turns, and that the decode asked again behind a held
 /// prefill is the prompt's too.
-fn the_decode_stays_and_the_prefills_turn(host: &Host) {
+pub(super) fn the_decode_stays_and_the_prefills_turn(host: &Host) {
     let sent = prompt(host, 1_000);
     let (prefill, decode) = host.picked(&decide_prompt(host, &sent, 1, None));
     let held = prefill_alone(worker_id(host.prefills[prefill].as_ref()));

@@ -137,7 +137,10 @@ use crate::{
         decision::{shed, Decision, PairSide, ShedReason, Target, SUBSET_HINT, WIRES},
         decision_engine::{DecideOutcome, HeldDecision, Leased, Request},
         demands::{Demands, UnmetDemand},
-        framework::{pair_classes::PartnerClasses, Engine, Issuing, PairPools, Scratch, ShedOver},
+        framework::{
+            pair_classes::PartnerClasses, Engine, Issuing, PairPools, PrefillHolders, Scratch,
+            ShedOver,
+        },
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
@@ -965,6 +968,17 @@ impl<'a> PairLists<'a> {
                     }
                 }
             };
+            // What this decision reads of who holds the prompt at the
+            // prefill, asked once, of a first decision under a document a
+            // binding of whose prefill phase reads holders. The decode asked
+            // again reads no prefill.
+            let prefill_holders = match held {
+                Some(_) => PrefillHolders::Unnamed,
+                None if !engine.needs_for_phase(Phase::Prefill).affinity => {
+                    PrefillHolders::Unstated
+                }
+                None => engine.prefill_holders(facts),
+            };
             // What a pair turns in its pick where the pick stands, ahead of
             // the records' writes. Handed beside the decision: turned inside
             // the closure that makes it, the decision was copied once more
@@ -977,10 +991,7 @@ impl<'a> PairLists<'a> {
                 // holds the prompt at the prefill phase: the decode asked
                 // again has no prefill to state of, and a shadow's rows say
                 // nothing of the live pick.
-                if held.is_none()
-                    && engine.needs_for_phase(Phase::Prefill).affinity
-                    && engine.profile_reads_affinity(facts.model, Phase::Prefill)
-                {
+                if prefill_holders == PrefillHolders::Stated {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
                 }
@@ -996,9 +1007,9 @@ impl<'a> PairLists<'a> {
             // A side whose phase reads who holds the prompt is handed its
             // own list's column, and its record keeps where the prompt went
             // behind the pick. The decode asked again reads the decodes'
-            // alone: its prefill ran already.
-            let first = held
-                .is_none()
+            // alone: its prefill ran already. So does a first decision
+            // whose request is named no holder at the prefill.
+            let first = (prefill_holders != PrefillHolders::Unnamed)
                 .then_some(|| listed(prefill, prefill_records));
             // The road that asks each side's tree is an instance of this
             // function of its own: on the other, each closure handed here

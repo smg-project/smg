@@ -3785,7 +3785,10 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// encode request's are made here, so the two read and write one way: a
 /// pair that its two draws decide reads no column and is made ahead of
 /// this. `prefill` is `None` for the decode asked again, which reads no
-/// column of the prefills. Each list is handed as a closure that answers
+/// column of the prefills, and for a first decision whose request is named
+/// no holder at the prefill: under a document a binding of which matches
+/// by a fact of the request, another prefill profile of its model reads
+/// the list's table. Each list is handed as a closure that answers
 /// the same list at each call: it is asked behind the test of its side's
 /// phase and again at its record's write. So a side whose phase reads no
 /// affinity names no list, and no list is kept across the decision. As
