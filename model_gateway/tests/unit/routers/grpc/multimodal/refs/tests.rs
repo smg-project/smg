@@ -1212,6 +1212,76 @@ fn a_hinted_plan_carries_the_requests_video_rate_on_each_clip_without_one() {
     );
 }
 
+/// The gateway's family draw reads a request's hints by the rule that
+/// preparation applies under `worker` placement ([`MediaHints`]). For each
+/// fleet and plan, preparation forwards the references exactly where the
+/// draw finds that the hints do not keep the router's pipeline. The engine's
+/// processor expands these plans, so the pin of the plan alone, which the
+/// draw reads, is the pin that preparation reads.
+#[test]
+fn the_draw_reads_a_requests_hints_as_preparation_does() {
+    let components = components(MmProcessingMode::Worker);
+    let placeholders = image_and_video_placeholders();
+    let detailed = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/1.png".to_string().into(),
+        detail: Some(ImageDetail::Low),
+        uuid: None,
+        max_long_side_pixel: Some(504),
+    }]);
+    let plans = [
+        ("no hints", plan(vec![image_url("https://a/1.png")]), false),
+        ("hints", hinted_plan(), false),
+        ("hints, pinned to SGLang", hinted_plan(), true),
+        ("hints, an image detail", detailed, false),
+    ];
+    let fleets = [
+        (
+            "applies hints",
+            registry_with(vec![
+                applies_hints("grpc://127.0.0.1:9960"),
+                applies_hints("grpc://127.0.0.1:9961"),
+            ]),
+        ),
+        (
+            "one applies no hints",
+            registry_with(vec![
+                applies_hints("grpc://127.0.0.1:9962"),
+                applies_no_hints("grpc://127.0.0.1:9963"),
+            ]),
+        ),
+    ];
+    let mut forwarded = 0;
+    for (fleet_name, fleet) in &fleets {
+        for (plan_name, plan, pins_sglang) in &plans {
+            let resolved = resolve_mm_processing_for(
+                &components,
+                fleet,
+                MODEL,
+                plan,
+                &placeholders,
+                *pins_sglang,
+            )
+            .expect("resolves");
+            assert_eq!(
+                media_refs_pipeline_pin_of(plan),
+                media_refs_pipeline_pin(plan, &placeholders),
+                "{plan_name}"
+            );
+            let hints = MediaHints::of(plan, media_refs_pipeline_pin_of(plan), *pins_sglang);
+            let forwards = !hints.keep_pipeline(fleet, MODEL);
+            assert_eq!(
+                resolved == MmProcessing::Worker,
+                forwards,
+                "{fleet_name}, {plan_name}"
+            );
+            forwarded += usize::from(forwards);
+        }
+    }
+    // Plain media goes out under both fleets, and hints only to the fleet
+    // that applies them.
+    assert_eq!(forwarded, 3);
+}
+
 /// A hinted request pinned to SGLang (a LoRA adapter, scoring) stays with
 /// the router's pipeline, as no SGLang worker applies hints: under `worker`
 /// placement it is preprocessed here even for a fleet that applies them.

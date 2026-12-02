@@ -15,7 +15,10 @@ use smg_worker::{identity::basic::WorkerType, labels::CACHE_PARTITION_FIELDS_LAB
 use super::*;
 use crate::{
     middleware::{RouteRequestMeta, TenantKey, TenantRequestMeta},
-    routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::PixelMedia},
+    routers::grpc::{
+        backend_client::BasicWorkerBuilder,
+        multimodal::{MediaHints, PixelMedia},
+    },
 };
 
 fn worker(
@@ -452,7 +455,8 @@ fn an_adapter_request_with_media_needs_an_encode_worker_the_epd_router_can_use()
                     images: true,
                     videos: false
                 },
-                samples: 1
+                samples: 1,
+                hints: MediaHints::None,
             }),
             "grpc",
             "draw {draw_index}"

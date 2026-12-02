@@ -376,6 +376,51 @@ fn fleet_applies_hints(registry: &WorkerRegistry, model_id: &str, pin: PipelineP
     admitted
 }
 
+/// What the per-item hints of a request's media decide under
+/// `--mm-processing worker`: whether the request keeps the gateway's own
+/// media pipeline, or forwards its references with the hints. Preparation
+/// reads this rule ([`resolve_mm_processing_for`]), and so does the
+/// gateway's family draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MediaHints {
+    /// No item carries a hint.
+    #[default]
+    None,
+    /// The hints keep the gateway's pipeline. The request is pinned to
+    /// SGLang, whose workers apply no hints, or an image sets a `detail`,
+    /// for which a reference has no field.
+    KeepPipeline,
+    /// The hints go with the references if every worker of the model that
+    /// processes references applies them, and one of them may take the plan
+    /// (`pin`). A plan pinned to the gateway's pipeline needs every one of
+    /// them on it ([`fleet_applies_hints`]).
+    IfFleetApplies(PipelinePin),
+}
+
+impl MediaHints {
+    /// The hints of `plan`, which the workers of `pin` may take, for a
+    /// request that can run on SGLang alone if `pins_sglang`.
+    pub(crate) fn of(plan: &MediaPlan, pin: PipelinePin, pins_sglang: bool) -> Self {
+        if !plan_has_hints(plan) {
+            Self::None
+        } else if pins_sglang || plan_sets_image_detail(plan) {
+            Self::KeepPipeline
+        } else {
+            Self::IfFleetApplies(pin)
+        }
+    }
+
+    /// Whether the hints keep the gateway's own pipeline for a request to
+    /// `model_id`.
+    pub(crate) fn keep_pipeline(self, registry: &WorkerRegistry, model_id: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::KeepPipeline => true,
+            Self::IfFleetApplies(pin) => !fleet_applies_hints(registry, model_id, pin),
+        }
+    }
+}
+
 /// Whether `worker` runs an engine with a vision encoder (`supports_vision`
 /// `"true"`, see [`SUPPORTS_VISION_LABEL`]) on the gRPC pipeline and does not
 /// process media references: under worker-side placement no image or video
@@ -516,7 +561,16 @@ pub(crate) fn media_refs_pipeline_pin(
 ) -> PipelinePin {
     if plan_needs_gateway_pipeline(plan, placeholders) {
         PipelinePin::Only
-    } else if plan.modalities().contains(&Modality::Audio) {
+    } else {
+        media_refs_pipeline_pin_of(plan)
+    }
+}
+
+/// [`media_refs_pipeline_pin`] for a caller that does not read the model's
+/// placeholder tokens, such as the gateway's family draw. It cannot tell if
+/// an anchor needs the gateway's own pipeline, so it never pins `Only`.
+pub(crate) fn media_refs_pipeline_pin_of(plan: &MediaPlan) -> PipelinePin {
+    if plan.modalities().contains(&Modality::Audio) {
         PipelinePin::Never
     } else {
         PipelinePin::Any
@@ -594,15 +648,8 @@ pub(crate) fn resolve_mm_processing_for(
             // too: a reference has no field for it, and the worker would
             // process the image at the default. So does one of a request
             // pinned to SGLang, whose workers apply no hints.
-            if hinted
-                && (pins_sglang
-                    || plan_sets_image_detail(plan)
-                    || !fleet_applies_hints(
-                        registry,
-                        model_id,
-                        media_refs_pipeline_pin(plan, placeholders),
-                    ))
-            {
+            let pin = media_refs_pipeline_pin(plan, placeholders);
+            if MediaHints::of(plan, pin, pins_sglang).keep_pipeline(registry, model_id) {
                 if !router_serves(plan, placeholders) {
                     return Err(MmRefsError::HintUnsupported);
                 }
