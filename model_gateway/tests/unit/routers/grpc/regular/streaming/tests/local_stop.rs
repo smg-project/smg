@@ -1022,9 +1022,10 @@ async fn the_zmq_link_sends_no_abort_for_a_stop_the_engine_ends_the_request_on()
 }
 
 /// A long stream over the ZMQ link reaches the client whole and in order: the
-/// engine sends one token a step for 512 steps and then its finishing step;
-/// every token's text stands in the content in the order the engine sent it,
-/// the choice ends once, and the usage counts every token of the stream.
+/// engine sends one token a step for 512 steps, each a different character,
+/// and then its finishing step; every token's text stands in the content in
+/// the order the engine sent it, the choice ends once, and the usage counts
+/// every token of the stream.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1054,10 +1055,11 @@ async fn a_long_stream_over_the_zmq_link_arrives_whole_and_in_order() {
         .await
         .expect("generation");
 
-    // The engine: the alphabet over and over, one letter a step, then the
+    // The engine: one character a step and no character twice, so that a
+    // step out of its place shows in the text wherever it lands; then the
     // stop id as its finishing step; it keeps the link up until the reader
     // has the whole stream.
-    let script: String = ('a'..='z').cycle().take(STEPS).collect();
+    let script: String = (0x100..).filter_map(char::from_u32).take(STEPS).collect();
     let sent = script.clone();
     let (read_tx, read_rx) = oneshot::channel::<()>();
     let engine_task = tokio::spawn(async move {

@@ -143,18 +143,24 @@ fn only_the_last_worker_to_leave_closes_the_pool_and_drops_its_queue() {
         alive: Arc::clone(&alive),
         receiver: receiver.clone(),
     };
+    // Two tasks are queued: a guard that dropped the first alone would leave the caller of the
+    // second waiting.
     let (task, mut answer) = queued_task();
+    let (later_task, mut later_answer) = queued_task();
     assert!(sender.try_send(task).is_ok());
+    assert!(sender.try_send(later_task).is_ok());
 
-    // A worker is left: the pool stays open and the queued task waits for that worker.
+    // A worker is left: the pool stays open and the queued tasks wait for that worker.
     drop(first);
     assert!(!sender.is_closed());
-    assert_eq!(receiver.len(), 1);
+    assert_eq!(receiver.len(), 2);
     assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(later_answer.try_recv(), Err(TryRecvError::Empty)));
 
-    // No worker is left: the pool is closed and the caller of the queued task reads an error.
+    // No worker is left: the pool is closed and the caller of every queued task reads an error.
     drop(last);
     assert!(sender.is_closed());
     assert_eq!(receiver.len(), 0);
     assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
+    assert!(matches!(later_answer.try_recv(), Err(TryRecvError::Closed)));
 }
