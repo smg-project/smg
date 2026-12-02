@@ -10,7 +10,7 @@ use crate::{
     load_response_template, py,
     pyre::{
         self,
-        parse::{ReadError, Regex},
+        parse::{ReadError, Regex, NAME_STEPS, WALKED_NAMES},
         Found, Match, Memo, Pattern, Role,
     },
     response_parser::{coerce, schema_types},
@@ -415,6 +415,32 @@ fn deeply_nested_groups_are_refused() {
         assert!(load_response_template(&template(3_000)).is_err());
     };
     worker.spawn(run).unwrap().join().unwrap();
+}
+
+/// A group name is found by a walk of the first `WALKED_NAMES` names and,
+/// behind them, by one search of a map: a lookup takes no more steps than
+/// that, however many names the pattern holds. Each name here is looked up
+/// three times (where its group opens, where its reference is read, and
+/// where the reference is resolved at the end); the last name opens a
+/// second time and stays one group.
+#[test]
+fn a_group_name_is_found_in_a_bounded_number_of_steps() {
+    for names in [16, 128, 1_024] {
+        let source: Vec<String> = (0..names)
+            .map(|i| format!("(?P<g{i}>a)"))
+            .chain((0..names).map(|i| format!("(?P=g{i})")))
+            .chain([format!("|(?P<g{}>a)", names - 1)])
+            .collect();
+        NAME_STEPS.with(|steps| steps.set(0));
+        let regex = Regex::parse(&source.concat()).unwrap();
+        let steps = NAME_STEPS.with(std::cell::Cell::get);
+        assert_eq!((regex.names.len(), regex.groups), (names, names));
+        let lookups = 3 * names + 1;
+        assert!(
+            steps <= lookups * (WALKED_NAMES + 1),
+            "{names} names: {steps} steps"
+        );
+    }
 }
 
 /// Parse errors name the field and what failed, never the model output:
