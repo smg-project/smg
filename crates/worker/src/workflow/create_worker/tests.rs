@@ -1437,3 +1437,62 @@ fn a_constrained_decoding_label_must_name_a_policy() {
         "{update}"
     );
 }
+
+#[tokio::test]
+async fn discovery_worker_with_unknown_model_id_fails_registration() {
+    let host = ordinary_host();
+    let mut spec = WorkerSpec::new("http://10.0.0.1:30000");
+    spec.worker_type = WorkerType::Decode;
+    spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        "kubernetes".to_string(),
+    );
+
+    let data = local_data(spec, ConnectionMode::Http, host);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let err = CreateLocalWorkerStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("discovery worker without model_id must not activate as unknown");
+    let msg = err.to_string();
+    assert!(msg.contains(UNKNOWN_MODEL_ID), "{msg}");
+    assert!(msg.contains("reconciler"), "{msg}");
+}
+
+#[tokio::test]
+async fn discovery_worker_with_discovered_model_id_succeeds() {
+    let host = ordinary_host();
+    let mut spec = WorkerSpec::new("http://10.0.0.2:30000");
+    spec.worker_type = WorkerType::Decode;
+    spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        "kubernetes".to_string(),
+    );
+
+    let mut data = local_data(spec, ConnectionMode::Http, host);
+    data.discovered_labels
+        .insert("model_id".to_string(), "test-model".to_string());
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].model_id(), "test-model");
+}
+
+#[tokio::test]
+async fn static_worker_without_model_id_remains_allowed() {
+    let host = ordinary_host();
+    let spec = WorkerSpec::new("http://10.0.0.3:30000");
+
+    let data = local_data(spec, ConnectionMode::Http, host);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers[0].model_id(), UNKNOWN_MODEL_ID);
+}

@@ -50,6 +50,7 @@ fn owned_rank(url: &str, discovery_id: &str, worker_id: &str, revision: u64) -> 
         endpoint: Endpoint::parse_with_rank(url).expect(url).0,
         revision,
         drain: Drain::None,
+        model_id_unknown: false,
     }
 }
 
@@ -799,4 +800,34 @@ fn a_pass_counts_what_the_queue_took() {
         &[kubernetes],
         "1",
     );
+}
+
+#[test]
+fn unknown_model_id_owned_worker_triggers_upsert_reconciliation() {
+    let desired = desired_state_of(&[published("10.0.0.1:30000", "uid-1:30000")]);
+    let mut stale = owned("10.0.0.1:30000", "uid-1:30000");
+    stale.model_id_unknown = true;
+
+    let actions = compute_actions(&desired, &[stale]);
+    assert_eq!(actions.add.len(), 1);
+    assert_eq!(actions.add[0].discovery_id, "uid-1:30000");
+    assert!(
+        actions.remove.is_empty(),
+        "same instance with unknown model_id should upsert in place without removing"
+    );
+}
+
+#[test]
+fn unknown_model_id_final_drain_worker_is_not_re_added() {
+    let desired = desired_state_of(&[published("10.0.0.1:30000", "uid-1:30000")]);
+    let mut draining = owned("10.0.0.1:30000", "uid-1:30000");
+    draining.model_id_unknown = true;
+    draining.drain = Drain::Final;
+
+    let actions = compute_actions(&desired, &[draining]);
+    assert!(
+        actions.add.is_empty(),
+        "a Drain::Final unknown-model worker must stay leaving and not be re-added"
+    );
+    assert!(actions.remove.is_empty());
 }
