@@ -424,7 +424,7 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
 /// The send waits under `clock`, as the handshake's receives do: a send that
 /// cannot end fails the handshake at its startup bound.
 async fn send_init_message(
-    handshake_socket: &mut RouterSocket,
+    handshake_socket: &mut impl SocketSend,
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
@@ -775,46 +775,37 @@ mod tests {
     /// send that cannot end fails the handshake at the clock's bound.
     #[tokio::test(start_paused = true)]
     async fn the_init_send_waits_under_the_startup_clock() {
-        let ns = IpcNamespace::new().unwrap();
-        let (handshake, input, output) = (
-            ns.handshake_endpoint(),
-            ns.input_endpoint(),
-            ns.output_endpoint(),
-        );
-        let engine = async {
-            wait_for_endpoint(&handshake).await.expect("endpoint");
-            let engine_id = EngineId::from_engine_index(0);
-            let mut options = SocketOptions::default();
-            options.peer_identity(PeerIdentity::try_from(engine_id).expect("identity"));
-            let mut engine = DealerSocket::with_options(options);
-            engine.connect(&handshake).await.expect("dial");
-            let hello = ReadyMessage {
-                status: Some("HELLO".to_string()),
-                ..ReadyMessage::default()
-            };
-            let hello = encode_msgpack(&hello).expect("handshake message");
-            // A rounds bound on the engine's greetings: the case ends by the
-            // handshake's clock.
-            for _ in 0..120_000 {
-                let greeting = ZmqMessage::from(hello.clone());
-                engine.send(greeting).await.expect("HELLO");
+        /// A send half whose send never ends: a peer the INIT cannot reach.
+        struct StuckSendHalf;
+
+        // The one method of the send trait in its plain form, a boxed
+        // future.
+        impl SocketSend for StuckSendHalf {
+            fn send<'life0, 'async_trait>(
+                &'life0 mut self,
+                _message: ZmqMessage,
+            ) -> futures::future::BoxFuture<'async_trait, std::result::Result<(), ZmqError>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(std::future::pending())
             }
-            std::future::pending::<()>().await;
-        };
-        // A bound on the paused clock far beyond the startup budget: a
-        // handshake that outlives it did not end by its own clock.
-        let frontend = tokio::time::timeout(
+        }
+
+        let clock = StartupClock::new(TIMEOUT);
+        let engine_id = EngineId::from_engine_index(0);
+        // A bound on the paused clock far beyond the startup budget: a send
+        // that outlives it did not end by the handshake's clock.
+        let outcome = tokio::time::timeout(
             Duration::from_secs(3600),
-            connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
-        );
-        let outcome = tokio::select! {
-            outcome = frontend => outcome.map(|connected| connected.err()),
-            () = engine => panic!("the engine's greetings ended"),
-        };
+            send_init_message(&mut StuckSendHalf, &engine_id, "input", "output", &clock),
+        )
+        .await;
         assert!(
             matches!(
                 outcome,
-                Ok(Some(Error::HandshakeTimeout { stage: "INIT send", timeout }))
+                Ok(Err(Error::HandshakeTimeout { stage: "INIT send", timeout }))
                     if timeout == TIMEOUT
             ),
             "{outcome:?}"
