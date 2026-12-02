@@ -1015,6 +1015,11 @@ fn validate_chat_cross_parameters(
     Ok(())
 }
 
+/// The longest allowed-tools list [`validate_tool_choice`] checks by a search
+/// for each entry. Up to this length the search is the cheaper check; a longer
+/// list is walked once.
+const SEARCHED_ALLOWED_ENTRIES: usize = 36;
+
 /// A `tool_choice` against the tools the model will see: the request's tools
 /// plus the dynamic tools its system and developer messages declare under
 /// `provider`, the request's profile the caller derived. Only `none` and
@@ -1052,7 +1057,15 @@ fn validate_tool_choice(
                 tool.function.name.as_str()
             })
     };
-    let declared = |name: &str| function_names().any(|declared| declared == name);
+    let declared = |name: &str| {
+        effective_tools().any(|tool| {
+            #[cfg(test)]
+            if tool.tool_type == "function" {
+                crate::responses::count_declared_name_read();
+            }
+            tool.tool_type == "function" && tool.function.name == name
+        })
+    };
     let not_declared = |name: &str| {
         invalid_at(
             "tool_choice.tools",
@@ -1092,7 +1105,7 @@ fn validate_tool_choice(
         // A long list reads the declared names once for all its entries. Its entries
         // are refused in the order a search for each refuses them: only the entries
         // ahead of the first that is no function tool can be refused as undeclared.
-        ToolChoice::AllowedTools { tools, .. } if tools.len() > crate::responses::SEARCHED_ALLOWED_REFERENCES => {
+        ToolChoice::AllowedTools { tools, .. } if tools.len() > SEARCHED_ALLOWED_ENTRIES => {
             let ahead = tools
                 .iter()
                 .take_while(|tool_ref| matches!(tool_ref, ToolReference::Function { .. }))
@@ -3077,11 +3090,11 @@ mod tool_choice_tests {
             .collect()
     }
 
-    /// The code an allowed list of 20 entries over 20 declared functions is
+    /// The code an allowed list of 40 entries over 40 declared functions is
     /// refused with: its entry at `missing` names no declared function and its
-    /// entry at `other` is no function tool (20 leaves either out).
+    /// entry at `other` is no function tool (40 leaves either out).
     fn long_list_verdict(missing: usize, other: usize) -> Option<String> {
-        let tools: Vec<Value> = (0..20)
+        let tools: Vec<Value> = (0..40)
             .map(|at| match at {
                 _ if at == other => json!({"type": "mcp", "server_label": "docs"}),
                 _ if at == missing => json!({"type": "function", "name": "absent"}),
@@ -3089,7 +3102,7 @@ mod tool_choice_tests {
             })
             .collect();
         verdict(
-            functions(20),
+            functions(40),
             json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
         )
     }
@@ -3120,19 +3133,19 @@ mod tool_choice_tests {
     }
 
     #[test]
-    fn a_list_of_sixteen_entries_is_searched_and_one_of_seventeen_is_walked() {
-        // A search reads the declared names up to the one it looks for: 1 to 16.
-        assert_eq!(names_read_for_a_list_of(16), 136);
-        let read = names_read_for_a_list_of(17);
+    fn a_list_of_thirty_six_entries_is_searched_and_one_of_thirty_seven_is_walked() {
+        // A search reads the declared names up to the one it looks for: 1 to 36.
+        assert_eq!(names_read_for_a_list_of(36), 666);
+        let read = names_read_for_a_list_of(37);
         assert_eq!(
-            read, 17,
-            "{read} declared tools read for a list of 17 entries over 17 tools"
+            read, 37,
+            "{read} declared tools read for a list of 37 entries over 37 tools"
         );
     }
 
     #[test]
     fn a_long_allowed_list_names_its_first_entry_of_another_type() {
-        let tools: Vec<Value> = (0..20)
+        let tools: Vec<Value> = (0..40)
             .map(|at| match at {
                 5 => json!({"type": "mcp", "server_label": "docs"}),
                 12 => json!({"type": "mcp", "server_label": "wiki"}),
@@ -3140,7 +3153,7 @@ mod tool_choice_tests {
             })
             .collect();
         let req = request(
-            functions(20),
+            functions(40),
             json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
         );
         let choice = req.tool_choice.as_ref().expect("a tool choice");
@@ -3152,9 +3165,9 @@ mod tool_choice_tests {
 
     #[test]
     fn a_long_allowed_list_refuses_the_entry_a_search_refuses_first() {
-        assert_eq!(long_list_verdict(20, 20), None);
+        assert_eq!(long_list_verdict(40, 40), None);
         assert_eq!(
-            long_list_verdict(7, 20).as_deref(),
+            long_list_verdict(7, 40).as_deref(),
             Some("tool_choice_tool_not_found")
         );
         assert_eq!(
@@ -3166,7 +3179,7 @@ mod tool_choice_tests {
             Some("tool_choice_invalid_tool_type")
         );
         assert_eq!(
-            long_list_verdict(20, 19).as_deref(),
+            long_list_verdict(40, 19).as_deref(),
             Some("tool_choice_invalid_tool_type")
         );
     }

@@ -4790,7 +4790,7 @@ fn all_declared_tools(
 /// declarations for each reference, and the one read compares its last
 /// references the same way: a few names are cheaper to compare than to look
 /// up in a set.
-pub(crate) const SEARCHED_ALLOWED_REFERENCES: usize = 16;
+const SEARCHED_ALLOWED_REFERENCES: usize = 16;
 
 /// The first function reference of `allowed` that none of `declared` names.
 /// One walk reads each declared name once, against the references still
