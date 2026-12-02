@@ -238,6 +238,130 @@ async fn test_cancelled_waiter_leaves_queue_and_returns_grant() {
     survivor.await.expect("survivor").expect("grant");
 }
 
+/// Waiters that leave from the middle and from the back of the queue take
+/// no other waiter's place: those that stay are served in arrival order.
+#[tokio::test(start_paused = true)]
+async fn waiters_that_leave_keep_the_order_of_those_that_stay() {
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    assert!(bucket.try_acquire(1.0).is_ok());
+
+    let first = registered_waiter(&bucket, 1).await;
+    let second = registered_waiter(&bucket, 2).await;
+    let third = registered_waiter(&bucket, 3).await;
+    let fourth = registered_waiter(&bucket, 4).await;
+    let fifth = registered_waiter(&bucket, 5).await;
+
+    second.abort();
+    let _ = second.await;
+    fifth.abort();
+    let _ = fifth.await;
+    assert_eq!(bucket.waiter_count(), 3);
+
+    bucket.return_tokens(1.0);
+    first.await.expect("first waiter").expect("first grant");
+    assert!(!third.is_finished());
+    assert!(!fourth.is_finished());
+
+    bucket.return_tokens(1.0);
+    third.await.expect("third waiter").expect("third grant");
+    assert!(!fourth.is_finished());
+
+    bucket.return_tokens(1.0);
+    fourth.await.expect("fourth waiter").expect("fourth grant");
+    assert_eq!(bucket.waiter_count(), 0);
+}
+
+/// A waiter that leaves a long queue reads a bounded count of ids: of 4,000
+/// queued waiters the last and the middle one each read the walked places
+/// and a handful of ids more on their way out, not one id for every waiter
+/// ahead of them, and the front one reads its own alone.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_that_leaves_a_long_queue_reads_a_bounded_count_of_ids() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    const QUEUED: usize = 4_000;
+    // The walked places, then the halvings of 4,000 entries with room to
+    // spare.
+    const BOUND: usize = WALKED_PLACES + 16;
+
+    let bucket = TokenBucket::new(1, 0);
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut context = Context::from_waker(Waker::noop());
+    let mut queued = Vec::with_capacity(QUEUED);
+    for _ in 0..QUEUED {
+        let mut waiter = Box::pin(bucket.acquire(1.0));
+        assert!(waiter.as_mut().poll(&mut context).is_pending());
+        queued.push(waiter);
+    }
+    assert_eq!(bucket.waiter_count(), QUEUED);
+
+    let mut ids_read_as_it_leaves = |place: usize| {
+        let before = WAITER_ID_READS.get();
+        drop(queued.remove(place));
+        WAITER_ID_READS.get() - before
+    };
+    let back = ids_read_as_it_leaves(QUEUED - 1);
+    let middle = ids_read_as_it_leaves(QUEUED / 2);
+    let front = ids_read_as_it_leaves(0);
+
+    assert_eq!(bucket.waiter_count(), QUEUED - 3);
+    assert!(back <= BOUND, "the last waiter read {back} ids");
+    assert!(middle <= BOUND, "the middle waiter read {middle} ids");
+    assert_eq!(front, 1, "the front waiter read {front} ids");
+}
+
+/// The place found is the place a walk of the whole queue finds: within the
+/// walked places and past them, behind waiters that left and in a queue
+/// that wraps around the end of its buffer; and no place for an id the
+/// queue does not hold.
+#[test]
+fn the_place_of_a_waiter_is_the_one_a_walk_finds() {
+    let mut queue = VecDeque::with_capacity(4 * WALKED_PLACES);
+    let mut next_id = 0;
+    let mut join = |queue: &mut VecDeque<Waiter>| {
+        queue.push_back(Waiter {
+            id: next_id,
+            tokens: 1.0,
+            notify: Arc::new(Notify::new()),
+        });
+        next_id += 1;
+    };
+    // Fill the buffer, serve half of it and fill it again: the queue now
+    // wraps around the end of its buffer.
+    while queue.len() < queue.capacity() {
+        join(&mut queue);
+    }
+    for _ in 0..queue.len() / 2 {
+        queue.pop_front();
+    }
+    while queue.len() < queue.capacity() {
+        join(&mut queue);
+    }
+    assert!(!queue.as_slices().1.is_empty(), "the queue does not wrap");
+    // Waiters leave from past the walked places and from within them.
+    for place in [
+        3 * WALKED_PLACES,
+        2 * WALKED_PLACES + 1,
+        WALKED_PLACES,
+        5,
+        2,
+    ] {
+        queue.remove(place);
+    }
+
+    for id in 0..=next_id {
+        assert_eq!(
+            waiter_position(&queue, id),
+            queue.iter().position(|waiter| waiter.id == id),
+            "waiter {id}"
+        );
+    }
+    assert_eq!(waiter_position(&VecDeque::new(), 0), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn test_timed_out_waiter_does_not_leak_tokens() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
