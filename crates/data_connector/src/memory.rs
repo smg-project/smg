@@ -106,8 +106,12 @@ impl<K: Clone + Eq + Hash> Order<K> {
     /// workload leaves an entry behind per touch); an id the store does not
     /// hold is left alone.
     fn touch(&mut self, now: DateTime<Utc>, id: &K) {
-        if self.live.contains_key(id) {
-            self.push(now, id.clone());
+        // The sequence is rewritten in place: a push would copy the id a second time for a
+        // map that holds it already, and drop that copy again.
+        if let Some(sequence) = self.live.get_mut(id) {
+            self.next += 1;
+            *sequence = self.next;
+            self.queue.push_back((now, self.next, id.clone()));
             self.compact();
         }
     }
