@@ -35,7 +35,18 @@
 //! saturated for its overload shed, and a shed with no endpoint for no
 //! worker.
 //!
+//!
+//! The rows run under a document neither of whose pickers takes turns:
+//! the rule is then asked behind the call's first decision, which is
+//! what they hold. Under a picker that takes turns it is asked of both
+//! lists ahead of that decision ([`Ahead`]). One case holds every row's
+//! answer there against this document's
+//! ([`every_row_is_answered_alike_where_the_rule_is_asked_ahead`]), and
+//! one the calls of the rule that the hold adds
+//! ([`the_hold_asks_each_list_ahead_and_the_routine_asks_again_behind_a_shed`]).
+//!
 //! [`again`]: super::super::super::pair::again
+//! [`Ahead`]: super::super::super::pair::Ahead
 
 use smg_worker::runtime::StallReason;
 
@@ -712,11 +723,26 @@ pub(in super::super) fn holds(list: &[Stated]) -> Vec<u32> {
     held.map(|(place, _)| place).collect()
 }
 
-/// The stock pair document of `round_robin` on both sides, under a binding
-/// that sheds a list wholly over its thresholds where `sheds`, and steers
-/// to it else.
+/// The stock pair document of `power_of_two` on both sides: neither
+/// picker takes turns, so a rule is asked behind the call's first
+/// decision. Under a binding that sheds a list wholly over its thresholds
+/// where `sheds`, and steers to it else.
+fn in_no_order(sheds: bool) -> &'static InProcess {
+    stock("power_of_two", sheds)
+}
+
+/// The stock pair document of `round_robin` on both sides, as
+/// [`in_no_order`]'s is: both pickers take turns, so a rule is asked of
+/// both lists ahead of the call's first decision.
 fn round_robin(sheds: bool) -> &'static InProcess {
-    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    stock("round_robin", sheds)
+}
+
+/// The stock pair document of the preset `picks` on both sides, under a
+/// binding that sheds a list wholly over its thresholds where `sheds`, and
+/// steers to it else.
+fn stock(picks: &str, sheds: bool) -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets(picks, picks).expect("presets");
     document.generation = 1;
     document.bindings[0].overload = Some(OverloadSpec {
         shed_when_all_vetoed: sheds,
@@ -827,10 +853,58 @@ pub(in super::super) fn failing(
 /// Holds every row of `kind` as a pair's request under a binding that
 /// sheds: one engine answers them all, each over lists of its own.
 fn held(kind: Kind) {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let asked = |row: &Row, ruled| asked_under(engine, row.prefills, row.decodes, ruled);
     let failed = failing(kind, asked);
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Under a picker that takes turns the rule is asked of both lists ahead
+/// of the call's first decision, and every row keeps its whole answer,
+/// the shed's side too: the one it has under a document neither of whose
+/// pickers takes turns, under either word of the binding. Where the rule
+/// takes no worker of a list, or no prefill that pairs with a decode,
+/// the hold keeps nothing and the call goes on as it did. Where it takes
+/// a worker of each, the call's first decision is the one held to them,
+/// which was its second.
+#[test]
+fn every_row_is_answered_alike_where_the_rule_is_asked_ahead() {
+    for sheds in [true, false] {
+        let (turns, keeps) = (round_robin(sheds), in_no_order(sheds));
+        for row in &ROWS {
+            let ruled = row.kind != Kind::Unruled;
+            let (answered, _) = answered_under(turns, row.prefills, row.decodes, ruled);
+            let (said, _) = answered_under(keeps, row.prefills, row.decodes, ruled);
+            // A shed is held whole. A row a binding that steers places
+            // is placed under both: each picker picks its own pair.
+            assert_eq!(answered.err(), said.err(), "{}; sheds: {sheds}", row.name);
+        }
+    }
+}
+
+/// What the hold costs a request in calls of its rule, under a picker
+/// that takes turns. Ahead of the first decision the rule is asked of
+/// each prefill once, and of each decode once where a prefill it takes
+/// pairs with a decode. The call then asks as it did. So behind a first
+/// decision that sheds the request, or none of whose targets holds, the
+/// routine asks the rule once more: of both lists whole where the hold
+/// kept nothing, and of the kept places alone where it kept some. Five
+/// rows, each with the calls its row counts behind a first decision.
+#[test]
+fn the_hold_asks_each_list_ahead_and_the_routine_asks_again_behind_a_shed() {
+    let engine = round_robin(true);
+    let ahead = |prefills, decodes| asked_under(engine, prefills, decodes, true);
+    // No prefill taken: the two prefills ahead, and no decode.
+    assert_eq!(ahead("v- v-", "o+"), (SATURATED, 2 + 2));
+    // The one prefill taken pairs with no decode: no decode is asked.
+    assert_eq!(ahead("v- v+x", "o+"), (SATURATED, 2 + 2));
+    // A prefill and no decode: the three workers ahead.
+    assert_eq!(ahead("v+ v-", "o-"), (SATURATED, 3 + 3));
+    // No worker refused: the two ahead, and nothing is kept.
+    assert_eq!(ahead("v+", "v+"), (SATURATED, 2 + 2));
+    // One of each taken beside a prefill refused: the three ahead, then
+    // the kept prefill and the decode behind the held decision's shed.
+    assert_eq!(ahead("v+ v-", "o+"), (SATURATED, 3 + 2));
 }
 
 /// A first decision's shed as saturated stands where the rule takes no
@@ -883,7 +957,7 @@ fn a_shed_that_stands_names_the_side_of_the_list_it_stands_for() {
         "the decodes over; an over prefill alone, no decode",
         "the decodes over; the rule's one prefill is over its thresholds and under a doubt",
     ];
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let side_of = |row: &Row, ruled| match unplaced_under(engine, row.prefills, row.decodes, ruled)
     {
         (Unplaced::Shed { side, .. }, _) => side,
@@ -947,7 +1021,9 @@ fn a_shed_with_no_endpoint_stands_where_the_rule_takes_no_worker_of_a_list() {
 /// asked, whatever it would take, and the shed keeps its stage and its
 /// side, as under no rule. No rule changes that the lists pair nowhere,
 /// and no decision among a rule's workers could pair. So it is for a
-/// list that holds no worker, and under either word of the binding.
+/// list that holds no worker, and under either word of the binding. So
+/// it is under a picker that takes turns too: no rule is asked ahead of
+/// a decision over such lists.
 ///
 /// The gateway's own pair selection asks three tests of its lists whole,
 /// in this order, ahead of any judgment its filter narrows: a prefill
@@ -967,7 +1043,13 @@ fn a_shed_made_where_no_prefill_pairs_answers_ahead_of_the_rule() {
         ("", "o+", PairSide::Prefill),
         ("", "o-", PairSide::Prefill),
     ];
-    for engine in [round_robin(true), round_robin(false)] {
+    let engines = [
+        in_no_order(true),
+        in_no_order(false),
+        round_robin(true),
+        round_robin(false),
+    ];
+    for engine in engines {
         for (prefills, decodes, side) in LISTS {
             let (unruled, _) = unplaced_under(engine, prefills, decodes, false);
             let ruled = unplaced_under(engine, prefills, decodes, true);
@@ -994,7 +1076,13 @@ fn a_shed_made_where_no_prefill_pairs_answers_ahead_of_the_rule() {
 /// the binding.
 #[test]
 fn an_empty_decode_list_answers_ahead_of_the_rule_whatever_its_classes_say() {
-    for engine in [round_robin(true), round_robin(false)] {
+    let engines = [
+        in_no_order(true),
+        in_no_order(false),
+        round_robin(true),
+        round_robin(false),
+    ];
+    for engine in engines {
         let lists = Lists::of(1, 0);
         let classes = PartnerClasses::number(1, [&[0_u32][..]]);
         let asked = Cell::new(0);
@@ -1040,7 +1128,7 @@ fn an_empty_decode_list_answers_ahead_of_the_rule_whatever_its_classes_say() {
 #[test]
 fn a_rule_of_prefills_over_their_thresholds_alone_is_judged_by_one_decision_more() {
     held(Kind::Judged);
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     for row in ROWS.iter().filter(|row| row.kind == Kind::Judged) {
         let (unplaced, _) = unplaced_under(engine, row.prefills, row.decodes, true);
         let side = match unplaced {
@@ -1059,7 +1147,7 @@ fn a_rule_of_prefills_over_their_thresholds_alone_is_judged_by_one_decision_more
 /// option alone.
 #[test]
 fn a_rule_of_prefills_over_their_thresholds_alone_keeps_its_answer_under_a_binding_that_steers() {
-    let engine = round_robin(false);
+    let engine = in_no_order(false);
     assert_eq!(asked_under(engine, "o- v+", "o-", true), (ADMITS, 5));
     assert_eq!(asked_under(engine, "o- v+", "v- o-x", true), (PARTNERED, 4));
 }
@@ -1100,7 +1188,7 @@ fn a_pair_with_no_rule_keeps_the_shed_of_its_first_decision() {
 /// `model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_rule_asked_behind_a_shed_with_no_endpoint_pairs_across_a_doubt() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let placed = answered_under(engine, "o+", "s+ o-x", true);
     assert_eq!(placed, (Ok((0, 0)), 5));
     assert_eq!(asked_under(engine, "o+", "s+ o-x", false), (HEALTHY, 0));
@@ -1121,7 +1209,7 @@ fn a_rule_asked_behind_a_shed_with_no_endpoint_pairs_across_a_doubt() {
 /// That is read from those lines and not run.
 #[test]
 fn a_rule_asked_behind_a_shed_with_no_endpoint_may_find_its_prefills_full() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let answered = |ruled: bool| {
         let (prefills, decodes) = (stated("o+"), stated("s+ o-x"));
         let lists = Lists::of(prefills.len(), decodes.len());
@@ -1171,11 +1259,11 @@ fn a_rule_asked_behind_a_shed_with_no_endpoint_may_find_its_prefills_full() {
 #[test]
 fn a_binding_that_steers_sheds_no_pair_as_saturated() {
     assert_eq!(
-        asked_under(round_robin(false), "v-", "u+", true),
+        asked_under(in_no_order(false), "v-", "u+", true),
         (PARTNERED, 1)
     );
     assert_eq!(
-        asked_under(round_robin(true), "v-", "u+", true),
+        asked_under(in_no_order(true), "v-", "u+", true),
         (SATURATED, 1)
     );
 }
@@ -1188,7 +1276,7 @@ fn a_binding_that_steers_sheds_no_pair_as_saturated() {
 /// shed.
 #[test]
 fn a_decisions_word_of_its_shed_is_not_read_by_the_next_call() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     assert_eq!(asked_under(engine, "v- v-", "o+", true), (SATURATED, 2));
     assert_eq!(asked_under(engine, "o-", "v+", true), (ADMITS, 1));
 }
@@ -1199,7 +1287,7 @@ fn a_decisions_word_of_its_shed_is_not_read_by_the_next_call() {
 /// The first call's shed over its prefills stands all the same.
 #[test]
 fn the_decisions_word_is_read_ahead_of_the_rule() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let lists = Lists::of(2, 1);
     let classes = lists.every();
     let pair = lists.under(&classes, &Open);
@@ -1240,7 +1328,7 @@ fn the_decisions_word_is_read_ahead_of_the_rule() {
 /// thresholds keeps the decision's shed.
 #[test]
 fn a_prefill_that_comes_free_behind_the_decision_keeps_no_shed_over_the_prefills() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let asked = |frees: bool| {
         let lists = Lists::of(1, 1);
         let classes = lists.every();
@@ -1276,26 +1364,32 @@ fn a_prefill_that_comes_free_behind_the_decision_keeps_no_shed_over_the_prefills
 /// `56773d28d`): over the prefill as the rule left it, it would answer
 /// that it has no worker. That is read from its lines and not run. Over
 /// one state of the lists the two answer alike ([`ROWS`]).
+///
+/// Under a picker that takes turns the rule is asked ahead of the
+/// decision, as that selection asks its filter. The decision then counts
+/// the prefill as the rule left it and picks, the rule refuses the pick,
+/// and the request is shed under the rule's name.
 #[test]
 fn the_decisions_count_of_a_list_is_not_read_again_behind_the_rule() {
-    let engine = round_robin(true);
-    let lists = Lists::of(1, 1);
-    let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
-    lists.prefills[0].set_overloaded(true);
-    let admits = |worker: &dyn Worker| {
-        if worker_id(worker) == lists.prefill_id(0) {
-            lists.prefills[0].set_overloaded(false);
-        }
-        false
-    };
-    let request = PlaceRequest {
-        admits: Some(&admits),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
-    };
-    assert_eq!(shed_of(engine.place(&request)), SATURATED);
-    assert!(!lists.prefills[0].routing_state().overloaded);
-    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    for (engine, said) in [(in_no_order(true), SATURATED), (round_robin(true), ADMITS)] {
+        let lists = Lists::of(1, 1);
+        let classes = lists.every();
+        let pair = lists.under(&classes, &Open);
+        lists.prefills[0].set_overloaded(true);
+        let admits = |worker: &dyn Worker| {
+            if worker_id(worker) == lists.prefill_id(0) {
+                lists.prefills[0].set_overloaded(false);
+            }
+            false
+        };
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        assert_eq!(shed_of(engine.place(&request)), said);
+        assert!(!lists.prefills[0].routing_state().overloaded);
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
 }
 
 /// `list` published with what each worker states for a demand: the
@@ -1312,6 +1406,55 @@ fn stating(list: &Arc<[Arc<dyn Worker>]>, other: Option<usize>) -> PublishedList
         facts.demands.window = if apart { 1 } else { 2 };
         facts
     })
+}
+
+/// What `engine` answers a pair's request that states `demands` over a
+/// row's two lists, every worker of which states the runtime 2 and a
+/// window of two tokens ([`stating`]), and the times the request's rule
+/// was asked: the places of the pair it is placed on, or the call's whole
+/// answer.
+fn demanding(
+    engine: &'static InProcess,
+    prefills: &str,
+    decodes: &str,
+    ruled: bool,
+    demands: Demands,
+) -> (Result<(usize, usize), Unplaced>, usize) {
+    let (prefills, decodes) = (stated(prefills), stated(decodes));
+    let mut lists = Lists::of(prefills.len(), decodes.len());
+    lists.published = [
+        stating(&lists.prefills, None),
+        stating(&lists.decodes, None),
+    ];
+    let classes = partners(&prefills, &decodes);
+    let mut taken = Vec::new();
+    for (at, worker) in prefills.iter().enumerate() {
+        worker.set(lists.prefills[at].as_ref());
+        if worker.taken {
+            taken.push(lists.prefill_id(at));
+        }
+    }
+    for (at, worker) in decodes.iter().enumerate() {
+        worker.set(lists.decodes[at].as_ref());
+        if worker.taken {
+            taken.push(lists.decode_id(at));
+        }
+    }
+    let asked = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        taken.contains(&worker_id(worker))
+    };
+    let request = PlaceRequest {
+        admits: if ruled { Some(&admits) } else { None },
+        demands,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placed = engine.place(&request);
+    (
+        placed.map(|placement| lists.places(&placement)),
+        asked.get(),
+    )
 }
 
 /// A request that states a hard demand keeps the rule's name where its
@@ -1344,7 +1487,7 @@ fn stating(list: &Arc<[Arc<dyn Worker>]>, other: Option<usize>) -> PublishedList
 /// the second's lists are answered by a first decision that picks.
 #[test]
 fn a_request_that_states_a_hard_demand_keeps_the_rules_name() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let none = Demands::default();
     // A pinned runtime: the second prefill is off it, and the rule takes
     // that prefill alone.
@@ -1437,47 +1580,13 @@ fn a_request_that_states_a_hard_demand_keeps_the_rules_name() {
 /// decision says.
 #[test]
 fn a_request_that_states_a_hard_demand_is_answered_as_before_the_question() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let wire = Demands {
         runtime: 2,
         ..Demands::default()
     };
     let answered = |prefills: &str, decodes: &str, ruled: bool, demands: Demands| {
-        let (prefills, decodes) = (stated(prefills), stated(decodes));
-        let mut lists = Lists::of(prefills.len(), decodes.len());
-        lists.published = [
-            stating(&lists.prefills, None),
-            stating(&lists.decodes, None),
-        ];
-        let classes = partners(&prefills, &decodes);
-        let mut taken = Vec::new();
-        for (at, worker) in prefills.iter().enumerate() {
-            worker.set(lists.prefills[at].as_ref());
-            if worker.taken {
-                taken.push(lists.prefill_id(at));
-            }
-        }
-        for (at, worker) in decodes.iter().enumerate() {
-            worker.set(lists.decodes[at].as_ref());
-            if worker.taken {
-                taken.push(lists.decode_id(at));
-            }
-        }
-        let asked = Cell::new(0);
-        let admits = |worker: &dyn Worker| {
-            asked.set(asked.get() + 1);
-            taken.contains(&worker_id(worker))
-        };
-        let request = PlaceRequest {
-            admits: if ruled { Some(&admits) } else { None },
-            demands,
-            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
-        };
-        let placed = engine.place(&request);
-        (
-            placed.map(|placement| lists.places(&placement)),
-            asked.get(),
-        )
+        demanding(engine, prefills, decodes, ruled, demands)
     };
     let shed = |prefills: &str, decodes: &str, ruled: bool, demands: Demands| -> Answer {
         match answered(prefills, decodes, ruled, demands).0 {
@@ -1539,6 +1648,34 @@ fn a_request_that_states_a_hard_demand_is_answered_as_before_the_question() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
+/// Under a picker that takes turns a request that states a hard demand
+/// is held ahead as any other: its first decision is handed the rule's
+/// places and judges the demand among them. The lists are those of the
+/// call's arm above, and every worker meets the demand. The rule takes
+/// the prefill and its partner under the doubt, and refuses the idle
+/// decode that pairs with nobody. Among the rule's workers the pair's
+/// default crosses the doubt, and the request is placed on the two: the
+/// rule was asked of the three workers, then of the pick's two. Under a
+/// document that keeps no order the first decision's shed answers such a
+/// request, and its rule is not asked
+/// ([`a_request_that_states_a_hard_demand_is_answered_as_before_the_question`]).
+///
+/// The gateway's own pair selection holds a request to its wire and to its
+/// route's filter together, ahead of every judgment of a worker (the
+/// `admitted` test of `pair_pass` in
+/// `model_gateway/src/routers/common/placement.rs`), and its fallback
+/// pairs the two. Run over this state on main `943e7a38d`, it places the
+/// request on the prefill and the decode under the doubt.
+#[test]
+fn a_hard_demand_is_judged_among_the_rules_workers_where_the_rule_is_asked_ahead() {
+    let wire = Demands {
+        runtime: 2,
+        ..Demands::default()
+    };
+    let (placed, asked) = demanding(round_robin(true), "o+", "o-x s+", true, wire);
+    assert_eq!((placed.ok(), asked), (Some((0, 1)), 5));
+}
+
 /// A request whose host holds it to places of the prefills or of the
 /// decodes keeps the rule's name where its rule takes no worker of a
 /// list, as one that states a hard demand does: the places hand the
@@ -1568,7 +1705,7 @@ fn a_request_that_states_a_hard_demand_is_answered_as_before_the_question() {
 /// them too. That is read from its lines and not run.
 #[test]
 fn a_request_held_to_places_of_a_list_keeps_the_rules_name() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     // The one place a list's host states: its first.
     let first: &[u32] = &[0];
     // The prefills: the first is over its thresholds, and the rule takes
@@ -1630,7 +1767,7 @@ fn a_request_held_to_places_of_a_list_keeps_the_rules_name() {
 /// its filter.
 #[test]
 fn a_request_held_to_a_part_of_a_list_is_asked_no_decision_more() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     // The places a list's host states: every one.
     let every: &[u32] = &[0, 1];
     let asked = |held: bool| {
@@ -1661,7 +1798,7 @@ fn a_request_held_to_a_part_of_a_list_is_asked_no_decision_more() {
 /// request is shed under the rule's name.
 #[test]
 fn the_rules_fourth_prefill_lets_the_shed_stand() {
-    let engine = round_robin(true);
+    let engine = in_no_order(true);
     let asked = |prefills| asked_under(engine, prefills, "v-", true);
     assert_eq!(asked("u+ u+ u+ o+"), (SATURATED, 5));
     assert_eq!(asked("u+ u+ u+ o-"), (ADMITS, 5));
@@ -1719,7 +1856,7 @@ pub(in super::super) fn asked_inside<T>(inner: impl Fn() -> T) -> Vec<(bool, T)>
 /// word kept is the decision's own, of whichever list.
 #[test]
 fn a_decision_inside_another_keeps_its_word_of_a_shed() {
-    let inner = round_robin(true);
+    let inner = in_no_order(true);
     for (lent, answered) in asked_inside(|| asked_under(inner, "v- v-", "o+", true)) {
         assert_eq!(answered, (SATURATED, 2), "inside a decision: {lent}");
     }

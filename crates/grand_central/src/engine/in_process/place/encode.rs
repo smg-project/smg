@@ -17,6 +17,13 @@
 //! the pair, and such a shed goes to no rule
 //! ([`pair::goes_to_the_rule`]).
 //!
+//! Under a binding either of whose pair's two pickers takes turns, the
+//! rule is asked of the pair's two lists ahead of the first decision, as
+//! a pair's is ([`pair::Ahead`]), with an item or with none. Every
+//! decision of the call is then held to the workers the rule takes on a
+//! list it refuses a worker of ([`held_first`]), and the pass is laid
+//! within them.
+//!
 //! The engine's entry for an encode request decides the pair and each
 //! item's encoder in one call ([`Loaded::decide_encode_at`]). The
 //! targets of its pick share one prefill, and an item's encoder hands to
@@ -104,7 +111,11 @@ thread_local! {
 /// as a hard filter. Behind a call's first ask that answers so, a rule
 /// the request states is asked before the call waits, where the request
 /// names no worker ([`pair::goes_to_the_rule`]).
-pub(super) fn ask<'a>(
+///
+/// `RULE` says whether the request may state a rule, as a pair's ask is
+/// told ([`pair::ask`]): the instance that asks none reads each side of a
+/// target by its state alone ([`sides`]).
+pub(super) fn ask<'a, const RULE: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
@@ -113,10 +124,10 @@ pub(super) fn ask<'a>(
     call: &mut Call,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     PLACED.with(|placed| match placed.try_borrow_mut() {
-        Ok(mut placed) => asked(engine, request, lists, items, lent, call, &mut placed),
+        Ok(mut placed) => asked::<RULE>(engine, request, lists, items, lent, call, &mut placed),
         // A stage placed a request from inside a decision of this thread:
         // that request's encoders take a list of their own.
-        Err(_) => asked(
+        Err(_) => asked::<RULE>(
             engine,
             request,
             lists,
@@ -129,7 +140,7 @@ pub(super) fn ask<'a>(
 }
 
 /// [`ask`], with `placed` to take each item's encoder.
-fn asked<'a>(
+fn asked<'a, const RULE: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
@@ -192,7 +203,7 @@ fn asked<'a>(
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
     let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
         let (_, down) = read.get_or_init(&encoders);
-        let sides = sides(request, &lists.pair, target, &kept)?;
+        let sides = sides::<RULE>(request, &lists.pair, target, &kept)?;
         if down.is_empty() {
             Ok(sides)
         } else {
@@ -224,8 +235,16 @@ fn asked<'a>(
     taken
 }
 
-/// The asks of one call for an encode request over `lists` ([`asks`]): the
-/// first is lent the request's own lists.
+/// The asks of one call for an encode request over `lists` ([`asks`]),
+/// behind one test of whether the request states a route's rule
+/// ([`PlaceRequest::admits`]), as a pair's stand ([`pair::place`]). The
+/// first ask of a request that states none is lent the request's own
+/// lists, by the instance that asks no rule. One that states a rule opens
+/// its call out of line ([`held_first`]), under a document one of whose
+/// pickers takes turns
+/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// Under any other no call is held ahead, and the request is asked at
+/// once by the instance that asks its rule.
 ///
 /// # Errors
 ///
@@ -242,7 +261,41 @@ pub(super) fn place<'a>(
     items: EncodeItems<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    asks(engine, request, lists, items, &request.lists, call)
+    if request.admits.is_some() {
+        // Under a document none of whose pickers takes turns no call is
+        // held ahead: one read of the build's mark, and the asks at once.
+        if engine.document.spec.engine().some_take_turns() {
+            return held_first(engine, request, lists, items, call);
+        }
+        return asks::<true>(engine, request, lists, items, &request.lists, call);
+    }
+    asks::<false>(engine, request, lists, items, &request.lists, call)
+}
+
+/// The asks of one call for an encode request that states a route's
+/// rule: [`asks`], behind the hold of a picker that takes turns, which is
+/// its pair's ([`pair::Ahead`]). The rule is asked of the pair's two lists
+/// and of no encoder, for a request the encode pass is laid for as for any
+/// other (`EncodeItems::lays_a_pass`, the pass's own test). Where the hold
+/// kept places of a list, every ask of the call is lent the three lists
+/// with those places beside that list of the pair, and the encoders' list
+/// as it stands: the pass is laid within the rule's places. Out of line: a
+/// request with no rule runs none of it.
+#[inline(never)]
+fn held_first<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+    items: EncodeItems<'_>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let ahead = pair::Ahead::of(engine, request, &lists.pair);
+    let Some(pair) = ahead.held(&lists.pair) else {
+        return asks::<true>(engine, request, lists, items, &request.lists, call);
+    };
+    let held = EncodeLists { pair, ..*lists };
+    let lent = WorkerLists::Encode(held);
+    asks::<true>(engine, request, &held, items, &lent, call)
 }
 
 /// An ask of a call for an encode request over `lists`, lent `lent`
@@ -276,7 +329,10 @@ pub(super) fn place<'a>(
 /// asked again, lent what that ask was: an item's encoder is no part of
 /// the name, and the next decision is told the one that could not be sent
 /// to.
-pub(super) fn asks<'a>(
+///
+/// `RULE` is each ask's ([`ask`]): a request that may state a rule is
+/// asked by the instance that asks it.
+pub(super) fn asks<'a, const RULE: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
@@ -284,14 +340,15 @@ pub(super) fn asks<'a>(
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let shed = match ask(engine, request, lists, items, lent, call) {
+    let shed = match ask::<RULE>(engine, request, lists, items, lent, call) {
         Ok(Some(placement)) => return Ok(placement),
         Ok(None) => None,
         Err(shed) if pair::goes_to_the_rule(request, &lists.pair, call, &shed) => Some(shed),
         Err(unplaced) => return Err(unplaced),
     };
-    let next =
-        |lent: &WorkerLists<'_>, call: &mut Call| asks(engine, request, lists, items, lent, call);
+    let next = |lent: &WorkerLists<'_>, call: &mut Call| {
+        asks::<RULE>(engine, request, lists, items, lent, call)
+    };
     // The pair a request names on both sides is the call's one pair, and
     // an item's encoder is no part of that name: behind an ask given up
     // for an encoder alone the call asks again, held as it was.
