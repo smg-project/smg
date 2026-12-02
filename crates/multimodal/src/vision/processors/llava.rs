@@ -101,6 +101,9 @@ struct LlavaTransforms {
     filter: FilterType,
     target_size: Option<(u32, u32)>,
     crop_size: Option<(u32, u32)>,
+    /// The plain processor's center crop, `(height, width)`: see
+    /// `center_crop_sides`.
+    center_crop: Option<(u32, u32)>,
     do_resize: bool,
     do_center_crop: bool,
     /// The `f32` each byte maps to, per channel: the reference's rescale and
@@ -117,12 +120,28 @@ impl LlavaTransforms {
             filter: pil_to_filter(config.resampling.or(Some(3))),
             target_size: config.get_target_size(),
             crop_size: config.get_crop_size(),
+            center_crop: center_crop_sides(config),
             do_resize: config.do_resize.unwrap_or(true),
             do_center_crop: config.do_center_crop.unwrap_or(true),
             // Only the table is read here; the channel block describes a
             // patch layout and does not enter it.
             table: pixel_norm(config, CLIP_MEAN, CLIP_STD, 1).table_f32(),
         }
+    }
+}
+
+/// The plain processor's center crop, `(height, width)`: `crop_size` where it
+/// writes two positive sides. Any other `crop_size` (a side of zero, a side
+/// left out) is no pair: its height, as `get_crop_size` reads it, serves both
+/// sides.
+fn center_crop_sides(config: &PreProcessorConfig) -> Option<(u32, u32)> {
+    let sides = config.crop_size.as_ref()?;
+    let (height, width) = config.get_crop_size()?;
+    let positive = |side: &str| sides.get(side).is_some_and(|&length| length > 0);
+    if positive("height") && positive("width") {
+        Some((height, width))
+    } else {
+        Some((height, height))
     }
 }
 
@@ -235,27 +254,8 @@ impl LlavaProcessor {
         self
     }
 
-    /// Refuse a size of zero: the token count divides by the patch size, and
-    /// the center crop, where it is applied, cuts every image to the crop.
-    pub(crate) fn validate(&self) -> Result<(), TransformError> {
-        self.validate_patch_size()?;
-        let transforms = &self.transforms;
-        let cropped = match self.aspect_ratio {
-            ImageAspectRatio::Pad => false,
-            ImageAspectRatio::Square | ImageAspectRatio::Anyres => transforms.do_center_crop,
-        };
-        let target = self.target_side();
-        let (crop_h, crop_w) = transforms.crop_size.unwrap_or((target, target));
-        if cropped && (crop_h == 0 || crop_w == 0) {
-            return Err(TransformError::ShapeError(
-                "LLaVA crop_size (or size, when it is absent) must be positive".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Refuse a patch size of zero: the token count divides by it.
-    fn validate_patch_size(&self) -> Result<(), TransformError> {
+    pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
             return Err(TransformError::ShapeError(
                 "LLaVA patch_size must be positive".to_string(),
@@ -295,7 +295,7 @@ impl LlavaProcessor {
                     (width, height)
                 };
                 if transforms.do_center_crop {
-                    let (crop_h, crop_w) = transforms.crop_size.unwrap_or((target, target));
+                    let (crop_h, crop_w) = transforms.center_crop.unwrap_or((target, target));
                     (width.min(crop_w), height.min(crop_h))
                 } else {
                     (width, height)
@@ -323,7 +323,7 @@ impl LlavaProcessor {
         let target_size = self.target_side();
 
         // The crop's height and width (each may differ from target_size)
-        let (crop_h, crop_w) = transforms.crop_size.unwrap_or((target_size, target_size));
+        let (crop_h, crop_w) = transforms.center_crop.unwrap_or((target_size, target_size));
 
         let processed = match self.aspect_ratio {
             ImageAspectRatio::Pad => {
@@ -528,9 +528,7 @@ impl LlavaNextProcessor {
     /// Refuse a size of zero the token count, the anyres grid or the sample
     /// crops divide by.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
-        // The base's patch size alone: a crop side of zero is refused below,
-        // whether or not the base applies its center crop.
-        self.base.validate_patch_size()?;
+        self.base.validate()?;
         let crop = self.sample_crop();
         let zero = if self.base.image_size == 0 {
             "image_size"
@@ -1658,26 +1656,56 @@ mod tests {
         }
     }
 
-    /// A crop with a zero side is refused only where the crop is applied: the
-    /// pad mode and a config with the center crop off never read the crop.
+    /// A `crop_size` that does not write two positive sides is no pair: the
+    /// config still loads and its height serves both sides. A zero width and
+    /// a width left out cut the square of the height, a height left out the
+    /// square of the 224 `get_crop_size` defaults to, and a zero height an
+    /// empty tensor with no image token. A zero `size` with no `crop_size`
+    /// loads to an empty tensor too. A row with pixels holds the bytes of
+    /// the config that writes its square out.
     #[test]
-    fn a_zero_crop_side_is_refused_only_where_the_crop_is_applied() {
-        let mut config = PreProcessorConfig::from_json(
-            r#"{"crop_size": {"height": 336, "width": 0}, "do_center_crop": true}"#,
-        )
-        .unwrap();
-        let cropped = LlavaProcessor::new().with_preprocessor_config(&config);
-        assert!(cropped.validate().is_err());
-
-        let padded = LlavaProcessor::new_with_pad().with_preprocessor_config(&config);
-        config.do_center_crop = Some(false);
-        let uncropped = LlavaProcessor::new().with_preprocessor_config(&config);
-        let image = create_test_image(336, 336, Rgb([128, 128, 128]));
-        for served in [padded, uncropped] {
-            assert!(served.validate().is_ok());
-            let result = served.preprocess(&[&image]).unwrap();
-            assert_eq!(result.encoder_input.shape(), &[1, 3, 336, 336]);
+    fn a_side_of_zero_or_left_out_still_loads_and_cuts_a_square() {
+        // (the config, the side of the square it cuts)
+        let rows = [
+            (r#"{"crop_size": {"height": 336, "width": 0}}"#, 336),
+            (r#"{"crop_size": {"height": 0, "width": 336}}"#, 0),
+            (r#"{"size": {"shortest_edge": 0}}"#, 0),
+            (r#"{"crop_size": {"height": 336}}"#, 336),
+            (r#"{"crop_size": {"width": 336}}"#, 224),
+        ];
+        let read = |json: &str, width: u32, height: u32, seed| {
+            let config = PreProcessorConfig::from_json(json).unwrap();
+            let processor = LlavaProcessor::new().with_preprocessor_config(&config);
+            processor.validate()?;
+            let result = processor.preprocess(&[&lcg_rgb_image(width, height, seed)])?;
+            Ok::<_, TransformError>((
+                result.encoder_input.shape().to_vec(),
+                result.feature_token_counts.clone(),
+                processor.calculate_num_tokens(width, height)?,
+                result.encoder_input.write_as(EncoderDtype::Float32),
+            ))
+        };
+        let mut wrong = Vec::new();
+        for (json, side) in rows {
+            let tokens = (side / 14) * (side / 14);
+            let square = format!(r#"{{"crop_size": {{"height": {side}, "width": {side}}}}}"#);
+            for (width, height, seed) in [(1000, 700, 31), (700, 1000, 37)] {
+                let made = read(json, width, height, seed);
+                let holds = made.as_ref().is_ok_and(|(shape, counts, count, bytes)| {
+                    shape == &[1, 3, side, side]
+                        && counts == &[tokens]
+                        && *count == tokens
+                        && (side == 0
+                            || read(&square, width, height, seed)
+                                .is_ok_and(|written| written.3 == *bytes))
+                });
+                if !holds {
+                    let made = made.map(|(shape, counts, count, _bytes)| (shape, counts, count));
+                    wrong.push(format!("{json} {width}x{height}: {made:?}"));
+                }
+            }
         }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     /// A `crop_size` whose height and width differ cuts the image to that
