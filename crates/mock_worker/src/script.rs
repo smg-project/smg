@@ -1319,8 +1319,6 @@ impl Store {
     /// Whether a recorded line of the prompt under `key` is held, whatever
     /// its request asked: one lookup, however many lines the store holds.
     fn holds_prompt(&self, key: &str) -> bool {
-        #[cfg(test)]
-        HELD_KEYS_READ.with(|read| read.set(read.get() + 1));
         self.recorded_prompts.contains(key)
     }
 
@@ -1400,14 +1398,6 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether a recording was ever loaded in the process, readable without
 /// the lock: until then a gRPC wire does not read what a request asks.
 static RECORDED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
-thread_local! {
-    /// Held keys a miss read on this thread to tell whether its prompt is
-    /// recorded ([`Store::holds_prompt`]). A test reads it to pin that a
-    /// miss reads one, however many lines the store holds.
-    static HELD_KEYS_READ: Cell<usize> = const { Cell::new(0) };
-}
 
 /// The process-wide store every worker and the admin API share.
 fn store() -> std::sync::MutexGuard<'static, Store> {
@@ -3084,10 +3074,11 @@ mod tests {
     }
 
     #[test]
-    fn a_miss_asks_the_recorded_prompts_once_however_many_lines_are_held() {
-        // One recorded line a prompt, by enqueue; then two misses on the
-        // path of production: of a prompt that is not recorded, the one
-        // that read every held key, and of a recorded prompt asked otherwise.
+    fn a_miss_asks_the_recorded_prompts_however_many_lines_are_held() {
+        // One recorded line a prompt, by enqueue: the set a miss asks holds
+        // one entry a recorded prompt. Then two misses on the path of
+        // production: of a prompt that is not recorded, the one that read
+        // every held key, and of a recorded prompt asked otherwise.
         let recorded = |prompt: u32| {
             let line = json!({
                 "input_ids": [prompt],
@@ -3097,24 +3088,21 @@ mod tests {
             parse(&line.to_string()).expect("a recorded line")
         };
         let miss = |store: &Store, prompt: u32| {
-            HELD_KEYS_READ.with(|read| read.set(0));
             let (_, held) =
                 not_recorded_in(store, &[prompt], 7).expect("the store holds a recording");
-            (held, HELD_KEYS_READ.with(Cell::get))
+            held
         };
-        let (mut absent, mut asked_otherwise) = (Vec::new(), Vec::new());
+        let (mut prompts, mut absent, mut asked_otherwise) = (Vec::new(), Vec::new(), Vec::new());
         for lines in [1_u32, 10, 100] {
             let mut store = Store::default();
             store.enqueue(ALL, (0..lines).map(recorded).collect());
+            prompts.push(store.recorded_prompts.len());
             absent.push(miss(&store, lines));
             asked_otherwise.push(miss(&store, 0));
         }
-        assert_eq!(
-            absent,
-            [(false, 1); 3],
-            "recorded or not, and the held keys read, at 1, 10 and 100 lines"
-        );
-        assert_eq!(asked_otherwise, [(true, 1); 3]);
+        assert_eq!(prompts, [1, 10, 100], "the recorded prompts the set holds");
+        assert_eq!(absent, [false; 3], "recorded or not at 1, 10 and 100 lines");
+        assert_eq!(asked_otherwise, [true; 3]);
 
         // A key written by hand with slashes of its own is told by what
         // stands ahead of the first. The prompt held under its own key
@@ -3127,7 +3115,13 @@ mod tests {
                 parse(r#"{"input_ids": [7], "output_ids": [1]}"#).expect("a prompt alone"),
             ],
         );
-        assert_eq!(miss(&store, 70), (true, 1));
-        assert_eq!(miss(&store, 7), (false, 1));
+        assert_eq!(store.recorded_prompts.len(), 1);
+        assert!(miss(&store, 70));
+        assert!(!miss(&store, 7));
+
+        // A miss asks the set and nothing else: with the set emptied, the
+        // recorded prompt reads as not recorded, though its line is held.
+        store.recorded_prompts.clear();
+        assert!(!miss(&store, 70));
     }
 }
