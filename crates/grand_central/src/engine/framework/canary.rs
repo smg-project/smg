@@ -64,8 +64,6 @@ use crate::{
 /// of "is not in this build": rows of its own, and a ring by its own place.
 const ROWS_OF_ITS_OWN: &str = "a canary profile that reads affinity rows of its own";
 const RING_OF_ITS_OWN: &str = "a canary profile that reads a hash ring by a place of its own";
-/// What a pair's canary profile may not do, printed the same way.
-const ROWS_TO_A_PLUGIN: &str = "a canary profile that shows its rows to a plugin";
 
 /// What a decision's entry reads of its binding's canary, as the form of
 /// the entries' body ([`Engine::decide_as`]): nothing here, and the
@@ -316,7 +314,12 @@ impl Engine {
     ///
     /// A side's canary profile decides over what the binding's own profile
     /// of that side is handed, by the tests of a binding of one profile, a
-    /// side at a time. It shows its rows to no plugin. A pair names no
+    /// side at a time. It may show its rows to a plugin: each decision of
+    /// a pair the canary takes opens that profile's scope over its side's
+    /// list, as it opens the scope of the binding's own profile
+    /// ([`Self::decide_pair`], [`Self::decode_again`]), and the binding's
+    /// word of rows written for a decision carries it
+    /// ([`Self::with_canary_reads`]). A pair names no
     /// rows, and a side's pool carries one column, its live profile's: the
     /// canary's reads that column or none, as the side's shadow would
     /// ([`side_reads_another_column`]). And it reads a hash ring only by
@@ -354,9 +357,6 @@ impl Engine {
             let own = marks(second).unwrap_or_default();
             let (needs, named) = (&self.profile_needs, &self.named_by);
             let live = usize::from(lives[side.index()]);
-            if own.scoped() {
-                return Err((side.index(), ROWS_TO_A_PLUGIN));
-            }
             if side_reads_another_column(binding, side, second, named, needs) {
                 return Err((side.index(), ROWS_OF_ITS_OWN));
             }
@@ -500,10 +500,15 @@ impl Engine {
     /// them for each, and a host that applies its gateways' reports late
     /// applies them first for every request of the binding, whichever
     /// profile decides it. One test under a binding that names none.
+    ///
+    /// `phase` is the place's. A pair's canary holds a second profile,
+    /// its decode side's, which is shown the decodes alone: its scope
+    /// joins the word of the decode's phase and of no other.
     #[inline]
     pub(super) fn with_canary_reads(
         &self,
         canary: Option<&Canary>,
+        phase: Phase,
         (needs, marks): (Needs, Marks),
     ) -> (Needs, Marks) {
         let Some(canary) = canary else {
@@ -512,13 +517,20 @@ impl Engine {
         let of = |at: usize| self.marks.get(at).copied().unwrap_or_default();
         let own = of(canary.at());
         let marks = marks.with_scope_of(own).with_reports_of(own);
-        // A pair's canary holds a profile a side. Neither shows its rows
-        // ([`Self::decides_a_pairs_share`]): the decode's adds its word of
-        // a late report alone.
+        // A pair's canary holds a profile a side, and either may show its
+        // rows ([`Self::decides_a_pairs_share`]): the decode's adds its
+        // word of a late report, and its scope at the decode's phase.
         let decode = canary.decode.map(|decode| of(usize::from(decode)));
         (
             self.with_canary_needs(Some(canary), needs),
-            decode.map_or(marks, |decode| marks.with_reports_of(decode)),
+            decode.map_or(marks, |decode| {
+                let marks = marks.with_reports_of(decode);
+                if phase == Phase::Decode {
+                    marks.with_scope_of(decode)
+                } else {
+                    marks
+                }
+            }),
         )
     }
 

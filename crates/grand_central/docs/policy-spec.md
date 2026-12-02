@@ -939,7 +939,9 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - A pair with no key follows by the seed of that first decision, which the host's guard holds. A host that keeps its own lists hands that seed to `Engine::decide_decode_held`.
 - A decode asked again with no first decision in hand draws nothing. Those calls are `PairLists::decide` and `Engine::decide_decode`. A pair with no key under `percent` is then decided by the binding's own decode profile.
 - `tenants` and `header` are read off each call's own request.
-- Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side. It can hold no plugin stage yet.
+- Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side.
+- It can hold a plugin stage. A plugin that the canary's profiles alone name is asked for the pairs the canary takes and for no other. It is asked a side at a time: it is shown the prefills on the prefill side, and the decodes on the decode side.
+- A decode decided again asks the decode side's plugin where the canary decides that decode. The prefill side's plugin is not asked then.
 - A pair the canary takes asks no side's shadow, at either decision.
 - A pair's trace names its prefill side's profile. Under a canary that names the decode side alone, that is the binding's own.
 - A pair says whether the canary decided it, in its decode byte: `DecodePlacing::under_canary`. Each of its two decisions writes that by its own test of the canary.
@@ -954,7 +956,6 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 | `canary` | A canary on a `pd-pair` binding in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` over a catalog that does not say `following_first_decisions`: the stock controller's. |
 | `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
-| `canary.profiles.<side>` | A pair's canary profile that holds a plugin stage. |
 
 **Limits.**
 
