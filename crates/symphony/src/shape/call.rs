@@ -2452,4 +2452,54 @@ mod tests {
             "the given-back terminal's token counts where its first byte is shown"
         );
     }
+
+    /// What a parameter leaves behind it stays within a piece: a call handed in one delta is
+    /// taken in pieces, so the bytes split off behind its parameters grow with the call. Its
+    /// arguments read as they do piece by piece.
+    #[test]
+    fn what_a_parameter_leaves_behind_it_stays_within_a_piece() {
+        use crate::{
+            shape::params::BEHIND,
+            testing::{arguments, drive},
+        };
+
+        let format = table(tagged(closed_by_tag(), Pattern::default()));
+        // One call through the engine in the pieces given: its arguments.
+        let read = |pieces: &[&str]| {
+            arguments(&drive(
+                &mut Engine::new(format.clone(), tools()),
+                "",
+                pieces,
+            ))
+        };
+        let behind: Vec<usize> = [500, 2_000, 8_000]
+            .into_iter()
+            .map(|parameters| {
+                let members: String = (0..parameters)
+                    .map(|at| format!("<k=k{at}>€</k>"))
+                    .collect();
+                let output = format!("<c>{members}</c>");
+                let mut pieces = Vec::new();
+                let mut rest = output.as_str();
+                while !rest.is_empty() {
+                    let (piece, after) = rest.split_at(rest.floor_char_boundary(1_000));
+                    pieces.push(piece);
+                    rest = after;
+                }
+                let in_pieces = read(&pieces);
+                BEHIND.with(|behind| behind.set(0));
+                let in_one = read(&[output.as_str()]);
+                let behind = BEHIND.with(|behind| behind.get());
+                assert_eq!(in_one, in_pieces, "{parameters} parameters");
+                let written: serde_json::Value =
+                    serde_json::from_str(&in_one).expect("the arguments");
+                assert_eq!(
+                    written.as_object().map(|members| members.len()),
+                    Some(parameters)
+                );
+                behind
+            })
+            .collect();
+        assert_eq!(behind, [1_891_966, 7_964_158, 32_754_942]);
+    }
 }
