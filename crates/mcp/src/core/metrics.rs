@@ -140,8 +140,10 @@ impl McpMetrics {
     }
 
     /// Drops the latency stats of `tool` unless `held` answers true. `held`
-    /// is read with the entry locked, so no record of a tool that is held
-    /// again lands between that read and the removal.
+    /// runs with the whole shard of the latency map write-locked, so no
+    /// record of a tool that is held again lands between that read and the
+    /// removal. It must stay short and must not read or record these stats
+    /// itself: the lock is not reentrant.
     pub(crate) fn forget_tool_latency_unless(
         &self,
         tool: &QualifiedToolName,
