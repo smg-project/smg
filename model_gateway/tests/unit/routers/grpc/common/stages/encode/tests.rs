@@ -974,7 +974,7 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err(),
+            job.dispatch().await.unwrap_err().to_string(),
             "encoder connection unavailable"
         );
     }

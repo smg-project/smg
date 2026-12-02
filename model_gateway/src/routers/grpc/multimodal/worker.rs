@@ -1395,10 +1395,10 @@ fn apply_processor_kwargs(
 /// fetch or decode failure is the media's, by the connector's own reading of
 /// it (the request's, or its host's for now) and under the connector's code
 /// (the verdict the router-side pipeline answers directly, see
-/// `multimodal::processing_failed_response`); an image size the processor's
-/// rule refuses is the request's media too; a bad part or a prompt the
-/// anchors do not fit or an item above the engine's encoder budget the
-/// caller's; anything else ours.
+/// `multimodal::processing_failed_response`); an image size or preprocessing
+/// transform refusal (other than allocator or CPU-budget refusal) is the
+/// request's media too; a bad part or a prompt the anchors do not fit or an
+/// item above the engine's encoder budget the caller's; anything else ours.
 fn classify(error: anyhow::Error) -> WorkerMediaError {
     let message = format!("{error:#}");
     if error.chain().any(|cause| {
@@ -1428,6 +1428,31 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
             fault: WorkerMediaFault::Client,
             code: MediaErrorCode::InvalidRequest,
             message,
+        };
+    }
+    // Preserve typed transform refusals (e.g. aspect ratio or video frame
+    // shape mismatches) as client media faults instead of falling through to
+    // 500 Internal; allocator refusal remains internal.
+    if let Some(transform) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TransformError>())
+    {
+        return match transform {
+            TransformError::ReserveRefused(_) => WorkerMediaError::Internal(message),
+            TransformError::CpuBudgetExhausted(_) => WorkerMediaError::ResourceExhausted(message),
+            TransformError::DecodedTooLarge { .. } => WorkerMediaError::Media {
+                fault: WorkerMediaFault::Client,
+                code: MediaErrorCode::TooLarge,
+                message,
+            },
+            TransformError::InvalidShape { .. }
+            | TransformError::EmptyBatch
+            | TransformError::InconsistentShapes
+            | TransformError::ShapeError(_) => WorkerMediaError::Media {
+                fault: WorkerMediaFault::Client,
+                code: MediaErrorCode::InvalidRequest,
+                message,
+            },
         };
     }
     match error
@@ -2707,6 +2732,63 @@ mod tests {
                 code: MediaErrorCode::InvalidRequest,
                 ..
             }
+        ));
+        // Client-side preprocessing transform refusals (direct or wrapped in
+        // PreprocessingError) stay client media faults; allocator ReserveRefused
+        // remains internal, and CpuBudgetExhausted remains resource exhausted.
+        for error in [
+            anyhow::Error::new(TransformError::EmptyBatch),
+            anyhow::Error::new(TransformError::InvalidShape {
+                expected: "aspect ratio < 200:1".to_string(),
+                actual: vec![4, 1200],
+            }),
+            anyhow::Error::new(TransformError::InconsistentShapes),
+            anyhow::Error::new(super::super::process::PreprocessingError::new(
+                "Video preprocessing failed",
+                TransformError::ShapeError("video frames must have identical dimensions".into()),
+            )),
+        ] {
+            assert!(matches!(
+                classify(error),
+                WorkerMediaError::Media {
+                    fault: WorkerMediaFault::Client,
+                    code: MediaErrorCode::InvalidRequest,
+                    ..
+                }
+            ));
+        }
+        let decoded_audio_too_large =
+            anyhow::Error::new(super::super::process::PreprocessingError::new(
+                "Audio preprocessing failed",
+                TransformError::DecodedTooLarge {
+                    bytes: 16,
+                    limit: 8,
+                    knob: "SMG_AUDIO_MAX_DECODED_BYTES",
+                },
+            ));
+        assert!(matches!(
+            classify(decoded_audio_too_large),
+            WorkerMediaError::Media {
+                fault: WorkerMediaFault::Client,
+                code: MediaErrorCode::TooLarge,
+                ..
+            }
+        ));
+        let reserve_refused = anyhow::Error::new(super::super::process::PreprocessingError::new(
+            "Video preprocessing failed",
+            TransformError::ReserveRefused("no room".into()),
+        ));
+        assert!(matches!(
+            classify(reserve_refused),
+            WorkerMediaError::Internal(_)
+        ));
+        let cpu_budget = anyhow::Error::new(super::super::process::PreprocessingError::new(
+            "Video preprocessing failed",
+            TransformError::CpuBudgetExhausted("cpu memory budget exhausted".into()),
+        ));
+        assert!(matches!(
+            classify(cpu_budget),
+            WorkerMediaError::ResourceExhausted(_)
         ));
     }
     /// SGLang follows its day-0 source geometry and advertises pixel-less Decode reuse.

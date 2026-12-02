@@ -1068,14 +1068,12 @@ impl EncoderRuntime {
             permit = self.execution.clone().acquire_owned() => permit.ok(),
         };
         if permit.is_none() {
-            self.release_owner(&rid);
-            self.native.notify_forget(&rid);
             let status = if *owner.cancel.borrow() {
                 Status::cancelled("encoder cancelled before execution")
             } else {
                 Status::deadline_exceeded("encoder timed out waiting for execution slot")
             };
-            owner.result.send_replace(Some(Err(status)));
+            self.fail_before_execute(&rid, &owner, status);
             return;
         }
         let items: Vec<EncoderMediaItem> = raw_items
@@ -1126,15 +1124,13 @@ impl EncoderRuntime {
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
             if *owner.cancel.borrow() || remaining_ms == 0 {
-                self.release_owner(&rid);
                 drop(permit);
-                self.native.notify_forget(&rid);
                 let status = if *owner.cancel.borrow() {
                     Status::cancelled("encoder cancelled before cache hit dispatch")
                 } else {
                     Status::deadline_exceeded("encoder expired before cache hit dispatch")
                 };
-                owner.result.send_replace(Some(Err(status)));
+                self.fail_before_execute(&rid, &owner, status);
                 return;
             }
             let (receipt, timed_out_sent) = self
@@ -1179,15 +1175,13 @@ impl EncoderRuntime {
                     }
                 }
                 if *owner.cancel.borrow() || Instant::now() >= owner.deadline {
-                    self.release_owner(&rid);
                     drop(permit);
-                    self.native.notify_forget(&rid);
                     let status = if *owner.cancel.borrow() {
                         Status::cancelled("encoder cancelled after cache miss")
                     } else {
                         Status::deadline_exceeded("encoder expired after cache miss")
                     };
-                    owner.result.send_replace(Some(Err(status)));
+                    self.fail_before_execute(&rid, &owner, status);
                     return;
                 }
             } else {
@@ -1247,10 +1241,8 @@ impl EncoderRuntime {
             Ok(ready) => ready,
             Err(error) => {
                 drop(memory);
-                self.release_owner(&rid);
                 drop(permit);
-                self.native.notify_forget(&rid);
-                owner.result.send_replace(Some(Err(error)));
+                self.fail_before_execute(&rid, &owner, error);
                 return;
             }
         };
@@ -1324,6 +1316,15 @@ impl EncoderRuntime {
         self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
     }
 
+    /// Release admission ownership, publish `error` to the gRPC caller, and then
+    /// wake any early Prefill facade waiters via `forget` so the gateway observes
+    /// typed media/validation faults directly before Prefill's cascading abort.
+    fn fail_before_execute(&self, rid: &str, owner: &EncodeOwner, error: Status) {
+        self.release_owner(rid);
+        owner.result.send_replace(Some(Err(error)));
+        self.native.notify_forget(rid);
+    }
+
     /// Reuse the native release receipt to decide when CPU artifacts and execution can return.
     fn safely_released(receipt: &PendingReply) -> bool {
         matches!(receipt, Err(NativeCallError::NotSent(_)))
@@ -1344,10 +1345,10 @@ impl EncoderRuntime {
         if let Err(NativeCallError::NotSent(error)) = receipt {
             self.release_owner(rid);
             drop(permit);
-            self.native.notify_forget(rid);
             if !timed_out_sent {
                 owner.result.send_replace(Some(Err(error)));
             }
+            self.native.notify_forget(rid);
             return;
         }
         let safe = Self::safely_released(&receipt);
