@@ -267,10 +267,9 @@ impl PriorityScheduler {
         }
 
         // Slow path: enqueue and wait. The waiter holds a child cancel
-        // token of the caller's `cancel` so the queue's
-        // `drop_cancelled_head` GC sees the cancellation regardless of
-        // which select arm fires below — client cancel propagates via
-        // the parent, queue timeout fires the child explicitly.
+        // token of the caller's `cancel`: a client cancel marks it at
+        // once, so the dispatcher's `drop_cancelled_head` can drop it at
+        // the head before the guard below takes it out with `leave`.
         let (tx, rx) = oneshot::channel::<SchedulerPermit>();
         let waiter_cancel = cancel.child_token();
         let waiter = Waiter::new(class, waiter_cancel.clone(), request_id, tx);
