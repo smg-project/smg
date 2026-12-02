@@ -137,12 +137,13 @@ impl LoadMonitor {
     /// worker crate's own counts, read at each call. The counts are the
     /// replica's: they stand through every stop and start of the monitor,
     /// and a lead's end, which takes every verdict off, counts each one it
-    /// takes.
+    /// takes. The probes' count is the prober's, and the serve joins it.
     pub(crate) fn counts(&self) -> impl Fn() -> LoadTotals + Send + Sync + 'static {
         let (monitor, registry) = (Arc::clone(&self.monitor), Arc::clone(&self.registry));
         move || LoadTotals {
             polls: monitor.poll_totals(),
             overload_flips: registry.overload_edges(),
+            ..LoadTotals::default()
         }
     }
 

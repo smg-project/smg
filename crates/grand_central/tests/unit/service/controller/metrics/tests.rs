@@ -1,10 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
+use metrics_exporter_prometheus::PrometheusBuilder;
+use smg_worker::{
+    metrics::writers::{describe_series, Metrics as WorkerSeries},
+    metrics_labels::{CB_FAILURE, CB_SUCCESS},
+    worker::WorkerType,
+};
+
 use super::{
-    Generations, LoadTotals, Metrics, Scraped, StoreStats, MEMBERS_OUTSIDE_LIST,
+    Generations, LoadTotals, Metrics, ProbeTotals, Scraped, StoreStats, MEMBERS_OUTSIDE_LIST,
     POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, REPLICATION_LAG_SECONDS,
     REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION,
-    START_TIME_SECONDS, STATE,
+    START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     service::controller::{
@@ -220,6 +227,103 @@ fn the_load_counters_render_the_monitors_counts() {
     for line in lines {
         assert!(rendered.contains(&line), "{line}\n{rendered}");
     }
+}
+
+/// A worker type and result join the render at their first probe, and
+/// their number only grows. The load counters beside them stand at 0 from
+/// the start.
+#[test]
+fn a_probes_series_joins_the_render_at_its_first_count_and_only_grows() {
+    let metrics = Metrics::new();
+    let render = |totals: &LoadTotals| {
+        metrics.render(
+            || State::Leader,
+            totals,
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    };
+    let rendered = render(&LoadTotals::default());
+    assert!(
+        !rendered.contains(WORKER_HEALTH_CHECKS_TOTAL),
+        "no probe counted yet:\n{rendered}"
+    );
+
+    let prefill = ProbeTotals::slot(WorkerType::Prefill);
+    let mut totals = LoadTotals::default();
+    totals.probes.counts[prefill] = [2, 5];
+    let failed = "smg_worker_health_checks_total{worker_type=\"prefill\",result=\"failure\"}";
+    let passed = "smg_worker_health_checks_total{worker_type=\"prefill\",result=\"success\"}";
+    for _ in 0..2 {
+        let rendered = render(&totals);
+        assert!(rendered.contains(&format!("{failed} 2\n")), "{rendered}");
+        assert!(rendered.contains(&format!("{passed} 5\n")), "{rendered}");
+        assert!(
+            !rendered.contains("worker_type=\"regular\""),
+            "a type that never counted renders no series:\n{rendered}"
+        );
+    }
+
+    totals.probes.counts[prefill] = [2, 6];
+    totals.probes.counts[ProbeTotals::slot(WorkerType::Regular)] = [0, 1];
+    let rendered = render(&totals);
+    assert!(rendered.contains(&format!("{failed} 2\n")), "{rendered}");
+    assert!(rendered.contains(&format!("{passed} 6\n")), "{rendered}");
+    assert!(
+        rendered.contains(
+            "smg_worker_health_checks_total{worker_type=\"regular\",result=\"success\"} 1\n"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("worker_type=\"regular\",result=\"failure\""),
+        "a result that never counted renders no series:\n{rendered}"
+    );
+}
+
+/// The series is the worker crate's own to the letter: its name, its
+/// description, its type and its labels in their order. The case holds
+/// the render against that crate's own write of each worker type and
+/// result, on a recorder of the case's.
+#[test]
+fn the_probes_series_reads_as_the_worker_crates_own_write() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&recorder, || {
+        describe_series();
+        for worker_type in ProbeTotals::TYPES {
+            for result in [CB_FAILURE, CB_SUCCESS] {
+                WorkerSeries::record_worker_health_check(worker_type.as_str(), result);
+            }
+        }
+    });
+    let totals = LoadTotals {
+        probes: ProbeTotals {
+            counts: [[1; 2]; 4],
+        },
+        ..LoadTotals::default()
+    };
+    let rendered = Metrics::new().render(
+        || State::Leader,
+        &totals,
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    let of = |text: &str| {
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains(WORKER_HEALTH_CHECKS_TOTAL))
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let own = of(&recorder.handle().render());
+    assert_eq!(
+        own.len(),
+        10,
+        "a description, a type and eight series: {own:?}"
+    );
+    assert_eq!(of(&rendered), own);
 }
 
 #[test]
