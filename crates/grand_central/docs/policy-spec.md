@@ -69,6 +69,8 @@ score:
 
 [The stages page](stages.md) lists every stage with its settings.
 
+A profile's name is any text of one character or more. A controller keeps one prefix, `audit/`: it adds the profiles of an [audit](guarantees.md#an-audit) under it. It refuses a spec handed to it that writes such a name, by the name.
+
 ### The tally of sends
 
 A profile can keep a *tally of sends*: what the host sent each worker since that worker's last load report. A stage reads the tally through `StageBuild::dispatch_credit`.
@@ -885,7 +887,7 @@ Three more rules hold for a ring:
 
 ### A shadow profile
 
-A `single` binding can name a second profile, as in `shadow: next`.
+A `single` binding can name a second profile, as in `shadow: next`. An apply in audit mode names such shadows itself: [An audit](guarantees.md#an-audit).
 
 - Under `pd-pair` and `epd` the field is a map of profiles by side: `prefill`, `decode` or both. A side the map leaves out is not shadowed, and the encode side takes none.
 - Request handling runs the live profile, and only its decision serves the request.

@@ -242,16 +242,36 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 ### The three calls
 
 - `ApplyPolicySpec` requires a mode. Use `yaml` or `json` for the spec's format.
-- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` writes only under a store.
+- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` and `AUDIT` write only under a store.
 - Both can take the current `expected_digest` as a guard.
 - A verdict can include before and after needs, or one issue with a field path when one applies.
-- `AUDIT` is unserved.
+- `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held. It returns `NOT_FOUND` when none is held.
 - A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`. A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
 - `RollbackPolicySpec` under a store reapplies a named retained generation using a new number. A rollback to the spec that stands changes nothing.
-- Enforce and rollback under a file return `read_only` before the spec is validated.
+- Enforce, audit and rollback under a file return `read_only` before the spec is validated.
 - Each dry-run and write queue has room for up to 32 waiting.
 - Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
+
+### An audit
+
+- `AUDIT` hands over a spec that serves no request. Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+- The controller composes one spec of the two and applies it as the next generation. It is the standing spec, with each audited profile copied in under `audit/` and its own name.
+- A binding of the audited spec stands at its standing binding's place. It states that binding's fields as they stand and differs in its profiles alone.
+- A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
+- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name. A `plugins` entry is added where a copied profile names it.
+- A binding takes a shadow where its audited profile states something else than its standing one. A pair names its shadows by side, and its encode side takes none.
+- An audit that would change anything else is refused, by the first path that differs. So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+- The composed spec passes the validator as every spec does. What a shadow cannot do in a build, an audit cannot.
+- The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
+- `GetPolicySpec` answers those bytes with the mode `AUDIT`, under their own digest. They hold no comment and no layout of the standing spec's.
+- The status says `AUDIT` while the audit stands. An `ENFORCE` ends it. A second `AUDIT` replaces it and holds nothing of the first.
+- A rollback to an audited generation runs it again as an audit. A start reads the mark off the newest file.
+- No spec an operator hands a controller writes a profile under `audit/`. A file, an apply in every mode and a dry run refuse it by the name.
+- A gateway that follows is pushed the composed spec. One that refuses it keeps its spec, and the audit then runs at the controller alone.
+- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- Not built: an audit under a file, so none on a controller with standbys, and a dry run of an audit. `DRY_RUN` checks a spec as an enforce's.
+- A pair's audit counts nothing through a served controller, which asks no pair side's shadow. Zeros there are no agreement.
 
 ### In a host's process
 
