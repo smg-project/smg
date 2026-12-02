@@ -1444,11 +1444,17 @@ that the host lends:
   value is dropped with the old list.
 - A cell holds one value for each document its list was asked under, and a read passes each value
   made before its own.
+- In a build that follows a controller, a cell also holds the places of its list's workers by the
+  address of their objects, for a list of more than 21 workers. A host under a controller makes
+  them at the first answer it places over the list, and finds an answer's workers by them. The
+  cell is four words in such a build and two in every other.
 - A host that puts a document in force while its lists stand publishes them again behind it. The
   gateway does so behind each document a worker's label puts in force (section 3.3).
 - Such a host lends a list it never publishes again with a cell of the call's own, in place of
   the kept one. The value made for the call falls with it. The gateway lends its registry's list
-  of no workers so: that list is built once.
+  of no workers so: that list is built once. A cell of the call's own makes the places of a list
+  of more than 21 workers at every call that places a controller's answer. That is one map made a
+  request, where a walk stood. A host that asks a controller keeps its cell with its list.
 
 An engine that kept no value for a list with no member would spare a host the last point's rule.
 That stands open.

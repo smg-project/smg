@@ -597,6 +597,7 @@ let placement = asked.place(&request)?;
 
 - It takes the answer's first target whose worker stands in the request's list, is ready and passes the route's own rule.
 - The worker is the host's own object for the target's row. A row the watch has not told yet is passed over.
+- A worker's place in a list of more than 21 workers is looked up by its object's address, with no walk of the list. The list's cell keeps the places: a map of under 40 bytes a worker, made by the list's first answer and never written again.
 - A pair's target needs both its workers, each in its own list. It also needs the host's own word of the pair: the places a side may take, the host's vetoes, its pair classes and its admission.
 - An encode request's items go to the encoders the answer names beside its pair. Each must stand in the host's encoder list, be ready, and take the items by the host's own word of it.
 - The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.

@@ -492,7 +492,7 @@ fn holds<G: Generation>(
             return None;
         }
         let object = registry.get(&objects.object(target.id)?)?;
-        let listed = list.workers.iter().any(|held| Arc::ptr_eq(held, &object));
+        let listed = list.cell.place_of(list.workers, &object).is_some();
         (listed && sendable(request, object.as_ref())).then_some((index, object, None))
     })
 }
@@ -515,8 +515,7 @@ fn pair_holds<G: Generation>(
     let registry = objects.registry();
     let side = |row: WorkerId, list: LentList<'_>| {
         let object = registry.get(&objects.object(row)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = list.workers.iter().position(stands)?;
+        let place = list.cell.place_of(list.workers, &object)?;
         Some((object, place))
     };
     pick.targets.iter().enumerate().find_map(|(index, target)| {
@@ -654,8 +653,8 @@ fn encoders_hold<G: Generation>(
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
         let object = registry.get(&objects.object(encoder.id)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = lists.encoders.workers.iter().position(stands)?;
+        let list = lists.encoders;
+        let place = list.cell.place_of(list.workers, &object)?;
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
@@ -1053,10 +1052,8 @@ fn decode_holds<G: Generation>(
 ) -> Option<Arc<dyn Worker>> {
     let decode = objects.object(target.pair?.decode_id)?;
     let decode = objects.registry().get(&decode)?;
-    let place = |list: LentList<'_>, worker: &Arc<dyn Worker>| {
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, worker);
-        list.workers.iter().position(stands)
-    };
+    let place =
+        |list: LentList<'_>, worker: &Arc<dyn Worker>| list.cell.place_of(list.workers, worker);
     let (prefill, at) = (
         place(lists.prefill, prefill)?,
         place(lists.decode, &decode)?,

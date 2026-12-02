@@ -14,6 +14,7 @@ use super::*;
 use crate::{
     engine::{
         decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
+        in_process::lists::WALKED,
         view::WireModes,
         EncoderFacts,
     },
@@ -2882,6 +2883,86 @@ async fn an_encode_requests_decode_call_states_no_item() {
     assert!(silent(&mut peer));
 }
 
+/// An answer's workers are found in lists too long to walk as in short
+/// ones, each at its own place. An encode request's pair is found where
+/// the host's classes pair one prefill with one decode, and its encoder
+/// where the host's facts let one place alone hand to that prefill. Its
+/// decode call's decode is found where the classes pair the sent prefill
+/// with one decode more. A single request's worker is found in its list,
+/// and one that left the list is passed over.
+#[tokio::test(start_paused = true)]
+async fn an_answers_workers_are_found_in_lists_too_long_to_walk() {
+    // Three workers more than the longest list a cell walks.
+    const LONG: usize = WALKED + 3;
+    let mut peer = Peer::speaking(3, 2);
+    peer.read_hello().await;
+    // The prefill at place 18 pairs with the decodes at places 3 and 18, and
+    // every other prefill with the decode at its own place. The encoder at
+    // place 17 alone hands to the prefills' class.
+    let mut pair = PairHost::of(encoding_later(), LONG, LONG, &peer);
+    let partners = |place: u32| match place {
+        18 => vec![3, 18],
+        own => vec![own],
+    };
+    let partners: Vec<Vec<u32>> = (0..).take(LONG).map(partners).collect();
+    pair.classes = PartnerClasses::number(LONG, partners.iter().map(|own| &own[..]));
+    let mut facts = [EncoderFacts { class: 2, ..HANDS }; LONG];
+    facts[17] = HANDS;
+    let host = &pair.host;
+    let three = EncodeLists::of(pair.lists(&Open), pair.encoders.lent(), &facts, &[1; LONG]);
+    let keys = [Identity::NONE];
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        decode_again: true,
+        encode: Some(EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        }),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let told = pairs_under(&[pair.rows(18)], &[proto::Side::Prefill]);
+    let beside = Some(placed_on(&[pair.encoder(17).0], false));
+    let (_, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
+    let mut placement = asked.place(&request).expect("a placement");
+    let (worker, decode) = pair.workers(18);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, decode) && placement.decode_chosen());
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 1);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(17).1));
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the prefill's dispatch");
+    };
+
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let picked = [(pair.rows(18).0, pair.rows(3).1)];
+    let told = pairs_under(&picked, &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    placement.decode_placed(asked, &request).expect("a decode");
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, pair.workers(3).1));
+    drop(placement);
+
+    let single = Host::new(LONG, &peer);
+    let first = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..single.request()
+    };
+    let told = pick_of(&[single.rows[LONG - 1], single.rows[17]]);
+    let (_, asked) = single.asked(&mut peer, &first, told).await;
+    // The list as it stands now: its last worker left across the wait.
+    let now = PublishedList::new(single.workers[..LONG - 1].iter().cloned().collect());
+    let again = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(now.lent()))
+    };
+    let placement = asked.place(&again).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &single.workers[17]));
+    assert_eq!(placement.profile, "controller");
+}
+
 /// With no decode taken the first decision's decode stays the placement's.
 /// Behind a refusal and a decision that placed nobody it stands chosen
 /// again, and its send books it. Behind a frame that left with no answer
@@ -3343,21 +3424,24 @@ async fn every_other_answer_of_a_decode_call_says_no_word() {
             ..proto::Decision::default()
         })
     };
-    // Each road, and what its second half answers. A road that is told no
-    // answer waits its ask out.
+    // Each road, what its second half answers, and whether the decode
+    // stands chosen behind it: three roads answer one value, and that
+    // word holds each to its own branch. A road that is told no answer
+    // waits its ask out.
     let roads = [
-        ("a decode taken", Ok(())),
-        ("no frame left", Err(Unplaced::NoWorkers)),
-        ("the controller's refusal", Err(Unplaced::NoWorkers)),
-        ("a decision that placed nobody", Err(Unplaced::Queued)),
-        ("an answer lost", Err(Unplaced::NoWorkers)),
+        ("a decode taken", Ok(()), false),
+        ("no frame left", Err(Unplaced::NoWorkers), true),
+        ("the controller's refusal", Err(Unplaced::NoWorkers), true),
+        ("a decision that placed nobody", Err(Unplaced::Queued), true),
+        ("an answer lost", Err(Unplaced::NoWorkers), false),
         (
             "out of turn with a pick",
             Err(out_of_turn(DecodeRefused::DecodeStands)),
+            false,
         ),
-        ("the host's own engine", Ok(())),
+        ("the host's own engine", Ok(()), false),
     ];
-    for (road, answer) in roads {
+    for (road, answer, chosen_behind) in roads {
         let mut peer = Peer::speaking(2, 2);
         peer.read_hello().await;
         let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
@@ -3394,6 +3478,7 @@ async fn every_other_answer_of_a_decode_call_says_no_word() {
         }
         let said = placement.decode_placed_saying(asked, &request);
         assert_eq!(said, (answer, None), "{road}");
+        assert_eq!(placement.decode_chosen(), chosen_behind, "{road}");
         if road == "out of turn with a pick" {
             let given_back = released_decode(Reason::CommitFailed);
             assert_eq!(report(&mut peer).await, given_back, "{road}");
