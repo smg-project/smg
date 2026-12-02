@@ -76,7 +76,7 @@ impl PipelineStage for EmbeddingPreparationStage {
                     token_input(
                         tokenizer.as_ref(),
                         ids,
-                        &format!("input[{b}]"),
+                        format_args!("input[{b}]"),
                         embedding_rows,
                     )
                 })
@@ -194,11 +194,13 @@ async fn encode_inputs(
 /// encode and no text beside it, once every id is bound to a row of the
 /// model's embedding table ([`reject_unknown_token_id`], the rule the
 /// completion and `/generate` prompts apply). `field` names the input in a
-/// refusal: `input`, or `input[b]` for one member of a batch.
+/// refusal: `input`, or `input[b]` for one member of a batch. It is written
+/// into the refusal alone, so a batch hands over the format arguments of its
+/// member's name and builds no text for a member that passes.
 fn token_input(
     tokenizer: &dyn Tokenizer,
     ids: Vec<u32>,
-    field: &str,
+    field: impl std::fmt::Display,
     embedding_rows: impl FnOnce() -> Option<usize>,
 ) -> Result<EmbeddingInput, Response> {
     reject_unknown_token_id(tokenizer, &ids, field, embedding_rows).map_err(|message| {
