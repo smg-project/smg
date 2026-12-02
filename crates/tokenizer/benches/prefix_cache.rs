@@ -628,16 +628,7 @@ fn main() {
                 rows.push(("scan_one_pass".into(), stat, [0; 4]));
                 let boundaries = boundaries_one_pass(&text0, &automaton);
                 let stat = timed(usize::MAX, budget, |_| {
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(&[0u8]);
-                    let mut last = 0;
-                    let mut digests = Vec::with_capacity(boundaries.len());
-                    for &b in &boundaries {
-                        hasher.update(&text_bytes[last..b]);
-                        digests.push(*hasher.finalize().as_bytes());
-                        last = b;
-                    }
-                    black_box(digests);
+                    black_box(prefix_digests(text_bytes, &boundaries));
                 });
                 rows.push(("hash_blake3_prefixes".into(), stat, [0; 4]));
                 let stat = timed(usize::MAX, budget, |_| {
@@ -873,18 +864,23 @@ fn p50_p99(samples: &mut [f64]) -> (f64, f64) {
     (at(0.5), at(0.99))
 }
 
-/// The digest of every prefix that ends at a boundary, as a lookup computes them.
+/// The key of every prefix that ends at a boundary, as a lookup computes
+/// them: each segment hashed by itself, each key the digest of the key before
+/// it and the digest of its segment.
 fn prefix_digests(bytes: &[u8], boundaries: &[usize]) -> Vec<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&[0u8]);
+    let mut key = *blake3::hash(&[0u8]).as_bytes();
+    let mut link = [0u8; 64];
     let mut last = 0;
-    let mut digests = Vec::with_capacity(boundaries.len());
+    let mut keys = Vec::with_capacity(boundaries.len());
     for &boundary in boundaries {
-        hasher.update(&bytes[last..boundary]);
-        digests.push(*hasher.finalize().as_bytes());
+        let segment = blake3::hash(&bytes[last..boundary]);
+        link[..32].copy_from_slice(&key);
+        link[32..].copy_from_slice(segment.as_bytes());
+        key = *blake3::hash(&link).as_bytes();
+        keys.push(key);
         last = boundary;
     }
-    digests
+    keys
 }
 
 impl Agent<'_> {

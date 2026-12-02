@@ -47,10 +47,11 @@ use crate::{
 type Blake3Hash = [u8; 32];
 
 /// A boundary of an input: the byte offset right after a special token, the
-/// blake3 digest of `add_special_tokens || input[..end]`, and which special
-/// token ends there (an index into [`SpecialTokenBoundaries`]). Computed once
-/// per lookup and reused by the insert side, so a miss neither re-scans for
-/// boundaries nor re-hashes prefixes.
+/// key of `add_special_tokens` and `input[..end]` (a chain of blake3 digests,
+/// see `L1Cache::boundary_seeds`), and which special token ends there (an
+/// index into [`SpecialTokenBoundaries`]). Computed once per lookup and
+/// reused by the insert side, so a miss neither re-scans for boundaries nor
+/// re-hashes prefixes.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Seed {
     pub(super) end: usize,
@@ -486,9 +487,15 @@ impl L1Cache {
         }
     }
 
-    /// Compute the seed list for `input`: the blake3 digest of
-    /// `add_special_tokens || input[..boundary]` at every special token boundary,
-    /// built with one incremental O(N) hashing pass.
+    /// Compute the seed list for `input`: a key at every special token
+    /// boundary, in one O(N) pass. The text between two boundaries is hashed
+    /// once, by itself, and the key of a boundary is the blake3 digest of the
+    /// key before it and the digest of its own segment; the first key starts
+    /// from the digest of `add_special_tokens`. So a key names the flag and
+    /// every segment up to its boundary: two inputs share a key where they
+    /// share that prefix and its boundaries. One running digest ended at
+    /// every boundary names the same prefix, and each end merges the tree
+    /// hashed so far: its cost grows with the logarithm of that length.
     ///
     /// The two values of `add_special_tokens` seed distinct keys; the entries
     /// hold the text's own ids either way (the frame the flag adds is applied
@@ -499,18 +506,24 @@ impl L1Cache {
         add_special_tokens: bool,
     ) -> PrefixSeeds {
         let boundaries = special_tokens.find(input);
+        if boundaries.is_empty() {
+            return Vec::new();
+        }
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&[add_special_tokens as u8]);
+        let mut key = *blake3::hash(&[add_special_tokens as u8]).as_bytes();
+        let mut link = [0u8; 2 * size_of::<Blake3Hash>()];
         let mut seeds = Vec::with_capacity(boundaries.len());
         let mut last_pos = 0;
         let bytes = input.as_bytes();
         for &(boundary_pos, special) in &boundaries {
-            hasher.update(&bytes[last_pos..boundary_pos]);
-            // `finalize(&self)` borrows — no need to clone the hasher to keep updating it.
+            let segment = blake3::hash(&bytes[last_pos..boundary_pos]);
+            let (before, own) = link.split_at_mut(size_of::<Blake3Hash>());
+            before.copy_from_slice(&key);
+            own.copy_from_slice(segment.as_bytes());
+            key = *blake3::hash(&link).as_bytes();
             seeds.push(Seed {
                 end: boundary_pos,
-                digest: *hasher.finalize().as_bytes(),
+                digest: key,
                 special,
             });
             last_pos = boundary_pos;
@@ -1419,6 +1432,69 @@ mod tests {
             "Expected at least 10 cache hits, got {}",
             stats.hits
         );
+    }
+
+    /// The keys of `input` under `flag`, in the order of its boundaries.
+    fn keys_of(input: &str, flag: bool) -> Vec<(usize, super::Blake3Hash)> {
+        let boundaries = SpecialTokenBoundaries::new(&["<|im_start|>", "<|im_end|>"]);
+        L1Cache::boundary_seeds(input, &boundaries, flag)
+            .iter()
+            .map(|seed| (seed.end, seed.digest))
+            .collect()
+    }
+
+    /// The key of a boundary is the digest of the key before it and the
+    /// digest of its own segment, the first from the digest of the flag: a
+    /// boundary hashes its own segment and never the prefix again.
+    #[test]
+    fn a_boundary_key_chains_the_digest_of_its_segment() {
+        let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>tail";
+        for flag in [false, true] {
+            let keys = keys_of(input, flag);
+            let ends: Vec<usize> = keys.iter().map(|&(end, _)| end).collect();
+            assert_eq!(ends, [12, 31, 43, 59]);
+            let mut expected = *blake3::hash(&[flag as u8]).as_bytes();
+            let mut last = 0;
+            for (end, key) in keys {
+                let segment = blake3::hash(&input.as_bytes()[last..end]);
+                expected = *blake3::hash(&[expected, *segment.as_bytes()].concat()).as_bytes();
+                assert_eq!(key, expected, "the key of the boundary at {end}");
+                last = end;
+            }
+        }
+    }
+
+    /// A key names every segment up to its boundary, not its own segment
+    /// alone: behind two heads that differ, a segment both inputs hold
+    /// gets two keys, and so do two segments in the other order.
+    #[test]
+    fn a_key_names_the_whole_prefix_of_its_boundary() {
+        let same = "<|im_start|>same<|im_end|>";
+        let one = keys_of(&format!("<|im_start|>a<|im_end|>{same}tail"), false);
+        let other = keys_of(&format!("<|im_start|>b<|im_end|>{same}tail"), false);
+        assert_eq!((one.len(), other.len()), (4, 4));
+        // The first boundary ends the same text in both; every later one
+        // ends a prefix that differs, the two that end the shared segment too.
+        assert_eq!(one[0], other[0]);
+        for (at, (ours, theirs)) in one.iter().zip(&other).enumerate().skip(1) {
+            assert_eq!(ours.0, theirs.0);
+            assert_ne!(ours.1, theirs.1, "the key of boundary {at}");
+        }
+
+        let turned = keys_of(&format!("{same}<|im_start|>a<|im_end|>tail"), false);
+        assert_eq!(
+            turned.last().map(|&(end, _)| end),
+            one.last().map(|&(end, _)| end)
+        );
+        assert_ne!(turned.last(), one.last());
+
+        // The flag separates every key of one input.
+        let flagged = keys_of(&format!("<|im_start|>a<|im_end|>{same}tail"), true);
+        assert_eq!(flagged.len(), 4);
+        assert!(one
+            .iter()
+            .zip(&flagged)
+            .all(|(plain, marked)| plain.1 != marked.1));
     }
 
     #[test]
