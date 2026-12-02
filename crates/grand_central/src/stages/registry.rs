@@ -794,10 +794,14 @@ impl StageRegistry {
     /// a request (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
-    /// more asked of their host, and today that is one:
+    /// more asked of their host, and today that is two:
     ///
     /// - [`Self::keying_by_binding`]. Each call makes the request itself,
     ///   and reads its key off the binding that takes it.
+    /// - [`Self::following_first_decisions`]. A pair's decode decided again
+    ///   is asked of the placement its first call answered
+    ///   (`Placement::decode_again`), under the guard that holds the pair's
+    ///   first decision.
     ///
     /// A word joins the sum only where the placing calls keep it by
     /// themselves, and a case through `InProcess::place` shows that they
@@ -814,7 +818,7 @@ impl StageRegistry {
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
-        self.keying_by_binding()
+        self.keying_by_binding().following_first_decisions()
     }
 
     /// The catalog of a host that finds a pair's binding by its model
@@ -836,7 +840,11 @@ impl StageRegistry {
     /// pair's first decision. The host owes one thing for the word: that
     /// decode is asked with what its first decision held. A host that
     /// places through `InProcess::place` keeps the word there: the call's
-    /// guard holds that decision. A host that decides over its own lists
+    /// guard holds that decision. So does each placing call, and their sum
+    /// says the word (`StageRegistry::asking_by_placing_calls`): a named
+    /// request is decided under a document that holds no canary, both
+    /// times, and a controller's answer is decided no decode again by this
+    /// engine. A host that decides over its own lists
     /// hands the first decision's seed to `Engine::decide_decode_held`.
     /// Two entries are handed no first decision, `PairLists::decide` and
     /// `Engine::decide_decode`: a host that decides a later decode by

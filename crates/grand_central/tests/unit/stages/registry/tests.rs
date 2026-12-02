@@ -720,7 +720,9 @@ fn the_stock_catalog_is_the_lists_the_spec_publishes() {
 fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     // The sum's words, each by its own call.
-    let words = StageRegistry::builtin().keying_by_binding();
+    let words = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions();
     // A catalog prints every word it holds, so a word that joins the sum
     // or leaves it shows here.
     assert_eq!(format!("{sum:?}"), format!("{words:?}"));
@@ -750,6 +752,25 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         Some(SpecError::NotInBuild {
             path: "bindings[0].sessions".to_owned(),
             what: "a sessions rule in a document that matches by a fact of the request",
+        })
+    );
+    // A canary on a pair's binding: the sum's word opens it, and the stock
+    // table refuses it by the canary's path.
+    let pair: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""p":{"filter":["healthy"],"pick":"random"},"#,
+        r#""q":{"filter":["healthy"],"pick":"random"}},"#,
+        r#""bindings":[{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"#,
+        r#""canary":{"profiles":{"decode":"q"},"percent":5}}]}"#
+    ))
+    .expect("a well-formed document");
+    assert!(pair.validate_in(&sum, &[]).is_ok());
+    assert!(pair.validate_in(&words, &[]).is_ok());
+    assert_eq!(
+        pair.validate().err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary".to_owned(),
+            what: "a canary under the pd-pair plan",
         })
     );
     // A match by a tenant asks a word of what a host states. The sum does

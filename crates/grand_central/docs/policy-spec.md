@@ -864,7 +864,7 @@ A pair's side has rules of its own:
 
 ### A canary profile
 
-A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A `pd-pair` binding can name one too, by side, in a host that links the library: see "On a pair" below.
+A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A `pd-pair` binding can name one too, by side, in an SMG gateway and in any host that decides in its own process and says the word. See "On a pair" below.
 
 A canary names its profiles as its binding does, and exactly one of `percent`, `tenants` and `header`. Under `single` that is `profile`, or `profiles` with the key `single`. Under `pd-pair` it is `profiles` by side.
 
@@ -888,6 +888,7 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
 - `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. An SMG gateway states it, and an id there is a tenant key, by that section's rules. The standalone service states it.
+- A pair is the exception in an SMG gateway. Its pair routes state no request's caller yet, so it refuses a pair's `canary` by `tenants` at `canary.tenants`.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
@@ -928,7 +929,8 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 **On a pair.** A `pd-pair` binding names its canary's profiles by side, as in `canary: { profiles: { prefill: next-p, decode: next-d }, percent: 5 }`:
 
 - It needs a host that asks a pair's later decode with what the pair's first decision held. The host says so on its stage catalog: `StageRegistry::following_first_decisions`.
-- The SMG gateway does not say the word yet, and the standalone service takes it off every catalog. Each refuses a pair's canary by its path.
+- The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and each placing call keeps the word by itself.
+- The standalone service takes the word off every catalog, and refuses a pair's canary by its path.
 - A side left out keeps the binding's own profile. `canary.profile` is the `single` plan's word. Under a pair's plan it stays refused, as not in this build.
 - The canary takes a pair whole or leaves it whole. One draw answers for both sides: by the session key, or by the seed of a pair that carries none.
 - A decode decided again follows its pair's first decision. A keyed pair follows by its key.
@@ -948,7 +950,7 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary under `epd`. A canary of one `profile` under a pair's plan. |
 | `canary` | A canary on a `pd-pair` binding in a spec that matches on a fact of the request. |
-| `canary` | A canary under `pd-pair` over a catalog that does not say `following_first_decisions`: the SMG gateway's and the stock controller's. |
+| `canary` | A canary under `pd-pair` over a catalog that does not say `following_first_decisions`: the stock controller's. |
 | `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
 | `canary.profiles.<side>` | A pair's canary profile that holds a plugin stage. |
 
