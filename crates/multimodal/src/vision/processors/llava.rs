@@ -235,8 +235,27 @@ impl LlavaProcessor {
         self
     }
 
-    /// Refuse a patch size of zero: the token count divides by it.
+    /// Refuse a size of zero: the token count divides by the patch size, and
+    /// the center crop, where it is applied, cuts every image to the crop.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
+        self.validate_patch_size()?;
+        let transforms = &self.transforms;
+        let cropped = match self.aspect_ratio {
+            ImageAspectRatio::Pad => false,
+            ImageAspectRatio::Square | ImageAspectRatio::Anyres => transforms.do_center_crop,
+        };
+        let target = self.target_side();
+        let (crop_h, crop_w) = transforms.crop_size.unwrap_or((target, target));
+        if cropped && (crop_h == 0 || crop_w == 0) {
+            return Err(TransformError::ShapeError(
+                "LLaVA crop_size (or size, when it is absent) must be positive".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a patch size of zero: the token count divides by it.
+    fn validate_patch_size(&self) -> Result<(), TransformError> {
         if self.patch_size == 0 {
             return Err(TransformError::ShapeError(
                 "LLaVA patch_size must be positive".to_string(),
@@ -509,7 +528,9 @@ impl LlavaNextProcessor {
     /// Refuse a size of zero the token count, the anyres grid or the sample
     /// crops divide by.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
-        self.base.validate()?;
+        // The base's patch size alone: a crop side of zero is refused below,
+        // whether or not the base applies its center crop.
+        self.base.validate_patch_size()?;
         let crop = self.sample_crop();
         let zero = if self.base.image_size == 0 {
             "image_size"
@@ -1637,6 +1658,28 @@ mod tests {
         }
     }
 
+    /// A crop with a zero side is refused only where the crop is applied: the
+    /// pad mode and a config with the center crop off never read the crop.
+    #[test]
+    fn a_zero_crop_side_is_refused_only_where_the_crop_is_applied() {
+        let mut config = PreProcessorConfig::from_json(
+            r#"{"crop_size": {"height": 336, "width": 0}, "do_center_crop": true}"#,
+        )
+        .unwrap();
+        let cropped = LlavaProcessor::new().with_preprocessor_config(&config);
+        assert!(cropped.validate().is_err());
+
+        let padded = LlavaProcessor::new_with_pad().with_preprocessor_config(&config);
+        config.do_center_crop = Some(false);
+        let uncropped = LlavaProcessor::new().with_preprocessor_config(&config);
+        let image = create_test_image(336, 336, Rgb([128, 128, 128]));
+        for served in [padded, uncropped] {
+            assert!(served.validate().is_ok());
+            let result = served.preprocess(&[&image]).unwrap();
+            assert_eq!(result.encoder_input.shape(), &[1, 3, 336, 336]);
+        }
+    }
+
     /// A `crop_size` whose height and width differ cuts the image to that
     /// height and that width, and the count is the grid of that tensor: the
     /// reference's 336 x 224 and 384 image tokens, where the height served
@@ -1667,7 +1710,7 @@ mod tests {
         unresized.do_resize = Some(false);
 
         let mut wrong = Vec::new();
-        let mut read = |road: &str, config: &PreProcessorConfig, images: &[_], digests: &[&str]| {
+        let mut read = |mode: &str, config: &PreProcessorConfig, images: &[_], digests: &[&str]| {
             let processor = LlavaProcessor::new().with_preprocessor_config(config);
             for (index, &(width, height, seed)) in images.iter().enumerate() {
                 let image = lcg_rgb_image(width, height, seed);
@@ -1681,7 +1724,7 @@ mod tests {
                 let digest = hex(&Sha256::digest(&bytes));
                 let pinned = digests.get(index).copied().unwrap_or(digest.as_str());
                 if made != (vec![1, 3, 336, 224], vec![384], 384) || pinned != digest {
-                    wrong.push(format!("{road} {width}x{height}: {made:?} {digest}"));
+                    wrong.push(format!("{mode} {width}x{height}: {made:?} {digest}"));
                 }
             }
         };

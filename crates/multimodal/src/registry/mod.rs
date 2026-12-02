@@ -667,6 +667,14 @@ mod tests {
             ),
             ("minimax_m3_vl", "{}", r#"{"merge_size":0}"#, "merge_size"),
             ("llava", r#"{"patch_size":0}"#, "{}", "patch_size"),
+            // A center crop of a zero side divides nothing: it cuts every
+            // image to an empty tensor with no placeholder.
+            (
+                "llava",
+                "{}",
+                r#"{"crop_size":{"height":336,"width":0}}"#,
+                "crop_size",
+            ),
             (
                 "llava",
                 r#"{"model_type":"pixtral"}"#,
