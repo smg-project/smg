@@ -772,10 +772,12 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
 /// and the order of the ends. The record a lease left on its file stays
 /// with the file's own room, and is none of them. A full file holds under
 /// 2 MiB for the leases it remembers, as the guarantees page states, and
-/// under 400 bytes a lease. Where the case was written it read 1,581,136
+/// under 416 bytes a lease. Where the case was written it read 1,581,136
 /// bytes, 386 a lease: 304 of the lease itself, the rest its place in the
 /// table and in the order, and 64 bytes once for the two tables' own
-/// room.
+/// room. A lease's record has kept what its pick states of its first
+/// target since: 8 bytes in each of its two pick records. The case reads
+/// 1,646,672 bytes, 402 a lease, 320 of them the lease itself.
 #[test]
 fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
     const LEASES: u64 = 4_096;
@@ -811,7 +813,7 @@ fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
     assert_eq!(store.live(gateway), 0, "an ended lease left the file");
     let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
     assert!(
-        (256..400).contains(&a_lease) && held < 2 * 1024 * 1024,
+        (256..416).contains(&a_lease) && held < 2 * 1024 * 1024,
         "a full file holds {held} bytes for the leases it remembers, {a_lease} a lease"
     );
 }

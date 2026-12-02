@@ -197,7 +197,6 @@ A host can add stages of its own in three ways:
 - A pair's `canary` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.
 - A pair's `canary` by `tenants` in an SMG gateway. Its pair routes state no request's caller yet, so it refuses a spec that writes one.
 - A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
-- `--balance-uncached-credit` in the standalone service. Its store keeps no pick's word of what a worker holds yet, so it refuses the setting. A gateway runs it under either cache index.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 

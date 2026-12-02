@@ -825,6 +825,19 @@ impl<'d> Loaded<'_, 'd> {
         self.document.hearing(generation)
     }
 
+    /// Whether a count of sends of the document this decision runs under
+    /// credits a send's remainder ([`Engine::credits_a_remainder`]). A
+    /// controller asks it where it files a pick's lease: the record keeps
+    /// what the pick states of its first target under that word alone, for
+    /// the dispatch its file tells later.
+    ///
+    /// [`Engine::credits_a_remainder`]: crate::engine::Engine::credits_a_remainder
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn credits_a_remainder(self) -> bool {
+        self.document.spec.engine().credits_a_remainder()
+    }
+
     /// Whether the document this value holds is the one in force on its
     /// engine: one atomic load of the engine's number, compared with the
     /// document's own, and no read of the engine's cell. The test an entry

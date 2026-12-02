@@ -166,7 +166,7 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 - Beside a hash index a single request is decided inside a placement map its host lends. Its pick of a worker the request's head names states the head in tokens, for the tally alone. Any other pick there states nothing and counts whole.
 - The classic policy credits a holder of its map the boundary it holds. It observes no match ratio under a hash index, and a host observes none from a map's head.
 - A profile with no reader of the tally keeps none. The word validates there and does nothing.
-- A served controller refuses the word too. Its store keeps no pick's word of what a worker holds.
+- A served controller files what its pick states on the lease's record, under a document that credits. The dispatch it tells later counts the remainder by that statement. A lease issued under a document that credits nothing counts whole.
 
 The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`. The gateway's settings write the four flags here. Beside `--cache-index hash` they leave the decay out: the classic hash decision reads none. The classic policy draws from a generator of its thread, so its picks do not replay.
 

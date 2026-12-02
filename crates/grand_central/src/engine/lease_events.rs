@@ -99,9 +99,11 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// of the tokens `lease` states. The statement is of the pick's first
 /// target, so a dispatch that took another target states nothing
 /// ([`Lease::target_index`]). Nothing is stated either by a decision that
-/// states no share, as one a controller decided, or under a lease of no
-/// stated tokens. A count of sends that credits a send's remainder counts
-/// the send less this, and nothing else reads it.
+/// states no share, or under a lease of no stated tokens. A controller
+/// lends the statement its file kept of the decision
+/// (`Sides::with_held_single`, `Sides::with_held_pair`). A count of sends
+/// that credits a send's remainder counts the send less this, and nothing
+/// else reads it.
 fn holding(decision: &Decision, lease: &Lease) -> u32 {
     let Some(pick) = decision.pick().filter(|_| lease.target_index == 0) else {
         return 0;
