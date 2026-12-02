@@ -761,9 +761,7 @@ impl McpOrchestrator {
         config: &McpServerConfig,
         handler: SmgClientHandler,
     ) -> McpResult<McpClientWithHandler> {
-        self.static_connector()
-            .connect_server_impl(config, handler)
-            .await
+        StaticConnector::connect_server_impl(self.config.proxy.as_ref(), config, handler).await
     }
 
     /// What connecting a static server reads of this orchestrator.
@@ -818,7 +816,8 @@ impl StaticConnector {
                 .with_refresh_channel(self.refresh_tx.clone()),
         );
 
-        let client = self.connect_server_impl(config, (*handler).clone()).await?;
+        let client =
+            Self::connect_server_impl(self.proxy.as_ref(), config, (*handler).clone()).await?;
         let client = Arc::new(client);
 
         let key = config.name.as_str();
@@ -860,9 +859,10 @@ impl StaticConnector {
         apply_tool_configs(&self.tool_inventory, config);
     }
 
-    /// Internal server connection logic.
+    /// Internal server connection logic. It reads the proxy setting alone,
+    /// so a dynamic server connects through it with no connector built.
     async fn connect_server_impl(
-        &self,
+        proxy: Option<&McpProxyConfig>,
         config: &McpServerConfig,
         handler: SmgClientHandler,
     ) -> McpResult<McpClientWithHandler> {
@@ -901,7 +901,7 @@ impl StaticConnector {
                 token,
                 headers: custom_headers,
             } => {
-                let proxy_config = super::proxy::resolve_proxy_config(config, self.proxy.as_ref());
+                let proxy_config = super::proxy::resolve_proxy_config(config, proxy);
                 let http_client =
                     build_http_client(proxy_config, token.as_deref(), custom_headers)?;
                 let cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
@@ -1526,28 +1526,34 @@ impl McpOrchestrator {
                     None => true,
                 });
 
-        let recovery =
-            match already_reconnected {
-                Some(true) => {
-                    debug!("Server '{}' already reconnected by another task", name);
-                    Ok(())
-                }
-                _ if lease.a_cycle_ran_while_waiting() => {
-                    debug!("Server '{}' recovery already failed for this wave", name);
-                    Err(McpError::ServerDisconnected(name.to_string()))
-                }
-                // No cycle starts behind a shutdown.
-                _ if self.shutdown_token.is_cancelled() => {
-                    Err(McpError::ServerDisconnected(name.to_string()))
-                }
-                _ => {
-                    // The cycle takes the lease and runs on a task of its own: a
-                    // caller cut at its deadline drops this wait, not the cycle.
-                    return self.spawn_recovery_cycle(name, lease).await.unwrap_or_else(
-                        |_panicked| Err(McpError::ServerDisconnected(name.to_string())),
-                    );
-                }
-            };
+        let recovery = match already_reconnected {
+            Some(true) => {
+                debug!("Server '{}' already reconnected by another task", name);
+                Ok(())
+            }
+            _ if lease.a_cycle_ran_while_waiting() => {
+                debug!("Server '{}' recovery already failed for this wave", name);
+                Err(McpError::ServerDisconnected(name.to_string()))
+            }
+            // No cycle starts behind a shutdown.
+            _ if self.shutdown_token.is_cancelled() => {
+                Err(McpError::ServerDisconnected(name.to_string()))
+            }
+            _ => {
+                // The cycle takes the lease and runs on a task of its own: a
+                // caller cut at its deadline drops this wait, not the cycle.
+                return self
+                    .spawn_recovery_cycle(name, lease)
+                    .await
+                    .unwrap_or_else(|join_error| {
+                        error!(
+                            "Server '{}' recovery cycle ended abnormally: {}",
+                            name, join_error
+                        );
+                        Err(McpError::ServerDisconnected(name.to_string()))
+                    });
+            }
+        };
         drop(lease);
         recovery
     }
@@ -1677,11 +1683,17 @@ impl McpOrchestrator {
         tool: &str,
     ) -> McpResult<()> {
         if !replayable {
-            if let Err(err) = recovery {
-                warn!(
+            match recovery {
+                // The call was cut at its deadline; its cycle goes on.
+                Err(McpError::CallTimeout { .. }) => warn!(
+                    "Server '{}' not reconnected within the deadline of a non-replayable call to '{}'; recovery continues",
+                    server, tool
+                ),
+                Err(err) => warn!(
                     "Server '{}' recovery failed after a non-replayable call to '{}': {}",
                     server, tool, err
-                );
+                ),
+                Ok(()) => {}
             }
             return Err(McpError::OutcomeUnknown {
                 server: server.to_string(),
@@ -2274,10 +2286,16 @@ impl McpOrchestrator {
 
         self.shutdown_token.cancel();
 
-        // Wait for active executions (30s timeout)
+        // Wait for active executions and recovery cycles (30s timeout). A
+        // cycle outlives the call that started it, so no execution counts
+        // it; it holds its server's reconnection lock to its own end, and
+        // the cancelled token ends it at its next poll. An empty lock map
+        // means no cycle is left to put an entry back behind the clears.
         let start = Instant::now();
         let timeout = Duration::from_secs(30);
-        while self.active_executions.load(Ordering::SeqCst) > 0 {
+        while self.active_executions.load(Ordering::SeqCst) > 0
+            || !self.reconnection_locks.is_empty()
+        {
             if start.elapsed() >= timeout {
                 tracing::warn!(
                     "Shutdown timeout reached; {} executions still active",

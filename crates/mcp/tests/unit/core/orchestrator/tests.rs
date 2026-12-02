@@ -1601,8 +1601,44 @@ async fn a_recovery_attempt_ends_at_its_bound() {
     );
 }
 
+/// `shutdown()` returns behind the end of a recovery cycle in flight. The
+/// cycle outlives the call that started it, so no execution counts it;
+/// it holds its server's reconnection lock to its own end, and a cycle
+/// that is gone puts no entry back behind the clears of the shutdown.
+#[tokio::test]
+async fn shutdown_returns_behind_the_end_of_a_recovery_cycle_in_flight() {
+    let mut orchestrator = McpOrchestrator::new_test();
+    // The production budget: the cycle waits between its attempts, so it
+    // still runs when the shutdown comes.
+    orchestrator.reconnection = ReconnectionManager::default();
+    closed_server(&orchestrator, "down", NO_LISTENER).await;
+    let dropped = Arc::clone(&orchestrator.static_servers.get("down").unwrap().client);
+
+    // The call that started the cycle is cut at its deadline.
+    let cut = timeout(
+        Duration::from_millis(50),
+        orchestrator.recover_after_disconnect("down", Some(dropped)),
+    )
+    .await;
+    assert!(cut.is_err(), "the cycle outlives its caller: {cut:?}");
+    assert!(
+        orchestrator.reconnection_locks.contains_key("down"),
+        "the cycle is in flight"
+    );
+
+    timeout(Duration::from_secs(5), orchestrator.shutdown())
+        .await
+        .expect("a cancelled cycle ends at its next poll");
+    assert!(
+        orchestrator.reconnection_locks.is_empty(),
+        "no recovery cycle is left behind shutdown()"
+    );
+    assert!(orchestrator.static_servers.is_empty());
+}
+
 /// The bound of an attempt is the call bound and no less than its default:
 /// a call bound that is disabled or shorter leaves an attempt the default.
+/// Both constructors read it from the config.
 #[tokio::test]
 async fn a_recovery_attempt_is_bound_by_the_call_bound_and_no_less_than_its_default() {
     let default = McpConfig::default().pool.call_timeout;
@@ -1614,12 +1650,17 @@ async fn a_recovery_attempt_is_bound_by_the_call_bound_and_no_less_than_its_defa
     for (call_timeout, bound) in rows {
         let mut config = McpConfig::default();
         config.pool.call_timeout = call_timeout;
-        let orchestrator = McpOrchestrator::new(config).await.unwrap();
-        assert_eq!(
-            orchestrator.reconnect_attempt_bound,
-            Duration::from_secs(bound),
-            "a call bound of {call_timeout} s"
-        );
+        let constructed = [
+            McpOrchestrator::new(config.clone()).await.unwrap(),
+            McpOrchestrator::new_test_with_config(config),
+        ];
+        for orchestrator in constructed {
+            assert_eq!(
+                orchestrator.reconnect_attempt_bound,
+                Duration::from_secs(bound),
+                "a call bound of {call_timeout} s"
+            );
+        }
     }
 }
 
