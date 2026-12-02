@@ -890,6 +890,32 @@ impl InProcess {
         document::samples_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Whether some decision of one of `phases` places by a ring under the
+    /// document in force
+    /// ([`needs_for_phase`](crate::engine::Engine::needs_for_phase)): for a
+    /// host that lends a model's ring with a request, and reads none where
+    /// no decision of the request needs one. A request names the phases it
+    /// is decided in: a ring that another phase's profile alone needs is
+    /// not read for it, as the encode side's is not for a pair. The whole
+    /// document's word is read first: where no profile places by a ring it
+    /// is the one read, and no phase is asked. Each is one word, read with
+    /// no counted reference of the document.
+    ///
+    /// The answer is of the document in force when it is read. A placement
+    /// that follows can run under a newer one.
+    #[must_use]
+    pub fn needs_ring(&self, phases: &[Phase]) -> bool {
+        self.with_spec(|spec| {
+            if !spec.needs().ring {
+                return false;
+            }
+            let engine = spec.engine();
+            phases
+                .iter()
+                .any(|&phase| engine.needs_for_phase(phase).ring)
+        })
+    }
+
     /// The number of the document in force, which no other applied
     /// document of the process has. A list's value is made under it
     /// and read under it alone ([`Self::members_of`]). Read of the

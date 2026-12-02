@@ -25,10 +25,9 @@ use std::{collections::BTreeMap, sync::LazyLock};
 use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
-        ModeSettings, OverloadSpec, Pairing, PolicySettings, PolicySpec,
-        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, ShadowSpec, SpecError,
+        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
+        RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError,
     },
-    engine::Phase,
     stages::StageRegistry,
 };
 use smg_worker::identity::basic::ConnectionMode;
@@ -199,7 +198,7 @@ impl RouterConfig {
         document.shed_word().map_err(|differs| {
             overload_word_differs(
                 differs.at,
-                "shed_when_all_vetoed",
+                OverloadWord::ShedWhenAllVetoed.name(),
                 differs.word,
                 ONE_SHED_WORD,
             )
@@ -239,48 +238,29 @@ impl RouterConfig {
     /// thresholds stand beside a document whatever they are, so the rule
     /// is this host's.
     ///
-    /// The pass walks the bindings once for both words, and names a
-    /// binding that differs on both by its switch. A pushed document's shed
-    /// word alone is asked of the document (`Self::shed_word_of`).
+    /// The Grand Central crate walks the bindings once for both words
+    /// ([`PolicySpec::overload_words`]), and names a binding that differs
+    /// on both by its switch. A pushed document's shed word alone is asked
+    /// of the document (`Self::shed_word_of`).
     pub(crate) fn supplied_overload_words(&self) -> Result<Option<OverloadWords>, String> {
         let document = match &self.policy_spec {
             Some(document) if self.grand_central => document,
             _ => return Ok(None),
         };
-        let stock = OverloadSpec::default();
-        let mut blocks = document
-            .bindings
-            .iter()
-            .map(|binding| binding.overload.as_ref().unwrap_or(&stock));
-        let first = blocks.next().unwrap_or(&stock);
-        for (at, block) in (1..).zip(blocks) {
-            if block.enabled != first.enabled {
-                return Err(overload_word_differs(
-                    at,
-                    "enabled",
-                    block.enabled,
-                    "a gateway builds its workers with one default set of overload thresholds",
-                ));
-            }
-            if block.shed_when_all_vetoed != first.shed_when_all_vetoed {
-                return Err(overload_word_differs(
-                    at,
-                    "shed_when_all_vetoed",
-                    block.shed_when_all_vetoed,
-                    ONE_SHED_WORD,
-                ));
-            }
-        }
-        if first.enabled
+        let (protection, shed) = document.overload_words().map_err(|differs| {
+            let one = match differs.field {
+                OverloadWord::Enabled => ONE_DEFAULT_SET,
+                _ => ONE_SHED_WORD,
+            };
+            overload_word_differs(differs.at, differs.field.name(), differs.word, one)
+        })?;
+        if protection
             && self.worker_overload_waiting_requests.is_none()
             && self.worker_overload_token_usage.is_none()
         {
             return Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document".to_owned());
         }
-        Ok(Some(OverloadWords {
-            protection: first.enabled,
-            shed: first.shed_when_all_vetoed,
-        }))
+        Ok(Some(OverloadWords { protection, shed }))
     }
 
     /// The table of stages this gateway checks a policy document over:
@@ -338,29 +318,14 @@ impl RouterConfig {
     /// the pair's first decision and beside its decode decided again. The
     /// shadow of a single request's binding whose phase list is not empty
     /// and leaves out `single` would load and never run, and it is refused
-    /// as not in this build.
+    /// as not in this build ([`PolicySpec::shadows_run`]).
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
         stages: &StageRegistry,
     ) -> Result<AppliedSpec, SpecError> {
         let applied = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
-        for (index, binding) in document.bindings.iter().enumerate() {
-            let phases = &binding.matcher.phase;
-            let what = match binding.shadow {
-                // A shadow named by one profile is a single request's. A
-                // pair's binding names every phase of its plan or none, so
-                // its shadows by side are reached where its pair is decided.
-                Some(ShadowSpec::Profile(_))
-                    if !phases.is_empty() && !phases.contains(&Phase::Single) =>
-                {
-                    "a shadow outside the single phase"
-                }
-                _ => continue,
-            };
-            let path = format!("bindings[{index}].shadow");
-            return Err(SpecError::NotInBuild { path, what });
-        }
+        document.shadows_run()?;
         Ok(applied)
     }
 
@@ -482,6 +447,10 @@ impl RouterConfig {
         }
     }
 }
+
+/// Why the bindings of a gateway's document say the switch once.
+const ONE_DEFAULT_SET: &str =
+    "a gateway builds its workers with one default set of overload thresholds";
 
 /// Why the bindings of a gateway's document say the shed word once.
 const ONE_SHED_WORD: &str = "a gateway's routes read one shed word for the process";
@@ -612,8 +581,8 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 #[cfg(test)]
 mod tests {
     use smg_grand_central::{
-        document::{PlanName, PRESETS},
-        engine::{Candidate, Constraints, Filter, RequestFacts},
+        document::{OverloadSpec, PlanName, ShadowSpec, PRESETS},
+        engine::{Candidate, Constraints, Filter, Phase, RequestFacts},
     };
 
     use super::*;

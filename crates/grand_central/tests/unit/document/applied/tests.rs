@@ -15,7 +15,8 @@ use crate::tracking::dispatch_credit::DispatchCredit;
 use crate::{
     document::spec::{
         tests::{doc, spec_with_score, spec_with_view},
-        AffinitySource, OverloadSpec, ScoreSpec, ScoreStage, ViewListPositions, PRESETS,
+        AffinitySource, OverloadSpec, OverloadWord, ScoreSpec, ScoreStage, ViewListPositions,
+        PRESETS,
     },
     engine::{Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand},
     stages::Lifecycle,
@@ -1463,6 +1464,134 @@ fn a_document_says_its_bindings_shed_word_or_the_first_binding_that_differs() {
     let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
     let stock = OverloadSpec::default().shed_when_all_vetoed;
     assert_eq!(unbound.shed_word(), Ok(stock), "no binding");
+}
+
+/// The two words of a document's `overload` blocks that a host reads once
+/// for its process, in the block's own order: the switch, then the shed
+/// word, by the first binding's block or the block's defaults. One walk
+/// reads both and names the first binding that says another word than the
+/// first one does. So a binding that differs on the shed word alone, ahead
+/// of one that differs on the switch, is the one named: the two words'
+/// own walks asked in turn would name the later one. A binding that
+/// differs on both words is named by its switch. Each word's name is the
+/// block's field, as a document spells it.
+#[test]
+fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
+    let heads = [
+        r#"{"match":{"model":"chat/*"},"profile":"p""#,
+        r#"{"match":{"model":"code/*"},"profile":"p""#,
+        r#"{"profile":"p""#,
+    ];
+    let document = |blocks: [&str; 3]| {
+        let bindings = heads.iter().zip(blocks).map(|(head, block)| {
+            let block = match block {
+                "" => String::new(),
+                written => format!(r#","overload":{{{written}}}"#),
+            };
+            format!("{head}{block}}}")
+        });
+        let bindings: Vec<_> = bindings.collect();
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[{}]}}"#,
+            bindings.join(",")
+        ))
+    };
+    let (sheds, off) = (r#""shed_when_all_vetoed":true"#, r#""enabled":false"#);
+    let both = r#""enabled":false,"shed_when_all_vetoed":true"#;
+    let stock = OverloadSpec::default();
+    let stock = (stock.enabled, stock.shed_when_all_vetoed);
+    assert_eq!(stock, (true, false), "the block's defaults");
+    let (switch, shed) = (OverloadWord::Enabled, OverloadWord::ShedWhenAllVetoed);
+    assert_eq!(switch.name(), "enabled");
+    assert_eq!(shed.name(), "shed_when_all_vetoed");
+    let cases = [
+        (["", "", ""], Ok(stock)),
+        ([off, off, off], Ok((false, false))),
+        ([both, both, both], Ok((false, true))),
+        // The shed word alone ahead of the switch: the earlier is named.
+        (["", sheds, off], Err((1, shed, true))),
+        (["", off, sheds], Err((1, switch, false))),
+        // Both words in one binding: by its switch.
+        (["", "", both], Err((2, switch, false))),
+        ([both, "", sheds], Err((1, switch, true))),
+    ];
+    for (blocks, said) in cases {
+        let words = document(blocks).overload_words();
+        let words = words.map_err(|differs| (differs.at, differs.field, differs.word));
+        assert_eq!(words, said, "{blocks:?}");
+    }
+    let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
+    assert_eq!(unbound.overload_words(), Ok(stock), "no binding");
+}
+
+/// A shadow that one profile names stands outside the single phase where
+/// its binding's phase list is not empty and leaves `single` out. A host
+/// that asks a lone request at the `single` phase alone would load it and
+/// never run it, and [`PolicySpec::shadows_run`] refuses it for that host
+/// by the shadow's path. The crate's own check takes the document: the
+/// engine asks such a shadow at whichever phase a lone request is asked
+/// in. A shadow under no phase list, one under a list that holds `single`
+/// and a pair's shadows by side are no refusal.
+#[test]
+fn a_shadow_outside_the_single_phase_is_refused_for_a_host_of_single_alone() {
+    use crate::{
+        document::{ShadowSpec, SpecError},
+        engine::view::Phase,
+    };
+
+    // One model's single binding with a shadow, ahead of a pair's binding.
+    let pairs = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = pairs.expect("the presets of a pair");
+    let random = PolicySpec::preset("random").expect("a preset of this build");
+    document.profiles.extend(random.profiles);
+    let mut single = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.profiles.append(&mut single.profiles);
+    let mut ahead = single.bindings.pop().expect("the single binding");
+    ahead.matcher.model = "one-model".to_owned();
+    ahead.shadow = Some(ShadowSpec::Profile("random".to_owned()));
+    document.bindings.insert(0, ahead);
+    assert_eq!(document.shadows_run(), Ok(()), "under no phase list");
+    document.bindings[0].matcher.phase = vec![Phase::Single, Phase::Decode];
+    assert_eq!(document.shadows_run(), Ok(()), "a list that holds `single`");
+    let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
+    let pair = document.bindings.last_mut().expect("the pair's binding");
+    pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
+    assert_eq!(document.shadows_run(), Ok(()), "a pair's shadows by side");
+
+    document.bindings[0].matcher.phase = vec![Phase::Decode];
+    AppliedSpec::validate(&document).expect("the crate's check takes the document");
+    let refused = document
+        .shadows_run()
+        .expect_err("outside the single phase");
+    let path = "bindings[0].shadow".to_owned();
+    let what = "a shadow outside the single phase";
+    assert_eq!(refused, SpecError::NotInBuild { path, what });
+    let said = "bindings[0].shadow: a shadow outside the single phase is not in this build";
+    assert_eq!(refused.to_string(), said);
+
+    document.bindings[0].shadow = None;
+    assert_eq!(document.shadows_run(), Ok(()), "no shadow by one profile");
+}
+
+/// The view's boundaries that lie past the blocks a request is hashed to,
+/// ascending, as the view states them. A boundary is keyed by its whole
+/// blocks at the document's block size, and it is past where they are more
+/// than the view's hashes: with four hashes of 32 tokens, a boundary of
+/// 159 tokens holds four whole blocks and is not past, and one of 160
+/// holds five and is. A view whose boundaries all lie within names none.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_boundary_is_past_where_its_whole_blocks_are_more_than_the_views_hashes() {
+    let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
+    document.generation = 1;
+    document.view.block_size = Some(32);
+    document.view.max_block_hashes = 4;
+    document.view.boundaries = vec![64, 128, 159, 160, 4096];
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    assert_eq!(applied.boundaries_past_hashes(), [160, 4096]);
+    document.view.boundaries = vec![64, 128, 159];
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    assert_eq!(applied.boundaries_past_hashes(), [0_u32; 0]);
 }
 
 /// A validated generation carries its document's digest; the unbound
