@@ -378,15 +378,16 @@ impl Step3VLProcessor {
     }
 
     /// One image through the reference's steps under its checked `plan`: its
-    /// view's planes come back, its crops' planes and newline flags are
-    /// appended to the batch's `crops` and `newlines`.
+    /// view's planes are appended to the batch's `views`, its crops' planes
+    /// and newline flags to the batch's `crops` and `newlines`.
     fn process(
         &self,
         image: &DynamicImage,
         plan: CropPlan,
+        views: &mut Vec<f32>,
         crops: &mut Vec<f32>,
         newlines: &mut Vec<i64>,
-    ) -> Result<Vec<f32>, TransformError> {
+    ) -> Result<(), TransformError> {
         // An RGB8 input is borrowed in its own container, which may be longer
         // than its pixels: every read of its bytes below ends at them.
         let source: Cow<'_, RgbImage> = match image {
@@ -409,9 +410,7 @@ impl Step3VLProcessor {
                 plan.view.1,
             )?)
         };
-        let side = IMAGE_SIZE as usize;
-        let mut view_planes = scratch::take_f32_cap(3 * side * side);
-        self.normalized_square(&view, IMAGE_SIZE, &mut view_planes)?;
+        self.normalized_square(&view, IMAGE_SIZE, views)?;
 
         if let Some(grid) = plan.crops {
             let cut = if view.dimensions() == grid.source {
@@ -444,7 +443,7 @@ impl Step3VLProcessor {
                 }
             }
         }
-        Ok(view_planes)
+        Ok(())
     }
 }
 
@@ -471,9 +470,10 @@ impl VisionPreProcessor for Step3VLProcessor {
         let side = IMAGE_SIZE as usize;
         let view_len = 3 * side * side;
         let patch = PATCH_SIZE as usize;
-        // Every plan is checked, and the batch's crops buffer sized from
-        // them, before any pixel moves: a refused image costs nothing, and
-        // every crop's planes are written into the buffer once.
+        // Every plan is checked, and the batch's crops and views buffers
+        // sized from them, before any pixel moves: a refused image costs
+        // nothing, and every crop's and every view's planes are written into
+        // their buffer once.
         let plans = images
             .iter()
             .map(|image| self.checked_plan(image.width(), image.height()))
@@ -484,29 +484,20 @@ impl VisionPreProcessor for Step3VLProcessor {
         } else {
             scratch::take_f32_cap(total_crops * 3 * patch * patch)
         };
+        // The views of the whole batch stand back to back in one buffer: the
+        // storage a sent batch of this many images returned holds it.
+        let mut views = scratch::take_f32_cap(images.len() * view_len);
         let mut newlines = Vec::with_capacity(total_crops);
-        let mut views: Vec<Vec<f32>> = Vec::with_capacity(images.len());
         let mut counts = Vec::with_capacity(images.len());
         let mut features = Vec::with_capacity(images.len());
         let mut sizes = Vec::with_capacity(images.len());
         for (image, plan) in images.iter().zip(&plans) {
-            views.push(self.process(image, *plan, &mut crops, &mut newlines)?);
+            self.process(image, *plan, &mut views, &mut crops, &mut newlines)?;
             counts.push(plan.num_patches() as i64);
             features.push(plan.num_features());
             sizes.push((image.width(), image.height()));
         }
-        // One image's planes are the batch; several are copied back to back.
-        let data = if views.len() == 1 {
-            views.swap_remove(0)
-        } else {
-            let mut data = Vec::with_capacity(views.len() * view_len);
-            for view in views {
-                data.extend_from_slice(&view);
-                scratch::give_f32(view);
-            }
-            data
-        };
-        let encoder_input = Array4::from_shape_vec((images.len(), 3, side, side), data)
+        let encoder_input = Array4::from_shape_vec((images.len(), 3, side, side), views)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let model_specific = HashMap::from([
             (
@@ -838,9 +829,11 @@ mod tests {
     ) -> (Vec<f32>, Vec<f32>, Vec<i64>) {
         let (width, height) = (image.width(), image.height());
         let plan = processor.checked_plan(width, height).unwrap();
-        let (mut crops, mut newlines) = (Vec::new(), Vec::new());
-        let view = processor.process(image, plan, &mut crops, &mut newlines);
-        (view.unwrap(), crops, newlines)
+        let (mut view, mut crops, mut newlines) = (Vec::new(), Vec::new(), Vec::new());
+        processor
+            .process(image, plan, &mut view, &mut crops, &mut newlines)
+            .unwrap();
+        (view, crops, newlines)
     }
 
     /// A `width` x `height` image in a container seven bytes longer than its
