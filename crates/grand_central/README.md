@@ -135,6 +135,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - Register each worker with the `RegisterWorker` call on the control listener.
 - Ask for a worker with `Session` and `Decide` on the gateway listener.
 - The service checks a changed policy spec before it replaces the running one.
+- An SMG gateway under the service places its pair router's token count itself. [The service page](docs/service.md#a-gateway-that-calls-the-service) says why.
 
 [The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end. The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
 
@@ -181,7 +182,7 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request or a gRPC pair. The pair router's token count and a pair's later decode are not asked either. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription and a pair.
+- An SMG gateway that asks a standalone service for an encode request or a gRPC pair. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a pair and a pair's later decode.
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt.
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
 - A binding that lists labels (`match.labels`) under `pd-pair` or `epd` in any host. Under `single` the standalone service and the SMG gateway take the field, and so does a host whose stage catalog says that it holds labels.

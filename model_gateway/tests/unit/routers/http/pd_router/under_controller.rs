@@ -2,30 +2,28 @@
 //! for both workers of a pair ahead of the route's admission, and its
 //! decision places the pair on the gateway's own objects of the two. Where
 //! the controller is gone, the gateway's own engine decides the pair.
+//! Under a spec that picks the decode after its prefill, the route asks its
+//! controller for the pair's decode again behind the prefill's answer.
 //!
 //! The cases stand on the two targets that build the controller's client.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::{
-    net::SocketAddr,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::json;
 use smg_grand_central::{
     document::{DecodePick, PolicySpec},
-    engine::{fingerprint, Role},
+    engine::{fingerprint, Role, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{GatewayId, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
     worker_host::{Members, Objects},
 };
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use super::{
-    tests::{create_test_pd_router, spawn_recording_stub},
+    tests::{create_test_pd_router, spawn_recording_stub, spawn_stub},
     *,
 };
 use crate::{
@@ -53,10 +51,10 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-/// Tells the controller a worker of `role` at `url` that serves [`MODEL`],
-/// made ready there as a registration makes one.
-fn tell_worker(holder: &Objects<Members>, store: &Arc<MemoryStore>, url: &str, role: Role) {
-    let stated = WorkerFacts {
+/// What the controller is told of a worker of `role` at `url` that serves
+/// [`MODEL`].
+fn facts(url: &str, role: Role) -> WorkerFacts {
+    WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
         incarnation: 1,
@@ -68,13 +66,39 @@ fn tell_worker(holder: &Objects<Members>, store: &Arc<MemoryStore>, url: &str, r
             ..HealthPolicy::default()
         },
         ..WorkerFacts::default()
-    };
+    }
+}
+
+/// [`facts`] of a worker of the runtime whose prefill hands its cache to
+/// its decode: the pair route sends such a pair's two sides one behind the
+/// other. The prefill states its connector, as a registration's label
+/// states one.
+fn handoff_facts(url: &str, role: Role) -> WorkerFacts {
+    let mut stated = facts(url, role);
+    stated.engine_kind = "vllm".to_owned();
+    if matches!(role, Role::Prefill) {
+        let connector = ("kv_connector".to_owned(), "NixlConnector".to_owned());
+        stated.labels.extend([connector]);
+    }
+    stated
+}
+
+/// Tells the controller the worker `stated`, made ready there as a
+/// registration makes one, and answers the id of the row it keeps of it.
+fn tell(holder: &Objects<Members>, store: &Arc<MemoryStore>, stated: WorkerFacts) -> WorkerId {
     let id = holder
         .upsert(store, stated, Registrant::Control)
         .expect("the controller's store takes the row")
         .id();
     let revision = holder.read_row(id).expect("the row stands").revision;
     holder.connect_row(store, id, revision);
+    id
+}
+
+/// Tells the controller a worker of `role` at `url` that serves [`MODEL`],
+/// made ready there as a registration makes one.
+fn tell_worker(holder: &Objects<Members>, store: &Arc<MemoryStore>, url: &str, role: Role) {
+    tell(holder, store, facts(url, role));
 }
 
 /// Registers at the gateway alone a ready worker of `role` at `url` that
@@ -222,20 +246,32 @@ async fn controllers_pair_of(
     let stated = placement::Stated::nothing;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let selection = router.select_pd_pair_with_admission(MODEL, inputs, None, stated, own_id);
-    let mut selection = std::pin::pin!(selection);
-    // A selection counts where its future is polled: every poll runs under
-    // the case's own recorder.
-    let selected = std::future::poll_fn(|context| {
-        let poll = || std::future::Future::poll(selection.as_mut(), context);
-        ::metrics::with_local_recorder(&recorder, poll)
+    let ((_, decode), guards) = counted_under(&recorder, selection).await.ok()?;
+    by_controller(&recorder).then_some((decode, guards))
+}
+
+/// `served`, with every poll of it run under `recorder`, the case's own: a
+/// selection counts where its future is polled.
+async fn counted_under<T>(
+    recorder: &metrics_exporter_prometheus::PrometheusRecorder,
+    served: impl std::future::Future<Output = T>,
+) -> T {
+    let mut served = std::pin::pin!(served);
+    let polled = std::future::poll_fn(|context| {
+        let poll = || std::future::Future::poll(served.as_mut(), context);
+        ::metrics::with_local_recorder(recorder, poll)
     });
-    let ((_, decode), guards) = selected.await.ok()?;
+    polled.await
+}
+
+/// Whether a selection counted under `recorder` was the controller's: the
+/// selection series counts it under the policy value `controller`.
+fn by_controller(recorder: &metrics_exporter_prometheus::PrometheusRecorder) -> bool {
     let counted = recorder.handle().render();
     let mut selections = counted
         .lines()
         .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    let by_controller = selections.any(|line| line.contains("policy=\"controller\""));
-    by_controller.then_some((decode, guards))
+    selections.any(|line| line.contains("policy=\"controller\""))
 }
 
 /// The URL of the decode of one pair the controller placed
@@ -262,6 +298,11 @@ async fn placed_by_the_controller(router: &PDRouter, booked: impl Fn() -> usize)
 /// The status of one chat request of [`MODEL`] through the pair route,
 /// its answer read whole.
 async fn one_chat(router: &PDRouter) -> StatusCode {
+    chat_under(router, None).await
+}
+
+/// [`one_chat`] under `headers`.
+async fn chat_under(router: &PDRouter, headers: Option<&HeaderMap>) -> StatusCode {
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
         "model": MODEL,
@@ -270,12 +311,136 @@ async fn one_chat(router: &PDRouter) -> StatusCode {
     }))
     .expect("a chat request");
     let response = router
-        .route_chat(None, &tenant, Arc::new(chat), MODEL)
+        .route_chat(headers, &tenant, Arc::new(chat), MODEL)
         .await;
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     drop(body.expect("the decode's answer"));
     status
+}
+
+/// A pair's spec that picks the decode after its prefill: a pair under it
+/// states its later decode.
+fn later_decode() -> PolicySpec {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = document.expect("the pair presets");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document
+}
+
+/// Waits until the gateway's own engine holds its controller's spec that
+/// picks the decode after its prefill: the push has come.
+async fn later_in_force(app: &AppContext) {
+    let engine = app.policy_registry.engine().expect("the engine runs");
+    let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
+    until("the controller's spec in force", later).await;
+}
+
+/// The gateway's side of its controller, as the pair route's attempt reads
+/// it for a decode it asks again.
+fn asking(router: &PDRouter) -> placement::Asking {
+    let own = placement::OwnPlacer(router.policy_registry.engine());
+    match own.decider(&router.policy_registry) {
+        placement::Decider::Controller(asking) => asking,
+        placement::Decider::Here(_) => panic!("the gateway is under a controller"),
+    }
+}
+
+/// A reader of what the controller keeps of this gateway's pairs, by the
+/// controller's public names alone: the leases its store holds on file for
+/// the gateway, and its own count on each of its worker objects, which
+/// those leases step. A side that is issued or dispatched books one on its
+/// worker, a decode that stands chosen books none, and a side's end or its
+/// release gives the count back.
+///
+/// What it does not see: a release by its name, the order of two words it
+/// reads at one stop, and a side's dispatch on the worker the side was
+/// issued on. No public name hands a case a lease's id. A dispatch that
+/// names another target of the side's pick moves the count to that target,
+/// and that it sees. The crate's own cases hold the rest at the link
+/// (`tests/unit/engine/in_process/place/tests/asked.rs` of the crate):
+///
+/// - `a_pairs_decode_side_asks_its_decode_in_two_halves`: the prefill's
+///   end waits across the halves and is said behind the decode the call
+///   took, then the decode's send with its target, and the release of a
+///   pick none of whose decodes holds, by its name.
+/// - `the_sides_of_a_later_decode_hold_the_prefills_end_for_the_decodes_send`
+///   and `a_side_its_call_gave_up_holds_its_prefills_end_to_its_send_alone`:
+///   the order where the call took no decode.
+struct ControllersRecord {
+    store: Arc<MemoryStore>,
+    holder: Arc<Objects<Members>>,
+    gateway: GatewayId,
+}
+
+impl ControllersRecord {
+    /// The reader of `gateway`'s pairs at the controller whose store and
+    /// holder of worker objects these are.
+    fn of(store: &Arc<MemoryStore>, holder: &Arc<Objects<Members>>, gateway: GatewayId) -> Self {
+        Self {
+            store: Arc::clone(store),
+            holder: Arc::clone(holder),
+            gateway,
+        }
+    }
+
+    /// The gateway's leases that stand on the controller's file.
+    fn on_file(&self) -> usize {
+        self.store.live(self.gateway)
+    }
+
+    /// The controller's own count on its object of the worker `row`.
+    fn counts(&self, row: WorkerId) -> usize {
+        let object = self.holder.object(row);
+        let object = object.expect("the controller holds the row's object");
+        let worker = self.holder.registry().get(&object);
+        worker.expect("the object stands").load()
+    }
+}
+
+/// What a prefill of the handoff kind answers: the handoff its decode side
+/// carries.
+const HANDOFF: &str =
+    r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
+
+/// What a decode answers.
+const DECODED: &str = r#"{"choices":[]}"#;
+
+/// The routing key a case's requests of one session state.
+const SESSION: &str = "session-7";
+
+/// A worker's server that holds each chat request until the case lets it
+/// go, and answers every other request at once: a controller's load monitor
+/// asks its workers too.
+struct HeldChats {
+    url: String,
+    reached: Arc<Notify>,
+    answers: Arc<Notify>,
+}
+
+/// A [`HeldChats`] that answers `reply` as JSON.
+async fn held_chats(reply: &'static str) -> HeldChats {
+    let reply: Value = serde_json::from_str(reply).expect("a JSON reply");
+    let reached = Arc::new(Notify::new());
+    let answers = Arc::new(Notify::new());
+    let held = (Arc::clone(&reached), Arc::clone(&answers), reply);
+    let chat = axum::routing::post(move || {
+        let (reached, answers, reply) = held.clone();
+        async move {
+            reached.notify_one();
+            answers.notified().await;
+            axum::Json(reply)
+        }
+    });
+    let other = axum::routing::any(|| async { axum::Json(json!({})) });
+    let app = axum::Router::new()
+        .route(ChatCompletionRequest::ROUTE, chat)
+        .fallback(other);
+    HeldChats {
+        url: spawn_stub(app).await,
+        reached,
+        answers,
+    }
 }
 
 /// A gateway under a controller asks it for a pair's two workers, ahead of
@@ -486,21 +651,260 @@ async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
     served.expect("the controller stops clean");
 }
 
-/// A controller's pair under a spec that picks the decode after its
-/// prefill. The pair states its later decode, so the controller's answer
-/// comes under the prefill's lease alone and the pair's decode stands
-/// chosen. The route asks the controller for no decode again: its ask behind
-/// the prefill's answer is the gateway's own engine's call, which states the
-/// request again and is refused a placement its controller made. So the
-/// decode the controller named stands, though the gateway holds a second
-/// decode its controller was never told, and a request through the pair
-/// route is answered.
+/// The controller hears the release of a decode call's answer that is not
+/// placed. A controller's pair under a spec that picks the decode after its
+/// prefill, its prefill's send said: the first half of the route's call is
+/// awaited and its answer held. The controller issued the decode's side by
+/// it, and counts the request on that decode. The second half then runs
+/// under a rule of the route that takes no decode. None of the answer's
+/// decodes holds, so the answer is given up: the controller's count on the
+/// decode is back at none, while the pair's lease stands on its file with
+/// its prefill booked. The first decision's decode stands at the gateway.
+///
+/// A call that reaches the controller ahead of its prefill's dispatch
+/// report is refused, and one whose answer comes late is given up. Such a
+/// call issued nothing: its pair is let go and the next one asked.
 #[tokio::test]
-async fn a_controllers_pair_keeps_its_decode_under_a_spec_that_picks_it_after_the_prefill() {
-    let document = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = document.expect("the pair presets");
-    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    let (controller, [address, _], _file) = controller_holding(&document).await;
+async fn the_controller_hears_the_release_of_a_decode_calls_answer_that_is_not_placed() {
+    let (controller, [address, control], _file) = controller_holding(&later_decode()).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let (decode, _) = spawn_recording_stub("{}").await;
+        let prefill_row = tell(&holder, &store, facts(&prefill, Role::Prefill));
+        let decode_row = tell(&holder, &store, facts(&decode, Role::Decode));
+        let (app, router) = gateway_following(address).await;
+        later_in_force(&app).await;
+        let record = ControllersRecord::of(&store, &holder, gateway_at(control).await);
+        // The leases on the controller's file, and its counts on the
+        // prefill and on the decode.
+        let read = || {
+            let counted = (record.counts(prefill_row), record.counts(decode_row));
+            (record.on_file(), counted)
+        };
+        let asking = asking(&router);
+        let pairs = || router.pd_pairs(MODEL);
+        let takes_none = |_: &dyn Worker| false;
+
+        let released = tokio::time::timeout(WITHIN, async {
+            loop {
+                until("the controller's file to stand empty", || {
+                    read() == (0, (0, 0))
+                })
+                .await;
+                let Some((_, guards)) = controllers_pair(&router).await else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let _sent = guards.prefill.sent();
+                let ask = |first: &Placed| {
+                    let inputs = PlacementInputs::default();
+                    PDRouter::ask_decode_again(
+                        &asking,
+                        router.decode_call(MODEL, &pairs, inputs),
+                        None,
+                        first,
+                    )
+                };
+                let wait = guards.decode.asked(&ask);
+                let answer = wait.expect("the decode stands chosen").await;
+                if read() != (1, (1, 1)) {
+                    continue;
+                }
+                let place = |first: &Placed, ahead: WorkerLoadGuard, answer| {
+                    let inputs = PlacementInputs {
+                        candidate_filter: Some(&takes_none),
+                        ..PlacementInputs::default()
+                    };
+                    asking.decode_placed(
+                        router.decode_call(MODEL, &pairs, inputs),
+                        first,
+                        ahead,
+                        false,
+                        answer,
+                    )
+                };
+                let stands = guards.decode.placed(&place, answer);
+                assert_eq!(stands.worker().url(), decode, "the first decode stands");
+                until("the release of what the answer issued", || {
+                    read() == (1, (1, 0))
+                })
+                .await;
+                break;
+            }
+        });
+        released
+            .await
+            .expect("the controller answers a decode call");
+        until("the pair let go to leave the controller's file", || {
+            read() == (0, (0, 0))
+        })
+        .await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The controller hears the words of a pair whose decode moves behind its
+/// prefill, through the pair route. Under a spec that picks the decode
+/// after its prefill the route asks its controller for the decode again
+/// behind the prefill's answer. A picker that takes turns is not asked a
+/// second time for one request: the controller answers the decode it named
+/// first, with the other decode behind it as its alternate. Here the
+/// gateway's own object of that first decode stops being ready while the
+/// prefill runs. So the second half takes the alternate, and the request
+/// goes there. The servers hold their answers, and the controller's record
+/// is read at two stops and at the end:
+///
+/// - At the prefill's stop the pair's lease stands on the controller's
+///   file with the prefill booked and no decode: the decode stands chosen.
+/// - At the decode's stop the controller counts the request on the decode
+///   it went to, on the first decode not, and on the prefill no more. It
+///   issued the decode's side by the call, which it takes under a
+///   dispatched prefill alone: so it had heard the prefill's send. It
+///   booked that side on the first decode, and the decode's send names the
+///   alternate: the count stands there once the controller has heard that
+///   send. It heard the prefill's end with the decode's side live: the
+///   sides say that end behind the decode the call took. The gateway's own
+///   guard counts the decode the request went to, under the routing key it
+///   counted the first one under, and the first one no more.
+/// - At the end nothing stands: the controller heard the decode's end.
+///
+/// The record tells no order between the prefill's end and the decode's
+/// send: no stop stands between the two on the route
+/// ([`ControllersRecord`] names the crate's case that holds it). A pair
+/// the gateway's own engine placed behind a late answer, and one whose
+/// call took no decode, are let through and the next request asked.
+#[tokio::test]
+async fn the_controller_hears_the_words_of_a_decode_that_moves_behind_its_prefill() {
+    let (controller, [address, control], _file) = controller_holding(&later_decode()).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let prefill = held_chats(HANDOFF).await;
+        let decodes = [held_chats(DECODED).await, held_chats(DECODED).await];
+        let prefill_row = tell(&holder, &store, handoff_facts(&prefill.url, Role::Prefill));
+        let rows = [&decodes[0], &decodes[1]]
+            .map(|decode| tell(&holder, &store, handoff_facts(&decode.url, Role::Decode)));
+        let (app, router) = gateway_following(address).await;
+        later_in_force(&app).await;
+        let record = ControllersRecord::of(&store, &holder, gateway_at(control).await);
+        // The leases on the controller's file, and its counts on the
+        // prefill and on each decode.
+        let read = || {
+            let counted = (
+                record.counts(prefill_row),
+                rows.map(|row| record.counts(row)),
+            );
+            (record.on_file(), counted)
+        };
+        // The gateway's own objects of the two decodes, which its guards
+        // count.
+        let own = [&decodes[0], &decodes[1]].map(|decode| {
+            let own = router.worker_registry.get_by_url(&decode.url);
+            own.expect("the gateway follows the decode")
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-routing-key", HeaderValue::from_static(SESSION));
+
+        let moved = tokio::time::timeout(WITHIN, async {
+            loop {
+                until("the controller's file to stand empty", || {
+                    read() == (0, (0, [0, 0]))
+                })
+                .await;
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let stops = async {
+                    prefill.reached.notified().await;
+                    let controllers = by_controller(&recorder);
+                    let at_prefill = read();
+                    // The decode the selection named is counted from then on.
+                    let counted = [own[0].load(), own[1].load()];
+                    assert!(
+                        matches!(counted, [1, 0] | [0, 1]),
+                        "one decode: {counted:?}"
+                    );
+                    let first = counted[1];
+                    // That decode stops being ready at the gateway alone:
+                    // its controller still names it first.
+                    own[first].set_status(WorkerStatus::NotReady);
+                    prefill.answers.notify_one();
+                    let went = tokio::select! {
+                        () = decodes[0].reached.notified() => 0,
+                        () = decodes[1].reached.notified() => 1,
+                    };
+                    let moved = controllers && went != first;
+                    if moved {
+                        assert_eq!(at_prefill, (1, (1, [0, 0])), "at the prefill's stop");
+                        let mut booked = [0, 0];
+                        booked[went] = 1;
+                        until("the decode's send and the prefill's end", || {
+                            read() == (1, (0, booked))
+                        })
+                        .await;
+                        let counted = [own[0].load(), own[1].load()];
+                        assert_eq!(counted, booked, "the gateway counts the decode taken");
+                        let keyed = [&own[0], &own[1]].map(|own| own.routing_key_inflight(SESSION));
+                        assert_eq!(keyed, booked, "under the key of the first decode's count");
+                    }
+                    decodes[went].answers.notify_one();
+                    own[first].set_status(WorkerStatus::Ready);
+                    moved
+                };
+                let chat = counted_under(&recorder, chat_under(&router, Some(&headers)));
+                tokio::pin!(chat, stops);
+                let moved = tokio::select! {
+                    biased;
+                    moved = &mut stops => moved,
+                    status = &mut chat => panic!("the chat ended ahead of its stops: {status}"),
+                };
+                assert_eq!(chat.await, StatusCode::OK);
+                if moved {
+                    break;
+                }
+            }
+        });
+        moved
+            .await
+            .expect("a decode moves to the alternate its controller named");
+        until("the decode's end to leave the controller's file", || {
+            read() == (0, (0, [0, 0]))
+        })
+        .await;
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// An answer the second half places keeps what it issued. A controller's
+/// pair under a spec that picks the decode after its prefill states its
+/// later decode, so the controller's answer comes under the prefill's
+/// lease alone and the pair's decode stands chosen. Behind the prefill's
+/// send the route's call goes to the controller in its two halves. The
+/// controller knows one decode and names it again, so the first decode
+/// stands, and the controller counts the request on it from the call on:
+/// through the second half and the decode's send, to the pair's end. The
+/// gateway holds a second decode its controller was never told, and no
+/// call takes it.
+#[tokio::test]
+async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_prefill() {
+    let (controller, [address, control], _file) = controller_holding(&later_decode()).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -513,50 +917,221 @@ async fn a_controllers_pair_keeps_its_decode_under_a_spec_that_picks_it_after_th
         let (prefill, _) = spawn_recording_stub("{}").await;
         let (decode, _) = spawn_recording_stub("{}").await;
         tell_worker(&holder, &store, &prefill, Role::Prefill);
-        tell_worker(&holder, &store, &decode, Role::Decode);
+        let decode_row = tell(&holder, &store, facts(&decode, Role::Decode));
         let (app, router) = gateway_following(address).await;
-        // A pair states its later decode under the spec in force on the
-        // gateway's own engine: its controller's, once the push has come.
-        let engine = app.policy_registry.engine().expect("the engine runs");
-        let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
-        until("the controller's spec in force", later).await;
+        later_in_force(&app).await;
+        let record = ControllersRecord::of(&store, &holder, gateway_at(control).await);
+        let read = || (record.on_file(), record.counts(decode_row));
         let (alone, _) = spawn_recording_stub("{}").await;
         hold_here(&router, &alone, WorkerType::Decode);
+        let asking = asking(&router);
+        let pairs = || router.pd_pairs(MODEL);
+        let ask = |first: &Placed| {
+            let inputs = PlacementInputs::default();
+            PDRouter::ask_decode_again(
+                &asking,
+                router.decode_call(MODEL, &pairs, inputs),
+                None,
+                first,
+            )
+        };
+        let place = |first: &Placed, ahead: WorkerLoadGuard, answer| {
+            let inputs = PlacementInputs::default();
+            asking.decode_placed(
+                router.decode_call(MODEL, &pairs, inputs),
+                first,
+                ahead,
+                false,
+                answer,
+            )
+        };
 
-        // Four pairs the controller places, each asked its decode again as
-        // the route's dispatch asks it behind the prefill's answer. A
-        // selection whose answer came late is the gateway's own, and is
+        // Four pairs whose call the controller answered with a decode. A
+        // selection whose answer came late is the gateway's own, and a call
+        // that issued nothing leaves its decode as first decided: both are
         // passed over.
         let kept = tokio::time::timeout(WITHIN, async {
             let mut placed = 0;
             while placed < 4 {
+                until("the controller's file to stand empty", || read() == (0, 0)).await;
                 let Some((named, guards)) = controllers_pair(&router).await else {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 };
                 assert_eq!(named.url(), decode, "the decode the controller knows");
-                // The route reads the pair index again where it states the
-                // request again, which it does for a chosen decode alone.
-                let stated_again = AtomicBool::new(false);
-                let ask = |first: &Placed, ahead: WorkerLoadGuard| {
-                    let pairs = || {
-                        stated_again.store(true, Ordering::SeqCst);
-                        router.pd_pairs(MODEL)
-                    };
-                    router.decode_again(MODEL, &pairs, PlacementInputs::default(), first, ahead)
-                };
-                let asked = guards.decode.again(&ask);
-                assert!(
-                    stated_again.load(Ordering::SeqCst),
-                    "the decode stands chosen"
-                );
-                assert_eq!(asked.worker().url(), decode, "the first decode stands");
+                let _sent = guards.prefill.sent();
+                let wait = guards.decode.asked(&ask);
+                let answer = wait.expect("the decode stands chosen").await;
+                if read() != (1, 1) {
+                    continue;
+                }
+                let again = guards.decode.placed(&place, answer);
+                assert_eq!(again.worker().url(), decode, "the decode named again");
+                assert_eq!(read(), (1, 1), "the answer placed keeps its issue");
+                let (_, _guard) = again.sent();
+                assert_eq!(read(), (1, 1), "the decode's send books nothing more");
                 placed += 1;
             }
         });
-        kept.await.expect("the controller places the pair");
+        kept.await
+            .expect("the controller names the pair's decode again");
+        until("the pairs' ends to leave the controller's file", || {
+            read() == (0, 0)
+        })
+        .await;
         assert_eq!(one_chat(&router).await, StatusCode::OK);
 
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A pair the gateway's own engine placed under a controller goes the same
+/// road: the call's first half asks nothing, and its second half is the
+/// gateway's own engine's call. Here the controller is gone. The session
+/// ended, so nothing is asked, and the gateway's own engine decides the
+/// pair under the spec its controller pushed. The decode it named stops
+/// being ready while the prefill runs, and the request goes to the other
+/// decode behind the prefill's answer, which is counted for it.
+#[tokio::test]
+async fn a_pair_the_gateways_own_engine_placed_under_a_controller_is_asked_of_that_engine() {
+    let (controller, [address, _], _file) = controller_holding(&later_decode()).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let prefill = held_chats(HANDOFF).await;
+        let decodes = [held_chats(DECODED).await, held_chats(DECODED).await];
+        tell(&holder, &store, handoff_facts(&prefill.url, Role::Prefill));
+        for decode in &decodes {
+            tell(&holder, &store, handoff_facts(&decode.url, Role::Decode));
+        }
+        let (app, router) = gateway_following(address).await;
+        later_in_force(&app).await;
+        let own = [&decodes[0], &decodes[1]].map(|decode| {
+            let own = router.worker_registry.get_by_url(&decode.url);
+            own.expect("the gateway follows the decode")
+        });
+
+        stop.send(()).expect("the controller still serves");
+        until("the session's end", || !stands(&app)).await;
+        let stops = async {
+            prefill.reached.notified().await;
+            // The decode the selection named is counted from then on.
+            let first = usize::from(own[1].load() == 1);
+            own[first].set_status(WorkerStatus::NotReady);
+            prefill.answers.notify_one();
+            let went = tokio::select! {
+                () = decodes[0].reached.notified() => 0,
+                () = decodes[1].reached.notified() => 1,
+            };
+            assert_ne!(
+                went, first,
+                "the gateway's own engine names the other decode"
+            );
+            let mut booked = [0, 0];
+            booked[went] = 1;
+            assert_eq!([own[0].load(), own[1].load()], booked);
+            decodes[went].answers.notify_one();
+        };
+        let (status, ()) = tokio::join!(one_chat(&router), stops);
+        assert_eq!(status, StatusCode::OK);
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// Two pairs of one session ask their decodes again at once, each under its
+/// body's own id. The route's attempt holds the one key it derived of the
+/// two ids, and the link takes one ask an id at a time: under the shared
+/// key the second call would not leave, and its decode would stand as
+/// first decided. The route's call states the body's own id on its frame,
+/// as the pair's ask does. Both calls leave, and the controller counts
+/// both requests on the decode it names.
+#[tokio::test]
+async fn two_pairs_of_one_session_at_once_each_ask_their_decode_under_their_own_id() {
+    let (controller, [address, control], _file) = controller_holding(&later_decode()).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let (decode, _) = spawn_recording_stub("{}").await;
+        tell_worker(&holder, &store, &prefill, Role::Prefill);
+        let decode_row = tell(&holder, &store, facts(&decode, Role::Decode));
+        let (app, router) = gateway_following(address).await;
+        later_in_force(&app).await;
+        let record = ControllersRecord::of(&store, &holder, gateway_at(control).await);
+        let read = || (record.on_file(), record.counts(decode_row));
+        let asking = asking(&router);
+        let pairs = || router.pd_pairs(MODEL);
+        // What the route's attempt states of both requests: the key it
+        // derived of their ids, which end in a turn's suffix.
+        let inputs = PlacementInputs {
+            rid_key: Some("session-7"),
+            rid: Some("session-7"),
+            ..PlacementInputs::default()
+        };
+        // One join polls the second call while the first waits for its
+        // answer, so both frames are out before either answer is read. A
+        // pair whose first answer came late is the gateway's own, and a
+        // call that came ahead of its prefill's dispatch report is refused:
+        // two more pairs are asked, under the next two turns.
+        let both = tokio::time::timeout(WITHIN, async {
+            let mut turn = 0;
+            loop {
+                until("the controller's file to stand empty", || read() == (0, 0)).await;
+                let ids = [turn + 1, turn + 2].map(|turn| format!("session-7_t{turn}"));
+                turn += 2;
+                let own = |id: &String| {
+                    let id = id.clone();
+                    move || Some(id)
+                };
+                let first = controllers_pair_of(&router, inputs, own(&ids[0]));
+                let second = controllers_pair_of(&router, inputs, own(&ids[1]));
+                let (Some((_, first)), Some((_, second))) = tokio::join!(first, second) else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let _sent = (first.prefill.sent(), second.prefill.sent());
+                let ask = |id: &str, decode: &Placed| {
+                    PDRouter::ask_decode_again(
+                        &asking,
+                        router.decode_call(MODEL, &pairs, inputs),
+                        Some(id),
+                        decode,
+                    )
+                };
+                let (ask_first, ask_second) = (
+                    |decode: &Placed| ask(&ids[0], decode),
+                    |decode: &Placed| ask(&ids[1], decode),
+                );
+                let waits = (
+                    first.decode.asked(&ask_first),
+                    second.decode.asked(&ask_second),
+                );
+                let (Some(first_wait), Some(second_wait)) = waits else {
+                    panic!("each decode stands chosen");
+                };
+                let _answers = tokio::join!(first_wait, second_wait);
+                if read() == (2, 2) {
+                    break;
+                }
+            }
+        });
+        both.await
+            .expect("each pair of the session asks its decode under its own id");
         stop.send(()).expect("the controller still serves");
     };
     let (served, ()) = tokio::join!(served, gateway);
