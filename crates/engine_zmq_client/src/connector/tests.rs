@@ -488,6 +488,56 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert_eq!(load.num_waiting, 5);
 }
 
+/// A load reader that handed the client a signal is told of every write it
+/// reads: the dispatch, a stats-only step report (no output any request
+/// stream would see) and the release of a dropped request.
+#[tokio::test]
+async fn a_load_signal_is_told_of_dispatches_step_reports_and_releases() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let told = |seen: u64| {
+        let signal = signal.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), signal.changed(seen))
+                .await
+                .expect("the signal is told");
+        }
+    };
+
+    let seen = signal.version();
+    let stream = client
+        .submit(EngineCoreRequest {
+            request_id: "r".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(signal.version() > seen, "the dispatch is told");
+    engine.recv_request().await.unwrap();
+
+    let seen = signal.version();
+    let step = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&step).unwrap())])
+        .await
+        .unwrap();
+    told(seen).await;
+    assert_eq!(client.engine_load(0).expect("load recorded").num_waiting, 2);
+
+    let seen = signal.version();
+    drop(stream);
+    told(seen).await;
+}
+
 #[tokio::test]
 async fn unpinned_requests_prefer_the_least_loaded_engine() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;

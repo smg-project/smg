@@ -1606,8 +1606,11 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
         if !request.into_inner().loads_only {
             return Err(Status::unimplemented("encoder has no KV cache events"));
         }
+        // The admission ledger bumps no load signal: the records are read
+        // every load tick.
         Ok(Response::new(crate::load_stream::load_records(
             Arc::new(self.clone()),
+            None,
             Default::default(),
         )))
     }

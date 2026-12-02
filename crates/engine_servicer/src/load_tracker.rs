@@ -49,6 +49,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine_zmq_client::LoadSignal;
+
 use crate::servicer::WireState;
 
 /// How far back streamed tokens count toward the throughput.
@@ -194,25 +196,34 @@ struct Inner {
 }
 
 /// Per-servicer load bookkeeping, kept per rank; every method is cheap and
-/// lock-scoped.
+/// lock-scoped, and every write bumps the load signal after it.
 pub(crate) struct LoadTracker {
     inner: Mutex<Inner>,
     /// Where the servicer-clock prefill samples count their seconds from
     /// ([`Self::prefill_observed`]): one axis per tracker, so a rank's
     /// intervals union on it.
     epoch: Instant,
+    /// Bumped after every write here: the records-only stream reads the
+    /// figures when they may have moved, not on a timer.
+    signal: LoadSignal,
 }
 
 impl Default for LoadTracker {
     fn default() -> Self {
-        Self {
-            inner: Mutex::default(),
-            epoch: Instant::now(),
-        }
+        Self::new(LoadSignal::default())
     }
 }
 
 impl LoadTracker {
+    /// A tracker whose writes bump `signal`.
+    pub(crate) fn new(signal: LoadSignal) -> Self {
+        Self {
+            inner: Mutex::default(),
+            epoch: Instant::now(),
+            signal,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -225,6 +236,7 @@ impl LoadTracker {
             prompt_tokens,
             rank,
         });
+        self.signal.bump();
     }
 
     /// `rank`'s first output for a request: it has started, and its prompt
@@ -239,6 +251,8 @@ impl LoadTracker {
         let mut inner = self.lock();
         drop_pending(&mut inner, request_id);
         if prompt_tokens == 0 {
+            drop(inner);
+            self.signal.bump();
             return;
         }
         let sample = (
@@ -255,6 +269,8 @@ impl LoadTracker {
                 rank.cached_sum -= cached;
             }
         }
+        drop(inner);
+        self.signal.bump();
     }
 
     /// Record an actual prefill computation, using one engine clock for both
@@ -297,6 +313,13 @@ impl LoadTracker {
         {
             return;
         }
+        self.retain_prefill(rank, tokens, start, end, now);
+        self.signal.bump();
+    }
+
+    /// The sample of [`Self::prefill_computed_at`], merged or opening the
+    /// next entry.
+    fn retain_prefill(&self, rank: i32, tokens: u32, start: f64, end: f64, now: Instant) {
         let mut inner = self.lock();
         let figures = inner.ranks.entry(rank).or_default();
         if let Some(entry) = figures.prefills.back_mut() {
@@ -334,11 +357,17 @@ impl LoadTracker {
         rank.generated.push_back((at, u64::from(tokens)));
         rank.generated_sum += u64::from(tokens);
         rank.trim(at);
+        drop(inner);
+        self.signal.bump();
     }
 
-    /// A request ended (or was aborted) without the engine starting it.
+    /// A request's stream ended: out of the queue if the engine never started
+    /// it. Bumps whether or not it was queued: a stream ends with its engine
+    /// request, and an engine that failed every request at once (a lost
+    /// link) moved its own figures without a batch.
     pub(crate) fn finished(&self, request_id: &str) {
         drop_pending(&mut self.lock(), request_id);
+        self.signal.bump();
     }
 
     /// `rank`'s estimate now, given the engine's own count of that rank's

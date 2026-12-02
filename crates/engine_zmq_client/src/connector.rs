@@ -20,7 +20,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -39,6 +39,7 @@ use zeromq::{RouterSendHalf, SocketRecv};
 use crate::{
     codec::{FrameStr, OpaqueValue},
     error::{Error, Result},
+    load_signal::LoadSignal,
     protocol::{
         kv_transfer::KvTransferStats, sglang::SglangProtocol, tokenspeed::TokenSpeedProtocol,
         trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch, EngineLoad, EngineOutput,
@@ -696,6 +697,9 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
+    /// Told at every write that may move the figures a load reader reads
+    /// ([`Client::signal_loads`]); unset until a reader hands one over.
+    load_signal: OnceLock<LoadSignal>,
 }
 
 impl<P: EngineProtocol> ClientInner<P> {
@@ -799,6 +803,14 @@ impl<P: EngineProtocol> ClientInner<P> {
             .store(self.clock_ms().max(1), Ordering::Relaxed);
     }
 
+    /// A rank's load, the in-flight registry or the engine's silence may have
+    /// moved: tell the load signal, when a reader handed one over.
+    fn loads_moved(&self) {
+        if let Some(signal) = self.load_signal.get() {
+            signal.bump();
+        }
+    }
+
     /// Retire in-flight request ids from a rank. Idempotent: an id already
     /// retired by a racing path is simply absent.
     ///
@@ -826,6 +838,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                 load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
             }
         }
+        drop(routing);
+        self.loads_moved();
     }
 
     /// Retire one request from the rank named by `engine_id`, if it has one.
@@ -1380,6 +1394,7 @@ impl<P: EngineProtocol> Client<P> {
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
             kv_transfer_wanted: AtomicBool::new(false),
+            load_signal: OnceLock::new(),
         });
 
         // The input monitor was opened when the frontend bound the input
@@ -1663,6 +1678,7 @@ impl<P: EngineProtocol> Client<P> {
     /// client told nothing is classified by what its wire shows.
     pub fn note_reports_steps(&self) {
         self.inner.steps_reported.store(true, Ordering::Relaxed);
+        self.inner.loads_moved();
     }
 
     /// Keep the KV-transfer samples the engines report from now on, for
@@ -1672,6 +1688,17 @@ impl<P: EngineProtocol> Client<P> {
     /// behind the routing lock of a client nobody drains.
     pub fn keep_kv_transfer(&self) {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Tell `signal` at every write that may move the figures a load reader
+    /// reads here ([`Self::engine_load`], [`Self::output_silence`],
+    /// [`Self::reports_steps`], [`Self::prefill_pending_tokens`]): a request
+    /// handed to an engine, every batch routed, a request released, a sign of
+    /// progress. A reader that pushes those figures (the servicer's load
+    /// records) waits on it instead of polling them. The first signal handed
+    /// over is the one told.
+    pub fn signal_loads(&self, signal: LoadSignal) {
+        let _ = self.inner.load_signal.set(signal);
     }
 
     /// A sign of the engine's progress from outside its output wire: a
@@ -1696,6 +1723,8 @@ impl<P: EngineProtocol> Client<P> {
         let mut registry = self.inner.registry.lock();
         registry.output_seen(now);
         registry.work_resumes(now);
+        drop(registry);
+        self.inner.loads_moved();
     }
 
     /// Prompt tokens of the requests the engine has accepted (their add
@@ -1811,6 +1840,7 @@ impl<P: EngineProtocol> Client<P> {
         }
         // Charge an accepted or owned queued prompt to the silence allowance.
         self.inner.registry.lock().handed(&guard.request_id);
+        self.inner.loads_moved();
 
         // SGLang has independent ranks. Ordinary submits still wake peers only
         // after the engine accepts the frame.
@@ -2176,6 +2206,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let next = registry.next_tick(now);
         drop(registry);
         inner.release(batch.engine_index, finished.iter().map(FrameStr::as_str));
+        inner.loads_moved();
         next
     }
 

@@ -29,7 +29,7 @@ use engine_zmq_client::{
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
         EngineLoad, EngineProtocol,
     },
-    ConnectedEngine, EngineCount, StartupBudget,
+    ConnectedEngine, EngineCount, LoadSignal, StartupBudget,
 };
 use futures::StreamExt;
 use llm_tokenizer::traits::Tokenizer;
@@ -2034,6 +2034,18 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.note_progress(),
             ZmqBackend::Sglang(client) => client.note_progress(),
             ZmqBackend::Trtllm(client) => client.note_progress(),
+        }
+    }
+
+    /// Tell `signal` at every write that may move this client's load figures
+    /// (the ZMQ client's `signal_loads`): a reader that pushes them waits on
+    /// it instead of polling.
+    pub fn signal_loads(&self, signal: LoadSignal) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.signal_loads(signal),
+            ZmqBackend::TokenSpeed(client) => client.signal_loads(signal),
+            ZmqBackend::Sglang(client) => client.signal_loads(signal),
+            ZmqBackend::Trtllm(client) => client.signal_loads(signal),
         }
     }
 
