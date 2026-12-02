@@ -20,7 +20,7 @@ use axum::{
 };
 use rand::RngExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::engine::Asked;
+use smg_grand_central::engine::{Asked, DecodeAsked};
 pub(crate) use smg_grand_central::tracking::{
     Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
@@ -2510,15 +2510,16 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// stands here. A controller's pair is counted under the profile
 /// `controller` on both sides.
 ///
-/// No decode of a controller's pair is asked of the controller again.
 /// Under a document that picks the decode with its prefill, the decode
-/// does not stand chosen, and the route's ask behind the prefill
-/// ([`decode_again`]) asks nothing. Under one that picks it after the
-/// prefill, the ask stated the later decode: the answer came under the
-/// prefill's lease alone, and the decode stands chosen. The route's ask
-/// then states the request again, and the engine's own call refuses a
-/// placement a controller's answer made, by name. So the decode the
-/// answer named stands, and its send books it.
+/// of a controller's pair does not stand chosen, and a route's ask behind
+/// the prefill asks nothing. Under one that picks it after the prefill,
+/// the ask stated the later decode: the answer came under the prefill's
+/// lease alone, and the decode stands chosen. A route that makes the
+/// call's two halves asks the controller for that decode again
+/// ([`Asking::ask_decode`], [`Asking::decode_placed`]). A route that makes
+/// the engine's own call ([`decode_again`]) is refused by name for a
+/// placement a controller's answer made: the decode the answer named
+/// stands, and its send books it.
 ///
 /// A controller's shed or its queue is the pair's answer, whatever the
 /// admission reads. A pick holds only where the admission says its prefill
@@ -3463,44 +3464,212 @@ pub(crate) fn decode_again(
     ahead: WorkerLoadGuard,
     claimed: bool,
 ) -> (Option<Placed>, WorkerLoadGuard) {
-    let (moved, guard) = decode.decode_again(ahead, |side: &mut PlacementSide, stated, ahead| {
+    let answer = decode.decode_again(ahead, |side: &mut PlacementSide, stated, ahead| {
         let engine = policies.engine()?;
-        let pairs = pairs();
-        let asked = with_pair_request(
-            engine,
+        let call = DecodeCall {
             registry,
             policies,
             model_id,
-            &pairs,
+            pairs,
             wire,
-            None,
-            claimed.then_some(ahead),
             inputs,
-            stated,
-            None::<NoEncode>,
-            |request| {
-                // `ahead` counts the request on its first decode across
-                // this decision: the engine reads that decode without it.
-                request.counted_on_decode = true;
-                side.decode_again(request)
-            },
-        );
-        match asked {
-            Ok(worker) => Some(worker),
-            Err(unplaced) => {
-                debug!(
-                    model_id,
-                    ?unplaced,
-                    "A pair's decode stands as first decided"
-                );
-                None
-            }
-        }
+        };
+        let again = |request: &PlaceRequest<'_>| side.decode_again(request);
+        decode_taken(engine, call, stated, ahead, claimed, again)
     });
-    if let Some(moved) = &moved {
+    decode_moved(answer)
+}
+
+/// A pair's decode call as its route states it: the pair placement's own
+/// arguments, stated again behind the prefill's answer as [`select_pair`]
+/// read them. One value for the engine's own call ([`decode_again`]) and
+/// for both halves of a controller's ([`Asking::ask_decode`],
+/// [`Asking::decode_placed`]).
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeCall<'a> {
+    pub(crate) registry: &'a WorkerRegistry,
+    pub(crate) policies: &'a PolicyRegistry,
+    pub(crate) model_id: &'a str,
+    pub(crate) pairs: PairsAgain<'a>,
+    pub(crate) wire: Option<WireConstraint>,
+    pub(crate) inputs: PlacementInputs<'a>,
+}
+
+/// The decode a pair's decode call takes: the request stated again
+/// ([`with_pair_request`]) and the side's own call `taking` made on it.
+/// One body for the engine's own call ([`decode_again`]) and for the
+/// second half of a controller's ([`Asking::decode_placed`]). Nothing where
+/// the call takes no decode: the first decision's decode stands, and why
+/// is logged.
+#[inline(always)]
+fn decode_taken(
+    engine: &'static InProcess,
+    call: DecodeCall<'_>,
+    stated: Stated,
+    ahead: &WorkerLoadGuard,
+    claimed: bool,
+    taking: impl FnOnce(&PlaceRequest<'_>) -> Result<Arc<dyn Worker>, Unplaced>,
+) -> Option<Arc<dyn Worker>> {
+    let pairs = (call.pairs)();
+    let taken = with_pair_request(
+        engine,
+        call.registry,
+        call.policies,
+        call.model_id,
+        &pairs,
+        call.wire,
+        None,
+        claimed.then_some(ahead),
+        call.inputs,
+        stated,
+        None::<NoEncode>,
+        |request| {
+            // `ahead` counts the request on its first decode across
+            // this decision: the engine reads that decode without it.
+            request.counted_on_decode = true;
+            taking(request)
+        },
+    );
+    match taken {
+        Ok(worker) => Some(worker),
+        Err(unplaced) => {
+            debug!(
+                model_id = call.model_id,
+                ?unplaced,
+                "A pair's decode stands as first decided"
+            );
+            None
+        }
+    }
+}
+
+/// A decode call's answer handed on, with the move logged where the
+/// request moved.
+#[inline(always)]
+fn decode_moved(answer: (Option<Placed>, WorkerLoadGuard)) -> (Option<Placed>, WorkerLoadGuard) {
+    if let Some(moved) = &answer.0 {
         debug!(decode = %moved.redacted_url(), "A pair's decode moved behind its prefill");
     }
-    (moved, guard)
+    answer
+}
+
+/// The wait for a controller's answer to a pair's decode call
+/// ([`Asking::ask_decode`]). It holds the call's frame and nothing of the
+/// request, as a pair's does ([`AskPair`]), and borrows the gateway's side
+/// of its controller from the route as that one does.
+pub(crate) type AskDecode<'k> = Pin<Box<dyn Future<Output = AskedDecode<'k>> + Send + 'k>>;
+
+/// A controller's answer to a pair's decode call, waited for and not placed
+/// yet: the second half places it ([`Asking::decode_placed`]). One that is
+/// dropped unplaced gives the decode's side up. The controller then hears
+/// what the answer issued released, and the first decision's decode is
+/// sent with no word said of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AskedDecode<'k>(DecodeAsked<'k, ModelWorkerSnapshot>);
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct AskedDecode<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Asking {
+    /// The first half of a pair's decode asked again of the gateway's
+    /// controller, behind its prefill's answer: what a route under a
+    /// controller calls where a gateway under none calls [`decode_again`].
+    /// `decode` is the pair's decode as [`select_pair`] answered it, and
+    /// `call` states the request again for the call's frame
+    /// ([`PlacementSide::decode_asked`]). The route waits for the answer,
+    /// [`CONTROLLER_WAIT`] at most, and hands it to the second half
+    /// ([`Self::decode_placed`]).
+    ///
+    /// It answers `None`, and states nothing, for a decode that is owed no
+    /// call ([`Placed::decode_asked`]): a classic answer, a decode that
+    /// was sent, and one that does not stand chosen, as under a document
+    /// that picked it with its prefill. The route sends the decode it
+    /// has. The answer's side is lent for the frame's making alone: no
+    /// lock of the pair crosses the wait, and the wait holds nothing of
+    /// the request. No gate is read and no claim is handed: the gateway's
+    /// admission crosses in no frame, and the second half reads it.
+    ///
+    /// A pair the gateway's own engine placed, as behind a first answer
+    /// that came late, goes the same road. This half then asks nothing and
+    /// its wait is over at once, and the second half is the engine's own
+    /// call.
+    pub(crate) fn ask_decode(
+        &self,
+        call: DecodeCall<'_>,
+        decode: &Placed,
+    ) -> Option<AskDecode<'_>> {
+        let (engine, under) = (self.engine, &*self.under);
+        let ask = decode.decode_asked(|side, stated| {
+            let pairs = (call.pairs)();
+            with_pair_request(
+                engine,
+                call.registry,
+                call.policies,
+                call.model_id,
+                &pairs,
+                call.wire,
+                None,
+                None,
+                call.inputs,
+                stated,
+                None::<NoEncode>,
+                |request| side.decode_asked(&under.objects, request, CONTROLLER_WAIT),
+            )
+        })?;
+        Some(Box::pin(async move { AskedDecode(ask.await) }))
+    }
+
+    /// The second half: places the pair's decode by the controller's
+    /// answer ([`PlacementSide::decode_placed`]), over the request stated
+    /// again as the pair index stands behind the wait. `ahead` and
+    /// `claimed` are [`decode_again`]'s, and so is the answer: the guard
+    /// to keep, and the decode the request goes to now where the answer
+    /// names another worker that holds. Wherever no decode is taken the
+    /// first decision's decode stands, and the route sends it. An answer
+    /// none of whose decodes holds is given up: the controller hears what
+    /// it issued released.
+    ///
+    /// The route calls this once, behind the first half's wait and with
+    /// nothing awaited between: from the first half on the decode stands
+    /// chosen for nobody.
+    pub(crate) fn decode_placed(
+        &self,
+        call: DecodeCall<'_>,
+        decode: &Placed,
+        ahead: WorkerLoadGuard,
+        claimed: bool,
+        asked: AskedDecode<'_>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        let engine = self.engine;
+        let answer = decode.decode_placed(ahead, |side, stated, ahead| {
+            let placed = |request: &PlaceRequest<'_>| side.decode_placed(asked.0, request);
+            decode_taken(engine, call, stated, ahead, claimed, placed)
+        });
+        decode_moved(answer)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Asking {
+    /// Never called: no controller is asked.
+    pub(crate) fn ask_decode(&self, _: DecodeCall<'_>, _: &Placed) -> Option<AskDecode<'_>> {
+        match self.0 {}
+    }
+
+    /// Never called: there is no answer to place.
+    pub(crate) fn decode_placed(
+        &self,
+        _: DecodeCall<'_>,
+        _: &Placed,
+        _: WorkerLoadGuard,
+        _: bool,
+        _: AskedDecode<'_>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        match self.0 {}
+    }
 }
 
 /// Why a pass of the pair placement placed no pair.

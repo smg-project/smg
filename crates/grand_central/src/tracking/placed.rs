@@ -884,6 +884,7 @@ impl Placed {
     ///
     /// The answer's side stays locked while `ask` runs: `ask` must not call
     /// back into this answer.
+    #[must_use = "the moved answer keeps the decode's side, and the guard counts the request"]
     #[inline]
     pub fn decode_again(
         &self,
@@ -949,6 +950,7 @@ impl Placed {
     /// The answer's side is locked for the time of `place` alone. `place`
     /// must not call back into this answer.
     #[cfg(feature = "follower")]
+    #[must_use = "the moved answer keeps the decode's side, and the guard counts the request"]
     #[inline]
     pub fn decode_placed(
         &self,

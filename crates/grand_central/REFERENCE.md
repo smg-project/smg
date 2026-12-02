@@ -48,6 +48,8 @@ What feeds each signal, and the views a host supplies, stand on [the embedding p
 
 The standalone service stands on [a page of its own](docs/service.md): its flags, its worker discovery, the calls it serves and the client a host calls it with. A host that decides in its own process reads [Embed the engine](docs/embedding.md).
 
+An SMG gateway under the service places its pair router's token count itself. [A gateway that calls the service](docs/service.md#a-gateway-that-calls-the-service) says why.
+
 ## Extend it
 
 A Rust stage, a WebAssembly component and a gRPC plugin stand on [a page of their own](docs/extending.md).
@@ -114,6 +116,6 @@ A worker's row, its bounds and the door that writes it stand on [a page of their
 - Flags for the timing of a discovery registration.
 - TLS on a gRPC worker's channel. The channel is clear text, so the client identity and the private CAs of a controller's start reach its HTTP workers alone.
 - A second sessions rule on a binding. A prefill-decode pair with `manual` on one side beside a side the sticky override places would need one. The routing settings refuse that pair, and the refusal names three ways out: `manual` on both sides, `consistent_hashing` in the manual side's place, or the override off.
-- A gateway that asks a standalone controller for an encode request, for a gRPC pair, for the pair router's token count or for a pair's decode again behind its prefill. Its regular HTTP router asks for a single request, typed or streamed through, and for a multipart transcription. Its HTTP pair router asks for a pair. Its gRPC routes ask for a single request's first attempt, unless the request is held to one runtime and transport. A retry there, and a first attempt that names an adapter or asks for token scoring, are so held and decided by the gateway itself.
+- A gateway that asks a standalone controller for an encode request or for a gRPC pair. Its regular HTTP router asks for a single request, typed or streamed through, and for a multipart transcription. Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill. Its gRPC routes ask for a single request's first attempt, unless the request is held to one runtime and transport. A retry there, and a first attempt that names an adapter or asks for token scoring, are so held and decided by the gateway itself.
 - Three things of a followed worker's dial, on an SMG gateway under a controller. The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none. It gives a followed worker no key: `--api-key` is no such worker's key. And a followed worker on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The gateway's request timeout, the idle timeout of its pooled connections and its private CAs do reach a followed HTTP worker.
 - Two things of a pushed document, on an SMG gateway under a controller. The trees the gateway lends its engine keep the block size they were made with, whatever `view.block_size` a push states. And a shadow profile on a single request's binding outside the `single` phase, which a start refuses, is loaded and never runs.

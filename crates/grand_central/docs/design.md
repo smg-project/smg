@@ -4825,10 +4825,13 @@ and its prefill has a slot. The first target both of whose workers hold is taken
 side's dispatch and end are reported. No answer is held across the admission's wait.
 
 Under a document that picks the decode after the prefill, the pair's ask states the later
-decode, and the answer comes under the prefill's lease alone. The route asks the controller for
-no decode again yet. Its ask behind the prefill's answer is the gateway's own engine's call,
-which refuses a placement a controller's answer made. So the decode the answer named is sent,
-and its send books it.
+decode, and the answer comes under the prefill's lease alone. Behind the prefill's answer the
+route asks the controller for that decode again: the decode call's two halves, with the same
+wait and under the body's own id. The request goes to the decode the answer names, where the
+gateway's own object of it holds. Where the call takes no decode, the decode the first answer
+named is sent. A call that reaches the controller ahead of the prefill's dispatch report is
+refused, and that decode is booked at its send. A pair the gateway's own engine placed goes the
+same road: the first half asks nothing, and the second is that engine's own call.
 
 Where no target holds, the gateway's own engine decides the pair in the answer's placing. Under
 a session that stands such a pair tells the controller each side's end, as a single request
