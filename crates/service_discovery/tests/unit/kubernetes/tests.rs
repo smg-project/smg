@@ -758,6 +758,7 @@ fn owned(url: &str, discovery_id: &str) -> reconciler::OwnedWorker {
         endpoint: Endpoint::parse_with_rank(url).expect(url).0,
         revision: 1,
         drain: reconciler::Drain::None,
+        model_id_unknown: false,
     }
 }
 

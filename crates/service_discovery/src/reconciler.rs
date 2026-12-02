@@ -27,6 +27,7 @@ use smg_worker::{
     },
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     registry::{WorkerId, WorkerOrigin},
+    UNKNOWN_MODEL_ID,
 };
 use tokio::time;
 use tracing::{error, info, warn};
@@ -103,6 +104,11 @@ pub(super) struct OwnedWorker {
     /// Whether a removal drains it, and whether an addition would bring it
     /// back.
     pub(super) drain: Drain,
+    /// True when the worker was somehow registered under [`UNKNOWN_MODEL_ID`].
+    /// Such an entry is never routable to a real model pool, so the reconciler
+    /// treats it as stale and triggers an in-place Upsert to re-run metadata
+    /// discovery.
+    pub(super) model_id_unknown: bool,
 }
 
 /// What a removal in flight means for an owned worker.
@@ -196,6 +202,7 @@ fn owned_workers(host: &dyn DiscoveryHost, kind: DiscoveryKind) -> Vec<OwnedWork
                 endpoint,
                 revision: worker.revision(),
                 drain,
+                model_id_unknown: worker.model_id() == UNKNOWN_MODEL_ID,
             })
         })
         .collect()
@@ -262,7 +269,11 @@ pub(super) fn compute_actions(
             Some(published)
                 if worker.discovery_id.as_deref() == Some(published.discovery_id.as_str()) =>
             {
-                if worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str) {
+                if worker.model_id_unknown && worker.drain == Drain::Final {
+                    leaving.insert(key);
+                } else if !worker.model_id_unknown
+                    && worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str)
+                {
                     match worker.drain {
                         Drain::None => has_current.insert(key),
                         Drain::Reclaimable => draining.insert(key),
