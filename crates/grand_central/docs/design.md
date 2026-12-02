@@ -4263,8 +4263,9 @@ A decode asked again names its lease
 and states no items. A frame of the encode phase that does not state `DecideRequest.encode`, and a
 decode request that names no lease under a pair plan, are answered `Busy`. By the contract the
 gateway decides such a request locally
-(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: no gateway asks for a
-pair's later decode or an encode request yet.
+(`crates/grand_central/contracts/grand_central.proto`) **[planned]**: the gateway's HTTP pair
+router asks for a pair's later decode, and no gateway asks for a gRPC pair's later decode or for
+an encode request yet.
 
 The crate's own client states the items. A handle asked over a link takes an encode request at the
 prefill phase, as the engine's entry takes it in process, with its items
@@ -5032,10 +5033,12 @@ worker alone. The shed word reaches no request today. Under a controller the gat
 load and builds a followed worker with no overload threshold, so it judges none overloaded, and
 the block's `enabled` has no reader there.
 
-A pushed document is not made from the gateway's own settings, and one thing of it does
-not move the gateway yet. A start refuses a shadow profile on a single request's binding
-whose match leaves the `single` phase out. A push holds no such refusal: that shadow is
-loaded and never runs.
+A pushed document is not made from the gateway's own settings, and it is checked over the
+start's table. The table's judge refuses a shadow profile on a single request's binding whose
+match leaves the `single` phase out: the gateway would load it and never run it. So a push of
+such a document is refused in a start's words. The gateway's own engine keeps the document it
+ran, and the controller decides under the new one, until it pushes a document the gateway
+takes. The controller logs the refusal, and its spec read call lists it.
 
 Three things a label's document cannot do are met behind a push's apply. A push can write a
 model's `index` entry anew. The trees of a size and a cadence that the document names no more
@@ -5374,7 +5377,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby serves the snapshot's worker rows, spec status and cache index summary, and refuses its leader's health, loads, leases and gateways by name, since no entry of the log carries them (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router, for a pair's two on the HTTP pair router, and for either on the gRPC routes, for a first attempt held to no runtime or transport; an encode request, a realtime session's set-up, a gRPC retry and a gRPC request held to one runtime and transport are decided by the gateway's own engine (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, for a pair's two on the HTTP pair router, and for either on the gRPC routes, for a first attempt held to no runtime or transport; an encode request, a realtime session's set-up, a gRPC retry and a gRPC request held to one runtime and transport are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
@@ -5517,8 +5520,9 @@ too.
 The costs of (b):
 
 - The document comes by the controller's push. The controller sends it on the session, and the
-  gateway puts each push in force on its own engine. Its block size and a shadow outside the
-  `single` phase do not move the gateway yet (section 11).
+  gateway puts each push it takes in force on its own engine. A pushed block size moves the
+  page of the trees the gateway lends that engine. A push with a shadow outside the `single`
+  phase is refused as a start refuses it (section 11).
 - Gateways and controller must be built with the same stages.
 - The gateway decides without load reports and cache events, over a worker list that no longer
   changes: a worker that dies meanwhile is seen by the gateway's circuit breaker only.
