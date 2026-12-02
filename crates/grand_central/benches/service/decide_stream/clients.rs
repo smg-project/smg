@@ -81,8 +81,8 @@ async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<Contr
         .into_inner();
     let hello = Hello {
         gateway_id: GATEWAY.to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
+        protocol_min: 2,
+        protocol_max: 2,
         ..Hello::default()
     };
     frames

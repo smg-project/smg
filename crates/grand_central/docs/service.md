@@ -557,9 +557,9 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Give the controller time to decide in `request.facts.budget_micros`. On the wire, zero means that time is spent.
 - A request built for the door states no budget with 0, so set one before you ask. The handle answers a zero budget `DecisionUnavailable::Late` before anything is sent.
-- A request that states a hard demand (`Constraints::demands`) states it on its frame, over a session on protocol 2.
-- Behind the budget's test, a request that states one over a session on protocol 1 is answered `DecisionUnavailable::Unsent` before it is sent.
-- So is a request that names a decode call's lease (`DecideRequest.decode_of`), by `decode_of`. A controller on protocol 1 may predate the word.
+- A request that states a hard demand (`Constraints::demands`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
+- Behind the budget's test, a request that states one over a session welcomed on any other version is answered `DecisionUnavailable::Unsent` before it is sent.
+- So is a request that names a decode call's lease (`DecideRequest.decode_of`), by `decode_of`. A controller that welcomes outside the offered range may predate the word.
 - The separate `budget` is how long the link waits for the answer.
 - The handle counts the time to dispatch and the lease's dispatch span from `now`.
 
@@ -575,7 +575,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or later.
 - The controller then issues the prefill's lease alone. `decode_chosen` answers `true`, and `dispatched_decode` books the decode at its send. A decode never sent leaves with its prefill.
-- Over a session of protocol 1 the frame states none, and a controller that predates the word reads none. Either issues both sides. `decode_chosen` answers `false` for both, and the handle does not tell them apart.
+- Over a session welcomed outside the range its hello offered, the frame states none, and a controller that predates the word reads none. Either issues both sides. `decode_chosen` answers `false` for both, and the handle does not tell them apart.
 - The word is the host's own to state. A single request that states it is held as a single.
 - An encode request that states it is declined under `decode-later` where its decode is held to images, or where a part of its demand is left to its encoders. Ask such a request again with no word.
 - A handle asks its decode again over its link with `asked_decode`, once its prefill is sent. The frame names the handle's lease (`DecideRequest.decode_of`), and a pick moves the handle to the first of its targets that names the held prefill.
@@ -675,7 +675,7 @@ placement.decode_placed(asked, &request)?;
 - Until the second half, `decode_chosen` answers `false` and a second first half is refused. A send of the decode there says nothing, and the second half then refuses the call.
 - For a placement the host's own engine made, it asks nothing. The second half is then `decode_again`.
 - A placement a controller's answer made has these two halves alone. `decode_again` refuses it by name, where `decode_chosen` answers `true` too.
-- A session on protocol 1 is sent no decode call. The link reads the protocol of the session that takes the frame, as it queues it.
+- A session welcomed outside the range its hello offered is sent no decode call. The link reads the protocol of the session that takes the frame, as it queues it.
 
 **The second half.**
 
