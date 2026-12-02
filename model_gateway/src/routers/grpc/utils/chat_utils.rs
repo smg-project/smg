@@ -34,6 +34,7 @@ use openai_protocol::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{sync::Semaphore, task::yield_now};
+use tokio_util::task::AbortOnDropHandle;
 use tool_parser::types::ToolCallItem;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
@@ -1900,7 +1901,9 @@ where
     // The semaphore is never closed, so a permit is always handed.
     let permit = encode_permits().acquire().await.ok();
     let span = tracing::Span::current();
-    let job = tokio::task::spawn_blocking(move || {
+    // A request that leaves takes a job the pool has not begun off the pool,
+    // its permit with it; a job that runs ends by itself.
+    let job = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
         let render = process_chat_messages_with_kept_calls(
@@ -1913,7 +1916,7 @@ where
             &descriptions_on_pool,
         );
         (render, narrowed)
-    });
+    }));
     match job.await {
         Ok((render, narrowed)) => {
             if let Some(narrowed) = narrowed {
