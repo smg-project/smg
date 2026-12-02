@@ -76,6 +76,43 @@ struct Waiter {
     notify: Arc<Notify>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Waiter ids `waiter_position` read on this thread, for the tests that
+    /// count them.
+    static WAITER_ID_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The id of a queued waiter, as `waiter_position` reads it.
+fn waiter_id(waiter: &Waiter) -> u64 {
+    #[cfg(test)]
+    WAITER_ID_READS.set(WAITER_ID_READS.get() + 1);
+    waiter.id
+}
+
+/// Places from the front that `waiter_position` walks: over so few entries
+/// a walk is the cheaper search, and a queue of the default size is walked
+/// whole, as before.
+const WALKED_PLACES: usize = 128;
+
+/// The place of waiter `id` in the queue. A queue of up to `WALKED_PLACES`
+/// waiters is walked from the front. A longer one is walked that far and
+/// then halved, as it stands in id order (a waiter joins at the back with
+/// the next id and a removal keeps the order): a waiter that leaves a long
+/// queue reads a bounded count of ids, not one for every waiter ahead of it.
+/// Inlined into the drop of the waiter guard, where the walk stood.
+#[inline]
+fn waiter_position(waiters: &VecDeque<Waiter>, id: u64) -> Option<usize> {
+    if waiters.len() <= WALKED_PLACES {
+        return waiters.iter().position(|waiter| waiter_id(waiter) == id);
+    }
+    waiters
+        .iter()
+        .take(WALKED_PLACES)
+        .position(|waiter| waiter_id(waiter) == id)
+        .or_else(|| waiters.binary_search_by_key(&id, waiter_id).ok())
+}
+
 /// Removes a cancelled waiter; returns an uncollected grant to the pool.
 struct FifoWaiterGuard<'a> {
     bucket: &'a TokenBucket,
@@ -99,7 +136,7 @@ impl Drop for FifoWaiterGuard<'_> {
             // A partial return shrinks the front's deficit without granting
             // it; re-arm its refill timer at the new, earlier instant.
             self.bucket.wake_front_locked(&inner);
-        } else if let Some(pos) = inner.waiters.iter().position(|w| w.id == self.id) {
+        } else if let Some(pos) = waiter_position(&inner.waiters, self.id) {
             inner.waiters.remove(pos);
             // The removal may have made the next waiter affordable, or (with
             // refill) promoted a new front that must arm its refill timer.
