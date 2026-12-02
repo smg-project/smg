@@ -1233,7 +1233,7 @@ fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
 /// A batch of same-size images that stays bytes takes the storage of the tensor a sent
 /// request returned: against a call that finds none it allocates one buffer less, the
 /// tensor's own at the capacity its pool keeps, and it writes every byte of the storage
-/// it took, which held another image. One image and two, and one image whose batch is
+/// it took, which held another image. Two images and three, and two whose batch is
 /// shorter than the pool's smallest class, which that class serves and keeps.
 #[test]
 fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
@@ -1251,9 +1251,9 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
         "size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
     );
     for (width, height, images, short) in [
-        (640_u32, 480_u32, 1_usize, false),
-        (640, 480, 2, false),
-        (256, 256, 1, true),
+        (640_u32, 480_u32, 2_usize, false),
+        (640, 480, 3, false),
+        (128, 128, 2, true),
     ] {
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
@@ -1311,6 +1311,67 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
     assert!(
         failures.is_empty(),
         "a byte batch does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// One image's byte tensor holds exactly its length, whatever the byte pool holds: a
+/// cache that charges an entry its length can keep it. With storage of its class idle
+/// in the pool and with none, the call allocates the same: the tensor itself, at its
+/// length and not at a class of the pool.
+#[test]
+fn a_single_image_byte_tensor_holds_its_exact_length() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    /// More than a call allocates beside its tensor, less than a class adds to a length.
+    const BESIDE: usize = 4096;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let mut failures = Vec::new();
+    println!("size | tensor bytes | calls, bytes with idle storage | calls, bytes with none");
+    for (width, height) in [(640_u32, 480_u32), (256, 256), (16, 16)] {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let one = vec![&image; 1];
+        let run = || processor.preprocess(&one).expect("preprocess");
+        let tensor = pixel_bytes(&run()).len();
+        // Storage of the class a pooled take of the tensor is served from, idle in the pool.
+        let class = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
+        buffer_pool::recycle(Vec::with_capacity(class));
+        let (first, with) = counted(run);
+        drop(first);
+        // Nothing idle in the byte pool: the call a host makes on a period, twice in a row.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (second, without) = counted(run);
+        drop(second);
+        println!(
+            "{width}x{height} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if (with.calls, with.bytes) != (without.calls, without.bytes) {
+            failures.push(format!(
+                "{width}x{height}: {} calls and {} bytes with idle storage in the pool, {} and \
+                 {} with none: the tensor's storage depends on the pool",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+        if !(tensor..tensor + BESIDE).contains(&without.bytes) {
+            failures.push(format!(
+                "{width}x{height}: {} bytes for a tensor of {tensor}: not the tensor at its length",
+                without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "one image's byte tensor does not hold its exact length:\n{}",
         failures.join("\n")
     );
 }

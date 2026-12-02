@@ -263,10 +263,17 @@ impl VisionPreProcessor for PixtralProcessor {
         };
         let encoder_input = if sizes.iter().all(|size| *size == (max_height, max_width)) {
             // Every image at the batch's size: the bytes, each image's planes
-            // written into its part of the batch. The batch's storage comes
-            // from the pool a sent tensor's bytes go back to; a batch shorter
-            // than the pool's smallest class is served and kept by that class.
-            let mut batch = buffer_pool::take_kept(batch_size * 3 * plane);
+            // written into its part of the batch. One image's tensor holds
+            // exactly its length: a cache that charges an entry its length can
+            // keep it. A larger batch's storage comes from the pool a sent
+            // tensor's bytes go back to; one shorter than the pool's smallest
+            // class is served and kept by that class.
+            let len = batch_size * 3 * plane;
+            let mut batch = if batch_size == 1 {
+                plain_buffer(len)
+            } else {
+                buffer_pool::take_kept_plain(len)
+            };
             for (image, image_planes) in images.iter().zip(batch.chunks_exact_mut(3 * plane)) {
                 self.planes_into(image, image_planes)?;
                 feature_token_counts
