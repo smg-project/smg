@@ -1048,7 +1048,7 @@ fn validate_tool_choice(
             .filter(|tool| tool.tool_type == "function")
             .map(|tool| {
                 #[cfg(test)]
-                count_declared_name_read();
+                crate::responses::count_declared_name_read();
                 tool.function.name.as_str()
             })
     };
@@ -1111,26 +1111,6 @@ fn validate_tool_choice(
         }),
         ToolChoice::Function { .. } | ToolChoice::Value(_) => Ok(()),
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The declared tool names this thread read to answer a tool choice: the
-    /// work a unit test counts, with the harness running each test on a
-    /// thread of its own.
-    static DECLARED_NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Counts one declared tool name read on this thread.
-#[cfg(test)]
-fn count_declared_name_read() {
-    DECLARED_NAMES_READ.with(|count| count.set(count.get() + 1));
-}
-
-/// The declared tool names this thread read to answer a tool choice so far.
-#[cfg(test)]
-fn declared_names_read() -> u64 {
-    DECLARED_NAMES_READ.with(std::cell::Cell::get)
 }
 
 impl ChatCompletionRequest {
@@ -3125,9 +3105,9 @@ mod tool_choice_tests {
             json!({"type": "allowed_tools", "mode": "auto", "tools": listed}),
         );
         let choice = req.tool_choice.as_ref().expect("a tool choice");
-        let before = super::declared_names_read();
+        let before = crate::responses::declared_names_read();
         assert!(validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice).is_ok());
-        super::declared_names_read() - before
+        crate::responses::declared_names_read() - before
     }
 
     #[test]
