@@ -51,8 +51,8 @@
 use std::{sync::Arc, time::Instant};
 
 use super::{
-    decide, hold_to_rule, raise, ready, ready_by, sendable, taken_ahead, walk_naming_side, Call,
-    Made, PlaceRequest, Sent, Sides, Unplaced,
+    decide, hold_to_rule, raise, ready, ready_by, sendable, states_key_read, taken_ahead,
+    walk_naming_side, Call, Made, PlaceRequest, Sent, Sides, Unplaced,
 };
 use crate::{
     engine::{
@@ -141,7 +141,9 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// request names ([`target::pair`](super::target::pair)).
 ///
 /// The placement names the request's routing value, and the profile of its
-/// decode side by its label ([`decode_label_under`]).
+/// decode side by its label ([`decode_label_under`]). It states that
+/// value's source for each side whose sessions rule read it
+/// ([`states_key_read`](super::states_key_read)).
 ///
 /// The request is made with no block of its prompt hashed where each of the
 /// two lists says that its side may be decided inside a token tree
@@ -199,6 +201,12 @@ pub(super) fn ask<'a, const RULE: bool>(
     // any other the decision is asked where the call left it.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
     let canary = named && under_canary(whole.as_ref());
+    // The word on the request's key is stated where the walk makes the
+    // placement's guard, off the maker's own cell ([`states_key_read`]).
+    // The cell is borrowed here, ahead of the call's own records: the
+    // maker borrows the call.
+    let from = &made.key_from;
+    let states = |guard: &mut _| states_key_read(engine, request, guard, from);
     // A pair's decision is whole: no one pick decides a place of two lists.
     let (None, Some((decided, later))) = (alone, whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
@@ -213,7 +221,9 @@ pub(super) fn ask<'a, const RULE: bool>(
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
     let missed = &mut call.missed;
-    let placement = walk_naming_side(engine, &decided, later, now, missed, unsent, no_send, held)?;
+    let placement = walk_naming_side(
+        engine, &decided, later, now, missed, unsent, no_send, states, held,
+    )?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label_under(engine, request.model, canary));

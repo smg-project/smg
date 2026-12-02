@@ -330,11 +330,11 @@ workspace = true
 tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
 
-# The Grand Central crate's client, for a gateway under a controller
+# The Grand Central crate's follower, for a gateway under a controller
 # (`--grand-central-address`): the task that follows the controller's worker
-# list. The client builds on the controller's own runtime, which builds on
-# Linux and macOS. Those two take it, and a controller's address is refused
-# at the start elsewhere.
+# list. It builds no part of the controller. The gate stands as the option
+# set it: a controller's address is refused at the start on any other
+# target, and a `follower` build has run on Linux alone.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 smg-grand-central = { workspace = true, features = ["follower"] }
 

@@ -533,6 +533,7 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
             worker,
             None,
             |_| Default::default(),
+            |_| (),
         );
         (placement, taken)
     };
@@ -715,6 +716,7 @@ fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
             worker,
             None,
             |_| Default::default(),
+            |_| (),
         );
         let mut placement = placement.expect("a placement");
         assert_eq!(words(), [("issued", first.id, 0)]);
@@ -770,6 +772,7 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
         worker,
         None,
         |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     let ended = |side: Side| Outcome {
@@ -874,6 +877,7 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
         Arc::clone(worker),
         None,
         |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     assert!(!placement.owes_events());
@@ -962,6 +966,7 @@ fn a_placements_dispatch_counts_from_the_decisions_instant() {
         worker,
         None,
         |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     placement.sent(Side::Single);
@@ -996,6 +1001,7 @@ fn a_placement_ends_under_an_outcome_that_names_no_worker() {
         worker,
         None,
         |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     let measured = Outcome {
