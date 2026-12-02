@@ -850,8 +850,8 @@ derived once for a `G` and a pairing mode, at the first ask, and stand with it.
 
 A controller knows no admission window of a gateway. So it reads a pair's admission open
 (`OpenAdmission`), as the rows its store builds state it. The gateway that asks gates capacity
-when it commits: the HTTP pair router places the answer under its prefill admission's read
-(section 11). No pair on the gRPC routes is asked yet. The crate's
+when it commits: the HTTP pair router and the gRPC pair stage each place the answer under
+their own prefill admission's read (section 11). The crate's
 call for a pair reads that admission where it places the answer: of the target's two places
 (`Asked::place`). A host that queues a pair at an admission of its own reads the controller's
 refusal first (`Asked::refused`) and places it at once: a pair its controller refused takes no
@@ -4954,7 +4954,17 @@ queue's head: that pair tells the controller nothing. The admission hides its ca
 from a pair that arrives while another waits, so no pick holds for such a pair. While a queue
 stands, every pair the controller picks for is the gateway's own, and costs the controller one
 decision and one release. The pair of the route's deep health probe is the gateway's own too.
-No other request is asked yet: an encode request, a pair on the gRPC routes and the
+
+The gRPC pair stage asks alike, for a first attempt held to no runtime or transport. It asks
+for both workers at once, ahead of its prefill admission, with the same wait. The wait stands
+inside the time its queue bound leaves the pair. The admission's first read places the answer.
+A pair that must wait for a slot is the gateway's own, as on the HTTP pair router.
+
+A gRPC pair's later decode is not asked again. Behind the prefill's answer the gRPC route makes
+the engine's own call, which a controller's placement refuses: the decode the answer named
+stands.
+
+No other request is asked yet: an encode request and the
 pair router's token count are decided by the gateway's own engine.
 So is a realtime session's set-up: the controller is not asked, holds no lease of it and counts no
 send of it.
@@ -5345,7 +5355,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session refuses a gateway's replay; a standby does not serve the snapshot (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | no flag sets a registration's timing |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router and on the gRPC routes, for a first attempt held to no runtime or transport, and for a pair's two on the HTTP pair router; an encode request, a realtime session's set-up, a pair on the gRPC routes, a gRPC retry and a gRPC request held to one runtime and transport are decided by the gateway's own engine (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes but for its block size and a shadow outside the `single` phase, and asks the controller for a single request's worker on the regular HTTP router, for a pair's two on the HTTP pair router, and for either on the gRPC routes, for a first attempt held to no runtime or transport; an encode request, a realtime session's set-up, a gRPC retry and a gRPC request held to one runtime and transport are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
