@@ -1666,13 +1666,26 @@ impl McpOrchestrator {
                 .is_some_and(|t| matches!(t, "number" | "integer"));
 
             if should_be_number {
-                if let Some(s) = val.as_str() {
-                    if let Ok(num) = s.parse::<f64>() {
-                        *val = serde_json::json!(num);
-                    }
+                if let Some(number) = val.as_str().and_then(Self::number_from_text) {
+                    *val = Value::Number(number);
                 }
             }
         }
+    }
+
+    /// The JSON number a string argument spells. An integer text keeps its
+    /// exact value; any other text is a float only where it is finite.
+    /// `None` leaves the argument the string it was.
+    fn number_from_text(text: &str) -> Option<serde_json::Number> {
+        if let Ok(integer) = text.parse::<i64>() {
+            return Some(integer.into());
+        }
+        if let Ok(integer) = text.parse::<u64>() {
+            return Some(integer.into());
+        }
+        text.parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
     }
 
     /// Apply argument mapping for tool calls.
