@@ -718,8 +718,8 @@ pub(crate) fn reads_through(
 }
 
 /// The program for `pattern` and its `ends`: the pattern, then each end in turn, its consumed part,
-/// the mark, the part looked ahead at and the match. Its instructions are counted first, so the
-/// program is written into room asked for once.
+/// the mark, the part looked ahead at and the match. Room for it is counted first, so the program
+/// is written into room asked for once.
 fn compile<'p>(pattern: &'p Pattern, ends: &'p [End]) -> Vec<Op<'p>> {
     let mut program = Vec::with_capacity(length(pattern, ends));
     emit(&mut program, &pattern.0);
@@ -743,7 +743,8 @@ fn compile<'p>(pattern: &'p Pattern, ends: &'p [End]) -> Vec<Op<'p>> {
     program
 }
 
-/// How many instructions [`compile`] writes for `pattern` and its `ends`.
+/// The room [`compile`] asks for `pattern` and its `ends`, in instructions: as many as it writes,
+/// and more where a literal holds a character of more than one byte (see [`emitted`]).
 fn length(pattern: &Pattern, ends: &[End]) -> usize {
     let closing = match ends.len() {
         // The mark and the match.
@@ -758,13 +759,15 @@ fn length(pattern: &Pattern, ends: &[End]) -> usize {
     emitted(&pattern.0) + ends + closing
 }
 
-/// How many instructions [`emit`] writes for `atoms`.
+/// The room [`emit`] needs for `atoms`, in instructions. A literal is counted by its bytes, so no
+/// text is read: that is its count of instructions where it is ASCII, and more by the bytes a
+/// character takes beyond its first where it is not.
 fn emitted(atoms: &[Atom]) -> usize {
     atoms
         .iter()
         .map(|atom| match atom {
-            Atom::Lit(text) => text.chars().count(),
-            Atom::Maybe(text) => 1 + text.chars().count(),
+            Atom::Lit(text) => text.len(),
+            Atom::Maybe(text) => 1 + text.len(),
             Atom::Boundary => 1,
             Atom::Run {
                 min, max, capture, ..
@@ -1236,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_holds_as_many_instructions_as_were_counted_for_it() {
+    fn a_program_is_counted_by_the_bytes_of_its_literals() {
         let name = word();
         let gap = space();
         let patterns = [
@@ -1263,11 +1266,26 @@ mod tests {
                 end([lit("é")], [run(&gap, 1, Some(2), true)]),
             ],
         ];
+        // The bytes the literals of `atoms` take beyond the first of each character.
+        let spare = |atoms: &[Atom]| -> usize {
+            atoms
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Lit(text) | Atom::Maybe(text) => text.len() - text.chars().count(),
+                    Atom::Run { .. } | Atom::Boundary => 0,
+                })
+                .sum()
+        };
         for pattern in &patterns {
             for ends in &lists {
+                let beyond = spare(&pattern.0)
+                    + ends
+                        .iter()
+                        .map(|end| spare(&end.consume.0) + spare(&end.ahead.0))
+                        .sum::<usize>();
                 assert_eq!(
-                    compile(pattern, ends).len(),
                     length(pattern, ends),
+                    compile(pattern, ends).len() + beyond,
                     "{pattern:?} followed by {ends:?}"
                 );
             }
