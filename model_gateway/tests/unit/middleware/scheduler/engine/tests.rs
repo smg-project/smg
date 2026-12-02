@@ -177,34 +177,28 @@ async fn test_admit_rejects_on_queue_timeout() {
     ));
 }
 
-#[tokio::test]
-async fn test_admit_timeout_kicks_dispatcher_to_reap_stale_head() {
-    // After admit timeout marks the queued waiter cancelled, the
-    // dispatcher must be nudged so drop_cancelled_head runs
-    // promptly — otherwise a queue_size=1 queue would reject the
-    // next admit as QueueFull until the next periodic tick.
+#[tokio::test(start_paused = true)]
+async fn test_admit_after_timeout_is_queued_in_queue_of_one() {
+    // A queue of one place and no dispatcher: the wait that timed out
+    // has left the queue, so the next admission is queued in its turn.
+    // Nothing has to reap the place, and the admission is not refused
+    // as QueueFull against a waiter that is gone.
     let s = settings_with(Class::Default, 1, 1); // queue_size=1, timeout=1s
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
-    scheduler.spawn_dispatcher(dummy_capacity_watch(1));
     let _held = scheduler
         .acquire_inflight(Class::Default, rid("held"))
         .unwrap();
 
-    let outcome = scheduler
-        .admit(Class::Default, rid("w1"), CancellationToken::new())
-        .await;
-    assert!(matches!(
-        outcome,
-        AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
-    ));
-
-    // Let the dispatcher's notify_one wakeup run drop_cancelled_head.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        scheduler.class_queues[Class::Default as usize].depth(),
-        0,
-        "dispatcher should reap the cancelled head promptly"
-    );
+    for id in ["w1", "w2"] {
+        let outcome = scheduler
+            .admit(Class::Default, rid(id), CancellationToken::new())
+            .await;
+        let queued = matches!(
+            outcome,
+            AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
+        );
+        assert!(queued, "{id} waits in the queue until its timeout");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -782,8 +776,7 @@ async fn test_dropped_queued_admission_is_recorded_as_client_cancelled() {
         );
         assert_eq!(scheduler.class_queues[Class::Bulk as usize].depth(), 1);
         drop(admit);
-        // The abandoned waiter is marked for the queue's head GC.
-        scheduler.class_queues[Class::Bulk as usize].drop_cancelled_head();
+        // The abandoned waiter leaves its queue with the guard.
         assert_eq!(scheduler.class_queues[Class::Bulk as usize].depth(), 0);
     });
     assert!(

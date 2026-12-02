@@ -18,8 +18,9 @@ use super::{engine::SchedulerPermit, Class};
 /// Carries the class lane to admit under, the wait-start instant (used
 /// by the dispatcher's starvation override), the request id (carried
 /// so admit can build the inflight handle after dequeue), the
-/// cancellation token the client owns (lets the queue GC walkaway
-/// clients without admitting them), and the oneshot the dispatcher
+/// cancellation token the client owns (a waiter whose token has fired
+/// is dropped at the head, never admitted, in the time before its
+/// guard takes it out of the queue), and the oneshot the dispatcher
 /// uses to hand back the [`SchedulerPermit`] when this waiter is
 /// admitted. Rejections (queue full, queue timeout, client cancelled)
 /// are returned synchronously from `admit` and never go through the
@@ -86,9 +87,11 @@ pub trait ClassQueue: Send + Sync {
     fn leave(&self, ticket: u64);
 
     /// Drain any leading run of waiters whose cancel token has fired
-    /// (clients that walked away while queued). One call removes every
-    /// consecutive cancelled head in a single lock acquisition; the
-    /// first non-cancelled or empty position stops the scan.
+    /// and that have not left yet (a wait that ends takes its waiter
+    /// out by [`ClassQueue::leave`]; this covers the time between the
+    /// token and that leave). One call removes every consecutive
+    /// cancelled head in a single lock acquisition; the first
+    /// non-cancelled or empty position stops the scan.
     fn drop_cancelled_head(&self);
 }
 
