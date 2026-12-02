@@ -5,7 +5,9 @@
 use serde_json::{json, Map, Value};
 
 use crate::{
-    content_parsers::{Content, ContentParser},
+    content_parsers::{
+        shares_values, validate_transform_strings, Content, ContentParser, TRANSFORM_STEPS,
+    },
     error::{PyErrorKind, Taint, Unsupported},
     load_response_template, py,
     pyre::{
@@ -448,6 +450,38 @@ fn a_group_name_is_found_in_a_bounded_number_of_steps() {
             (lookups..=lookups * (WALKED_NAMES + 1)).contains(&steps),
             "{names} names: {steps} steps"
         );
+    }
+}
+
+/// The checks of a transform at the load take a bounded number of steps: the
+/// search for a placeholder reads each byte of a string once, and the paths
+/// of the placeholders are compared with their neighbours in sorted order. A
+/// string that mixes a placeholder with other text is refused, and two
+/// placeholders that share a value are found.
+#[test]
+fn a_transform_is_checked_in_a_bounded_number_of_steps() {
+    for bits in [4_usize, 7, 10] {
+        let size = 1_usize << bits;
+        let mixed = format!("{}a}}", "{".repeat(size));
+        TRANSFORM_STEPS.with(|steps| steps.set(0));
+        let refused = validate_transform_strings("fields.content", &json!(mixed));
+        let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
+        assert!(refused.is_err());
+        assert!(steps <= mixed.len(), "{size} braces: {steps} steps");
+
+        let distinct: Vec<String> = (0..size).map(|i| format!("{{content.k{i}}}")).collect();
+        let shared = [distinct.clone(), vec!["{content.k0.inner}".to_owned()]].concat();
+        for (paths, shares) in [(distinct, false), (shared, true)] {
+            TRANSFORM_STEPS.with(|steps| steps.set(0));
+            let found = shares_values(&json!(paths), true, ContentParser::Json);
+            let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
+            assert_eq!(found, shares);
+            assert!(
+                steps <= 4 * size * bits,
+                "{} paths: {steps} steps",
+                paths.len()
+            );
+        }
     }
 }
 
