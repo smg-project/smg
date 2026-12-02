@@ -446,6 +446,10 @@ pub struct StageRegistry {
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
     holds_labels: bool,
+    /// Whether the host holds a request on a ticket until its turn
+    /// (`Self::holding_requests`, in a build with the `in-process`
+    /// feature).
+    holds_requests: bool,
     /// Whether the host finds a pair's binding by the request it decides.
     /// The standalone controller does not: what it reads of a pair ahead
     /// of a frame's facts it asks of the model alone. So a pair's plan
@@ -514,6 +518,7 @@ impl StageRegistry {
             keys_by_binding: false,
             names_profiles: false,
             holds_labels: false,
+            holds_requests: false,
             pairs_by_request: true,
             follows_first_decisions: false,
             judge: None,
@@ -784,6 +789,28 @@ impl StageRegistry {
     /// that carry its labels.
     pub(crate) fn holds_labels(&self) -> bool {
         self.holds_labels
+    }
+
+    /// The catalog of a host that holds requests: it keeps a request an
+    /// admission holds, with its connection, until the request's turn, and
+    /// asks the engine again with its ticket.
+    ///
+    /// An admission in `enforce` is for such a host: under one that cannot
+    /// hold, a held request would be refused where the document says that
+    /// it waits. So the validator refuses an admission that is on in
+    /// `enforce` by its `mode` under a catalog that does not say this. No
+    /// build takes an admission that is on yet: under this catalog too one
+    /// is refused, as not in this build, and the word changes no decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_requests(mut self) -> Self {
+        self.holds_requests = true;
+        self
+    }
+
+    /// Whether the host holds a request on a ticket until its turn.
+    pub(crate) fn holds_requests(&self) -> bool {
+        self.holds_requests
     }
 
     /// The catalog of a host that asks the engine by its placing calls
@@ -1185,6 +1212,7 @@ impl fmt::Debug for StageRegistry {
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
             .field("holds_labels", &self.holds_labels)
+            .field("holds_requests", &self.holds_requests)
             .field("pairs_by_request", &self.pairs_by_request)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("judged", &self.judge.is_some())

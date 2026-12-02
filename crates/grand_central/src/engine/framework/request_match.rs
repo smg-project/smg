@@ -316,29 +316,24 @@ fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
 ///
 /// Each check asks two bindings at a time and keeps no list of them. The
 /// binding that takes a binding's requests first is found once a binding
-/// and a phase and kept ([`Self::taker`]), so no two bindings read the
+/// and a phase and kept ([`Takers`]), so no two bindings read the
 /// bindings ahead of them again.
 pub(crate) struct BesideAPair<'a> {
     bindings: &'a [Binding],
     /// What each binding asks of a request, place for place.
     asked: &'a [RequestMatch],
-    /// The places of the bindings that ask nothing, in the document's order.
-    unasking: Vec<usize>,
-    /// [`Self::taker`]'s answer for each binding at each phase, by the
-    /// phase's slot, once it is asked.
-    takers: Vec<[Cell<Option<usize>>; PHASES.len()]>,
+    /// The binding that takes each binding's requests first.
+    takers: Takers<'a>,
 }
 
 impl<'a> BesideAPair<'a> {
     /// The question over `bindings`, where `asked` is what each asks of a
     /// request, place for place.
     pub(crate) fn of(bindings: &'a [Binding], asked: &'a [RequestMatch]) -> Self {
-        let asks = |at: &usize| asked.get(*at).is_some_and(|asks| !asks.asks_nothing());
         Self {
             bindings,
             asked,
-            unasking: (0..bindings.len()).filter(|at| !asks(at)).collect(),
-            takers: vec![Default::default(); bindings.len()],
+            takers: Takers::over(bindings, asked),
         }
     }
 
@@ -352,8 +347,8 @@ impl<'a> BesideAPair<'a> {
     /// one at `first`: behind the bindings that take the requests of both
     /// of a pair's phases first, the binding at `first` shares none.
     pub(crate) fn reach(&self, first: usize) -> usize {
-        let decode = self.taker(first, Phase::Decode);
-        self.taker(first, Phase::Prefill).max(decode)
+        let decode = self.takers.taker(first, Phase::Decode);
+        self.takers.taker(first, Phase::Prefill).max(decode)
     }
 
     /// Whether one request can be taken by the binding at `first` and by
@@ -376,8 +371,8 @@ impl<'a> BesideAPair<'a> {
             && earlier.shares_a_model(later)
             && earlier.covers(phase)
             && later.covers(phase)
-            && self.taker(first, phase) >= second
-            && self.taker(second, phase) >= second
+            && self.takers.taker(first, phase) >= second
+            && self.takers.taker(second, phase) >= second
     }
 
     /// The later of two bindings whose profiles read who holds a prompt
@@ -428,13 +423,38 @@ impl<'a> BesideAPair<'a> {
             })
         })
     }
+}
+
+/// For each of a document's bindings and each phase, the binding that
+/// takes its requests first ([`Self::taker`]): found once a binding and a
+/// phase, and kept.
+struct Takers<'a> {
+    bindings: &'a [Binding],
+    /// The places of the bindings that ask nothing, in the document's order.
+    unasking: Vec<usize>,
+    /// [`Self::taker`]'s answer for each binding at each phase, by the
+    /// phase's slot, once it is asked.
+    kept: Vec<[Cell<Option<usize>>; PHASES.len()]>,
+}
+
+impl<'a> Takers<'a> {
+    /// The takers over `bindings`, where `asked` is what each asks of a
+    /// request, place for place.
+    fn over(bindings: &'a [Binding], asked: &[RequestMatch]) -> Self {
+        let asks = |at: &usize| asked.get(*at).is_some_and(|asks| !asks.asks_nothing());
+        Self {
+            bindings,
+            unasking: (0..bindings.len()).filter(|at| !asks(at)).collect(),
+            kept: vec![Default::default(); bindings.len()],
+        }
+    }
 
     /// The place of the first binding that asks nothing, covers `phase`
     /// and names every model of the binding at `at`: it takes each request
     /// of the phase that binding would, so a binding behind it shares none
     /// of them. `usize::MAX` where no binding does. Found once and kept.
     fn taker(&self, at: usize, phase: Phase) -> usize {
-        let kept = &self.takers[at][slot(phase)];
+        let kept = &self.kept[at][slot(phase)];
         if let Some(found) = kept.get() {
             return found;
         }
@@ -483,6 +503,58 @@ impl HoldersNamed {
         self.by.names_as(&other.by)
             && self.by.held.same_test(other.by.held)
             && self.keyed == other.keyed
+    }
+}
+
+/// Which two of a document's bindings each take requests of one model
+/// ([`Self::share`]), whatever their plans, and each at a phase of its
+/// own.
+///
+/// A binding takes a request of a model it names at a phase it covers,
+/// unless a binding ahead of it asks nothing, covers the phase and names
+/// that model: such a binding takes each of those requests first. Two
+/// bindings share a model's requests where their patterns share a model
+/// and each takes a request of such a model. A binding ahead is counted
+/// where it names every model of one of the two, as [`BesideAPair`] counts
+/// it ([`Takers`]).
+///
+/// An admission keeps one order for each model, so a document's check
+/// holds the bindings that share a model's requests to state an
+/// admission's words alike. The check asks two bindings at a time.
+pub(crate) struct OfOneModel<'a> {
+    bindings: &'a [Binding],
+    /// The binding that takes each binding's requests first.
+    takers: Takers<'a>,
+}
+
+impl<'a> OfOneModel<'a> {
+    /// The question over `bindings`, where `asked` is what each asks of a
+    /// request, place for place.
+    pub(crate) fn of(bindings: &'a [Binding], asked: &[RequestMatch]) -> Self {
+        Self {
+            bindings,
+            takers: Takers::over(bindings, asked),
+        }
+    }
+
+    /// Whether the binding at `first` and the one at `second`, a later
+    /// place, each take a request of one model.
+    pub(crate) fn share(&self, first: usize, second: usize) -> bool {
+        self.bindings[first].shares_a_model(&self.bindings[second])
+            && self.takes(first, first, second)
+            && self.takes(second, first, second)
+    }
+
+    /// Whether the binding at `at`, one of the two at `first` and
+    /// `second`, takes a request of a model the two share: at a phase it
+    /// covers, no binding ahead of it takes every request of either's
+    /// models.
+    fn takes(&self, at: usize, first: usize, second: usize) -> bool {
+        PHASES.into_iter().any(|phase| {
+            self.bindings[at].covers(phase)
+                && self.takers.taker(first, phase) >= at
+                && self.takers.taker(second, phase) >= at
+        })
     }
 }
 

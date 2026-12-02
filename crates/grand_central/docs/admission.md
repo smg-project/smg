@@ -1,6 +1,6 @@
 # The admission step: a design
 
-**Status: proposed. Nothing here is built.** A policy spec reserves an `admission` block on a binding, and a decision reserves a third answer, the queue ticket. This page proposes what the two do, and that the block moves to a section of its own. [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
+**Status: a design, built piece by piece.** [Build order](#build-order) lists the pieces, and nothing here is built until its piece lands. A policy spec reserves an `admission` block on a binding, and a decision reserves a third answer, the queue ticket. This page proposes what the two do, and that the block moves to a section of its own. [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
 
 The problem is batch work that floods a pool. Low-priority requests fill a prefill pool, and interactive requests wait behind them. Today the engine places such a request or refuses it. It cannot make it wait.
 
@@ -38,7 +38,7 @@ flowchart TD
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. No built-in issues one, and a host that meets one refuses the request. | An issuer, the tickets' order and a ticket's turn. |
 | The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
 | The spec's block | `admission: { enabled }`, on a binding. The validator refuses `true`. | A section of names, a binding's word for one, and every other field. |
-| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states none yet, with its priority scheduler on or off. | An admission's word on the bands it holds. |
+| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one only where its priority scheduler is on. | An admission's word on the bands it holds. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A rule that a spec writes over one side's pool. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. | Its use for a pool's room. |
 | Log-only | A `shadow` profile decides beside the live one and is only counted. | Such a mode for a hold. |
@@ -264,7 +264,7 @@ impl InProcess {
 
 At its turn the request is placed again by the same call, with a new field `PlaceRequest::ticket` set. No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads. Neither `Unplaced::Held` nor the new field stops a host's build: both types bear `#[non_exhaustive]` on main.
 
-The two shed names, `admission` and `admission-closed`, become public constants among the names the engine keeps for its own refusals, as `binding` is. So a spec that names a host's own stage of either name is refused from then on. That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new field. Main's doc of `refuses_under` already says that a later release may keep more names. A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
+Three shed names become public constants among the names the engine keeps, as `binding` is: `admission`, `admission-closed`, and `admission-limit`, which a rate limit will use. So a spec that names a host's own stage so is refused from then on. That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new field. Main's doc of `refuses_under` already says that a later release may keep more names. A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
 
 ## Under a controller
 
@@ -323,7 +323,7 @@ The two shed names, `admission` and `admission-closed`, become public constants 
 - A tenant's charge falls in its request's route, ahead of its ticket. So the limiter bounds what a tenant sends, and the lines guard the pool.
 - Write a line that closes before the prefill slots are full. A request that waits for a slot stands in that gate's one queue, with every other band.
 - The start refuses a spec whose admissions' `max_held` sum is not under `--max-concurrent-requests`, where that bound is on.
-- On main the gateway states no band, with its priority scheduler on or off. This design refuses a holding spec beside that scheduler, so it needs the band with the scheduler off.
+- On main the gateway states a band only where its priority scheduler is on. This design refuses a holding spec beside that scheduler, so it needs the band with the scheduler off.
 - The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant. Each is then read with the scheduler off, and the contract's "0 without a scheduler" changes.
 
 **The HTTP answer.** A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own. The caller marked the request as one that may wait, so the refusal is a limit and no fault. The gateway's own queues answer 503 at a timeout, so this is a decision.
@@ -438,7 +438,7 @@ The cells to count, head against parent:
 21. The first-token clock of a held request. Recommended: it starts at the turn, and the wait has its own series.
 22. A new flag. Recommended: none. The spec switches the step.
 23. The crate's new public names: the sketch's, and the section's schema types. Recommended: settle each at its piece's review.
-24. The two shed names join the engine's kept names, as `binding` is. Recommended: yes: the gateway answers by the name alone. The cost: a spec that names a host's own stage of either name is refused. The other road is a shed reason of the hold's own.
+24. Three shed names join the engine's kept names, as `binding` is: the hold's two, and `admission-limit` for a rate limit. Recommended: yes: the gateway answers by the name alone. The cost: a spec that names a host's own stage so is refused. The other road is a new shed reason.
 25. Where an admission is written. Recommended: in a section at the top, by name, at most 16 of them, and a binding names one. One name is one hold, and its bindings agree as [The spec](#the-spec) says. Under a binding, two bindings of one model would keep two orders.
 26. What a binding's `admission` still reads. Recommended: a name, and the form main reserves. `{ enabled: false }` names none, and `{ enabled: true }` stays refused. So no spec that validates today is refused. The cost: the field's type changes, this design's fifth break.
 27. A request that the hold refuses keeps its tenant's charge in the gateway's rate limiter. Recommended: yes. The limiter stays ahead of the hold, and the charge bounds a client that retries against a full hold. The cost: a tenant pays for a request that no worker served.

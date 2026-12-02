@@ -149,6 +149,14 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
     serde_json::from_str(text).expect("a well-formed document")
 }
 
+/// An admission that writes its required fields alone: one line, the
+/// longest wait, the cap and the retry range.
+pub(in crate::document) fn least_admission() -> Admission {
+    let written = r#"{"lines":[{"used":{"sent.requests":1},"capacity":4}],
+        "max_wait_ms":1000,"max_held":8,"retry_after_s":{"min":1,"max":2}}"#;
+    serde_json::from_str(written).expect("a well-formed admission")
+}
+
 fn parse_error(text: &str) -> String {
     serde_json::from_str::<PolicySpec>(text)
         .expect_err("a refused document")
@@ -2772,7 +2780,8 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             .err(),
         Some(SpecError::Reserved {
             path: "bindings[0].admission.enabled".into(),
-            reason: "admission is reserved in v1 and stays off"
+            reason:
+                "the block is reserved and stays off: name an admission of `admissions` instead"
         })
     );
     assert!(
@@ -4199,7 +4208,15 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         headers: vec!["x-team".to_owned()],
         ..base.view.clone()
     };
+    let admissions = BTreeMap::from([("held".to_owned(), least_admission())]);
     let changed = [
+        (
+            "admissions",
+            PolicySpec {
+                admissions,
+                ..base.clone()
+            },
+        ),
         (
             "apiVersion",
             PolicySpec {
