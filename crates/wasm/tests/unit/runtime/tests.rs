@@ -1,9 +1,10 @@
 use std::{num::NonZeroUsize, time::Instant};
 
 use lru::LruCache;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use super::*;
-use crate::config::WasmRuntimeConfig;
+use crate::{config::WasmRuntimeConfig, spec::smg::gateway::middleware_types::Response};
 
 #[test]
 fn test_get_cpu_info() {
@@ -111,4 +112,49 @@ fn test_wasm_instantiation_performance_threshold() {
             "Optimization regression: Pooling+Caching was only {speedup:.2}x faster",
         );
     }
+}
+
+/// A task as a call queues it, and the receiver its caller waits on.
+fn queued_task() -> (WasmTask, oneshot::Receiver<Result<WasmComponentOutput>>) {
+    let (response, answer) = oneshot::channel();
+    let task = WasmTask::ExecuteComponent {
+        sha256_hash: [0; 32],
+        wasm_bytes: Arc::new(Vec::new()),
+        attach_point: WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse),
+        input: WasmComponentInput::MiddlewareResponse(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }),
+        response,
+    };
+    (task, answer)
+}
+
+#[test]
+fn only_the_last_worker_to_leave_closes_the_pool_and_drops_its_queue() {
+    let (sender, receiver) = async_channel::unbounded();
+    let alive = Arc::new(AtomicUsize::new(2));
+    let first = WorkerGuard {
+        alive: Arc::clone(&alive),
+        receiver: receiver.clone(),
+    };
+    let last = WorkerGuard {
+        alive: Arc::clone(&alive),
+        receiver: receiver.clone(),
+    };
+    let (task, mut answer) = queued_task();
+    assert!(sender.try_send(task).is_ok());
+
+    // A worker is left: the pool stays open and the queued task waits for that worker.
+    drop(first);
+    assert!(!sender.is_closed());
+    assert_eq!(receiver.len(), 1);
+    assert!(matches!(answer.try_recv(), Err(TryRecvError::Empty)));
+
+    // No worker is left: the pool is closed and the caller of the queued task reads an error.
+    drop(last);
+    assert!(sender.is_closed());
+    assert_eq!(receiver.len(), 0);
+    assert!(matches!(answer.try_recv(), Err(TryRecvError::Closed)));
 }
