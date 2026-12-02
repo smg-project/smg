@@ -210,7 +210,7 @@ This section is a host's own process. [Under a controller](#under-a-controller) 
 - **Longest wait.** A ticket past `max_wait_ms` ends. Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
 - **Cap.** At `max_held` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`. No held ticket is put out for it, and no shed reason is new.
 - **Workers that leave.** Tickets belong to a binding and a model, not to a set of workers. Replaced workers only move the sums. A pool left with no worker gives every ticket its turn at once, and each is shed with no endpoint.
-- **Shutdown.** A host closes the step as the first act of its shutdown. Every ticket ends at once, and the host refuses each request with the retry hint. A request that would take a ticket behind the close is refused the same way.
+- **Shutdown.** A host closes the step as the first act of its shutdown. Every ticket ends at once, and the host refuses each request with the retry hint. Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 - **A request that had its turn** is not held again. A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
 
 **A pushed spec.** A ticket lives under the spec in force. It stays with the binding whose `match` it was issued under.
@@ -240,6 +240,7 @@ impl InProcess {
     // Gives a ticket up: its client left.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason);
     // Ends every ticket and holds no new one: the first step of a shutdown.
+    // Behind it `place` sheds a request that would take a ticket, under `admission-closed`.
     pub fn close_admission(&self);
 }
 ```
@@ -303,7 +304,7 @@ At its turn the request is placed again by the same call, with a new field `Plac
 
 **The HTTP answer.** A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own. The caller marked the request as one that may wait, so the refusal is a limit and no fault. The gateway's own queues answer 503 at a timeout, so this is a decision.
 
-**At a shutdown.** Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`. A held request gets that answer too, at the close and with `Retry-After`. So does a request that the step refuses behind the close. One event then has one answer, and that is a decision as well.
+**At a shutdown.** Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`. A held request gets that answer too, at the close and with `Retry-After`. So does a request that the step sheds behind the close, which the gateway knows by the shed's name. One event then has one answer, and that is a decision as well.
 
 **What stays the gateway's, outside this design:** a whole-request deadline by class, and the first-token and inter-token timers of a held request.
 
@@ -321,7 +322,7 @@ Each series is new, and the maintainer's to grant. The engine keeps the counts a
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_requests_total{binding,band,result}` | Requests of a held band by their first answer: `passed`, `held`, `full`, and `would-hold` under log-only. |
+| `smg_policy_admission_requests_total{binding,band,result}` | Requests of a held band by their first answer: `passed`, `held`, `full`, `closed` behind the close, and `would-hold` under log-only. |
 | `smg_policy_admission_tickets_total{binding,band,end}` | Tickets by their end: `turn`, `waited`, `closed`, `client` or `abandoned`. |
 | `smg_policy_admission_held{binding}` | The tickets held now. |
 | `smg_policy_admission_wait_seconds{binding}` | How long a ticket waited, as a histogram. |
@@ -396,7 +397,7 @@ The cells to count, head against parent:
 13. Each default: `mode: log-only`, `priority: { max: -1 }`, `headroom: 0`, `reopen: 0.9` and `share: 1`. Recommended: these. The longest wait, the cap and the retry range have none: they are an operator's promises.
 14. The HTTP answer of a full hold and of a wait that ran out. Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`. The gateway's own queues answer 503 at a timeout.
 15. The answer to a held request at a shutdown, and to one refused behind the close. Main answers a request that waits at its drain's end 503, `server_shutting_down`. Recommended: that answer, sent at the close with `Retry-After`. A code of the hold's own gives one event two answers.
-16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees). Recommended: all of them, the series read at a scrape. The shed's name `admission` is new too, wherever a shed's stage is counted.
+16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees). Recommended: all of them, the series read at a scrape. The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted.
 17. A `model` label on the two line gauges. Recommended: yes. Without it a binding of many models shows no one pool. The cost: the crate's first model label, and a series for each model.
 18. The start refuses a holding spec beside `--priority-scheduler-enabled`. Recommended: yes.
 19. The start refuses a `max_held` that is not under `--max-concurrent-requests`. Recommended: yes.
