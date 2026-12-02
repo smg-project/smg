@@ -46,6 +46,7 @@ use openai_protocol::{
 };
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
+use smg_grand_central::engine::Phase;
 use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
@@ -58,7 +59,7 @@ use crate::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
         factory::{router_ids, RouterId},
@@ -360,6 +361,77 @@ impl Gateway {
         weights
     }
 
+    /// `weights`, the families' weights by their pools' sizes
+    /// ([`Self::family_weights`]), with each regular family weighed by the
+    /// workers of its pool that the labels of the model's binding leave,
+    /// where Grand Central places the request
+    /// ([`InProcess::labelled_count`](smg_grand_central::engine::InProcess::labelled_count)).
+    /// A regular family that holds no such worker then takes no request:
+    /// its router would shed each one under the labels' name while the
+    /// other family holds a worker for it.
+    ///
+    /// The draw states what a regular router's placement states: the
+    /// model's own name behind an alias, and the single phase. The count
+    /// is the engine's: the gateway keeps no rule of what carries a label.
+    ///
+    /// The weights stand as they were:
+    ///
+    /// - With no engine, and for a request that names no model.
+    /// - Where fewer than two families have weight: the draw has one
+    ///   answer, and nothing is asked.
+    /// - Where the engine answers no count: the model's binding lists no
+    ///   label, or no one binding takes the model's every request (the
+    ///   call's own page lists each case). Nothing for one pool is nothing
+    ///   for every pool, so the next is not asked.
+    /// - Where the labels leave no regular family a worker: the drawn
+    ///   family's router sheds the request under the labels' name, as
+    ///   before. With every weight at zero the default router would answer
+    ///   in its place.
+    ///
+    /// A pair family keeps its pools' sizes.
+    fn by_labelled_workers(
+        &self,
+        model: Option<&str>,
+        snapshot: &ModelWorkerSnapshot,
+        weights: [usize; ROUTER_FAMILIES.len()],
+    ) -> [usize; ROUTER_FAMILIES.len()] {
+        let engine = self
+            .policies
+            .as_ref()
+            .and_then(|policies| policies.engine());
+        let (Some(engine), Some(model)) = (engine, model) else {
+            return weights;
+        };
+        if weights.iter().filter(|weight| **weight > 0).count() < 2 {
+            return weights;
+        }
+        let canonical = self.worker_registry.resolve_model_alias(model);
+        let model = canonical.as_deref().unwrap_or(model);
+        let mut labelled = weights;
+        let mut carried = 0;
+        for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
+            let [pool @ (RoutingPool::HttpRegular | RoutingPool::GrpcPipelineRegular)] =
+                family.pools
+            else {
+                continue;
+            };
+            if *weight == 0 {
+                continue;
+            }
+            let list = snapshot.lent(*pool);
+            let Some(count) = engine.labelled_count(model, Phase::Single, list) else {
+                return weights;
+            };
+            *weight = count;
+            carried += count;
+        }
+        if carried == 0 {
+            weights
+        } else {
+            labelled
+        }
+    }
+
     /// One router drawn with probability proportional to its family's
     /// weight, `weights` in [`ROUTER_FAMILIES`] order ([`Self::family_weights`]
     /// for the model-serving draw; other routes weigh the families their own
@@ -414,7 +486,9 @@ impl Gateway {
     /// the wire the family selects over, which is how a worker on a transport
     /// the family cannot use (ZMQ prefill or decode) no longer counts; a
     /// family with one pool missing takes the request only when no family
-    /// has weight (see [`Self::incomplete_disaggregated_router`]).
+    /// has weight (see [`Self::incomplete_disaggregated_router`]). Under a
+    /// binding that lists labels a regular family is weighted by the
+    /// workers that carry them ([`Self::by_labelled_workers`]).
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
@@ -426,6 +500,7 @@ impl Gateway {
         }
         let size = |pool: RoutingPool| snapshot.pool(pool).len();
         let weights = self.family_weights(size);
+        let weights = self.by_labelled_workers(model_id, &snapshot, weights);
         self.pick_router_by_weights(&weights).or_else(|| {
             self.incomplete_disaggregated_router(
                 size(RoutingPool::GrpcEncode),
@@ -1245,6 +1320,10 @@ impl std::fmt::Debug for Gateway {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/routers/gateway/labelled_draw.rs"]
+mod labelled_draw;
 
 #[cfg(test)]
 mod tests {

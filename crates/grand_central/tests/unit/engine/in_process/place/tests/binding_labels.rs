@@ -956,3 +956,94 @@ fn a_labelled_bindings_requests_keep_to_its_workers_from_the_draws_floor_up() {
         }
     }
 }
+
+/// A host that weighs its lists by the workers a request may be placed on
+/// asks how many workers of a list a model's binding leaves by its labels.
+/// The count is the number of workers the model's placements reach: the
+/// list's own cut for the binding's mask. Over a list of which the labels
+/// leave none the count is nought, and a request placed there is shed
+/// under the labels' name. A worker out of service is counted: the count
+/// reads no worker, as a list's length reads none.
+#[test]
+fn the_count_of_a_models_labelled_workers_is_the_workers_its_placements_reach() {
+    let engine = labelled();
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    for (model, carry) in [(GOLD, [0, 1, 4].as_slice()), (ZONED, [0, 4].as_slice())] {
+        let count = engine.labelled_count(model, Phase::Single, members.lent());
+        assert_eq!(count, Some(carry.len()), "{model}");
+        let request = PlaceRequest::of(model, WorkerLists::Single(members.lent()));
+        let reached = (0..24).map(|_| went(&list, engine.place(&request)).0);
+        let reached = BTreeSet::from_iter(reached);
+        assert!(reached.is_subset(&BTreeSet::from_iter(carry.iter().copied())));
+        if model == GOLD {
+            assert_eq!(reached.len(), carry.len(), "the turns reach every one");
+        }
+    }
+    trip(&list[1]);
+    let count = engine.labelled_count(GOLD, Phase::Single, members.lent());
+    assert_eq!(count, Some(3), "a worker out of service is counted");
+
+    let none = PublishedList::new(pool(4));
+    for model in [GOLD, ZONED] {
+        let count = engine.labelled_count(model, Phase::Single, none.lent());
+        assert_eq!(count, Some(0), "{model}");
+        let lists = WorkerLists::Single(none.lent());
+        let shed = engine.place(&PlaceRequest::of(model, lists)).err();
+        assert_eq!(shed, Some(NONE_CARRIES), "{model}");
+    }
+}
+
+/// The count answers nothing where no one count holds for every request
+/// of the model at the phase, and its host weighs the list as it did.
+/// Under a document none of whose bindings lists a label. For a model
+/// whose binding lists none, beside another model's labelled binding. For
+/// a model whose first binding asks a fact of the request, whether that
+/// binding or the next lists the label: a request's own binding is found
+/// where the request is decided. For a model no binding names, and at a
+/// phase the model's binding plans no request of.
+#[test]
+fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels() {
+    let published = PublishedList::new(six());
+    let count = |engine: &InProcess, model: &str, phase: Phase| {
+        engine.labelled_count(model, phase, published.lent())
+    };
+
+    let plain = hosted(preset("round_robin"));
+    assert_eq!(
+        count(plain, GOLD, Phase::Single),
+        None,
+        "no labelled binding"
+    );
+
+    let engine = labelled();
+    assert_eq!(count(engine, "other-1", Phase::Single), None);
+    assert_eq!(count(engine, GOLD, Phase::Single), Some(3));
+    assert_eq!(
+        count(engine, GOLD, Phase::Prefill),
+        None,
+        "no plan of the phase"
+    );
+
+    assert_eq!(count(long_held(), MODEL, Phase::Single), None);
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"turns":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
+          {"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+    let asked_first = holding(&serde_json::from_str(text).expect("a well-formed document"));
+    assert_eq!(count(asked_first, MODEL, Phase::Single), None);
+
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"turns":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+    let named_alone = holding(&serde_json::from_str(text).expect("a well-formed document"));
+    assert_eq!(count(named_alone, GOLD, Phase::Single), Some(3));
+    assert_eq!(
+        count(named_alone, "other-1", Phase::Single),
+        None,
+        "no binding names it"
+    );
+}

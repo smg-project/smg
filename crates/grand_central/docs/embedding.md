@@ -109,6 +109,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - `InProcess::spec` answers a `SpecHandle`: a counted reference that reads as the spec, and keeps showing the spec it was asked under.
 - Ask `place_for` and `not_alone` of the handle. Hand it to `InProcess::pick` and `InProcess::pick_among` with the profile it answered.
+- `InProcess::labelled_count` counts the workers of a lent list that the labels of a model's binding leave. A host that weighs its lists by the workers a request may be placed on reads it. Where it answers nothing, the list's size stands.
 - A host that reads one word of the spec at each request asks `DecisionEngine::with_spec`, which borrows the spec for the call.
 - Two words have a door of their own, read by one load: `InProcess::pairing` is the spec's `plans.pd-pair.pairing`, and `InProcess::keeps_sample` says whether its `explain.sample` is not zero.
 - Both turn where a spec is put in force, behind the spec and its number. So a decision that began ahead of an apply can read the next word beside the spec before.
