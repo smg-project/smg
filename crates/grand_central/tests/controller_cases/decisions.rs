@@ -1719,7 +1719,8 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
 /// said so.
 ///
 /// The gateway is told too, in the gateways slice: by its name, under the
-/// zone and the protocol its `Hello` said, with its one decide stream.
+/// zone and the protocol its `Hello` said, with its one decide stream and
+/// its one lease in flight.
 #[tokio::test]
 async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     use smg_grand_central::service::proto::{
@@ -1889,7 +1890,8 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // The gateway itself, while its session and its decide stream stand.
+        // The gateway itself, while its session and its decide stream stand
+        // and its one lease is dispatched.
         let asked = SnapshotRequest {
             slices: vec![Slice::Gateways.into()],
             ..SnapshotRequest::default()
@@ -1909,7 +1911,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         );
         assert_eq!(
             (row.decide_streams, row.idle_ms, row.leases),
-            (1, 0, 0),
+            (1, 0, 1),
             "{row:?}"
         );
         stop.send(()).expect("the serve is listening for the stop");

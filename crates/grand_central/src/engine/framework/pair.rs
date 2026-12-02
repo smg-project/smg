@@ -34,9 +34,9 @@ use std::cell::OnceCell;
 
 use super::{
     carries_a_column, classed, counts_no_place, filter, held_to, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_profile, run_side, run_side_lent,
-    shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count, Engine, Filter, Half,
-    PairPools, Scratch, Set, ShedOver,
+    number_not_counted, places, reason_of, rows_not_written, run_profile, run_profile_joined,
+    run_side, run_side_lent, shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count,
+    Engine, Filter, Half, PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -46,7 +46,7 @@ use super::{
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
 #[cfg(doc)]
-use super::{side_reads_another_column, side_shadows, PairTable, Picker, Scorer};
+use super::{side_reads_another_column, side_shadows, PairTable, Picker, Scorer, SideShadow};
 #[cfg(doc)]
 use crate::{document::spec::Needs, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
@@ -770,9 +770,11 @@ impl Engine {
                     )
                 } else {
                     // The partners carry the decode profile's fold, as
-                    // the prefill side carries its own.
+                    // the prefill side carries its own. The side's pick
+                    // stands under the prefill's trace below, so it names
+                    // no best row of its own.
                     let fold = self.row_tests[usize::from(decode_index)];
-                    run_profile(
+                    run_profile_joined(
                         decode_profile,
                         decode_index,
                         &decode_facts,
@@ -1186,11 +1188,12 @@ impl Engine {
     /// Whether the pair binding at `at` names a shadow for `side` that
     /// the build found free to run beside the live profile
     /// ([`side_shadows`]). That shadow is then due beside each decision
-    /// the pair's profiles make, and a host says one that
-    /// [`Self::shadow_side`] does not run as skipped.
+    /// the pair's profiles make, and a host says one that its run does
+    /// not take as skipped: [`Self::shadow_side`], or
+    /// [`Self::shadow_side_as`] for one that shows its rows to a plugin.
     pub(crate) fn shadows_side(&self, at: u32, side: PairSide) -> bool {
         let sides = self.shadow_sides.get(at as usize);
-        sides.is_some_and(|sides| sides[side.index()].is_some())
+        sides.is_some_and(|sides| sides[side.index()].index().is_some())
     }
 
     /// Whether the shadow the pair binding at `at` names for `side` is
@@ -1200,6 +1203,54 @@ impl Engine {
     pub(crate) fn side_apart(&self, at: u32, side: PairSide) -> bool {
         let sides = self.side_apart.get(at as usize);
         sides.is_some_and(|sides| sides[side.index()])
+    }
+
+    /// Whether the shadow the pair binding at `at` names for `side`, one
+    /// that is free to run ([`Self::shadows_side`]), shows its rows to a
+    /// plugin ([`SideShadow::Shown`]). The run of a side that holds no
+    /// scope says none for it ([`Self::shadow_side`]). The request waits
+    /// for that side's answer, so a host states what the request has left
+    /// and asks the side by its own word ([`Self::shadow_side_as`],
+    /// [`Self::open_side_shadow`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_shown(&self, at: u32, side: PairSide) -> bool {
+        let sides = self.shadow_sides.get(at as usize);
+        sides.is_some_and(|sides| sides[side.index()].of::<true>().is_some())
+    }
+
+    /// One side of a pair's decision, made once more with that side's
+    /// shadow profile, where its stages hold no scope
+    /// ([`Self::shadow_side_as`]). `None` for a side whose shadow shows
+    /// its rows to a plugin ([`SideShadow::Shown`]): no profile that holds
+    /// a scope is run shut. Its caller asks that side by its own word,
+    /// under what the request has left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair's entry and its inputs, beside the side and the live pick"
+    )]
+    #[cfg_attr(
+        not(any(feature = "in-process", test)),
+        expect(
+            dead_code,
+            reason = "the one caller is the engine over worker lists, built under `in-process`"
+        )
+    )]
+    pub(crate) fn shadow_side<'l>(
+        &self,
+        at: u32,
+        side: PairSide,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        cx: &Constraints<'_>,
+        decode_cx: &Constraints<'_>,
+        live: &Pick,
+        scratch: &mut Scratch,
+        lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
+    ) -> Option<Decision> {
+        self.shadow_side_as::<false>(
+            at, side, facts, pool, pools, cx, decode_cx, live, scratch, lends,
+        )
     }
 
     /// One side of a pair's decision, made once more with that side's
@@ -1310,18 +1361,29 @@ impl Engine {
     /// `None` too for a prefill's shadow whose default may not be asked,
     /// as said above, and only where the default would be asked. Its own
     /// pick stands, and so does its limit's shed.
+    ///
+    /// A shadow profile that shows its rows to a plugin runs under a scope
+    /// of its own ([`Self::open_side_shadow`]): one over the side's whole
+    /// list, opened ahead of the side's first run and closed on every path
+    /// out. Its runs, the limit's test and the default's steps that ask
+    /// its own hard filters read under it. Such a side says `None` ahead
+    /// of the open over rows that carry a mask beside them, and for a
+    /// request that has not its plugins' frames left: `facts` state what
+    /// is left when the side is asked, the decode's behind the prefill's.
+    /// A prefill's shadow whose default may not be asked says `None`
+    /// behind its run: its plugins were asked by then.
+    ///
+    /// `SHOWN` names the kind of side that is asked: one whose shadow
+    /// shows its rows to a plugin, or one whose shadow holds no scope
+    /// ([`SideShadow`]). A side of the other kind says `None`. The word
+    /// is a parameter of the type: the run of a side that holds no scope
+    /// tests nothing for a plugin, and holds no guard.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair's entry and its inputs, beside the side and the live pick"
     )]
-    #[cfg_attr(
-        not(any(feature = "in-process", test)),
-        expect(
-            dead_code,
-            reason = "the one caller is the engine over worker lists, built under `in-process`"
-        )
-    )]
-    pub(crate) fn shadow_side<'l>(
+    #[inline(always)]
+    pub(crate) fn shadow_side_as<'l, const SHOWN: bool>(
         &self,
         at: u32,
         side: PairSide,
@@ -1334,7 +1396,7 @@ impl Engine {
         scratch: &mut Scratch,
         lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
     ) -> Option<Decision> {
-        let index = self.shadow_sides.get(at as usize)?[side.index()]?;
+        let index = self.shadow_sides.get(at as usize)?[side.index()].of::<SHOWN>()?;
         if self.side_apart(at, side) {
             return None;
         }
@@ -1352,8 +1414,8 @@ impl Engine {
         let came = facts;
         let unlent = self.unlent(index, held_to(&lives, side, facts), facts);
         let facts = unlent.as_ref().unwrap_or(facts);
-        let (prefills, prefill_facts) = pools.side(PairSide::Prefill, facts)?;
-        let (decodes, decode_facts) = pools.side(PairSide::Decode, facts)?;
+        let (prefills, mut prefill_facts) = pools.side(PairSide::Prefill, facts)?;
+        let (decodes, mut decode_facts) = pools.side(PairSide::Decode, facts)?;
         // The shadow's own place, asked behind the filter half, or ahead
         // of it where a filter of the profile declares the ring need. It
         // is asked once: a run of the side that follows reads the answer.
@@ -1371,6 +1433,11 @@ impl Engine {
         let steers = entry.vetoed == AllVetoed::Steer;
         Some(match side {
             PairSide::Prefill => {
+                // A shadow that shows its rows to a plugin runs under a
+                // scope of its own over the prefills. It closes on every
+                // path out of this arm.
+                let _scope =
+                    self.side_scope::<SHOWN>(index, &mut prefill_facts, prefills, pool, cx)?;
                 // The prefills the live prefill profile was shown: the
                 // classes with a partner stand in the scratch as the
                 // pair's decision left them ([`Self::decide_pair`]). The
@@ -1483,6 +1550,10 @@ impl Engine {
             PairSide::Decode => {
                 let prefill = live.targets.first()?;
                 let class = prefills.get(prefill.position as usize)?.pair_class;
+                // The decode's shadow's own scope over the decodes, as the
+                // prefill's above: opened behind every none of the arm.
+                let _scope =
+                    self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
                 if defaulted == LiftedVeto::None {
                     // The partners of the live pair's prefill, put to the
                     // binding's all-vetoed rule as the live decode side's
@@ -1538,6 +1609,47 @@ impl Engine {
         })
     }
 
+    /// A decode decided after its prefill, made once more with the side's
+    /// shadow profile, where its stages hold no scope
+    /// ([`Self::shadow_decode_later_as`]). `None` for a shadow that shows
+    /// its rows to a plugin, as at the pair's first decision
+    /// ([`Self::shadow_side`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode entry and its inputs, beside the binding"
+    )]
+    #[cfg_attr(
+        not(any(feature = "in-process", test)),
+        expect(
+            dead_code,
+            reason = "the one caller is the engine over worker lists, built under `in-process`"
+        )
+    )]
+    pub(crate) fn shadow_decode_later<'l>(
+        &self,
+        at: u32,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        prefill: WorkerId,
+        first_decode: Option<(WorkerId, u16)>,
+        decode_cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+        lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
+    ) -> Option<Decision> {
+        self.shadow_decode_later_as::<false>(
+            at,
+            facts,
+            pool,
+            pools,
+            prefill,
+            first_decode,
+            decode_cx,
+            scratch,
+            lends,
+        )
+    }
+
     /// The decode side of a decode decided after its prefill
     /// ([`Self::decide_decode`]), made once more with the side's shadow
     /// profile over the rows that call decided over: the decodes that
@@ -1566,24 +1678,26 @@ impl Engine {
     /// is free to run ([`side_shadows`]), where that shadow would be handed
     /// another column ([`Self::side_apart`]), and where the held prefill
     /// left the rows. The same beside a decode its sessions rule or its
-    /// picker's assignment placed ([`Self::places_side`]).
+    /// picker's assignment placed ([`Self::places_side`]). And the same
+    /// for a shadow that shows its rows to a plugin, over a mask beside
+    /// the decodes and for a request that has not its plugins' frames
+    /// left: it runs under a scope of its own, as at the pair's first
+    /// decision ([`Self::open_side_shadow`]).
     ///
     /// The run follows that call over the same `scratch`: the call left
     /// there whether it read the held prefill's first partners
     /// ([`Scratch::among_first`]), and the shadow reads the same partners
     /// by that word.
+    ///
+    /// `SHOWN` names the kind of shadow that is asked, as at the pair's
+    /// first decision ([`Self::shadow_side_as`]): one of the other kind
+    /// says `None`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the decode entry and its inputs, beside the binding"
     )]
-    #[cfg_attr(
-        not(any(feature = "in-process", test)),
-        expect(
-            dead_code,
-            reason = "the one caller is the engine over worker lists, built under `in-process`"
-        )
-    )]
-    pub(crate) fn shadow_decode_later<'l>(
+    #[inline(always)]
+    pub(crate) fn shadow_decode_later_as<'l, const SHOWN: bool>(
         &self,
         at: u32,
         facts: &RequestFacts<'_>,
@@ -1596,7 +1710,7 @@ impl Engine {
         lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
     ) -> Option<Decision> {
         let side = PairSide::Decode;
-        let index = self.shadow_sides.get(at as usize)?[side.index()]?;
+        let index = self.shadow_sides.get(at as usize)?[side.index()].of::<SHOWN>()?;
         if self.side_apart(at, side) {
             return None;
         }
@@ -1616,6 +1730,10 @@ impl Engine {
         let prefill = pools.prefills.iter().find(|row| row.id == prefill)?;
         // The call's own draw sequence, as its live decode's.
         decode_facts.seed = facts.seed;
+        // A shadow that shows its rows to a plugin runs under a scope of
+        // its own over the decodes, as at the pair's first decision.
+        let _scope =
+            self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
         // The partners the live call read: the held prefill's first
         // partners where it read those, by the word it left.
         let class = prefill.pair_class;
@@ -1798,7 +1916,7 @@ impl Engine {
             // a pair's first decision does: the run asks it ahead of the
             // stages where the fold is asked about a side.
             let fold = self.row_tests[usize::from(index)];
-            run_side(
+            run_side::<true>(
                 profile,
                 index,
                 &decode_facts,

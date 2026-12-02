@@ -1,0 +1,180 @@
+//! A request whose binding holds its workers to labels.
+//!
+//! A document's binding may list label selectors in its `match`
+//! (`match.labels`): its requests are placed among the workers whose rows
+//! carry every one of them ([`Engine::hold_to_labels`]). The engine over
+//! worker lists holds each such request itself, here, ahead of every way
+//! its decision can run. The function that decides a made single request
+//! makes one call for a request asked a word ahead
+//! ([`Loaded::decide_made`]), and under such a document that call ends
+//! here ([`decide`]). The request is decided as a copy held to the places
+//! of those rows ([`Constraints::places`]). So the signals' road, a
+//! canary's decision, a shadow's, the keyed entry, the draws, the lookup
+//! that names a prompt's holders and the demands' door all run among
+//! those workers, by the rule of a request held to places.
+//!
+//! The places are the list's own cut: the positions of the rows that carry
+//! a mask are made once a list, beside its records
+//! ([`PoolRecords::carrying_among`]), and a request borrows them. A
+//! request its host holds to places of its own is held to the meet of the
+//! two, written into the calling thread's own list.
+//!
+//! Where none of the workers the request may take carries the labels, the
+//! request is shed with no endpoint under the engine's own name for it
+//! ([`BINDING_LABELS`]), as a request whose route's rule takes no worker
+//! is shed under that rule's: a worker that registers with the labels
+//! answers the next request. It is handed to no later binding: a binding's
+//! labels choose no request.
+//!
+//! The name is the labels' where they took the last worker of a request
+//! the decision would place ([`names_the_shed`]). A request its host
+//! already holds to no place, one over a list of no worker and one the
+//! decision declines ahead of its rows are each decided as they stand,
+//! held to no place, and answered what a request of any other binding is
+//! answered.
+//!
+//! No record keeps a request's places. A decision kept as a sample and an
+//! explained one name the request's binding, and the binding's labels are
+//! the document's.
+//!
+//! [`Engine::hold_to_labels`]: crate::engine::Engine::hold_to_labels
+//! [`PoolRecords::carrying_among`]: crate::engine::records::PoolRecords::carrying_among
+
+use std::{cell::Cell, sync::Arc, time::Instant};
+
+use smg_worker::load::state::LoadSnapshot;
+
+use super::{place::Made, signals, single, Loaded, PoolMembers};
+use crate::engine::{
+    decision::{Decision, ShedReason, BINDING_LABELS},
+    decision_engine::{Request, RequestMaker},
+    explain::shadow::Shadowed,
+    view::Constraints,
+};
+
+thread_local! {
+    /// The calling thread's own list of the places a labelled binding's
+    /// request is held to where its host holds it to places of its own:
+    /// the meet of the two, taken for one decision and put back behind it.
+    /// Such a request allocates nothing once the list has grown to its
+    /// pool. A request that states a demand takes the door's own list
+    /// beside this one, inside the same decision.
+    static MEET: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+}
+
+/// One made single request's decision under a document a binding of which
+/// holds its workers to labels: the decision every made single request
+/// takes ([`behind`]), made over a copy of the request held to the workers
+/// that carry its binding's labels. A request whose binding lists none is
+/// decided as it was made.
+///
+/// The binding is the one the request resolves to, found by the request
+/// ([`Engine::labels_of`](crate::engine::Engine::labels_of)): one lookup
+/// more than the decision makes itself. A request pays it whose model a
+/// labelled binding can take, or whose profile reads a signal under such
+/// a document ([`PoolMembers::asks_ahead`]), and no other.
+///
+/// Out of line, behind the signals' road's first test
+/// ([`signals::decide`]). A document none of whose bindings lists a label
+/// and none of whose stages reads a signal pays one test for the two.
+///
+/// `maker` is the request's own, handed on with the copy and taken as a
+/// trait object by the trait's own name: the copy's decision is so no
+/// second caller of the decision a request under any other document
+/// takes, the signals' road's too ([`signals::Maker`]). `late` is handed
+/// on with it.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a made single request takes, and the word its shadow said"
+)]
+pub(super) fn decide(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    let spec = &own.document.spec;
+    let mask = spec.engine().labels_of(&request.facts, request.facts.phase);
+    if mask == 0 {
+        return behind(own, request, members, maker, late, loads, now, said);
+    }
+    let stated = request.constraints.places;
+    let records = members.records(spec, &own.clock);
+    let mut meet = MEET.take();
+    let places = records.carrying_among(mask, stated, &mut meet);
+    // The labels left the request no worker, and the shed is theirs to
+    // name. Any other request they leave no place is decided as it stands.
+    let decision = if places.is_empty() && names_the_shed(request, members) {
+        single::shed(own, request, ShedReason::NoEndpoints, BINDING_LABELS)
+    } else {
+        let mut held = Request {
+            constraints: Constraints {
+                places: Some(places),
+                ..request.constraints
+            },
+            ..*request
+        };
+        let decision = behind(own, &mut held, members, maker, late, loads, now, said);
+        signals::hand_back(request, &held);
+        decision
+    };
+    MEET.set(meet);
+    decision
+}
+
+/// Whether the shed of a request the labels leave no place is the labels'
+/// to name ([`BINDING_LABELS`]): they took the last worker of a request the
+/// decision would place. Three requests are not theirs, and each reads
+/// what a request of any other binding reads:
+///
+/// - One its host already holds to no place.
+/// - One over a list of no worker, which no stage emptied
+///   ([`single::over_none`]).
+/// - One the decision declines ahead of its rows: it states a subset hint,
+///   or wires its list does not hold ([`single::decide`], whose two tests
+///   these are). A request's own word is so answered the same whatever
+///   workers its list holds.
+///
+/// Cold and out of line: asked of a request the labels leave no place, and
+/// of no other.
+#[cold]
+#[inline(never)]
+fn names_the_shed(request: &Request<'_>, members: &PoolMembers) -> bool {
+    let cx = &request.constraints;
+    let held_to_none = cx.places.is_some_and(<[u32]>::is_empty);
+    let declined = cx.subset_hint.is_some()
+        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()));
+    !(held_to_none || declined || members.workers.is_empty())
+}
+
+/// The decision behind the labels' road, of the request as it now stands:
+/// with its list's signal cells in its facts where its profile reads a
+/// named signal ([`signals::lend`]), and else over its snapshot
+/// ([`Loaded::decide_with_loads`]). What [`Loaded::decide_made`] runs for
+/// a request under a document that holds no binding to labels.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the decision of a made single request takes, and the word its shadow said"
+)]
+fn behind(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &dyn RequestMaker,
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    said: &mut Option<Shadowed>,
+) -> Decision {
+    let spec = &own.document.spec;
+    let (model, phase) = (request.facts.model, request.facts.phase);
+    if own.document.signals && members.reads_signal(spec, model, phase) {
+        return signals::lend(own, request, members, maker, late, loads, now, said);
+    }
+    own.decide_with_loads(request, members, maker, late, loads, now, said)
+}

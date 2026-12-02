@@ -69,6 +69,8 @@ use std::{
 use bytes::Bytes;
 use image::DynamicImage;
 
+use crate::vision::scratch;
+
 /// The shortest buffer the pool serves. A shorter one is allocated as before,
 /// except a decoded JPEG frame, which this lowest class serves and keeps.
 /// The smallest image wire a processor emits per request, a single 336x336
@@ -432,8 +434,12 @@ pub fn recycle(buf: Vec<u8>) {
 /// Two calls in a row are read as a period apart whoever makes them, so a
 /// process calls this from one place: a second caller on a period of its own
 /// would cut the period of the first short.
+///
+/// The same call trims the shelf of float buffers beside the pool by the
+/// same rule (a float tensor given back on a thread that keeps none waits
+/// there for the next take): the bytes it frees count in what this returns.
 pub fn trim_if_quiet() -> usize {
-    shared().trim_if_quiet()
+    shared().trim_if_quiet() + scratch::trim_shelf_if_quiet()
 }
 
 /// The pixel buffer of `image` back to the pool: the eight-bit layouts own a

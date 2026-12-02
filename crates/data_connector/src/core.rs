@@ -150,7 +150,8 @@ pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
 /// answers it) that a caller of `tenant` may see: the newest records down to
 /// the first one stored under another tenant, where the history ends as it
 /// would at a missing record. Empty when the chain's head itself is not
-/// visible.
+/// visible. The cut is made in the list it is handed: the hidden records
+/// leave it and no second list is built.
 pub fn visible_chain(
     mut responses: Vec<Arc<StoredResponse>>,
     tenant: Option<&str>,
@@ -159,7 +160,8 @@ pub fn visible_chain(
         .iter()
         .rposition(|response| !response.is_visible_to(tenant))
         .map_or(0, |index| index + 1);
-    responses.split_off(hidden_up_to)
+    responses.drain(..hidden_up_to);
+    responses
 }
 
 /// Result alias for conversation storage operations

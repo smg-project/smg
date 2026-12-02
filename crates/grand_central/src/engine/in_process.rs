@@ -51,12 +51,14 @@
 //! that read who holds a prompt, the record of the prefixes it sent
 //! ([`overlap`]).
 
+mod binding_labels;
 mod budget;
 mod by_canary;
 mod document;
 pub(super) mod encode;
 mod keys;
 mod labels;
+pub(super) mod lent_trees;
 pub(crate) mod lists;
 pub(super) mod membership;
 pub mod overlap;
@@ -77,7 +79,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::Instant,
@@ -117,12 +119,15 @@ use super::{
     view::{Candidate, FixedFacts, Phase, WireModes, WorkerId},
 };
 use crate::{
-    document::spec::AppliedSpec,
+    document::spec::{AppliedSpec, Pairing},
     fresh_seed,
     policies::round_robin::RoundRobin,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
+    tracking::{
+        lease::{EventKind, LeaseId, Membership, Said, Side},
+        rank_credit::RankSend,
+    },
 };
 
 /// How many documents the engines of this process took so far.
@@ -198,6 +203,12 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
+    /// Two words of the document in force, in one byte
+    /// ([`InForce::words`]): its pairing ([`Self::pairing`]) and whether it
+    /// keeps a sample ([`Self::keeps_sample`]). Written behind the number
+    /// where a document is put in force ([`Self::apply`]), and nowhere
+    /// else: a host reads either word by one load.
+    words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
     /// that a new one is replacing. No decision takes it.
@@ -304,8 +315,9 @@ impl LendsLists for Request<'_> {}
 type ShadowWord = (u32, ShadowRows);
 
 /// The document's word of the single place of a list's model
-/// ([`Engine::alone_for`]): the profile one pick decides it by, and what
-/// the short path asks a request's maker ahead of that pick.
+/// ([`Engine::alone_for`]): the profile one pick decides it by, or the one
+/// whose decision reads no request made, and what the short path asks
+/// ahead of that decision ([`AloneAsks`]).
 type AloneWord = (AloneProfile, AloneAsks);
 
 /// The document's word of the second profile a binding names.
@@ -357,13 +369,15 @@ pub(crate) struct PoolMembers {
     /// them at its first whole decision.
     records: OnceLock<PoolRecords>,
     /// The model and the phase the list was first asked for under a
-    /// document a stage of which reads a named signal, and whether a
-    /// decision of that model at that phase reads one
-    /// ([`Self::reads_signal`]): such a decision reads the list's signal
-    /// cells beside its records. A single request's list is asked for the
+    /// document that asks a word ahead of a decision, and the list's two
+    /// words for a decision of that model at that phase. The first says
+    /// whether it reads a named signal ([`Self::reads_signal`]): such a
+    /// decision reads the list's signal cells beside its records. The
+    /// second says whether a made single request is asked a word ahead
+    /// ([`Self::asks_ahead`]). A single request's list is asked for the
     /// single phase, a pair's prefills for the prefill phase and its
     /// decodes for the decode phase.
-    signal: OnceLock<(Box<str>, Phase, bool)>,
+    ahead: OnceLock<(Box<str>, Phase, (bool, bool))>,
     /// The wires the list's workers are dialed on ([`Self::wires`]): read
     /// of their registrations at the first whole decision over the list.
     wires: OnceLock<WireModes>,
@@ -452,7 +466,8 @@ impl PoolMembers {
     /// of that pick ([`Engine::alone_for`]). The pick is every such
     /// request's under a binding that states no sessions rule and names no
     /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
-    /// sessions rule whose assignment makes that pick, and under a hash
+    /// sessions rule whose assignment makes that pick or that places no
+    /// request without a key, and under a hash
     /// ring keyed by a key's own text, which ranks no row for it. `None`
     /// where the place's decision asks more than one pick and reads a
     /// request made: at a place whose decision reads of a request its seed
@@ -539,6 +554,7 @@ impl InProcess {
         let document = InForce::of(spec);
         Self {
             applied: AtomicU64::new(document.applied),
+            words: AtomicU8::new(document.words()),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
             epochs: AtomicU64::new(0),
@@ -704,6 +720,20 @@ impl InProcess {
         self.word_caught(tell);
     }
 
+    /// A send that no lease states: the send of a placement that owes it
+    /// under no lease ([`Placement::sent`](crate::tracking::Placement::sent)).
+    /// Every count of sends of the document in force takes it, as each
+    /// takes a lease's dispatch whatever document decided the request
+    /// ([`DecisionEngine::say`]), under the catch of a word
+    /// ([`Self::word_caught`]). No lease is lent back and no stage is
+    /// asked what it takes: the placement owes its send so only where a
+    /// count alone took a lease's word when it was decided
+    /// ([`lease_events::sent_of_host`]).
+    pub(crate) fn sent(&self, sent: RankSend) {
+        let document = self.in_force();
+        self.word_caught(|| lease_events::sent_of_host(document.spec.engine(), sent));
+    }
+
     /// [`Self::told_of`] for a lease an earlier document than `document`
     /// issued: the stages that stood by the lease's generation hear its
     /// word ([`InForce::stood_at`]). Out of line: such a word is told for
@@ -814,6 +844,27 @@ impl InProcess {
         SpecHandle(self.document.load_full())
     }
 
+    /// The pairing of the document in force, its `plans.pd-pair.pairing`
+    /// ([`AppliedSpec::pairing`]): the mode a host derives a model's pair
+    /// classes under. One load, and no reference of the document is
+    /// counted: for a host that asks at each request.
+    ///
+    /// The word turns where a document is put in force ([`Self::apply`]),
+    /// behind the document and its number. So a decision that began ahead
+    /// of an apply can read the next word beside the document before.
+    #[must_use]
+    pub fn pairing(&self) -> Pairing {
+        document::pairing_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether the document in force keeps a sample of its decisions: its
+    /// `explain.sample` is not zero. One load, and the word turns where
+    /// [`Self::pairing`] turns.
+    #[must_use]
+    pub fn keeps_sample(&self) -> bool {
+        document::samples_of(self.words.load(Ordering::Acquire))
+    }
+
     /// The number of the document in force, which no other applied
     /// document of the process has. A list's value is made under it
     /// and read under it alone ([`Self::members_of`]). Read of the
@@ -840,7 +891,7 @@ impl InProcess {
             // membership keeps changing does not lean on its first one.
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
             records: OnceLock::new(),
-            signal: OnceLock::new(),
+            ahead: OnceLock::new(),
             wires: OnceLock::new(),
             alone: OnceLock::new(),
             shadow: OnceLock::new(),
@@ -1427,8 +1478,13 @@ impl Loaded<'_, '_> {
     ///
     /// A request whose profile reads a named signal is decided with its
     /// list's signal cells in its facts, made of that one snapshot
-    /// ([`signals::decide`]). A document none of whose stages reads one
-    /// pays one test.
+    /// ([`signals::decide`]). A request whose binding holds its workers to
+    /// labels is held to the workers that carry them, ahead of every way
+    /// its decision can run ([`binding_labels::decide`]). One word of the
+    /// document and one of the list stand ahead of both
+    /// ([`PoolMembers::asks_ahead`]), and one call out of line, which
+    /// takes either road. A document none of whose stages reads a signal
+    /// and none of whose bindings lists a label pays one test.
     #[inline]
     fn decide_made<'a>(
         self,
@@ -1441,12 +1497,15 @@ impl Loaded<'_, '_> {
     ) -> super::decision::Decision {
         let read = self.loads_read(maker);
         let loads = read.snapshot();
-        // Under a document a stage of which reads a named signal the
-        // list's word says whether this request's profile reads one, at
-        // the request's own phase.
+        // Under a document that asks a word ahead the list's word says
+        // whether this request is asked one, at the request's own phase.
+        // The labels' word is folded into the list's and tested behind the
+        // call, not here: a test of it here, a second way to the call, cost
+        // a request that is asked no word four instructions, counted with
+        // Callgrind.
         let spec = &self.document.spec;
         let (model, phase) = (request.facts.model, request.facts.phase);
-        if self.document.signals && members.reads_signal(spec, model, phase) {
+        if self.document.asks_ahead && members.asks_ahead(spec, model, phase) {
             return signals::decide(self, request, members, maker, late, loads, now, said);
         }
         self.decide_with_loads(request, members, maker, late, loads, now, said)
@@ -1457,7 +1516,9 @@ impl Loaded<'_, '_> {
     /// live profile of its phase's binding and, where the binding names
     /// one, its shadow behind
     /// it. A request that is lent its list's signal cells is decided here
-    /// too, as the copy that carries them ([`signals::decide`]).
+    /// too, as the copy that carries them ([`signals::lend`]), and so is
+    /// one held to the workers that carry its binding's labels
+    /// ([`binding_labels::decide`]).
     ///
     /// `maker` is the request's own, handed on for its entry in a token
     /// tree or a placement map its host lends. A copy that carries signal
@@ -1540,7 +1601,10 @@ impl Loaded<'_, '_> {
     /// the bare facts of the request ([`Made::bare`]), written into
     /// `whole`. It is the decision the request made is given at that seed
     /// and instant ([`Self::decide_made`]): the same pick, the same lease,
-    /// and the same word to each stage that takes one. It states no later
+    /// and the same word to each stage that takes one. Under a document
+    /// where a count of sends is all that takes a word of a lease, the
+    /// pick is the same and no lease is issued: the placement owes its
+    /// send ([`single::issued_bare`]). It states no later
     /// decode, as a single request over one list states none, and it steps
     /// toward a sample as every whole decision does ([`sample::whole`]).
     ///
@@ -1572,11 +1636,15 @@ impl Loaded<'_, '_> {
                 .is_none(),
             "a shadow decides behind a request made"
         );
+        debug_assert!(
+            engine.labels_of(&request.facts, plain.phase) == 0,
+            "a labelled binding's request is held to its workers as a request made"
+        );
         let read = self.loads_read(made);
         let (loads, late) = (read.snapshot(), Some(made));
         let unmade = single::Unmade;
         let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
-        *whole = Some((single::issued(self, decision, &request, now), false));
+        single::issued_bare(self, decision, &request, now, whole);
         sample::whole(self, made, &request, now, whole.as_ref(), None);
     }
 
@@ -1683,8 +1751,7 @@ impl Loaded<'_, '_> {
             // The lease states the text's two lengths: the one place a
             // plain request's text is passed over, for its characters.
             let text = (maker.prompt_chars(), maker.prompt_bytes());
-            if let Some(decided) = single::noted(self, pick, members, plain, text, now) {
-                *whole = Some((decided, false));
+            if single::noted(self, pick, members, plain, text, now, whole) {
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
             }
@@ -1711,7 +1778,12 @@ impl Loaded<'_, '_> {
                     sample::whole(self, maker, &request, now, whole.as_ref(), Some(said));
                     return Ok(None);
                 }
-                decision
+                // Issued where it stands, and written into its caller's
+                // room once: as this arm's value the decision was copied
+                // out of the arm, into its outcome and into that room.
+                single::issued_into(self, decision, &request, now, later, whole);
+                sample::whole(self, maker, &request, now, whole.as_ref(), None);
+                return Ok(None);
             }
             // A pair is decided at its prefill, over its host's two
             // lists. An encode request's three hand its pair's two: a
@@ -1726,6 +1798,11 @@ impl Loaded<'_, '_> {
                 let counted = || maker.session_counted_under();
                 let spec = &self.document.spec;
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
+                // The engine's own call made the request (`late`): its
+                // decision is kept behind a placement, so the best rows of
+                // its trace are read under a document that keeps a sample
+                // or takes the issue, and under no other.
+                let unread = late.is_some() && !self.document.reads_best_rows();
                 let decided = pair::decided(
                     self,
                     &lists,
@@ -1738,6 +1815,7 @@ impl Loaded<'_, '_> {
                     sends_to,
                     counted,
                     &lends,
+                    unread,
                 );
                 *whole = Some((decided, later));
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
@@ -1846,6 +1924,8 @@ impl InProcess {
                         sends_to,
                         counted,
                         &lends,
+                        // Its trace is its guard's, which may hand it out.
+                        false,
                     )
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),

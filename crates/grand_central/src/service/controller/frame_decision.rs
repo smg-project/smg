@@ -280,7 +280,7 @@ fn decide_at(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, phase);
+    let by_reports = spec.engine().refuses_by_reports(model, phase);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
@@ -802,7 +802,7 @@ fn decide_sides(
     }
     // The decode phase's word carries the pair's decode side, and the
     // encode phase's the encode side of an encode request's pair.
-    let refuses = |phase| spec.engine().reads_for(model, phase).2;
+    let refuses = |phase| spec.engine().refuses_by_reports(model, phase);
     let by_reports = [Phase::Prefill, Phase::Decode].into_iter().any(refuses)
         || (items.is_some() && refuses(Phase::Encode));
     if let Some(place) = place.filter(|_| by_reports) {
@@ -1533,7 +1533,7 @@ pub(crate) fn decide_decode(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, Phase::Decode);
+    let by_reports = spec.engine().refuses_by_reports(model, Phase::Decode);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }

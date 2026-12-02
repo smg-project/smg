@@ -56,7 +56,7 @@ fn engine(binding: &str) -> &'static InProcess {
 
 /// The place in `list` of the worker a call placed its request on, with
 /// the label of the profile that decided.
-fn went(
+pub(super) fn went(
     list: &[Arc<dyn Worker>],
     placed: Result<Placement<'_>, Unplaced>,
 ) -> (usize, &'static str) {

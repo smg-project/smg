@@ -31,7 +31,7 @@ pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
 
 /// [`object`] before its build, each card with the aliases of `aliases` that
 /// name its model: an alias to its model, the host's own. The holder can
-/// give it the host's connector and credential.
+/// give it the host's connector, its credential and its HTTP client.
 pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let WorkerFacts {
         key,
@@ -252,6 +252,12 @@ fn wire(modes: WireModes) -> ConnectionMode {
     } else {
         ConnectionMode::Http
     }
+}
+
+/// Whether `row`'s object dials its worker over HTTP: the one wire it
+/// speaks is HTTP ([`wire`]).
+pub(super) fn dials_http(row: &WorkerRow) -> bool {
+    wire(row.facts.wire_modes) == ConnectionMode::Http
 }
 
 /// The object's health checks under the row's policy, with the row's drain

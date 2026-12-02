@@ -2,7 +2,7 @@
 //! engine-side builders consume.
 //!
 //! Every path that rebuilds a request's history (the buffered, streaming and
-//! background responses of both pipelines) goes through [`load_history`]: the
+//! background responses) goes through [`load_history`]: the
 //! stored chain behind `previous_response_id`, then the stored items of
 //! `conversation`, then the request's own input, each stored item converted
 //! back by the one conversion of this module. A stored turn's tool calls and
@@ -77,7 +77,6 @@ pub(crate) async fn load_history(
     stores: HistoryStores<'_>,
     request: &ResponsesRequest,
     tenant: Option<&str>,
-    into: ReplayInto,
 ) -> Result<ResponsesRequest, Response> {
     let mut history: Vec<ResponseInputOutputItem> = Vec::new();
     let mut continues = false;
@@ -87,7 +86,7 @@ pub(crate) async fn load_history(
         history.extend(
             chain
                 .iter()
-                .flat_map(|stored| stored_response_items(stored, into)),
+                .flat_map(|stored| stored_response_items(stored)),
         );
         continues = true;
     }
@@ -96,7 +95,7 @@ pub(crate) async fn load_history(
     let chain_items = history.len();
 
     if let Some(conversation) = &request.conversation {
-        history.extend(conversation_items(stores, conversation.as_id(), tenant, into).await?);
+        history.extend(conversation_items(stores, conversation.as_id(), tenant).await?);
         continues = true;
     }
 
@@ -194,10 +193,7 @@ pub(crate) fn current_input_items(input: ResponseInput) -> Vec<ResponseInputOutp
 
 /// The items a stored response replays as: its input items, then its output
 /// items, each as it was stored.
-fn stored_response_items(
-    stored: &StoredResponse,
-    into: ReplayInto,
-) -> Vec<ResponseInputOutputItem> {
+fn stored_response_items(stored: &StoredResponse) -> Vec<ResponseInputOutputItem> {
     let output = stored.raw_response.get("output").and_then(Value::as_array);
     stored
         .input
@@ -207,7 +203,7 @@ fn stored_response_items(
         .chain(output.into_iter().flatten())
         .filter_map(stored_item_as_input)
         .filter(replays)
-        .map(|item| replayed_parts(item, into))
+        .map(replayed_parts)
         .collect()
 }
 
@@ -225,49 +221,36 @@ fn replays(item: &ResponseInputOutputItem) -> bool {
     }
 }
 
-/// The pipeline a loaded history is replayed into. A stored message replays
-/// the content parts that pipeline carried when the turn was answered: the
-/// chat conversion never carried an `input_file`, an `input_image` without
-/// an `image_url` (a `file_id` is not resolvable here) or a media part of a
-/// `developer` message (the developer turn folds into the system text), the
-/// Harmony builder no `input_image` at all. Such parts are left out when the
+/// Whether the chat conversion (`responses_to_chat`) carried `part` of a
+/// message with `role` when a stored turn was answered. A stored message
+/// replays the content parts the conversion carried: it never carried an
+/// `input_file`, an `input_image` without an `image_url` (a `file_id` is not
+/// resolvable here) or a media part of a `developer` message (the developer
+/// turn folds into the system text). Such parts are left out when the
 /// history loads, as an unreplayed item is ([`unreplayed_kind`]): the turn
 /// was answered without them, and a continuation refused on them until the
 /// client edits a chain it cannot edit is a conversation the client cannot
 /// carry on. A request's own input is not filtered and keeps its refusal, and
 /// so does a conversation item the client added itself (no response wrote
-/// it, so no pipeline ever answered without its parts).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReplayInto {
-    /// The chat conversion (`responses_to_chat`).
-    Chat,
-    /// The Harmony builder.
-    Harmony,
-}
-
-impl ReplayInto {
-    /// Whether the pipeline carried `part` of a message with `role` when a
-    /// stored turn was answered.
-    fn carried(self, role: &str, part: &ResponseContentPart) -> bool {
-        match part {
-            ResponseContentPart::InputFile { .. } => false,
-            ResponseContentPart::InputImage { image_url, .. } => match self {
-                Self::Chat => image_url.is_some() && role != "developer",
-                Self::Harmony => false,
-            },
-            ResponseContentPart::OutputText { .. }
-            | ResponseContentPart::InputText { .. }
-            | ResponseContentPart::Refusal { .. } => true,
+/// it, so the conversion never answered without its parts).
+fn chat_carried(role: &str, part: &ResponseContentPart) -> bool {
+    match part {
+        ResponseContentPart::InputFile { .. } => false,
+        ResponseContentPart::InputImage { image_url, .. } => {
+            image_url.is_some() && role != "developer"
         }
+        ResponseContentPart::OutputText { .. }
+        | ResponseContentPart::InputText { .. }
+        | ResponseContentPart::Refusal { .. } => true,
     }
 }
 
-/// `item` with the content parts `into` never carried left out (see
-/// [`ReplayInto`]); an item that is not a message is returned as it is.
-fn replayed_parts(mut item: ResponseInputOutputItem, into: ReplayInto) -> ResponseInputOutputItem {
-    fn keep_carried(role: &str, parts: &mut Vec<ResponseContentPart>, into: ReplayInto) {
+/// `item` with the content parts the chat conversion never carried left out
+/// (see [`chat_carried`]); an item that is not a message is returned as it is.
+fn replayed_parts(mut item: ResponseInputOutputItem) -> ResponseInputOutputItem {
+    fn keep_carried(role: &str, parts: &mut Vec<ResponseContentPart>) {
         parts.retain(|part| {
-            let carried = into.carried(role, part);
+            let carried = chat_carried(role, part);
             if !carried {
                 let part_type = match part {
                     ResponseContentPart::InputFile { .. } => "input_file",
@@ -282,12 +265,12 @@ fn replayed_parts(mut item: ResponseInputOutputItem, into: ReplayInto) -> Respon
         });
     }
     match &mut item {
-        ResponseInputOutputItem::Message { role, content, .. } => keep_carried(role, content, into),
+        ResponseInputOutputItem::Message { role, content, .. } => keep_carried(role, content),
         ResponseInputOutputItem::SimpleInputMessage {
             role,
             content: StringOrContentParts::Array(parts),
             ..
-        } => keep_carried(role, parts, into),
+        } => keep_carried(role, parts),
         _ => {}
     }
     item
@@ -445,7 +428,6 @@ async fn conversation_items(
     stores: HistoryStores<'_>,
     conversation_id: &str,
     tenant: Option<&str>,
-    into: ReplayInto,
 ) -> Result<Vec<ResponseInputOutputItem>, Response> {
     let conv_id = ConversationId::from(conversation_id);
     let conversation = stores
@@ -516,11 +498,7 @@ async fn conversation_items(
                 skipped.push(item);
                 return None;
             }
-            Some(if answered {
-                replayed_parts(item, into)
-            } else {
-                item
-            })
+            Some(if answered { replayed_parts(item) } else { item })
         })
         .collect();
     let mut items = without_calls_answered_by(items, &skipped);

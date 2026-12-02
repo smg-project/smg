@@ -107,12 +107,14 @@ impl WholeDecision for WithShadow<'_> {
         // not known to be held to that test is owed rows named by its
         // own, which no caller builds: it is not run, and its decision is
         // counted as skipped. The head is the one the engine's own lookup
-        // named: rows the request's host named came by no such test.
+        // named: rows the request's host named came by no such test. One
+        // that shows those rows to a plugin reads them by the same word
+        // and is held to the same: its scope is not opened.
         let (at, rows, lends) = self.binding;
         let named = if self.host_named { None } else { facts.named };
         let head = named.and_then(|named| named.tree);
         let rows = match rows {
-            ShadowRows::Same
+            ShadowRows::Same | ShadowRows::SameShown
                 if head.is_some_and(|head| head.counted) && !engine.shadow_held_alike(at) =>
             {
                 ShadowRows::Own

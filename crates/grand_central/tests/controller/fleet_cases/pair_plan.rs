@@ -219,6 +219,11 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
 /// a decode of the fleet behind the prefill the handle holds, and that
 /// decode's dispatch books it. The two sides' ends leave no lease of the
 /// gateway on the store's file.
+///
+/// The handle asks until a call takes the decode. The dispatch rides the
+/// session's stream and the call its own, so a call can reach the
+/// controller first: it is then refused, and the decode stands chosen
+/// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_asks_its_decode_again_of_a_served_controller() {
     use smg_grand_central::{
@@ -276,9 +281,18 @@ async fn a_handle_over_a_link_asks_its_decode_again_of_a_served_controller() {
         let first = handle.take(0).expect("a pair's first target");
         handle.dispatched(Instant::now());
 
-        let again = Box::pin(handle.asked_decode(&asked, Instant::now(), ROOM)).await;
-        let taken = again.expect("the call is in turn");
-        let taken = taken.expect("the controller picks a decode");
+        let until = Instant::now() + ROOM;
+        let taken = loop {
+            let again = Box::pin(handle.asked_decode(&asked, Instant::now(), ROOM)).await;
+            if let Some(taken) = again.expect("the call is in turn") {
+                break taken;
+            }
+            assert!(
+                handle.decode_chosen(),
+                "a call the controller refuses leaves the decode chosen"
+            );
+            assert!(Instant::now() < until, "the controller picks a decode");
+        };
         assert_eq!(taken.id, first.id, "behind the prefill the handle holds");
         let decode = taken.pair.expect("a decode").decode_id;
         let (engine, _) = harness.named(decode.0).expect("a row of the fleet");

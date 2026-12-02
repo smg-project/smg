@@ -55,9 +55,10 @@ const MODEL: &str = "served-model";
 /// The counts of workers a row is taken at.
 const WORKERS: [usize; 4] = [2, 8, 32, 128];
 
-/// The reads of the registry by the model's name, and the worker's answer
-/// whether it takes a request: none allocates.
-const REGISTRY_READS: usize = 9;
+/// The reads of the registry by the model's name, its answer whether any
+/// retry override still allows a retry, and the worker's answer whether it
+/// takes a request: none allocates.
+const REGISTRY_READS: usize = 10;
 
 /// The allocation calls of one run of `read` on this thread.
 fn calls_of<T>(read: impl FnOnce() -> T) -> usize {
@@ -107,6 +108,10 @@ fn reads_of_a_request(
         (
             "get_retry_config",
             calls_of(|| registry.get_retry_config(model)),
+        ),
+        (
+            "any_model_retry_override_enables_retries",
+            calls_of(|| registry.any_model_retry_override_enables_retries()),
         ),
         ("model_count", calls_of(|| registry.model_count())),
         ("get_by_model", calls_of(|| registry.get_by_model(model))),

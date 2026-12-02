@@ -6,14 +6,14 @@ use super::*;
 
 /// Pins `key` to `worker` in the session table of `store`'s standing
 /// engine, as a keyed dispatch does.
-fn pinned(store: &MemoryStore, key: u64, worker: WorkerId) {
+pub(crate) fn pinned(store: &MemoryStore, key: u64, worker: WorkerId) {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
     table.dispatched(Session::from_raw(key), SessionVerdict::Pinned, worker, 0);
 }
 
 /// The worker `key`'s first pin names in that table.
-fn pin_of(store: &MemoryStore, key: u64) -> Option<WorkerId> {
+pub(crate) fn pin_of(store: &MemoryStore, key: u64) -> Option<WorkerId> {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
     table.pins(Session::from_raw(key)).map(|pins| pins[0])
@@ -372,6 +372,44 @@ fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
         let back = leader.upsert(facts("http://c:8000", 2));
         followed(&leader, &follower, back);
         assert_eq!(of(13), Some(back.id()), "the dropped key was on file");
+    }
+}
+
+/// A cut names an id once. One that names it again lays its last row
+/// alone, and a key's pins move by the row that stands under its id, at
+/// a gateway's watch and at a standby's restore. The cut holds a dropped
+/// key again as the worker it was, and then its id again under another
+/// key as another worker: the key's pins leave.
+#[test]
+fn a_cut_that_names_an_id_twice_moves_a_keys_pins_by_its_last_row() {
+    for restore in [false, true] {
+        let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
+        let lay = |cut| {
+            if restore {
+                follower.restore_from(cut)
+            } else {
+                follower.watch_from(cut)
+            }
+        };
+        let first = leader.upsert(facts("http://a:8000", 1)).id();
+        assert!(lay(leader.checkpoint()));
+        pinned(&follower, 11, first);
+        let revision = leader.row(first).expect("the row").revision;
+        leader.remove(first, revision).expect("removed");
+        leader.upsert(facts("http://a:8000", 2));
+        let mut cut = leader.checkpoint();
+        let again = cut.rows.first().expect("the key's next life").clone();
+        let other = WorkerFacts {
+            key: "http://b:8000".to_owned(),
+            role: Role::Decode,
+            ..again.facts.clone()
+        };
+        cut.rows.push(WorkerRow {
+            facts: other,
+            ..again
+        });
+        assert!(lay(cut));
+        assert_eq!(pin_of(&follower, 11), None, "by the id's last row");
     }
 }
 

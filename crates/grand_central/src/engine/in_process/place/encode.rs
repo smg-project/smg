@@ -188,7 +188,9 @@ fn asked<'a>(
     // Whether a target's two sides could be sent to and an encoder could
     // not: the call's word of an ask given up for an encoder alone.
     let past_encoder = Cell::new(false);
-    let mut taken = walk(engine, decided, later, now, &mut call.missed, |target| {
+    // An encode request's pick is always leased: no send is owed apart.
+    let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
+    let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
         let (_, down) = read.get_or_init(&encoders);
         let sides = sides(request, &lists.pair, target, &kept)?;
         if down.is_empty() {

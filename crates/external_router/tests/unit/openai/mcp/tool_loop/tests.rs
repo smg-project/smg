@@ -1575,3 +1575,158 @@ async fn a_round_answered_with_no_json_goes_without_the_clients_url() {
     assert!(text.starts_with("parse response"), "{text}");
     assert!(!text.contains("s3cret"), "{text}");
 }
+
+/// What the non-streamed loop answers where the request declares the function
+/// `request_function` itself and the upstream's first answer is
+/// `first_answer` (the session exposes `ask_wiki`): the upstream rounds it
+/// asked and the answer's items as `type/name`, the `mcp_list_tools` items
+/// left out. Every later round of the stub upstream answers a message.
+async fn rounds_and_items_of_a_loop_with_a_request_function(
+    request_function: &str,
+    first_answer: &'static str,
+) -> (usize, Vec<String>) {
+    rounds_and_items_of_a_loop_with_request_functions(&[request_function], first_answer).await
+}
+
+/// [`rounds_and_items_of_a_loop_with_a_request_function`] for a request that
+/// declares every function of `request_functions`.
+async fn rounds_and_items_of_a_loop_with_request_functions(
+    request_functions: &[&str],
+    first_answer: &'static str,
+) -> (usize, Vec<String>) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const FINAL_ANSWER: &str = r#"{"id":"resp_2","object":"response","status":"completed","model":"m","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}]}"#;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    let asked_by_stub = Arc::clone(&asked);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub upstream answering one response per connection; aborted at the helper's end"
+    )]
+    let upstream = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let round = asked_by_stub.fetch_add(1, Ordering::SeqCst);
+            let body = if round == 0 {
+                first_answer
+            } else {
+                FINAL_ANSWER
+            };
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut request = vec![0_u8; 65536];
+            if stream.read(&mut request).await.is_ok()
+                && stream.write_all(answer.as_bytes()).await.is_ok()
+                && stream.shutdown().await.is_ok()
+            {
+                while stream.read(&mut request).await.is_ok_and(|read| read > 0) {}
+            }
+        }
+    });
+
+    let (orchestrator, bindings) = function_tool_session().await;
+    let session = McpToolSession::new(&orchestrator, bindings, "test-request");
+    let registry = FormatRegistry::new();
+    let body: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": "q",
+        "tools": request_functions
+            .iter()
+            .map(|name| json!({ "type": "function", "name": name, "parameters": { "type": "object" } }))
+            .collect::<Vec<_>>()
+    }))
+    .expect("a request");
+    let url = format!("http://{addr}/v1/responses");
+    let answered = super::execute_tool_loop(
+        &http_client(),
+        &url,
+        None,
+        None,
+        json!({ "model": "m", "input": "q" }),
+        super::ToolLoopExecutionContext {
+            original_body: &body,
+            existing_mcp_list_tools_labels: &[],
+            session: &session,
+            format_registry: &registry,
+        },
+    )
+    .await
+    .expect("the loop answers");
+    let items = answered["output"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}/{}",
+                        item["type"].as_str().unwrap_or("-"),
+                        item["name"].as_str().unwrap_or("-")
+                    )
+                })
+                .filter(|item| item != "mcp_list_tools/-")
+                .collect()
+        })
+        .unwrap_or_default();
+    upstream.abort();
+    (asked.load(Ordering::SeqCst), items)
+}
+
+/// A call for a function the request declares itself is the client's to run:
+/// the loop does not send it to the session and does not ask the upstream
+/// again; the client reads its own `function_call` item, as the upstream
+/// wrote it.
+#[tokio::test]
+async fn a_call_for_a_function_the_request_declares_is_left_to_the_client() {
+    const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"app_fn","arguments":"{}","status":"completed"}]}"#;
+    let (rounds, items) = rounds_and_items_of_a_loop_with_a_request_function("app_fn", FIRST).await;
+    assert_eq!(rounds, 1, "the call waits for the client: {items:?}");
+    assert_eq!(items, ["function_call/app_fn"]);
+}
+
+/// A round that holds a call of the session and a call for a function the
+/// request declares runs the session's call and ends there: the client reads
+/// the server call the loop ran and its own `function_call` item, and the
+/// upstream is not asked again while that call waits for the client.
+#[tokio::test]
+async fn a_round_with_a_session_call_and_a_request_function_call_ends_there() {
+    const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"app_fn","arguments":"{}","status":"completed"}]}"#;
+    let (rounds, items) = rounds_and_items_of_a_loop_with_a_request_function("app_fn", FIRST).await;
+    assert_eq!(rounds, 1, "the call waits for the client: {items:?}");
+    assert_eq!(items, ["mcp_call/ask_wiki", "function_call/app_fn"]);
+}
+
+/// A function the request declares under the name of a tool the session
+/// exposes is the session's to run, as before: the loop runs the call and
+/// asks the upstream again.
+#[tokio::test]
+async fn a_request_function_named_as_a_session_tool_is_run_by_the_session() {
+    const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"}]}"#;
+    let (rounds, items) =
+        rounds_and_items_of_a_loop_with_a_request_function("ask_wiki", FIRST).await;
+    assert_eq!(rounds, 2, "the session ran the call: {items:?}");
+    assert_eq!(items, ["mcp_call/ask_wiki", "message/-"]);
+}
+
+/// A round may hold a call for a function the request declares under the
+/// name of a session tool beside a call the client runs: the session runs
+/// the first, whose `function_call` item does not stay beside the item that
+/// renders it; the client's call stays.
+#[tokio::test]
+async fn a_session_call_under_a_declared_name_does_not_stay_beside_a_client_call() {
+    const FIRST: &str = r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ask_wiki","arguments":"{}","status":"completed"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"app_fn","arguments":"{}","status":"completed"}]}"#;
+    let (rounds, items) =
+        rounds_and_items_of_a_loop_with_request_functions(&["ask_wiki", "app_fn"], FIRST).await;
+    assert_eq!(rounds, 1, "the call waits for the client: {items:?}");
+    assert_eq!(items, ["mcp_call/ask_wiki", "function_call/app_fn"]);
+}

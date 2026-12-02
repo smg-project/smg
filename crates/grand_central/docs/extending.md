@@ -43,7 +43,7 @@ The engine sheds and declines requests under names of its own, which no stock st
 | `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
-| `profile-override` | | | |
+| `profile-override` | `shadow-frames` | `binding-labels` | |
 
 ### What a host says on its catalog
 
@@ -55,8 +55,17 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
+| `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
+| `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `sessions` rule in a spec that matches on a fact of the request. |
+| `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens. Today that is what `keying_by_binding` opens. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway says `lending_rings`. The standalone service says the two `stating` calls of itself, over every catalog it is bound over: its clients' frames state both facts. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings` and `asking_by_placing_calls`. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+
+`asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today that is `keying_by_binding` alone.
+
+A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it. From that landing every host that says the sum takes what the word opens. A host with a maker or rows of its own says each word it keeps, by that word's own call.
+
+The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions).
 
 A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow. Any other profile keys by its own blocks, and its depths are held to them. A shadow is held by its name alone, at its live profile's own depth too.
 

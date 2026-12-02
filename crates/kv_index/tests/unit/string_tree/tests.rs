@@ -2957,3 +2957,77 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         tree.tenant_char_size(&purged)
     );
 }
+
+/// An insert that diverges inside an edge splits it at the byte index its
+/// compare found: the edge is not walked a second time, char by char, under
+/// the parent's entry guard. Both texts read back whole behind the split, in
+/// one-byte and in three-byte characters.
+#[test]
+fn an_insert_splits_an_edge_without_walking_it() {
+    for unit in ["a", "\u{4e2d}"] {
+        let tree = Tree::new();
+        let long = unit.repeat(4096);
+        tree.insert_text(&long, "tenant1");
+        let mut fork = unit.repeat(2048);
+        fork.push('b');
+
+        SPLIT_WALK_CHARS.set(0);
+        let found = tree.match_and_insert(&fork, "tenant2");
+        assert_eq!(found.matched_char_count, 2048, "unit {unit:?}");
+        assert_eq!(
+            SPLIT_WALK_CHARS.get(),
+            0,
+            "the split of a {unit:?} edge walked its chars to find the cut"
+        );
+
+        assert_eq!(
+            tree.match_prefix_with_counts(&long).matched_char_count,
+            4096
+        );
+        assert_eq!(
+            tree.match_prefix_with_counts(&fork).matched_char_count,
+            2049
+        );
+    }
+}
+
+/// The two root rows of a tenant are ensure-present: a new tenant takes both, and a tenant that
+/// holds them writes neither again, by the plain insert and by the fused match and insert.
+#[test]
+fn test_present_tenant_writes_no_root_row() {
+    let written = || crate::common::TENANT_ROW_WRITES.with(|writes| writes.get());
+    let tree = Tree::new();
+    let text = "one text long enough to stand as a path of the tree";
+    let before = written();
+
+    tree.insert_text(text, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "a new tenant takes its two root rows"
+    );
+    tree.insert_text(text, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the plain insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(text, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the fused insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(text, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "the fused insert of a new tenant takes its two rows"
+    );
+    tree.insert_text(text, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "a tenant the fused insert entered writes no row again"
+    );
+}

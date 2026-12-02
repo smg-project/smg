@@ -708,6 +708,16 @@ async fn openai_mode_tool_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,
 ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
+    openai_mode_turn_events(instructions, max_tool_calls, None).await
+}
+
+/// [`openai_mode_tool_turn_events`] for a request that may declare a
+/// function of its own, `own_function`, beside its MCP tool.
+async fn openai_mode_turn_events(
+    instructions: &str,
+    max_tool_calls: Option<u32>,
+    own_function: Option<&str>,
+) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
     let mut mcp = common::mock_mcp_server::MockMCPServer::start().await?;
     let dir = tempfile::tempdir()?;
     let mcp_config = dir.path().join("mcp.yaml");
@@ -741,6 +751,16 @@ async fn openai_mode_tool_turn_events(
     let mcp_config = mcp_config.to_str().ok_or("the config path is UTF-8")?;
     let context = common::create_test_context_with_mcp_config(config, mcp_config).await;
     let router = RouterFactory::create_router(&context).await?;
+    let mut tools = vec![json!({
+        "type": "mcp", "server_label": "mock", "server_url": mcp.url(),
+        "require_approval": "never",
+    })];
+    if let Some(name) = own_function {
+        tools.push(json!({
+            "type": "function", "name": name,
+            "parameters": {"type": "object", "properties": {}},
+        }));
+    }
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model": "mock-model",
         "input": "search for two things",
@@ -748,10 +768,7 @@ async fn openai_mode_tool_turn_events(
         "stream": true,
         "store": false,
         "max_tool_calls": max_tool_calls,
-        "tools": [{
-            "type": "mcp", "server_label": "mock", "server_url": mcp.url(),
-            "require_approval": "never",
-        }],
+        "tools": tools,
     }))?;
     let meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
     let response = router
@@ -1016,6 +1033,55 @@ async fn calls_closed_in_reverse_order_are_listed_by_their_output_index() {
         [("completed", first), ("completed", second)],
         "{terminal}"
     );
+}
+
+/// A streamed turn that calls a function the request declares itself, on a
+/// request that also holds an MCP tool: the call is the client's to run. It
+/// reaches the client as the upstream wrote it, a `function_call` item with
+/// its argument deltas, no `mcp_call` item is written for it, and the one
+/// terminal response lists the call once.
+#[tokio::test]
+async fn a_call_for_a_request_function_is_streamed_to_the_client_as_its_own() {
+    let events = openai_mode_turn_events(
+        "call the function the request declares",
+        None,
+        Some("lookup_order"),
+    )
+    .await
+    .unwrap();
+    let arguments = "{\"query\":\"SGLang router MCP integration\"}";
+    let is_call = |item: &Value| {
+        item["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_call"))
+    };
+    let opened: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.added" && is_call(&event["item"]))
+        .filter_map(|event| event["item"]["type"].as_str())
+        .collect();
+    assert_eq!(opened, ["function_call"], "{events:?}");
+    let streamed: String = events
+        .iter()
+        .filter(|event| event["type"] == "response.function_call_arguments.delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(streamed, arguments, "{events:?}");
+    let terminals: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.completed")
+        .collect();
+    assert_eq!(terminals.len(), 1, "{events:?}");
+    let listed: Vec<&Value> = terminals[0]["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| is_call(item))
+        .collect();
+    assert_eq!(listed.len(), 1, "{}", terminals[0]);
+    assert_eq!(listed[0]["type"], "function_call");
+    assert_eq!(listed[0]["name"], "lookup_order");
+    assert_eq!(listed[0]["arguments"], arguments);
 }
 
 #[tokio::test]

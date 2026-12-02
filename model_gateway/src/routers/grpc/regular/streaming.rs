@@ -383,16 +383,15 @@ impl GenerateEvent<'_> {
 
 /// The `meta_info` of a generate event: the logprob fields on the stream that
 /// carries logprobs only (`null` there when it has none), `e2e_latency` on the
-/// finish event only, as the events always had them. The `Serialize` derive
-/// is the shape serde writes, the oracle of the frame test; an event writes
-/// it through [`Self::write_into`].
-#[derive(Serialize)]
+/// finish event only, as the events always had them. An event writes it
+/// through [`Self::write_into`]; the shape serde writes for it, the oracle of
+/// the frame test, stands beside that test.
 struct GenerateMetaInfo<'a> {
     id: &'a str,
     finish_reason: Option<GenerateFinishReason>,
     prompt_tokens: u32,
     weight_version: &'a str,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    /// Its two fields stand in the object itself; absent with no pair.
     logprobs: Option<GenerateLogprobs<'a>>,
     completion_tokens: u32,
     cached_tokens: u32,
@@ -400,17 +399,18 @@ struct GenerateMetaInfo<'a> {
     /// of the ids it delivered for the choice, where the engine's frame
     /// counts its own.
     reasoning_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Absent on every event but the finish event.
     e2e_latency: Option<f64>,
 }
 
 impl GenerateMetaInfo<'_> {
     /// Append the object's JSON to `buffer`: the bytes serde writes for the
-    /// struct, its keys and brackets as literals and its values through the
+    /// shape, its keys and brackets as literals and its values through the
     /// calls serde makes for them (the two strings escaped, the counters in
-    /// decimal, the finish reason, the logprob lists and the latency as it
-    /// writes those values), the logprob pair and the latency present where
-    /// the derive writes them. Walked as a struct, the object cost an escape
+    /// decimal, the finish reason and the latency as it writes those values;
+    /// the logprob lists copied from the texts kept for them), the logprob
+    /// pair and the latency present where the stream has them. Walked as a
+    /// struct, the object cost an escape
     /// scan and three writes per key on every event (seven keys a token, nine
     /// with the logprob pair) and the flattened field's map dispatch: about a
     /// quarter of a generate stream request's user instructions. Pinned by
@@ -445,9 +445,9 @@ impl GenerateMetaInfo<'_> {
         }) = logprobs
         {
             buffer.extend_from_slice(b",\"input_token_logprobs\":");
-            push_json(FrameSink(buffer), input_token_logprobs);
+            buffer.extend_from_slice(input_token_logprobs);
             buffer.extend_from_slice(b",\"output_token_logprobs\":");
-            push_json(FrameSink(buffer), output_token_logprobs);
+            buffer.extend_from_slice(output_token_logprobs);
         }
         buffer.extend_from_slice(b",\"completion_tokens\":");
         push_json(FrameSink(buffer), completion_tokens);
@@ -464,11 +464,76 @@ impl GenerateMetaInfo<'_> {
     }
 }
 
-/// The logprob fields of a generate event on the stream that carries them.
-#[derive(Serialize)]
+/// The logprob fields of a generate event on the stream that carries them,
+/// each as the JSON text of its value, `null` where the stream has no rows.
+/// The prompt's rows are written once for the stream
+/// ([`prompt_logprobs_text`]) and a choice's output rows as its chunks bring
+/// them ([`LogprobRowsText`]), so an event copies the two texts: written from
+/// the rows, every event wrote all rows so far again, a count of row writes
+/// that grows with the square of the stream's length.
 struct GenerateLogprobs<'a> {
-    input_token_logprobs: Option<&'a [Vec<Option<f64>>]>,
-    output_token_logprobs: Option<&'a [Vec<Option<f64>>]>,
+    input_token_logprobs: &'a [u8],
+    output_token_logprobs: &'a [u8],
+}
+
+/// What an event writes for a logprob field its stream has no rows for.
+const NO_LOGPROB_ROWS: &[u8] = b"null";
+
+#[cfg(test)]
+thread_local! {
+    /// The logprob rows written to their JSON text on this thread: the count
+    /// a stream case reads.
+    static LOGPROB_ROWS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The JSON text of a stream's prompt logprob rows, `null` with none: the
+/// bytes an event wrote for them through the same call.
+fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
+    #[cfg(test)]
+    LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.map_or(0, <[_]>::len)));
+    let mut text = BytesMut::new();
+    push_json(FrameSink(&mut text), &rows);
+    text
+}
+
+/// A choice's output logprob rows as the JSON text an event writes for them:
+/// the list serde writes for the rows, kept whole. A chunk's rows go in ahead
+/// of the closing bracket, each through the call an event made for it, so the
+/// text is extended in step and never rewritten (a cumulative chunk starts it
+/// over), as [`EscapedText`] keeps the text of the same event.
+struct LogprobRowsText(BytesMut);
+
+impl Default for LogprobRowsText {
+    fn default() -> Self {
+        Self(BytesMut::from(&b"[]"[..]))
+    }
+}
+
+impl LogprobRowsText {
+    /// Append `rows` to the list.
+    fn extend(&mut self, rows: &[Vec<Option<f64>>]) {
+        #[cfg(test)]
+        LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.len()));
+        // The text ends in the list's closing bracket: the rows take its place.
+        self.0.truncate(self.0.len().saturating_sub(1));
+        for row in rows {
+            if self.0.len() > 1 {
+                self.0.extend_from_slice(b",");
+            }
+            push_json(FrameSink(&mut self.0), row);
+        }
+        self.0.extend_from_slice(b"]");
+    }
+
+    /// Start the list over, its room kept.
+    fn clear(&mut self) {
+        self.0.clear();
+        self.0.extend_from_slice(b"[]");
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// Shared streaming processor for both single and prefill/decode dispatch modes
@@ -1343,8 +1408,11 @@ impl StreamingProcessor {
 
         // Track state per index for n>1 case
         let mut choices: HashMap<u32, GenerateChoice> = HashMap::new();
-        let mut accumulated_output_logprobs: HashMap<u32, Option<Vec<Vec<Option<f64>>>>> =
-            HashMap::new();
+        // The prompt's rows as the JSON text every event carries, written
+        // once; the rows themselves are read no more.
+        let input_logprobs_text = prompt_logprobs_text(input_token_logprobs.as_deref());
+        drop(input_token_logprobs);
+        let mut accumulated_output_logprobs: HashMap<u32, LogprobRowsText> = HashMap::new();
         let mut usage = GenerateStreamUsage::default();
         // The frame being written: the events ready at one poll share it
         // (the packed read, as the chat, completion and Messages loops). It
@@ -1428,25 +1496,19 @@ impl StreamingProcessor {
                         if let Some(output_logprobs) = chunk.output_logprobs() {
                             let converted =
                                 utils::convert_generate_output_logprobs(output_logprobs);
-                            if chunk.chunk_semantics().is_delta() {
-                                // Delta - extend existing logprobs
-                                if let Some(v) = accumulated_output_logprobs
-                                    .entry(index)
-                                    .or_insert_with(|| Some(Vec::new()))
-                                    .as_mut()
-                                {
-                                    v.extend(converted);
-                                }
-                            } else {
+                            let rows = accumulated_output_logprobs.entry(index).or_default();
+                            if !chunk.chunk_semantics().is_delta() {
                                 // Cumulative - replace
-                                accumulated_output_logprobs.insert(index, Some(converted));
+                                rows.clear();
                             }
+                            // Delta - extend existing logprobs
+                            rows.extend(&converted);
                         }
 
                         // The streaming response chunk with the accumulated logprobs
                         let current_output_logprobs = accumulated_output_logprobs
                             .get(&index)
-                            .and_then(|o| o.as_deref());
+                            .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
 
                         let chunk_response = GenerateEvent {
                             text: &choice.text,
@@ -1457,7 +1519,7 @@ impl StreamingProcessor {
                                 prompt_tokens: chunk.prompt_tokens(),
                                 weight_version,
                                 logprobs: Some(GenerateLogprobs {
-                                    input_token_logprobs: input_token_logprobs.as_deref(),
+                                    input_token_logprobs: &input_logprobs_text,
                                     output_token_logprobs: current_output_logprobs,
                                 }),
                                 completion_tokens: current_completion_tokens,
@@ -1494,7 +1556,7 @@ impl StreamingProcessor {
                         choice.finish()?;
                         let final_output_logprobs = accumulated_output_logprobs
                             .get(&index)
-                            .and_then(|o| o.as_deref());
+                            .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
                         let e2e_latency = start_time.elapsed().as_secs_f64();
 
                         // Parse finish_reason
@@ -1517,7 +1579,7 @@ impl StreamingProcessor {
                                     Some(ctx.weight_version.as_str()),
                                 ),
                                 logprobs: Some(GenerateLogprobs {
-                                    input_token_logprobs: input_token_logprobs.as_deref(),
+                                    input_token_logprobs: &input_logprobs_text,
                                     output_token_logprobs: final_output_logprobs,
                                 }),
                                 completion_tokens,
@@ -1558,14 +1620,14 @@ impl StreamingProcessor {
             for (&index, choice) in &mut choices {
                 let current_output_logprobs = accumulated_output_logprobs
                     .get(&index)
-                    .and_then(|output| output.as_deref());
+                    .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
                 let wrote_tail = match Self::write_finished_generate_choice(
                     &mut sse_buffer,
                     &mut room_owed,
                     choice,
                     index,
                     Some(GenerateLogprobs {
-                        input_token_logprobs: input_token_logprobs.as_deref(),
+                        input_token_logprobs: &input_logprobs_text,
                         output_token_logprobs: current_output_logprobs,
                     }),
                 ) {

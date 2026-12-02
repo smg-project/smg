@@ -335,10 +335,10 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     assert_eq!(shed(&bed, [&first, &open, &open]), unheld);
 
     // The encoder at the place takes the request and is not ready: the
-    // shed is the encode side's, by state. Over its thresholds it reads
-    // the same under a binding that steers, and is a saturated fleet of
-    // one under a binding that sheds, whatever the encoder outside the
-    // place is.
+    // shed is the encode side's, by state. Over its thresholds it takes
+    // the item under a binding that steers, the veto lifted over the
+    // request's place alone, and is a saturated fleet of one under a
+    // binding that sheds, whatever the encoder outside the place is.
     let mut bed = Bed::new();
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
@@ -347,11 +347,14 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     bed.facts = vec![pushing(1), pushing(1)];
     assert_eq!(shed(&bed, [&open, &open, &first]), by_state);
     bed.encoders[0] = overloaded(row(0, Role::Encode, 0, 0));
-    assert_eq!(shed(&bed, [&open, &open, &first]), by_state);
+    let (facts, _) = bed.asked();
+    let (steered, placed) = decide_under(&bed, &stock, &facts, bed.pools(), [&open, &open, &first]);
+    assert!(matches!(steered, Decision::Pick(_)), "{steered:?}");
+    let rows = placed.encoders().iter().map(|target| target.position);
+    assert_eq!(rows.collect::<Vec<_>>(), [0]);
     let saturated = (ShedReason::Saturated, "not-overloaded");
     let mut shedding = engine();
     shedding.shed_when_all_vetoed(0);
-    let (facts, _) = bed.asked();
     let held = decide_under(&bed, &shedding, &facts, bed.pools(), [&open, &open, &first]);
     assert_eq!(shed_of(&held.0), saturated);
     // A hard filter behind the veto refuses the encoder outside the place.

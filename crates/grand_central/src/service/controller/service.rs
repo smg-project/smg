@@ -69,7 +69,7 @@ use super::{
     generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    lifecycle,
+    lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
     principal::{self, Layer, Principal},
     replication::{Batches, Replication},
@@ -85,7 +85,7 @@ use crate::{
         operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
         spec::Digest,
     },
-    engine::{explain::DecisionRecord, framework::Engine},
+    engine::{explain::DecisionRecord, framework::Engine, view::WorkerId},
     service::{
         elector::Elector,
         proto::{
@@ -462,14 +462,16 @@ impl Shared {
         }
     }
 
-    /// A stream this standby stood on ended under `ended`. Where the
-    /// leader that left names a successor there ([`successor`]), the
-    /// election is told whether the name is this replica's own
-    /// ([`ElectionNotifier::named`]). An end that names nobody says
+    /// A stream this standby stood on ended under `ended`. `under` is the
+    /// term of the leader that the stream was dialed to: the lease's term
+    /// as this replica read that leader under it, and no frame's. Where
+    /// the leader that left names a successor there ([`successor`]), the
+    /// election is told whether the name is this replica's own, and that
+    /// term ([`ElectionNotifier::named`]). An end that names nobody says
     /// nothing, and so does every end at a replica of an earlier build.
-    pub(crate) fn stream_ended(&self, ended: &Status) {
+    pub(crate) fn stream_ended(&self, ended: &Status, under: u64) {
         if let (Some(named), Some(door)) = (successor(ended), self.election.get()) {
-            door.named(named == self.controller_id);
+            door.named(named == self.controller_id, under);
         }
     }
 
@@ -537,6 +539,7 @@ impl Shared {
             store: Arc::clone(&self.store),
             hand: Hand::new(gateway),
             objects: Arc::clone(&self.objects),
+            own_failed: OwnFailed::default(),
         }
     }
 
@@ -718,7 +721,9 @@ impl Shared {
 /// the hand is handed through. This type keeps the two together, and
 /// [`Shared::hand`] alone makes one. It holds the replica's worker objects
 /// too: a completion under a gateway's own id goes to no file, and is
-/// recorded on its worker's object where the frame is read.
+/// recorded on its worker's object where the frame is read. A session's
+/// hand lives as long as its session, so it keeps the session's count of
+/// such ends.
 pub(crate) struct LeaseHand {
     /// The store whose files take the hand's frames.
     store: Arc<MemoryStore>,
@@ -727,6 +732,10 @@ pub(crate) struct LeaseHand {
     /// The replica's worker objects, the ones the store's word to the
     /// engine asks ([`lifecycle::tells`]).
     objects: Arc<Objects<Members>>,
+    /// The failed ends this hand's session recorded under its gateway's
+    /// own ids, a worker ([`OwnFailed`]). A hand that reads no completion
+    /// keeps it empty.
+    own_failed: OwnFailed,
 }
 
 impl LeaseHand {
@@ -742,13 +751,19 @@ impl LeaseHand {
     }
 
     /// A `Completed` frame of the hand's gateway
-    /// ([`lifecycle::completed`]).
+    /// ([`lifecycle::completed`]). The answer names a worker once a
+    /// session: the one whose failed end under an own id is the first the
+    /// session's bound keeps from a breaker.
     ///
     /// # Errors
     ///
     /// The frame reads wrong: it is refused by its field's name.
-    pub(crate) fn completed(&self, frame: &proto::Completed) -> Result<(), Status> {
-        lifecycle::completed(&self.store, &self.hand, &self.objects, frame)
+    pub(crate) fn completed(
+        &mut self,
+        frame: &proto::Completed,
+    ) -> Result<Option<WorkerId>, Status> {
+        let said = &mut self.own_failed;
+        lifecycle::completed(&self.store, &self.hand, &self.objects, said, frame)
     }
 
     /// A `Released` frame of the hand's gateway ([`lifecycle::released`]).
@@ -1540,9 +1555,13 @@ impl GrandCentral for Service {
     /// refuses where the wait ends unmet: `FAILED_PRECONDITION`, by the
     /// name and by what the wait found. This replica then leads on, and
     /// nothing of it has changed. A wait that is met names the successor
-    /// to the standbys at the leave ([`Shared::hand_over_to`]). The name
-    /// is a preference: the election hands the lease to nobody, and the
-    /// named standby takes it by its own step, made first.
+    /// to the standbys at the leave ([`Shared::hand_over_to`]).
+    ///
+    /// The election hands the lease to nobody. The leave's release states
+    /// a wait of half a renew period, which a candidate that reads no name
+    /// waits out. A standby that reads the name waits none of it: the
+    /// named one steps at once, and every other one a renew period later.
+    /// A named standby that does not step leaves the lease to the others.
     ///
     /// It answers once this replica leads that term no more, by the fence,
     /// read at each telling of the role's word. The caller's deadline

@@ -244,6 +244,32 @@ impl Assembler {
         }
     }
 
+    /// Read `opener`, the terminal this call came after, written again after it, into the header,
+    /// and say what the bytes decide. A header that fails later can start again behind it
+    /// ([`restart_header`](Self::restart_header)).
+    pub(crate) fn header_opener(&mut self, opener: &str) -> Header {
+        match &mut self.stage {
+            Stage::Header(matcher) => {
+                let verdict = matcher.feed_opener(opener);
+                self.decided(verdict)
+            }
+            Stage::Matched { .. } | Stage::Body(_) | Stage::Done => Header::Matched,
+        }
+    }
+
+    /// The header failed: start it again behind the first opener it read
+    /// ([`header_opener`](Self::header_opener)) behind which it came to stand as a new call's
+    /// header does, without reading again what follows it ([`Matcher::restart`]). Returns the
+    /// bytes before that place, the opener's included, which are given back; the assembler is
+    /// then the one a call opened there has once its header has read every byte after it. `None`
+    /// where the header read no such opener: nothing changes.
+    pub(crate) fn restart_header(&mut self) -> Option<String> {
+        match &mut self.stage {
+            Stage::Header(matcher) => matcher.restart(),
+            Stage::Matched { .. } | Stage::Body(_) | Stage::Done => None,
+        }
+    }
+
     /// No more bytes come: what the bytes read decide.
     pub fn header_end(&mut self) -> Header {
         match &mut self.stage {
@@ -831,12 +857,22 @@ mod tests {
         output: &str,
         finish: EngineFinish,
     ) -> Vec<Event<'static>> {
+        let engine = || Engine::with_call_ids(Arc::new(format.clone()), declared.clone(), ids());
+        run_engine(engine, prompt, output, finish)
+    }
+
+    /// [`run_declared`] over the engines `engine` makes, one a chunking.
+    fn run_engine(
+        engine: impl Fn() -> Engine,
+        prompt: &str,
+        output: &str,
+        finish: EngineFinish,
+    ) -> Vec<Event<'static>> {
         let starts: Vec<usize> = output.char_indices().map(|(at, _)| at).skip(1).collect();
         let mut plans: Vec<Vec<usize>> = vec![vec![], starts.clone()];
         plans.extend(starts.iter().map(|&cut| vec![cut]));
         let mut runs = plans.iter().map(|cuts| {
-            let mut engine =
-                Engine::with_call_ids(Arc::new(format.clone()), declared.clone(), ids());
+            let mut engine = engine();
             let mut out = Events::new();
             engine
                 .feed(
@@ -1178,6 +1214,89 @@ mod tests {
         );
     }
 
+    /// [`named`] with any characters but `!` before the name (`[^!]*?<n=NAME>`): the header reads
+    /// its own terminal written again as its bytes and starts again behind it, and a `!` fails it.
+    fn skipping() -> &'static CallShape {
+        intern(CallShape {
+            header: Pattern(
+                [
+                    Atom::Run {
+                        class: Class::new([('!', '!')], true),
+                        min: 0,
+                        max: None,
+                        greedy: false,
+                        capture: None,
+                    },
+                    lit("<n="),
+                    Atom::Run {
+                        class: word(),
+                        min: 1,
+                        max: None,
+                        greedy: true,
+                        capture: Some(Slot::Name),
+                    },
+                    lit(">"),
+                ]
+                .into(),
+            ),
+            name: NameSource::Header,
+            arguments: Arguments::Json(Dialect::default()),
+            trailer: Pattern::default(),
+            word: word(),
+            hold_cap: 64,
+        })
+    }
+
+    #[test]
+    fn a_header_started_again_is_read_again_where_its_terminal_takes_no_call() {
+        // In each output the header of a `<c>` reads the next `<c>` and fails at `!`: it starts
+        // again behind that one, the next terminal taken, which takes no call here, so the `!`
+        // the new header read follows the terminal as text.
+        let in_a_string = table(skipping());
+        let engine = || {
+            Engine::with_call_ids(Arc::new(in_a_string.clone()), Declared::default(), ids())
+                .reads_json_answer()
+        };
+        assert_eq!(
+            run_engine(engine, "", "<c>\"<c>!\"", EngineFinish::Stop),
+            [content("<c>\"<c>!\""), finish(0)],
+            "inside a string of the JSON answer the terminal is the answer's text"
+        );
+        // The call's row leaves the first state only: the text given back started the turn in
+        // the start row's state, which has no row for the terminal.
+        let starts_in_thought = Format::new("shaped")
+            .terminal("think_close", "</t>")
+            .terminal("call_open", "<c>")
+            .terminal("call_close", "</c>")
+            .state("content", Emits::Content)
+            .state("reasoning", Emits::Reasoning)
+            .state("call", Emits::Arguments)
+            .transition("reasoning", "think_close", "content")
+            .transition("content", "call_open", "call")
+            .transition("call", "call_close", "content")
+            .calls(CallSyntax::Shaped(skipping()))
+            .starts_in("reasoning");
+        assert_eq!(
+            run(&starts_in_thought, "<c>x<c>!</t>"),
+            [
+                Event::ReasoningStart,
+                Event::Reasoning(Text::uncounted("<c>x<c>!")),
+                wrapper("</t>"),
+                Event::ReasoningEnd,
+                finish(0),
+            ],
+            "without a row the terminal is the text of the state the turn started in"
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_stream_decides_a_header_that_started_again() {
+        // The end fails the header of the first `<c>`, which starts again behind the second: the
+        // end fails that header too, and every byte is the content it came in.
+        let format = table(skipping());
+        assert_eq!(run(&format, "<c>x<c>y"), [content("<c>x<c>y"), finish(0)]);
+    }
+
     #[test]
     fn a_shaped_call_has_no_structural_tag_yet() {
         let tools = [openai_protocol::common::Tool {
@@ -1423,6 +1542,29 @@ mod tests {
                 finish(1),
             ],
             "text where a member should be"
+        );
+        // More in the region behind the refused member than the piece an object takes of one
+        // delta: the object hands back what it took past its stop, so the call reads the same
+        // however much that was.
+        let long = " Done.".repeat(500);
+        assert_eq!(
+            run(
+                &format,
+                &format!("<c>{{\"name\": \"f\", \"arguments\": {{\"a\": 1}}, junk{long}</f>\n</c>")
+            ),
+            [
+                wrapper("<c>"),
+                start("f", "{\"name\": \"f\", \"arguments\": "),
+                arguments("{\"a\": 1}"),
+                end(", "),
+                Event::Malformed {
+                    text: Text::uncounted(format!("junk{long}")),
+                    why: MalformedReason::TextAfterTheArguments,
+                },
+                wrapper("</f>\n</c>"),
+                finish(1),
+            ],
+            "text where a member should be, with a long text before the trailer"
         );
         assert_eq!(
             run(

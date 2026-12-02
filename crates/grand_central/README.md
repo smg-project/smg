@@ -181,14 +181,16 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for a pair, for an encode request or on its gRPC routes. A multipart transcription and the pair router's token count are not asked either. Its regular HTTP router asks for a single request, typed or streamed through.
-- A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside five things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow or a `consistent-hash` scorer.
+- An SMG gateway that asks a standalone service for an encode request or on its gRPC routes. The pair router's token count and a pair's later decode are not asked either. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription and a pair.
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
+- A binding that lists labels (`match.labels`) in an SMG gateway, and one under `pd-pair` or `epd` in any host. The standalone service takes the field, and so does a host whose stage catalog says that it holds labels.
+- A match on a prompt size, a header, a tenant or a priority beside four things. A spec with one is refused if it also has a pair plan, a routing key, a shadow or a `consistent-hash` scorer.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one.
 - A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` on a pair or in the standalone service. A `canary` by `tenants` in an SMG gateway too: the gateway states no request's tenant yet.
+- A `canary` on a pair. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
+- `--balance-uncached-credit` beside `--cache-index hash`, and the credit in the standalone service. Neither states what a worker holds of a prompt yet, and each refuses the setting. A gateway under the tree index runs it.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 

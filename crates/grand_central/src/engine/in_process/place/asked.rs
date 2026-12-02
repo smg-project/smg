@@ -40,10 +40,17 @@
 //! encode request stated again beside a table of another length than its
 //! list, which the host's own engine declines. A host reads the cause of
 //! a missing answer ahead of the second half ([`Asked::unavailable`]), and
-//! a refusal ahead of a wait of its own ([`Asked::refused`]). The
+//! a refusal ahead of a wait of its own ([`Asked::refused`]). Why an
+//! answer that picked was given up is said beside the second half's
+//! answer ([`Asked::place_saying`]). The
 //! placement its own engine makes tells the controller each side's end,
 //! best effort: a completion under an id of the host's own, with no
 //! dispatch ahead of it.
+//!
+//! **One placing path.** A host that holds an answer for one request and
+//! none for the next places both by one call ([`InProcess::place_by`]): by
+//! the answer as this second half places it, and by its own engine's call
+//! where it holds none.
 
 use std::{
     fmt,
@@ -57,7 +64,7 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
-use super::{picked, ready, sendable, target, Made, PlaceRequest, Unplaced};
+use super::{picked, ready, sendable, target, GivenUp, Made, PlaceRequest, Unplaced};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -72,8 +79,8 @@ use crate::{
     },
     service::{
         client::{reads_demands, wire, DecisionUnavailable, Link},
-        controller::MAX_REQUEST_ID,
         proto,
+        protocol::frame_ranges::MAX_REQUEST_ID,
     },
     store::EncodeHandoff,
     tracking::{
@@ -485,7 +492,7 @@ fn holds<G: Generation>(
             return None;
         }
         let object = registry.get(&objects.object(target.id)?)?;
-        let listed = list.workers.iter().any(|held| Arc::ptr_eq(held, &object));
+        let listed = list.cell.place_of(list.workers, &object).is_some();
         (listed && sendable(request, object.as_ref())).then_some((index, object, None))
     })
 }
@@ -508,8 +515,7 @@ fn pair_holds<G: Generation>(
     let registry = objects.registry();
     let side = |row: WorkerId, list: LentList<'_>| {
         let object = registry.get(&objects.object(row)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = list.workers.iter().position(stands)?;
+        let place = list.cell.place_of(list.workers, &object)?;
         Some((object, place))
     };
     pick.targets.iter().enumerate().find_map(|(index, target)| {
@@ -647,8 +653,8 @@ fn encoders_hold<G: Generation>(
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
         let object = registry.get(&objects.object(encoder.id)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = lists.encoders.workers.iter().position(stands)?;
+        let list = lists.encoders;
+        let place = list.cell.place_of(list.workers, &object)?;
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
@@ -695,7 +701,8 @@ impl<G: Generation> Asked<'_, G> {
     ///
     /// An answer none of whose targets holds is an answer too, and so is
     /// one held past its lease's dispatch deadline: neither states a cause
-    /// here, and [`Self::place`] gives each up.
+    /// here. [`Self::place`] gives each up, and [`Self::place_saying`] says
+    /// which beside its answer.
     ///
     /// The cause stands in the answer's place: keeping it allocates
     /// nothing, and an answered request holds none.
@@ -764,7 +771,9 @@ impl<G: Generation> Asked<'_, G> {
     /// holds. In the second and the third the answer's lease is given up
     /// first: as abandoned where its deadline passed, which is the
     /// controller's own word for a lease whose dispatch nobody named in
-    /// time, and as a commit that failed where no target holds. No target
+    /// time, and as a commit that failed where no target holds.
+    /// [`Self::place_saying`] is this call with a word for those two
+    /// beside its answer ([`GivenUp`]). No target
     /// holds for an encode request stated again with items beside facts or
     /// classes of another length than their list, whatever the answer
     /// says: a shed and a queue are given up for it too, and the engine
@@ -812,6 +821,48 @@ impl<G: Generation> Asked<'_, G> {
     /// which are the request's answer; or what [`InProcess::place`] answers
     /// where the host's engine decided.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        self.placed(request, &mut None)
+    }
+
+    /// [`Self::place`], and beside its answer why the call gave the
+    /// controller's answer up: for a host that counts or logs it.
+    ///
+    /// The word is of an answer that picked and that this call did not
+    /// place. It is [`GivenUp::PastDeadline`] where the answer's lease was
+    /// past its dispatch deadline at the call, and
+    /// [`GivenUp::NoTargetHeld`] where none of its targets held. The host's
+    /// own engine decided the request in both, and the first answer is its
+    /// placement, or its refusal.
+    ///
+    /// `None` for an answer placed. `None` too where the controller's shed
+    /// or its queue is the request's answer, where the controller gave no
+    /// answer, which [`Self::unavailable`] reads ahead of the call, and
+    /// for a request the call does not ask. One request is given up
+    /// whatever its answer says: an encode request stated again beside a
+    /// table of another length than its list. A pick says
+    /// [`GivenUp::NoTargetHeld`] there. A shed and a queue say no word:
+    /// the engine's own decline is that request's answer.
+    ///
+    /// The word is written where an answer is given up and nowhere else.
+    /// Nothing is kept in a placement, and a request placed by its answer
+    /// reads nothing more for it.
+    pub fn place_saying<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.placed(request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    /// The second half's one body ([`Self::place`]). Where it gives an
+    /// answer that picked up, it writes why to `gave_up`, and it writes
+    /// there at no other place.
+    fn placed<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+        gave_up: &mut Option<GivenUp>,
+    ) -> Result<Placement<'a>, Unplaced> {
         let Self {
             engine,
             objects,
@@ -832,10 +883,15 @@ impl<G: Generation> Asked<'_, G> {
         let read = held.lease().map(|leased| (leased.due, Instant::now()));
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
+            *gave_up = Some(GivenUp::PastDeadline);
             return decided_itself(engine, link, objects, request);
         }
         let no_item = |taken| (taken, Encoders::default());
-        let taken = match (picked(held.decision()), &request.lists) {
+        let pick = picked(held.decision());
+        // A refusal given up below says no word: the engine's own decline
+        // is that request's answer.
+        let picks = pick.is_ok();
+        let taken = match (pick, &request.lists) {
             // The host's own engine declines such a request, whatever the
             // answer says: a pick, a shed and a queue are each given up.
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
@@ -858,10 +914,14 @@ impl<G: Generation> Asked<'_, G> {
                 let now = read.map_or_else(Instant::now, |(_, now)| now);
                 held.released(ReleaseReason::CommitFailed, now);
             }
+            *gave_up = picks.then_some(GivenUp::NoTargetHeld);
             return decided_itself(engine, link, objects, request);
         };
         held.hosted_by(engine);
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
+            // The pick held no target at the place its own read found a
+            // line above: no target of it was taken.
+            *gave_up = Some(GivenUp::NoTargetHeld);
             return decided_itself(engine, link, objects, request);
         };
         placement.encoders = encoders;
@@ -992,10 +1052,8 @@ fn decode_holds<G: Generation>(
 ) -> Option<Arc<dyn Worker>> {
     let decode = objects.object(target.pair?.decode_id)?;
     let decode = objects.registry().get(&decode)?;
-    let place = |list: LentList<'_>, worker: &Arc<dyn Worker>| {
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, worker);
-        list.workers.iter().position(stands)
-    };
+    let place =
+        |list: LentList<'_>, worker: &Arc<dyn Worker>| list.cell.place_of(list.workers, worker);
     let (prefill, at) = (
         place(lists.prefill, prefill)?,
         place(lists.decode, &decode)?,
@@ -1006,10 +1064,14 @@ fn decode_holds<G: Generation>(
 impl<G: Generation> DecodeAsked<'_, G> {
     /// The second half of a pair's decode call, on `placement`
     /// ([`Placement::decode_placed`]): the decode the request now goes to.
+    /// `gave_up` is handed on to the guard's read of the answer
+    /// ([`DecisionGuard::decode_answered`]), which writes why it gave a
+    /// pick back in the call's turn. Nothing is written to it here.
     pub(crate) fn placed(
         mut self,
         placement: &mut Placement<'_>,
         request: &PlaceRequest<'_>,
+        gave_up: &mut Option<GivenUp>,
     ) -> Result<Arc<dyn Worker>, Unplaced> {
         let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
         let Some(answer) = self.answer.take() else {
@@ -1048,7 +1110,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             _ => None,
         };
         let mut taken = None;
-        let placed = held.decode_answered(answer, Instant::now(), |target| {
+        let placed = held.decode_answered(answer, Instant::now(), gave_up, |target| {
             taken = lists.and_then(|lists| decode_holds(objects, request, lists, worker, target));
             taken.is_some()
         });

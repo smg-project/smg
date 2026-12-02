@@ -31,6 +31,9 @@ pub fn hy4() -> Format {
         .transition("call", "call_close", "calls")
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Keyed(keyed::Tags::HY4))
+        // Nothing stands between two calls of the block: the tag of a required turn that may
+        // hold several calls takes the blocks and no free text.
+        .with_layout(super::calls_layout(""))
         .opens_turn("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>")
 }
 

@@ -49,7 +49,16 @@ messages (a role is `disaggregation_mode` in the server args on the TokenSpeed
 and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
-moves no KV cache and names Mooncake as its transport on every wire). The
+moves no KV cache and names Mooncake as its transport on every wire). On the
+TokenSpeed wire a `shm_namespace_id` or `cache_trace_epochs` the info patch
+states is answered in the scheduler map of the server info too, and a
+`constrained_decoding` text in the field of that name, spelled as the patch
+spells it (`requested` and `always` are the policies a gateway accepts),
+where the gateway reads the three; each stays in the server args. Epochs
+stated as a text (an entry of the library's `Config::server_args` is always
+one) enter the scheduler map as a list where the text is a JSON array of
+strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
+text stays a text there, and the gateway makes no label of it. The
 encode role (`--worker-type encode`) is the three gRPC wires'. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
@@ -830,7 +839,8 @@ what the engine says; the file replays later with no engine behind it.
   and under `recorded` the facts of the exchange: the `wire`, the choice's
   `index`, what the request `asked` beyond its prompt, the fold of that
   (`variant`) and the count of output ids its completion carried
-  (`complete_ids`). The gRPC workers of the process keep the answers of
+  (`complete_ids`, null where no completion came). The gRPC workers of the
+  process keep the answers of
   `GetModelInfo` and `GetServerInfo` once each between them, as the bytes of
   the message in hex, in the info file: `PATH` with its extension replaced by
   `info.jsonl` (`session.jsonl` gives `session.info.jsonl`, and two records
@@ -882,7 +892,9 @@ what the engine says; the file replays later with no engine behind it.
   recorded `status` ends the call, its trailers
   with it: the frames the call's lines hold go out first (a line whose
   finish reason is `error` is a choice the engine left open, sent without a
-  completion), and a call that delivered nothing is answered with the
+  completion, unless its `recorded.complete_ids` holds a count: that
+  completion came and stated `error` itself, and one with that reason is
+  sent), and a call that delivered nothing is answered with the
   status alone. The status of a call the engine reset at the recording,
   ahead of its headers or behind them, replays with the code and the words
   its caller read then, `the recorder's upstream` ahead of the reason.
@@ -940,8 +952,14 @@ what the engine says; the file replays later with no engine behind it.
 - The limits of a recorded line. A status that arrives as the first item
   of a stream is written like a refusal of the call and replays as one: a
   line cannot tell the two apart. A completion whose own finish reason is
-  `error`, in a call that also ended with a status, replays without that
-  completion: its line reads as a choice the engine left open. A line whose
+  `error`, in a call that also ended with a status, replays as every
+  completion does: it holds every output id of its line, where the
+  engine's own held as many as the line counts (`recorded.complete_ids`);
+  the choices go out in the order of their index, each whole, so it may go
+  out ahead of a frame of a later choice that the engine sent first; and
+  where its line holds `token_id_logprobs`, the TokenSpeed wire, which
+  hands the replay no ids to score, ends the call in `FAILED_PRECONDITION`
+  as it does for every completed line with that row. A line whose
   finish reason is `abort` (the caller of the recording let go ahead of the
   completion) replays to a caller that stays as the frames the engine had
   sent and a completion with that reason, which the engine never sent. A

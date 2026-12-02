@@ -1339,8 +1339,9 @@ const M3_OUTPUTS: &[&str] = &[
 /// Muse Spark's syntax: a turn of messages after the turn's opener, which the contract's empty
 /// prompt leaves to the output's first state: the thought, an update and a call in their own
 /// messages, every value type, two calls, a header with other attributes, call markup quoted in
-/// the answer, a call cut by its message's end, text outside every message, and an output cut
-/// inside a header.
+/// the answer, a call cut by its message's end, text outside every message, an output cut
+/// inside a header, and a header that fails behind two openers written inside it (one inside
+/// its name, where no new header stands, and one where a new header does).
 const MUSE_SPARK_OUTPUTS: &[&str] = &[
     " to=self<|message|>The user asks about Paris.<|eom|>\
      <|start|>assistant to=commentary<|message|>Checking.<|eom|>\
@@ -1371,6 +1372,8 @@ const MUSE_SPARK_OUTPUTS: &[&str] = &[
     " junk to=user<|message|>\nHi\n",
     "<atem:invoke id=\"1\">text</atem:invoke> to=user<|message|>Hi",
     " to=self<|message|>A thought cut<|eom|><|start|>assistant to=us",
+    " to=f<|message|><atem:function_calls>\n\
+     <atem:invoke name=\"a<atem:invoke\" x<atem:invoke>text</atem:function_calls>",
     "unframed text",
 ];
 

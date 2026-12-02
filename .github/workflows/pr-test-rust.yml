@@ -254,7 +254,8 @@ jobs:
 
   python-unit-tests:
     needs: build-wheel
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
+    # Run wheel consumers on hosted Linux to avoid a second queue in the CPU pool.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -304,11 +305,16 @@ jobs:
           pip install ./crates/grpc_client/python msgspec pydantic numpy pyzmq prometheus_client
           pytest -q grpc_servicer/tests -rs
 
-      # The release tests drive scripts/release/release.sh, which runs `make`; this
-      # runner's image ships no build tools (go-unit-tests installs its own too).
+      # The release tests drive scripts/release/release.sh, which runs `make`, and
+      # the shard-table tests read the workspace with `cargo metadata`. The hosted
+      # image has rustup but not the toolchain rust-toolchain.toml pins, so the
+      # first cargo call in the checkout downloads it. The release host fails in
+      # spells (scripts/ci_install_rust.sh), so that download happens here under
+      # retries instead of inside a test.
       - name: Install the tools the tooling tests drive
         run: |
           bash scripts/ci_apt_install.sh sudo -y --no-install-recommends make
+          bash scripts/ci_retry.sh 5 10 timeout 300 cargo --version
 
       # Every test under scripts/tests runs: the Python files as one pytest run, the
       # shell tests one by one. The tools the step above can install come from there; a
@@ -2209,9 +2215,9 @@ jobs:
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.docs-only != 'true'
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
-    # The mock worker and its dependencies build cold, about two minutes of
-    # the job.
+    runs-on: ubuntu-24.04
+    # The mock worker and its dependencies build cold, about four and a half
+    # minutes of the job on the hosted runner.
     timeout-minutes: 40
     permissions:
       contents: read
@@ -2247,7 +2253,8 @@ jobs:
           python-version: "3.13"
 
       # No Rust cache: the job builds one crate in the dev profile, about two
-      # minutes cold. An entry of its own took 0.6 GB of the repository's
+      # minutes cold on the CPU pool and four and a half on the hosted runner.
+      # On the CPU pool an entry of its own took 0.6 GB of the repository's
       # 10 GB cache to save under a minute of that, and an entry under the
       # unit-test shards' key would be a fragment the shards and the cache
       # warmer then restore as up to date.
@@ -2301,8 +2308,10 @@ jobs:
             repository="${pinned%@*}"
             revision="${pinned##*@}"
             echo "$repository at $revision"
+            # A checkpoint can keep its chat template in a file of its own
+            # (`chat_template.jinja`) that none of its JSON files repeats.
             bash scripts/ci_retry.sh 3 30 hf download "$repository" --revision "$revision" \
-              --include '*.json' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
+              --include '*.json' --include '*.jinja' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
           done
           # The Harmony vocab the gateway loads when a gpt-oss worker registers
           # (from this directory, TIKTOKEN_ENCODINGS_BASE on the test step; a

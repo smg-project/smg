@@ -4,6 +4,7 @@ mod exif_orientation;
 mod hop_budget;
 mod ico_png_entry;
 mod max_long_side_pixel;
+mod named_containers;
 mod opaque_composite;
 mod plain_bmp;
 mod pooled_general;
@@ -1217,11 +1218,28 @@ fn even_rounded_sampling_picks_the_reference_processors_frames() {
     // A clip shorter than the minimum gives each of its frames once.
     assert_eq!(super::sampled_frame_indices(1, 30.0, cfg), vec![0]);
     assert_eq!(super::sampled_frame_indices(3, 10.0, cfg), vec![0, 1, 2]);
-    // An unknown rate takes the maximum, bounded by the clip.
-    assert_eq!(
-        super::sampled_frame_indices(5, 0.0, cfg),
-        vec![0, 1, 2, 3, 4]
-    );
+}
+
+/// A rate that is unknown is read as 24 frames a second, as the family's
+/// loader reads a container that states none: `trunc(frames / 24 x rate)`
+/// frames, not the maximum.
+#[test]
+fn even_rounded_sampling_reads_an_unknown_rate_as_24_frames_a_second() {
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..VideoFetchConfig::default()
+    };
+    let at_24 = super::sampled_frame_indices(240, 24.0, cfg);
+    assert_eq!(at_24.len(), 20);
+    for unknown in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            super::sampled_frame_indices(240, unknown, cfg),
+            at_24,
+            "{unknown}"
+        );
+    }
+    // Five frames are less than a second at 24: the minimum of four stands.
+    assert_eq!(super::sampled_frame_indices(5, 0.0, cfg), vec![0, 1, 3, 4]);
 }
 
 /// The frames the Qwen2-VL line's own video loader picks at its 2 fps rate,

@@ -1,7 +1,9 @@
 //! Per-frame cost of the SSE re-chunk stage with nobody observing it: a
 //! stream of one-token content events (the common shape), one large delta
-//! that is re-sliced, and a tool call's arguments in pieces. Every case
-//! feeds a whole stream through a fresh stage and flushes its tail.
+//! that is re-sliced, one delta of a megabyte (its cost per byte stays that
+//! of the smaller delta only while a cut moves no waiting text), and a tool
+//! call's arguments in pieces. Every case feeds a whole stream through a
+//! fresh stage and flushes its tail.
 
 use std::{hint::black_box, time::Duration};
 
@@ -57,6 +59,11 @@ fn bench_rechunk(c: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
     group.bench_function("content/one_4000_char_frame", |b| {
         b.iter(|| black_box(run(black_box(&large))));
+    });
+
+    let megabyte = vec![content_event(&"x".repeat(1 << 20))];
+    group.bench_function("content/one_megabyte_frame", |b| {
+        b.iter(|| black_box(run(black_box(&megabyte))));
     });
 
     let arguments: Vec<Bytes> = (0..1000)

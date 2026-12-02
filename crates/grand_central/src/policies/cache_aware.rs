@@ -538,6 +538,10 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
     /// The decay of a holder's match by its waiting backlog: read under
     /// `TEMPERED` alone.
     decay: f32,
+    /// The stage reads an accounting time above zero
+    /// ([`PrefixAffinityParams::accounting_time`]): read under `TEMPERED`
+    /// alone. The time itself is the engine's to read.
+    accounts: bool,
 }
 
 impl PrefixAffinity {
@@ -566,6 +570,11 @@ impl PrefixAffinity<true> {
 /// that lie apart.
 const ID_SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// The bit of a row's slot that says its match takes no decay: under an
+/// accounting time, a depth the record states past the index's. No match
+/// reaches it.
+const SPARED: u32 = 1 << 31;
+
 impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     fn built(params: &PrefixAffinityParams, gates: Gates) -> Self {
         Self {
@@ -577,6 +586,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // A decay past the largest number stands at the largest: the
             // division then stays a number for a holder at the floor.
             decay: params.decay.unwrap_or(0.0).clamp(0.0, f32::MAX),
+            accounts: params.accounting_time() != 0,
         }
     }
 
@@ -646,7 +656,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
 
     /// The blocks of the request a candidate holds by this stage's source,
     /// `whole` being what a predicted placement's share is taken of
-    /// ([`Gates::whole`]).
+    /// ([`Gates::whole`]). Under an accounting time a predicted placement
+    /// counts at any share, as a hit of the index does: the classic policy
+    /// stands a placement it booked in for the blocks the index holds,
+    /// whatever its depth.
     fn matched(&self, held: AffinityFacts, whole: Whole) -> u32 {
         let index = match self.source {
             AffinitySource::Predictor => 0,
@@ -659,7 +672,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // divided for it.
             AffinitySource::Predictor | AffinitySource::Merged
                 if held.predicted_blocks > 0
-                    && whole.clears(held.predicted_blocks, self.threshold) =>
+                    && (whole.clears(held.predicted_blocks, self.threshold)
+                        || (TEMPERED && self.accounts)) =>
             {
                 held.predicted_blocks
             }
@@ -950,17 +964,32 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             .and_then(|named| Some((named, self.followed(named.tree?, facts.hash_kind))));
         let whole = self.gates.whole(facts);
         // Each kept row's match into its slot, bit for bit, and the least
-        // backlog among the holders that report.
+        // backlog among the holders that report. Under an accounting time a
+        // depth the record states past the index's is a placement the
+        // engines have not reported. It takes no decay, and the worker
+        // sets the floor by what the index holds of it alone.
         let mut least: Option<u32> = None;
         for (o, &i) in out.iter_mut().zip(kept) {
-            let matched = match tree {
-                Some((named, (units, _))) if named.names(i) => units,
-                Some(_) => 0,
-                None if feed.is_empty() => 0,
-                None => self.matched(feed.entry(i), whole),
+            let (matched, floors, spared) = match tree {
+                Some((named, (units, _))) if named.names(i) => (units, units > 0, false),
+                Some(_) => (0, false, false),
+                None if feed.is_empty() => (0, false, false),
+                None if self.accounts => {
+                    let held = feed.entry(i);
+                    let matched = self.matched(held, whole).min(SPARED - 1);
+                    (
+                        matched,
+                        held.overlap_blocks > 0,
+                        matched > held.overlap_blocks,
+                    )
+                }
+                None => {
+                    let matched = self.matched(feed.entry(i), whole);
+                    (matched, matched > 0, false)
+                }
             };
-            *o = f32::from_bits(matched);
-            if matched > 0 {
+            *o = f32::from_bits(if spared { matched | SPARED } else { matched });
+            if floors {
                 if let Some(row) = load(&candidates[i as usize]) {
                     let waiting = row.waiting_uncached_tokens;
                     least = Some(least.map_or(waiting, |least| least.min(waiting)));
@@ -972,14 +1001,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let block = f64::from(self.gates.block_size_of(facts));
         let request = f64::from(self.gates.request_blocks(facts));
         let decay = f64::from(self.decay);
-        let standing = |matched: u32, candidate: &Candidate| -> f64 {
+        let standing = |slot: u32, candidate: &Candidate| -> f64 {
             let undecayed = if tree.is_some() {
                 1.0
             } else {
-                f64::from(matched)
+                f64::from(slot & !SPARED)
             };
             match (least, load(candidate)) {
-                (Some(least), Some(row)) => {
+                (Some(least), Some(row)) if slot & SPARED == 0 => {
                     let backlog = f64::from(row.waiting_uncached_tokens) - f64::from(least);
                     undecayed / (1.0 + decay * (backlog / block / request))
                 }
@@ -988,9 +1017,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         };
         let (mut top, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
         for (o, &i) in out.iter().zip(kept) {
-            let matched = o.to_bits();
-            if matched > 0 {
-                let stands = standing(matched, &candidates[i as usize]);
+            let slot = o.to_bits();
+            if slot > 0 {
+                let stands = standing(slot, &candidates[i as usize]);
                 top = top.max(stands);
                 low = low.min(stands);
             }
@@ -1003,12 +1032,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let stream = Draw::for_stage(facts.seed, "prefix-affinity").state();
             let mut highest = f64::NEG_INFINITY;
             for (o, &i) in out.iter().zip(kept) {
-                let matched = o.to_bits();
-                if matched == 0 {
+                let slot = o.to_bits();
+                if slot == 0 {
                     continue;
                 }
                 let candidate = &candidates[i as usize];
-                let stands = standing(matched, candidate);
+                let stands = standing(slot, candidate);
                 let own = candidate.id.0.wrapping_mul(ID_SPREAD);
                 let key = tempered_key((stands - top) * scale, Draw::new(stream ^ own).next_u64());
                 if key > highest {
@@ -1024,8 +1053,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let count = facts.in_flight(candidate) as f32;
-            let matched = o.to_bits();
-            let leads = matched > 0 && standing(matched, candidate) == lead;
+            let slot = o.to_bits();
+            let matched = slot & !SPARED;
+            let leads = slot > 0 && standing(slot, candidate) == lead;
             // A holder that leads is held to the gate at its own match's
             // price, as the classic policy gates each holder of the group.
             let held = match tree {
@@ -1106,11 +1136,16 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     /// its decay, and a sample's cap names the deepest holders alone.
     /// Behind a draw the stage is then handed every holder beside the
     /// rows drawn, and takes its draw and its decay's floor over them.
+    /// Yes under an accounting time too: a placement the engines have not
+    /// reported may be deeper than every holder a sample's cap names, and
+    /// the classic policy reads its sample beside the holders under its
+    /// accounting. The stage is then handed each worker the index or the
+    /// record of sent prefixes names for the request.
     /// Under the fleet's KV gate the stage is not row-wise
     /// ([`Self::row_wise`]): its profile then reads the pool whole,
     /// whatever is said here.
     fn weighs_every_holder(&self) -> bool {
-        (TEMPERED && self.temperature > 0.0) || self.decays()
+        (TEMPERED && (self.temperature > 0.0 || self.accounts)) || self.decays()
     }
 
     /// A holder of the deepest match, a row under the gate, a row over it.

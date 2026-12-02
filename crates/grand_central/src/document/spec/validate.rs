@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use self::profile::{check_own_rings, check_profile};
+use self::profile::{accounting_of, check_own_rings, check_profile};
 use super::{
     selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
     IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
@@ -23,7 +23,7 @@ use super::{
 use crate::{
     engine::{
         decision::KEPT,
-        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
+        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -404,7 +404,8 @@ fn side(glob: &str) -> Option<(usize, usize)> {
 
 /// The first thing this build lacks on the validator's walk (profiles in
 /// name order, then bindings in their order), kept until the whole
-/// document's shape has been read: a shape error outranks it.
+/// document's shape has been read: a shape error outranks it. The uncached
+/// credit beside a hash index is noted ahead of the walk.
 #[derive(Default)]
 struct Deferred(Option<SpecError>);
 
@@ -537,22 +538,24 @@ struct BindingContext<'a> {
     /// Profile name to its position in the document's map.
     profiles: &'a BTreeMap<&'a str, u16>,
     live_profiles: &'a BTreeSet<&'a str>,
-    scoped_stages: &'a BTreeMap<&'a str, &'static str>,
     /// The profiles whose built picker leaves the placement to a sessions
     /// rule ([`Picker::by_assignment`](crate::engine::Picker::by_assignment)), by name.
     by_assignment: &'a [&'a str],
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand ([`StageRegistry::makes_lifecycle_calls`]). One that does
-    /// not tells a lease's words off a file of leases.
-    lifecycle: bool,
     /// What the host states of each request ([`Stated::by`]).
     stated: Stated,
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
+    /// Whether the host keys a request by the request's own binding
+    /// ([`StageRegistry::keying_by_binding`]). One that does not say so
+    /// may key it by its model alone.
+    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels (`StageRegistry::holding_labels`).
+    holds_labels: bool,
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -593,10 +596,10 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
 
-/// Checks a binding's `match`. The answer is what the binding asks of a
-/// request beside its model and its phase, as the engine asks it
-/// ([`Engine::match_requests`]). A range's bound left out stands at the end
-/// of its numbers.
+/// Checks a binding's `match` but for its labels ([`check_labels`]). The
+/// answer is what the binding asks of a request beside its model and its
+/// phase, as the engine asks it ([`Engine::match_requests`]). A range's
+/// bound left out stands at the end of its numbers.
 fn check_matcher(
     m: &Match,
     cx: &BindingContext<'_>,
@@ -639,11 +642,65 @@ fn check_matcher(
         let least = prompt_tokens.min.unwrap_or(0);
         asked.prompt_size = Some((least, prompt_tokens.max.unwrap_or(u32::MAX)));
     }
-    if !m.labels.is_empty() {
-        check_unique(&m.labels, &at.field("labels"))?;
-        deferred.note(at.field("labels"), "the label matcher");
-    }
     Ok(asked)
+}
+
+/// Checks the labels of the `match` of the binding `b` (`match.labels`).
+/// The answer is the mask the binding holds its workers to, as the engine
+/// keeps it ([`Engine::hold_to_labels`]): for each entry, the bit of the
+/// selector of the document's view that the entry writes to the letter.
+/// An entry the view does not list is refused by its own path. Zero where
+/// the binding lists none, and where this build does not hold the field
+/// ([`labels_lack`]), which is noted by the field's path.
+fn check_labels(
+    b: &BindingSpec,
+    cx: &BindingContext<'_>,
+    at: &At,
+    deferred: &mut Deferred,
+) -> Result<u64, SpecError> {
+    let labels = &b.matcher.labels;
+    if labels.is_empty() {
+        return Ok(0);
+    }
+    let path = at.sub("match").field("labels");
+    check_unique(labels, &path)?;
+    if let Some(lacks) = labels_lack(b.plan.unwrap_or_default(), cx.holds_labels) {
+        deferred.note(path, lacks);
+        return Ok(0);
+    }
+    let mut mask = 0_u64;
+    for (entry, label) in labels.iter().enumerate() {
+        // A view lists `MAX_LABELS` selectors at the most, a bit each.
+        let listed = cx.view.labels.iter().position(|listed| listed == label);
+        let Some(bit) = listed else {
+            return Err(SpecError::LabelNotListed {
+                path: format!("{path}[{entry}]"),
+                name: label.clone(),
+            });
+        };
+        mask |= 1 << bit;
+    }
+    Ok(mask)
+}
+
+/// What this build lacks for a binding that lists labels in its `match`,
+/// as the refusal prints it ahead of "is not in this build". `None` where
+/// the build holds the field.
+///
+/// A host says on its catalog that it holds such a binding's requests to
+/// the workers that carry the labels (`holds`). One that does not refuses
+/// the field under every plan, in the words it always did: it would place
+/// the binding's requests on workers the binding leaves out.
+///
+/// The labels hold one list's workers, by one set of places. A pair's
+/// request is decided over two lists and an encode request's over three,
+/// so the field is the `single` plan's.
+fn labels_lack(plan: PlanName, holds: bool) -> Option<&'static str> {
+    match plan {
+        _ if !holds => Some("the label matcher"),
+        PlanName::Single => None,
+        PlanName::PdPair | PlanName::Epd => Some("the label matcher under a pair plan"),
+    }
 }
 
 /// What a host states of each request, by the word of its catalog: a
@@ -704,15 +761,29 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// whose bindings matches by a fact of the request. Such a document's
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
-/// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin and a shadow's word. So each of the four is refused there, by
-/// its own path, on every binding of the document. A canary is taken: the
-/// engine asks it of a request where the decision finds the request's
-/// binding. The binding a named profile stands in is found by the request
-/// too, where the call that takes a name places it
-/// (`InProcess::place_overriding`), so a binding may let a request name
-/// its profile beside a match.
-fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
+/// of the model alone: a pair's lists, a routing key's sources and a
+/// shadow's word. So each of the three is refused there, by its own path,
+/// on every binding of the document. A canary is taken: the engine asks it
+/// of a request where the decision finds the request's binding. The
+/// binding a named profile stands in is found by the request too, where
+/// the call that takes a name places it (`InProcess::place_overriding`),
+/// so a binding may let a request name its profile beside a match.
+///
+/// A sessions rule is taken under a host that says it keys a request by
+/// the request's own binding (`keys_by_binding`, the catalog's word:
+/// [`StageRegistry::keying_by_binding`]). The engine reads the rule's pin
+/// where the decision finds the request's binding, and such a host reads
+/// the sources of the request's key off that binding too
+/// (`AppliedSpec::key_sources_of`). A host that does not say the word may
+/// key a request by its model alone, and would pin no such request of a
+/// model whose first binding asks a fact: the rule is refused there, by
+/// its own path.
+fn note_beside_request_match(
+    b: &BindingSpec,
+    at: &At,
+    keys_by_binding: bool,
+    deferred: &mut Deferred,
+) {
     let beside = [
         (
             "plan",
@@ -726,7 +797,7 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
         ),
         (
             "sessions",
-            b.sessions.is_some(),
+            b.sessions.is_some() && !keys_by_binding,
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
@@ -972,12 +1043,12 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
     "under 100 beside a shadow: the canary would decide every request and the shadow none";
 
 /// What this build lacks for the canary of the binding `b`, by the path
-/// that asks it: `None` for the canary of a binding of one profile, in a
-/// host that makes the lifecycle's calls. A canary by tenants is taken
-/// under a host that states each request's tenant
-/// ([`StageRegistry::stating_tenants`]), as a binding's `match.tenant` is.
-/// The engine takes that canary where its profile decides over what the
-/// binding's own is handed ([`Engine::decides_a_share`]).
+/// that asks it: `None` for the canary of a binding of one profile, in
+/// any host. A canary by tenants is taken under a host that states each
+/// request's tenant ([`StageRegistry::stating_tenants`]), as a binding's
+/// `match.tenant` is. The engine takes that canary where its profile
+/// decides over what the binding's own is handed
+/// ([`Engine::decides_a_share`]).
 fn canary_lacks(
     b: &BindingSpec,
     canary: &CanarySpec,
@@ -987,37 +1058,16 @@ fn canary_lacks(
     if !canary.tenants.is_empty() && !cx.stated.tenants {
         return Some((at.field("tenants"), "a canary by tenants"));
     }
-    let lacks = if b.plan.unwrap_or_default() != PlanName::Single {
-        "a canary under a pair plan"
-    } else if !cx.lifecycle {
-        "a canary through a served controller"
-    } else {
-        return None;
-    };
-    Some((at.0.clone(), lacks))
+    if b.plan.unwrap_or_default() != PlanName::Single {
+        return Some((at.0.clone(), "a canary under a pair plan"));
+    }
+    None
 }
 
-/// The first stage that needs to open a decision scope, in stage order.
-fn scoped_stage(profile: &Profile) -> Option<&'static str> {
-    profile
-        .filters
-        .iter()
-        .find_map(|stage| stage.scope().map(|_| stage.name()))
-        .or_else(|| {
-            profile
-                .scorers
-                .iter()
-                .find_map(|stage| stage.scorer.scope().map(|_| stage.scorer.name()))
-        })
-        .or_else(|| profile.picker.scope().map(|_| profile.picker.name()))
-}
-
-fn resolve_shadow_profile(
-    name: &str,
-    at: At,
-    cx: &BindingContext<'_>,
-    deferred: &mut Deferred,
-) -> Result<u16, SpecError> {
+/// The position of the shadow profile `name`, written at `at`: a
+/// single's, or that of a side of a pair. Either may hold a plugin stage:
+/// the engine opens a shadow's scope for its run.
+fn resolve_shadow_profile(name: &str, at: At, cx: &BindingContext<'_>) -> Result<u16, SpecError> {
     let Some(&position) = cx.profiles.get(name) else {
         return Err(SpecError::UnknownProfileAt {
             path: at.0,
@@ -1033,9 +1083,6 @@ fn resolve_shadow_profile(
             reason: "a profile unused by live decisions",
         });
     }
-    if let Some(&stage) = cx.scoped_stages.get(name) {
-        deferred.note(at.0, stage);
-    }
     Ok(position)
 }
 
@@ -1048,12 +1095,11 @@ fn check_shadow(
     plan: PlanName,
     cx: &BindingContext<'_>,
     at: &At,
-    deferred: &mut Deferred,
 ) -> Result<[Option<u16>; 2], SpecError> {
     let shadow_at = at.sub("shadow");
     match shadow {
         ShadowSpec::Profile(name) if plan == PlanName::Single => {
-            let single = resolve_shadow_profile(name, shadow_at, cx, deferred)?;
+            let single = resolve_shadow_profile(name, shadow_at, cx)?;
             Ok([Some(single), None])
         }
         ShadowSpec::Profile(name) => {
@@ -1081,7 +1127,8 @@ fn check_shadow(
                         return Err(shadow_at.bad(side, name, sides));
                     }
                 };
-                let profile = resolve_shadow_profile(name, shadow_at.sub(side), cx, deferred)?;
+                let side_at = shadow_at.sub(side);
+                let profile = resolve_shadow_profile(name, side_at, cx)?;
                 by_side[place] = Some(profile);
             }
             Ok(by_side)
@@ -1112,7 +1159,7 @@ fn check_binding_rules(
         }
     }
     let shadow = match &b.shadow {
-        Some(shadow) => check_shadow(shadow, b.plan.unwrap_or_default(), cx, at, deferred)?,
+        Some(shadow) => check_shadow(shadow, b.plan.unwrap_or_default(), cx, at)?,
         None => [None; 2],
     };
     if let Some(canary) = &b.canary {
@@ -1238,20 +1285,22 @@ fn resolve_plan(
 }
 
 /// Checks the binding `b` and builds it. What it asks of a request beside
-/// its model and its phase is added to `asked`, which holds one for each
+/// its model and its phase is added to `asked`, and the mask of the labels
+/// it holds its workers to is added to `held`: each holds one for each
 /// binding in the document's order.
 fn check_binding(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
     needs: &mut Needs,
-    asked: &mut Vec<RequestMatch>,
+    (asked, held): (&mut Vec<RequestMatch>, &mut Vec<u64>),
     deferred: &mut Deferred,
 ) -> Result<Option<Binding>, SpecError> {
     let at = At::new(format!("bindings[{}]", cx.index));
     asked.push(check_matcher(&b.matcher, cx, &at, deferred)?);
+    held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
-        note_beside_request_match(b, &at, deferred);
+        note_beside_request_match(b, &at, cx.keys_by_binding, deferred);
     }
     let mut built = resolve_plan(b, cx, shadow)?;
     // A picker that leaves the placement to a sessions rule places a side
@@ -1433,6 +1482,22 @@ impl PolicySpec {
         Ok(engine)
     }
 
+    /// The refusal of a document that writes the uncached credit where
+    /// the build cannot serve it: not in this build, at the first
+    /// `prefix-affinity` entry that writes the word, in the profiles' name
+    /// order. It is the answer a document whose one fault was the word was
+    /// given before the credit was built, word for word. The validator
+    /// gives it beside a hash index, ahead of every other note of its
+    /// walk. A served controller's own pass gives it wherever the word
+    /// stands, behind the stock pass. `None`: no profile writes the word.
+    pub(crate) fn credit_refusal(&self) -> Option<SpecError> {
+        let at = |(name, p)| Some((name, profile::credited_at(p)?));
+        let (name, entry): (&String, usize) = self.profiles.iter().find_map(at)?;
+        let what = "the prefix-affinity uncached credit";
+        let path = format!("profiles.{name}.score[{entry}].prefix-affinity");
+        Some(SpecError::NotInBuild { path, what })
+    }
+
     /// [`PolicySpec::validate_in`], and beside the engine how deep its
     /// stages read a request's block hashes and the document's signals,
     /// resolved.
@@ -1469,6 +1534,14 @@ impl PolicySpec {
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
+        // A single request under a hash index may be decided inside a
+        // placement map its host lends, and a pick made there states no
+        // share: a count that credits a remainder would take each such
+        // send whole, where the classic policy credits a holder of the
+        // map its boundary. So beside a hash index the credit is not in
+        // this build ([`Self::credit_refusal`]).
+        let hashed = (self.index.values()).any(|index| index.kind == IndexKind::Hash);
+        deferred.0 = self.credit_refusal().filter(|_| hashed);
         let mut depth = HashDepths::default();
         // What no stage declares: the sessions rules' counts and the view's
         // headers. The engine folds every profile's stages in.
@@ -1479,13 +1552,15 @@ impl PolicySpec {
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
-        let mut scoped_stages = BTreeMap::new();
         // Noted by name: the built vector lines up with the document's
         // positions only once nothing is deferred.
         let mut by_assignment = Vec::new();
         // The built profiles the plain ring alone places by a request's
         // session key, by their place among the built ones.
         let mut keyed = Vec::new();
+        // The built profiles a `prefix-affinity` stage of which writes an
+        // accounting time, each with its longest, by the same place.
+        let mut accounted = Vec::new();
         // A registered stage reads a report through this reading, made of
         // the build's limit. A built-in stage that reads a report is made
         // under the limit it holds, and the build's engine checks a
@@ -1501,47 +1576,39 @@ impl PolicySpec {
         // binding matches by a fact of the request.
         let mut holders = 0_u32;
         for (name, profile) in &self.profiles {
-            let built = check_profile(
-                name,
-                profile,
-                &self.view,
-                from,
-                &mut deferred,
-                &mut depth,
-                |settings| build.sent_under(settings),
-            )?;
-            if let Some((built, by_key, asked)) = built {
-                if has_shadows {
-                    if let Some(stage) = scoped_stage(&built) {
-                        scoped_stages.insert(name.as_str(), stage);
-                    }
+            let (built, by_key, asked) =
+                check_profile(name, profile, &self.view, from, &mut depth, |settings| {
+                    build.sent_under(settings)
+                })?;
+            // A host states a request's place on a lent ring by what it
+            // asks of the request's model alone: beside a binding that
+            // matches by a fact of the request, no profile that reads a
+            // ring is in this build. A host keeps one table of a list's
+            // holders, read by one profile's cap, record and ruling: such
+            // a document holds one profile that reads who holds a
+            // prompt, bound or not, and the second in the names' order
+            // is refused.
+            let reads = built.needs();
+            if matches_requests && reads.ring {
+                deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
+            } else if matches_requests && reads.affinity {
+                holders += 1;
+                if holders > 1 {
+                    let path = format!("profiles.{name}");
+                    deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
                 }
-                // A host states a request's place on a lent ring by what it
-                // asks of the request's model alone: beside a binding that
-                // matches by a fact of the request, no profile that reads a
-                // ring is in this build. A host keeps one table of a list's
-                // holders, read by one profile's cap, record and ruling: such
-                // a document holds one profile that reads who holds a
-                // prompt, bound or not, and the second in the names' order
-                // is refused.
-                let reads = built.needs();
-                if matches_requests && reads.ring {
-                    deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
-                } else if matches_requests && reads.affinity {
-                    holders += 1;
-                    if holders > 1 {
-                        let path = format!("profiles.{name}");
-                        deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
-                    }
-                }
-                if built.picker.by_assignment() {
-                    by_assignment.push(name.as_str());
-                }
-                if by_key {
-                    keyed.push(build.len());
-                }
-                build.push(built, asked);
             }
+            if built.picker.by_assignment() {
+                by_assignment.push(name.as_str());
+            }
+            if by_key {
+                keyed.push(build.len());
+            }
+            let within = accounting_of(profile);
+            if within != 0 {
+                accounted.push((build.len(), within));
+            }
+            build.push(built, asked);
         }
         // A binding addresses its profile by position in the built vector,
         // which holds every document profile once the deferred check below
@@ -1571,6 +1638,9 @@ impl PolicySpec {
         // place in `bindings`.
         let (mut sheds, mut overridden) = (Vec::new(), Vec::new());
         let mut asked = Vec::with_capacity(self.bindings.len());
+        // The mask of labels each binding holds its workers to, by its
+        // place in the document.
+        let mut held = Vec::with_capacity(self.bindings.len());
         for (index, binding) in self.bindings.iter().enumerate() {
             let cx = BindingContext {
                 index,
@@ -1578,14 +1648,15 @@ impl PolicySpec {
                 denied: denied_headers,
                 profiles: &positions,
                 live_profiles: &live_profiles,
-                scoped_stages: &scoped_stages,
                 by_assignment: &by_assignment,
-                lifecycle: catalog.makes_lifecycle_calls(),
                 stated,
                 matches_requests,
+                keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
+                holds_labels: catalog.holds_labels(),
             };
-            let built = check_binding(binding, &cx, &mut needs, &mut asked, &mut deferred)?;
+            let matched = (&mut asked, &mut held);
+            let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
             if let Some(built) = built {
                 if binding
                     .overload
@@ -1652,10 +1723,19 @@ impl PolicySpec {
         for at in overridden {
             engine.allow_override(at);
         }
+        for (at, within) in accounted {
+            engine.accounts_within(at, within);
+        }
         // Each built binding stands at its place in the document: the
         // deferred check above passed.
         if matches_requests {
             engine.match_requests(asked);
+        }
+        // A binding that lists labels holds its workers to them.
+        for (at, mask) in held.into_iter().enumerate() {
+            if mask != 0 {
+                engine.hold_to_labels(at, mask);
+            }
         }
         // A canary this build takes is one of a binding of one profile:
         // the deferred check above passed every other. The engine takes

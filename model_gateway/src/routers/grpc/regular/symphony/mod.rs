@@ -160,10 +160,10 @@ pub(crate) use self::{
         ToolConstraint,
     },
     names::{
-        check_names, keeps_special_tokens_for, labels_select_nothing, named_table, names_template,
-        read_by_alias, read_over_by_the_mark, reading, reasoning_open, reasoning_open_for,
-        set_aside_by_the_registry, table_label_read, tables_by_alias, ByAlias, PromptReplay,
-        Reading,
+        check_names, keeps_special_tokens_for, labels_select_nothing, legacy_choice_reads,
+        marked_by_the_model, named_table, names_template, read_by_alias, read_over_by_the_mark,
+        reading, reasoning_open, reasoning_open_for, set_aside_by_the_registry, table_label_read,
+        tables_by_alias, ByAlias, PromptReplay, Reading,
     },
     reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
 };

@@ -821,8 +821,7 @@ grafana:
 #     p99 above five seconds for ten minutes means queues are building in
 #     front of the engines (set it to the SLO once there is one). The family
 #     holds the gRPC router's streamed answers alone: the HTTP router records
-#     none, a collected answer records no first token (nor does a streamed
-#     Responses answer on the Harmony pipeline), so a deployment on the HTTP
+#     none and a collected answer records no first token, so a deployment on the HTTP
 #     router or whose clients do not stream has an empty alert.
 #   noHealthyWorkerFor 1m: nothing can be served; one minute rides out the
 #     overlap of a rolling restart. The alert also fires when the gateway has

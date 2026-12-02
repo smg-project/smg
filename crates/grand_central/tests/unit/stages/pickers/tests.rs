@@ -219,22 +219,25 @@ fn a_flat_band_is_drawn_by_rank_as_the_slots_draw_it_one_by_one() {
     }
 }
 
-/// Rows that all score alike are drawn by rank at once, with no pass
-/// over their scores. The targets are the ranked draw's, seed for seed,
+/// The rows the ranked draw takes over `scores`, best first: what a pick
+/// that reads a pool by another road is held to, seed for seed.
+fn ranked(scores: &[f32], band: TieBand, seed: u64) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let slots = MAX_TARGETS.min(scores.len());
+    draw_ranked::<false>(&mut Draw::new(seed), scores, band, slots, |row| {
+        rows.push(row);
+    });
+    rows
+}
+
+/// Rows that all score alike are drawn by rank at once, behind one read
+/// of their scores. The targets are the ranked draw's, seed for seed,
 /// and under a band of zero or more the ones the slots draw one by one:
 /// under every value a score takes and under zeros of both signs, over
 /// one row and more. Under a band below zero or no band, and over a pool
 /// one of whose rows differs, the pick is the ranked draw's too.
 #[test]
 fn rows_that_all_score_alike_are_drawn_by_rank_as_the_ranked_draw_draws_them() {
-    fn ranked(scores: &[f32], band: TieBand, seed: u64) -> Vec<usize> {
-        let mut rows = Vec::new();
-        let slots = MAX_TARGETS.min(scores.len());
-        draw_ranked::<false>(&mut Draw::new(seed), scores, band, slots, |row| {
-            rows.push(row);
-        });
-        rows
-    }
     fn one_by_one(scores: &[f32], band: TieBand, seed: u64) -> Vec<usize> {
         let (mut draw, mut taken) = (Draw::new(seed), Vec::new());
         while taken.len() < MAX_TARGETS.min(scores.len()) {
@@ -287,6 +290,61 @@ fn rows_that_all_score_alike_are_drawn_by_rank_as_the_ranked_draw_draws_them() {
                     if band.0 >= 0.0 {
                         assert_eq!(got, one_by_one(scores, band, seed), "one by one: {said}");
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The alike test answers for a pool what a read of it row by row
+/// answers, wherever the one row that differs stands and whatever it
+/// scores: the test reads a pool in chunks, and no place of a chunk hides
+/// a row. The pools tie in every row, in none, and in every row but one,
+/// that one at each place in turn with a lower score, a higher one and no
+/// number. The pick over each is the ranked draw's, seed for seed.
+#[test]
+fn a_row_that_differs_is_told_apart_at_every_place_of_the_pool() {
+    // Row by row: two rows or more under a band of zero or more, each
+    // row equal to the first.
+    fn row_by_row(scores: &[f32], band: TieBand) -> bool {
+        scores.len() >= 2 && band.0 >= 0.0 && scores.iter().all(|score| *score == scores[0])
+    }
+    let bands = [1e-6, 0.0, 0.2, -0.2, f32::NAN].map(TieBand);
+    // Past four chunks of sixteen rows behind the first two.
+    for rows in 1..=72usize {
+        let mut pools = vec![
+            vec![0.5f32; rows],
+            (0..rows).map(|row| row as f32).collect(),
+        ];
+        for at in 0..rows {
+            for other in [0.25, 0.75, f32::NAN] {
+                let mut scores = vec![0.5f32; rows];
+                scores[at] = other;
+                pools.push(scores);
+            }
+        }
+        let pool: Vec<Candidate> = (0..rows as u32).map(|i| candidate(i, 0)).collect();
+        let kept = kept(rows as u32);
+        for scores in &pools {
+            for band in bands {
+                assert_eq!(
+                    alike(scores, band),
+                    row_by_row(scores, band),
+                    "{scores:?} under {band:?}"
+                );
+                for seed in 0..5u64 {
+                    let facts = RequestFacts {
+                        seed,
+                        ..RequestFacts::default()
+                    };
+                    let mut out = Targets::new();
+                    Best.pick(&facts, &pool, &kept, scores, band, &mut out);
+                    let got: Vec<usize> = out.iter().map(|t| t.position as usize).collect();
+                    assert_eq!(
+                        got,
+                        ranked(scores, band, seed),
+                        "{scores:?} under {band:?}, seed {seed}"
+                    );
                 }
             }
         }

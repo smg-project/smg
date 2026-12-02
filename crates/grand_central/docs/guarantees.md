@@ -28,7 +28,8 @@ This page says what a decision books and what the service refuses. It also cover
 - `shed_when_all_vetoed: true` keeps overload in force and can still lift liveness alone.
 - Draining, not-ready and breaker holds stay refused by the health check.
 - In a host's own process a pair's first decision takes both halves of that fallback, over its prefills and its decodes. A decode asked again behind its prefill takes both too.
-- The encoders of an `epd` decision shed without it. Under the stock filters, for want of an open encoder they shed as saturated where the overload veto left none open under `shed_when_all_vetoed: true`. Else that shed names a missing endpoint, under `encoders` or a narrower name.
+- The encoders of an `epd` decision take the overload half alone. Where the overload veto left no encoder open, the encode profile places the items among the encoders over their thresholds. Under `shed_when_all_vetoed: true` they shed as saturated there.
+- An encoder under a liveness doubt takes no item. Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name. That holds where a hard filter listed behind the veto refuses an encoder the veto kept.
 
 **What is a shed.**
 
@@ -135,7 +136,9 @@ This page says what a decision books and what the service refuses. It also cover
 - The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
 - Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
 - The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
-- A gateway row's `leases` reads 0, and its zone reads empty where the `Hello` stated one over 256 bytes. No decision of a placed decide stream waits for the slice: a stream can at its open, and at its first request under a new term.
+- A gateway row's zone reads empty where the `Hello` stated one over 256 bytes. Its `leases` counts the gateway's leases with a side in flight on file at this replica: a pair's lease is one.
+- Each deciding thread's file keeps that count as its leases are filed and end. A call that asks the gateways reads no lease: it holds each file for one lookup a gateway it tells, 4,096 gateways a hold at most. Nothing asks the slice on a timer.
+- The count is whole whatever a file holds, and sets no `truncated`. A decision that meets a hold waits for it. A stream can also wait for the slice at its open, and at its first request under a new term.
 - The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`. With models named it sums their indexes alone, each row under its first model. The counts are read a row at a time: they are not one instant's.
 - A call that asks the summary holds the KV tables' lock for one copy of the rows' ids, then for one lookup a row. A request under a policy spec that reads a block can wait for that copy: under a millisecond as measured. Nothing asks it on a timer.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.

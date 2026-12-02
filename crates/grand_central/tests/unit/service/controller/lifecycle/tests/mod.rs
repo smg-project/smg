@@ -16,7 +16,9 @@ use std::{
 use parking_lot::Mutex;
 use tonic::{Code, Status};
 
-use super::{class, dispatch, dispatched, outcome, reason, release, released, side, tells, told};
+use super::{
+    class, dispatch, dispatched, outcome, reason, release, released, side, tells, told, OwnFailed,
+};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
@@ -81,14 +83,16 @@ pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
 /// The arm of a `Completed` frame ([`super::completed`]) for a case that
 /// sends a frame under a lease. Such an end is recorded through the
 /// store's word, and the arm reads no worker object by its own hand: it
-/// is handed a holder of none. A case of an end under a gateway's own id
-/// calls the arm itself, with its worker objects.
+/// is handed a holder of none, and a count of no session's. A case of an
+/// end under a gateway's own id calls the arm itself, with its worker
+/// objects and its session's count.
 pub(crate) fn completed(
     store: &MemoryStore,
     hand: &Hand,
     frame: &proto::Completed,
 ) -> Result<(), Status> {
-    super::completed(store, hand, &Objects::new(Arc::default()), frame)
+    let (objects, mut said) = (Objects::new(Arc::default()), OwnFailed::default());
+    super::completed(store, hand, &objects, &mut said, frame).map(drop)
 }
 
 /// What a worker of the cases states under `key`.
@@ -1541,7 +1545,7 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
 /// either end of its range. They go under one id, as a pair's two sides
 /// do: a second completion under it reads as the first. None is refused,
 /// so no such frame ends its session by its form, and none finds a lease.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[test]
 fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
     use crate::{service::client::wire, tracking::lease::Said};

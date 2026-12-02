@@ -50,8 +50,7 @@ pub(crate) fn request_partition(request_type: &RequestType) -> CachePartition<'_
         RequestType::Generate(request) => request.cache_partition(),
         RequestType::Completion(request) => request.cache_partition(),
         RequestType::Messages(request) => request.cache_partition(),
-        RequestType::Responses(_)
-        | RequestType::Embedding(_)
+        RequestType::Embedding(_)
         | RequestType::Classify(_)
         | RequestType::Decisions(_)
         | RequestType::Transcription { .. } => CachePartition::default(),
@@ -76,7 +75,7 @@ pub(crate) fn refuse_unforwarded(request_type: &RequestType) -> Result<(), Respo
         RequestType::Embedding(request) => (&request.other, false),
         RequestType::Classify(request) => (&request.other, false),
         RequestType::Decisions(request) => (&request.other, false),
-        RequestType::Responses(_) | RequestType::Transcription { .. } => return Ok(()),
+        RequestType::Transcription { .. } => return Ok(()),
     };
     for field in [CACHE_SALT, EXTRA_KEY] {
         match body.get(field) {

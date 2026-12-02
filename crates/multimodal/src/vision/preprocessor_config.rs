@@ -23,6 +23,10 @@ pub struct PatchSize {
 /// normalized to `{"height": H, "width": W}` so every existing accessor keeps
 /// working. Without this the whole config fails to deserialize with
 /// "invalid type: sequence, expected a map".
+///
+/// One bare whole number (`"size": 224`, the older spelling some checkpoints
+/// still hold) is the shortest edge, exactly as the one-element sequence
+/// `[224]` is. A float, a negative number and a string stay an error.
 fn deserialize_size<'de, D>(deserializer: D) -> Result<Option<HashMap<String, u32>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -32,6 +36,7 @@ where
     enum SizeSpec {
         Map(HashMap<String, u32>),
         Pair(Vec<u32>),
+        Bare(u32),
     }
 
     let Some(spec) = Option::<SizeSpec>::deserialize(deserializer)? else {
@@ -39,6 +44,7 @@ where
     };
 
     match spec {
+        SizeSpec::Bare(edge) => Ok(Some(HashMap::from([("shortest_edge".to_string(), edge)]))),
         SizeSpec::Map(map) => Ok(Some(map)),
         SizeSpec::Pair(dims) => match dims.as_slice() {
             [height, width] => Ok(Some(HashMap::from([
@@ -54,6 +60,32 @@ where
             )),
         },
     }
+}
+
+/// Custom deserializer for `crop_size`: a mapping passes through untouched, and
+/// one bare whole number (`"crop_size": 224`) is the square of that side, as
+/// the reference image processors read it. A float, a negative number and a
+/// string stay an error.
+fn deserialize_crop_size<'de, D>(deserializer: D) -> Result<Option<HashMap<String, u32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    #[serde(expecting = "crop_size must be a map or one whole number")]
+    enum CropSpec {
+        Map(HashMap<String, u32>),
+        Bare(u32),
+    }
+
+    Ok(
+        Option::<CropSpec>::deserialize(deserializer)?.map(|spec| match spec {
+            CropSpec::Map(map) => map,
+            CropSpec::Bare(side) => {
+                HashMap::from([("height".to_string(), side), ("width".to_string(), side)])
+            }
+        }),
+    )
 }
 
 /// Custom deserializer for patch_size that handles both integer and dict formats.
@@ -187,12 +219,14 @@ pub struct PreProcessorConfig {
     pub resampling: Option<usize>,
 
     /// Target size for resizing
-    /// Can be {"height": H, "width": W}, {"shortest_edge": S}, or [H, W]
+    /// Can be {"height": H, "width": W}, {"shortest_edge": S}, [H, W], or one
+    /// bare whole number S (the shortest edge)
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: Option<HashMap<String, u32>>,
 
-    /// Target size for center cropping
-    #[serde(default)]
+    /// Target size for center cropping: {"height": H, "width": W}, or one bare
+    /// whole number (the square of that side)
+    #[serde(default, deserialize_with = "deserialize_crop_size")]
     pub crop_size: Option<HashMap<String, u32>>,
 
     // =====================
@@ -479,6 +513,41 @@ mod tests {
     use crate::vision::transforms::{
         TransparentBgConfig, TransparentBgFillStage, TransparentBgPattern,
     };
+
+    #[test]
+    fn a_bare_size_is_the_shortest_edge_and_a_bare_crop_size_the_square() {
+        let bare = PreProcessorConfig::from_json(r#"{"size": 224, "crop_size": 224}"#).unwrap();
+        assert_eq!(bare.get_shortest_edge(), Some(224));
+        assert_eq!(bare.get_crop_size(), Some((224, 224)));
+
+        let spelled = PreProcessorConfig::from_json(
+            r#"{"size": [224], "crop_size": {"height": 224, "width": 224}}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.size, spelled.size);
+        assert_eq!(bare.crop_size, spelled.crop_size);
+    }
+
+    #[test]
+    fn a_size_or_crop_size_that_is_no_whole_number_stays_an_error() {
+        for key in ["size", "crop_size"] {
+            for value in ["224.0", "224.5", "-224", r#""224""#, "true"] {
+                let json = format!(r#"{{"{key}": {value}}}"#);
+                assert!(PreProcessorConfig::from_json(&json).is_err(), "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_crop_size_says_what_it_takes() {
+        let error = PreProcessorConfig::from_json(r#"{"crop_size": "224"}"#).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("crop_size must be a map or one whole number"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn test_parse_clip_config() {

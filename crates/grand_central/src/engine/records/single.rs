@@ -24,6 +24,8 @@ impl PoolRecords {
     /// is written when the draw asks about the worker, as [`Self::read`]
     /// writes it. The look-ups the draw made are paid toward the
     /// conversion of the list's reports at its end ([`super::LookUps`]).
+    /// [`decide`] asks it of no request held to places: no draw answers
+    /// one, and its list is written whole.
     ///
     /// `rows` is the buffer the decision lends: it grows to the list's
     /// length here where it is shorter.
@@ -50,7 +52,7 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(&self.reported, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let decision = engine.decide_drawn(
             drawn,
@@ -99,7 +101,7 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(&self.reported, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let claimed = engine.decide_claimed(
             drawn,
@@ -130,7 +132,10 @@ impl PoolRecords {
 /// and copy the rows from there. Every other
 /// decision is handed every worker's record ([`PoolRecords::write`]), and
 /// so is a draw that kept no worker. Both give the pick the whole write
-/// gives: a stage that answers row by row reads no other row.
+/// gives: a stage that answers row by row reads no other row. A request
+/// held to places ([`Constraints::places`]) is handed every record at
+/// once, at every size of its list: the whole pass opens its set with the
+/// places, and no draw answers it.
 ///
 /// `facts` are the request's, as its host made them. The decision's instant
 /// is written into them here ([`RequestFacts::now_micros`]): the one `live`
@@ -253,9 +258,17 @@ fn decide_as<const ASKED: bool>(
             engine.drawn_for(facts, &unsaid, pool.len())
         };
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            return pool.draw(
-                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-            );
+            // A request held to places is asked no draw at any size of its
+            // list: the whole pass opens its set with the places, so no
+            // draw answers it, and the draw would write every record one
+            // by one on its way there. It is written whole below, as it is
+            // under the draw's floor. The test stands here for the draw's
+            // own, which asks none ([`Engine::decide_drawn`]).
+            if cx.places.is_none() {
+                return pool.draw(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                );
+            }
         } else if let Some(decision) = drawn.and_then(|drawn| {
             // A key with no pin takes the list's turn, and the turn's
             // worker is claimed for it. Where the whole decision answers

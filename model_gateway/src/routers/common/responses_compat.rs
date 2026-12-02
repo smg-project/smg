@@ -2,8 +2,8 @@
 //!
 //! OpenAI's Responses API and Codex clients (including Codex Responses Lite and
 //! native multi-agent `spawn_agent`) emit input items that OpenAI's hosted API
-//! accepts natively but self-hosted engines (SGLang `/v1/responses`, gRPC chat
-//! and Harmony pipelines) do not implement directly:
+//! accepts natively but self-hosted engines (SGLang `/v1/responses`, the gRPC
+//! chat pipeline) do not implement directly:
 //!
 //! - `additional_tools`: declares tools inline at a point in `input` instead of
 //!   at the top-level `tools` field. Codex Lite also wraps default top-level

@@ -18,7 +18,6 @@ use openai_protocol::{
     generate::{GenerateRequest, GenerateResponse},
     messages::{CreateMessageRequest, Message},
     profile::ProviderProfile,
-    responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
 };
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
@@ -108,7 +107,6 @@ pub(crate) enum RequestType {
     Chat(Arc<ChatCompletionRequest>),
     Generate(Arc<GenerateRequest>),
     Completion(Arc<CompletionRequest>),
-    Responses(Arc<ResponsesRequest>),
     Embedding(Arc<EmbeddingRequest>),
     Classify(Arc<ClassifyRequest>),
     Decisions(Arc<DecisionsRequest>),
@@ -162,7 +160,6 @@ impl RequestType {
             Self::Chat(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Generate(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Completion(request) => replace(&mut Arc::make_mut(request).model, model_id),
-            Self::Responses(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Embedding(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Classify(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Decisions(request) => replace(&mut Arc::make_mut(request).model, model_id),
@@ -196,7 +193,7 @@ impl RequestType {
             Self::Embedding(r) => r.rid.as_deref(),
             Self::Classify(r) => r.rid.as_deref(),
             Self::Messages(r) => r.rid.as_deref(),
-            Self::Responses(_) | Self::Decisions(_) | Self::Transcription { .. } => None,
+            Self::Decisions(_) | Self::Transcription { .. } => None,
         }
     }
 }
@@ -207,7 +204,6 @@ impl std::fmt::Display for RequestType {
             Self::Chat(_) => write!(f, "Chat"),
             Self::Generate(_) => write!(f, "Generate"),
             Self::Completion(_) => write!(f, "Completion"),
-            Self::Responses(_) => write!(f, "Responses"),
             Self::Embedding(_) => write!(f, "Embedding"),
             Self::Classify(_) => write!(f, "Classify"),
             Self::Decisions(_) => write!(f, "Decisions"),
@@ -936,14 +932,6 @@ pub(crate) enum PreparationOutput {
     /// The inputs of an embedding or classification request, one per input
     /// of the batch, in the request's order.
     Embedding { inputs: Vec<EmbeddingInput> },
-    Harmony {
-        token_ids: Vec<u32>,
-        selection_text: String,
-        tool_constraints: Option<(String, String)>,
-        /// Request with response_format cleared (when converted to structural tag)
-        modified_request: Option<Box<ChatCompletionRequest>>,
-        harmony_stop_ids: Vec<u32>,
-    },
 }
 
 /// One tokenized completion prompt.
@@ -971,8 +959,7 @@ impl PreparationOutput {
             Self::Chat { token_ids, .. }
             | Self::Messages { token_ids, .. }
             | Self::Transcription { token_ids, .. }
-            | Self::Generate { token_ids, .. }
-            | Self::Harmony { token_ids, .. } => token_ids,
+            | Self::Generate { token_ids, .. } => token_ids,
             Self::Completion { items, .. } => {
                 items.first().map_or(&[], |item| item.token_ids.as_slice())
             }
@@ -1020,7 +1007,7 @@ impl PreparationOutput {
         }
     }
 
-    /// Text for worker routing: original_text for regular pipelines, selection_text for Harmony.
+    /// Text for worker routing: the request's original text.
     /// Chat/Messages borrow from processed_messages.text to avoid a redundant clone.
     pub fn routing_text(&self) -> Option<&str> {
         match self {
@@ -1042,7 +1029,6 @@ impl PreparationOutput {
                 .or_else(|| items.first().map(|item| item.text.as_str())),
             Self::Embedding { inputs } => inputs.first().and_then(|input| input.text.as_deref()),
             Self::Generate { original_text, .. } => original_text.as_deref(),
-            Self::Harmony { selection_text, .. } => Some(selection_text),
         }
     }
 }
@@ -1359,14 +1345,6 @@ pub(crate) struct ResponseState {
     /// not on the response spec: every attempt but the last dispatches a
     /// clone of the spec, and the text is moved to the answer, never copied.
     pub prompt_text: Option<String>,
-
-    /// Responses API iteration result (Harmony only, for tool loop
-    /// orchestration). Behind a pointer: the field is empty on every other
-    /// path, and the dispatch context is boxed once per request; inline, its
-    /// 208 bytes (a usage object among them) had pushed that box over the
-    /// allocator's 2,560-byte class edge on every chat, completion and
-    /// Messages request.
-    pub responses_iteration_result: Option<Box<super::harmony::ResponsesIterationResult>>,
 }
 
 impl RequestContext {
@@ -1397,7 +1375,6 @@ impl RequestContext {
             RequestType::Chat(req) => req.stream,
             RequestType::Generate(req) => req.stream,
             RequestType::Completion(req) => req.stream,
-            RequestType::Responses(req) => req.stream.unwrap_or(false),
             RequestType::Messages(req) => req.stream.unwrap_or(false),
             // Transcription is whole-file only; streaming is rejected in
             // preparation by capability check, never handed off here.
@@ -1456,7 +1433,6 @@ impl RequestContext {
                 openai_response_model(&req.model, req.lora_path.as_deref())
             }
             RequestType::Generate(_) => model_id.clone(),
-            RequestType::Responses(req) => req.model.clone(),
             RequestType::Embedding(req) => req.model.clone(),
             RequestType::Classify(req) => req.model.clone(),
             RequestType::Decisions(req) => req.model.clone(),
@@ -1582,21 +1558,6 @@ impl RequestContext {
         )
     }
 
-    /// Create context for Responses API request
-    pub fn for_responses(
-        request: Arc<ResponsesRequest>,
-        headers: Option<HeaderMap>,
-        model_id: String,
-        components: Arc<SharedComponents>,
-    ) -> Self {
-        Self::new(
-            RequestType::Responses(request),
-            headers,
-            model_id,
-            components,
-        )
-    }
-
     /// Create context for a Decisions scoring request.
     pub fn for_decisions(
         request: Arc<DecisionsRequest>,
@@ -1705,14 +1666,6 @@ impl RequestContext {
     pub fn completion_request_arc(&self) -> Arc<CompletionRequest> {
         let RequestType::Completion(req) = &self.input.request_type else {
             expected_shape("completion")
-        };
-        Arc::clone(req)
-    }
-
-    /// Get Arc clone of responses request (panics if not responses)
-    pub fn responses_request_arc(&self) -> Arc<ResponsesRequest> {
-        let RequestType::Responses(req) = &self.input.request_type else {
-            expected_shape("responses")
         };
         Arc::clone(req)
     }

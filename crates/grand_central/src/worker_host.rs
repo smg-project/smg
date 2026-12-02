@@ -73,8 +73,11 @@
 //! hold as stated: inside the crate the two together state the row
 //! (`Objects::row_of`). No credential and no connector is a row's fact. A
 //! host hands the holder its connector ([`Objects::with_connector`]). An
-//! object takes one credential alone: the worker key a controller is
-//! started with, on the rows its own discovery made.
+//! object takes one key alone: the worker key a controller is started
+//! with, on the rows its own discovery made. A host can hand the holder
+//! its own HTTP clients too ([`Objects::with_http_clients`]): each object
+//! that dials over HTTP takes its client there, and a client certificate
+//! the host built them with reaches every such worker.
 //!
 //! # The adapters
 //!

@@ -1204,6 +1204,90 @@ fn a_change_that_does_not_fit_the_tables_is_not_applied_and_takes_no_place() {
     assert_eq!(standby.epoch(), next);
 }
 
+/// A change over a member that comes to the store's handed entry with no
+/// row before is not written: that entry reads no row of the table in
+/// its place. Each of the four kinds, at a store that tells a log: the
+/// epoch, the log's head and the member stand, and the change takes no
+/// place. A handed row that is not the member's, by its revision or its
+/// key, is none either. With the member's row the change lands.
+#[test]
+fn a_change_over_a_member_that_comes_with_no_row_before_is_not_written() {
+    use MembershipChange::{Relabelled, Removed, Replaced, StatusChanged};
+    let (leader, led) = journaled(64);
+    leader.set_term(1);
+    let a = leader.upsert(facts("http://a:8000", 1)).id();
+    let (standby, followed) = journaled(64);
+    for entry in &all(&led) {
+        follows(&standby, &followed, entry);
+    }
+    let held = standby.row(a).expect("the row");
+    let relabelled = WorkerRow {
+        revision: held.revision + 1,
+        ..held.clone()
+    };
+    let next_life = WorkerRow {
+        id: identity("http://a:8000", 2),
+        facts: facts("http://a:8000", 2),
+        ..held.clone()
+    };
+    let (from, to) = (held.status, WorkerStatus::Ready);
+    let replaced = Replaced {
+        old: a,
+        new: next_life.id,
+    };
+    let changes = [
+        ("a change in place", Relabelled { id: a }, Some(relabelled)),
+        ("a key's next life", replaced, Some(next_life)),
+        ("a removal", Removed { id: a }, None),
+        ("a status", StatusChanged { id: a, from, to }, None),
+    ];
+    let stands = |standby: &MemoryStore| {
+        let cut = standby.checkpoint();
+        (cut.at, cut.epoch, Twin::of(&cut), all(&followed))
+    };
+    let before = stands(&standby);
+    let next = standby.epoch() + 1;
+    let at = Position {
+        seq: before.0.seq + 1,
+        term: 1,
+    };
+    for (kind, change, row) in &changes {
+        let adopting = followed.adopt(at).expect("the next position");
+        standby.follow_handed(at, next, *change, row.clone(), None);
+        assert!(!adopting.landed(), "{kind}");
+        drop(adopting);
+        assert_eq!(stands(&standby), before, "{kind}");
+    }
+    let wrong = [
+        (
+            "another revision",
+            WorkerRow {
+                revision: held.revision + 7,
+                ..held.clone()
+            },
+        ),
+        (
+            "another key",
+            WorkerRow {
+                facts: facts("http://b:8000", 1),
+                ..held.clone()
+            },
+        ),
+    ];
+    for (kind, mut handed) in wrong {
+        let adopting = followed.adopt(at).expect("the next position");
+        standby.follow_handed(at, next, Removed { id: a }, None, Some(&mut handed));
+        assert!(!adopting.landed(), "{kind}");
+        drop(adopting);
+        assert_eq!(stands(&standby), before, "{kind}");
+    }
+    let (kind, change, row) = &changes[0];
+    let adopting = followed.adopt(at).expect("the next position");
+    standby.follow_handed(at, next, *change, row.clone(), standby.row(a).as_mut());
+    assert!(adopting.landed(), "{kind}");
+    assert_eq!(standby.epoch(), next);
+}
+
 #[test]
 fn a_followed_row_keeps_the_instant_it_was_admitted_at() {
     let (standby, followed) = journaled(64);

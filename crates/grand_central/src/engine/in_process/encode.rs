@@ -460,6 +460,11 @@ impl EncodeLists<'_> {
             None => facts,
         };
         let decide = |buffers: &mut Buffers| {
+            // An encode request's trace names its best rows. The thread's
+            // scratch keeps the word of its last decision, which a pair's
+            // may have been ([`PairLists::decide_sides`]): this one states
+            // its own.
+            buffers.scratch.unread(false);
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -491,7 +496,7 @@ impl EncodeLists<'_> {
                     && decode_records.stands(decode_workers, word)
                     && records.stands(encode_workers, word)
             });
-            let (prefills, pool) = prefill_records.write(workers, &live, prefills);
+            let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             // The decodes' records read the key's count under their own
             // name, and the encoders' under none. A request that names no
             // count reads its three lists by the one value. Each is
@@ -503,7 +508,7 @@ impl EncodeLists<'_> {
             } else {
                 [&live; 2]
             };
-            let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
+            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
             // The host's admission was asked between the word's read and
             // this write: where a published state moved meanwhile, the

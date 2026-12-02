@@ -1882,8 +1882,9 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
 /// no veto the pair and the encoder are of that place. A veto on the
 /// encoder there, with a hold or without, moves the key alone: the pair
 /// stays. A place past the list's end masks nothing. The encode side lifts
-/// no veto: with every encoder masked the request is shed under the encode
-/// side's stage, as with no encoder ready, and what was placed is emptied.
+/// no such veto: with every encoder masked the request is shed under the
+/// encode side's stage, as with no encoder ready, and what was placed is
+/// emptied.
 #[test]
 fn an_encode_requests_encoders_read_their_own_lists_vetoes() {
     let mut host = Host::of(2, 2, 2);
@@ -3825,9 +3826,9 @@ fn an_encode_profiles_stage_is_asked_what_it_needs_at_the_build_alone() {
 /// no item rests its two lists and an encode request of the same model
 /// does not: two words over the same two lists
 /// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
-/// Nothing a decision wrote at rest stands for the next one. An encode
-/// request decided on the same thread behind such a pair reads every
-/// worker object, and its rows carry the counts.
+/// No row a decision wrote at rest stands for one that reads its workers.
+/// An encode request decided on the same thread behind such a pair reads
+/// every worker object, and its rows carry the counts.
 #[test]
 fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
     let side = "round_robin";
@@ -3848,7 +3849,11 @@ fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
         BUFFERS.with_borrow(|buffers| {
             let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum::<u32>();
             let [prefills, decodes] = &buffers.rows;
-            [read(prefills), read(decodes), read(&buffers.encoders)]
+            [
+                read(prefills.rows()),
+                read(decodes.rows()),
+                read(&buffers.encoders),
+            ]
         })
     };
     for _ in 0..2 {

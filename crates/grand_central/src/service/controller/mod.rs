@@ -92,19 +92,10 @@ use tonic::transport::{server::TcpIncoming, Server};
 use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
-// The vetoes one gateway holds at most, for a link: it holds the bound at
-// its own door, so no hello of its lists more.
-#[cfg(feature = "client")]
-pub(crate) use self::gateways::VETOES_MAX;
-// The Decide call's two bounds, for the reference client: it holds them at
-// its own door and reads no second copy.
-#[cfg(feature = "client")]
-pub(crate) use self::wire::{MAX_FRAME, MAX_REQUEST_ID};
 pub use self::{
     admin::{Version, VERSION},
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
     election::{ElectionConfig, LeaseError, LeasePlace},
-    principal::ENTRY as PRINCIPAL_ENTRY,
     readiness::{Readiness, State},
     run::run,
     spec_store::StoreRefused,
@@ -119,6 +110,12 @@ use self::{
     spec_store::SpecStore,
     standby::{Lag, LagWriter, Standby},
 };
+// The protocol's two versions and the principal's entry stand in
+// `service::protocol`, where a build with no controller reads them too.
+// A host that names them here keeps its path, and each keeps its page
+// under this module.
+#[doc(inline)]
+pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
@@ -128,20 +125,6 @@ use crate::{
 
 /// The protobuf package of the controller's API.
 pub const PROTOCOL_PACKAGE: &str = "smg.policy.v1";
-
-/// The newest protocol version this build speaks: the top of the range its
-/// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
-/// picks (design 5.2). A change a peer must know its controller reads
-/// raises it, and every other additive change within the package keeps
-/// it. The rule binds from the first shipped release that carries the
-/// contract, as the contract's header says. Version 2 is the first whose
-/// frames state a request's hard demands (`DecideRequest.demands`).
-pub const PROTOCOL_VERSION: u32 = 2;
-
-/// The oldest protocol version this build speaks, the bottom of the same
-/// two ranges: a controller speaks its own version and the one before it,
-/// and upgrades first.
-pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
 
 /// The gRPC service every scope is a part of (design 8: one service, four
 /// credentialed scopes), as the health service names it. Every listener
@@ -386,12 +369,8 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same three words, over the
+    /// their host. Every controller says the same four words, over the
     /// stock build's stages and over a host's own.
-    ///
-    /// It tells a lease's words off a file of leases, so the validator
-    /// refuses through it what needs the decision in a host's own hand: a
-    /// canary.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -399,11 +378,31 @@ impl Controller {
     /// check resolved it. A frame that states no tenant is of none, and one
     /// that states no band is in band zero: a binding that matches by a
     /// tenant takes no request of a client that states none.
+    ///
+    /// It holds a binding's labels: every frame is decided through the
+    /// engine over worker lists, which holds a labelled binding's request
+    /// to the workers that carry the labels.
+    ///
+    /// It keys a request by the request's own binding, by its clients'
+    /// word: a decision takes the key its client's frame states, and the
+    /// controller derives none. So a client owes one thing: the key it
+    /// states is read by the sources of the binding that takes the
+    /// request. The crate's asking call keeps that
+    /// (`InProcess::place_asked`): it makes the frame's request as the
+    /// engine's own placing call does. A client of its own writing asks
+    /// [`AppliedSpec::key_sources_of`](crate::document::AppliedSpec::key_sources_of).
+    /// One that reads the sources by the model states no key for a model
+    /// whose first binding asks a fact of the request: the controller pins
+    /// no request of that model, and says no word of it. A host that
+    /// follows a controller and does not say the word on its own catalog
+    /// refuses a pushed sessions rule beside such a match, by the rule's
+    /// path, and keeps the document it ran.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
-            .without_lifecycle()
             .stating_tenants()
             .stating_priorities()
+            .holding_labels()
+            .keying_by_binding()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -424,7 +423,14 @@ impl Controller {
     /// controller says of itself, over `catalog`, that it states both
     /// facts. A decision takes them off the frame of the client that asks,
     /// and the controller checks no caller. A frame that states no tenant
-    /// is of none, and one that states no band is in band zero.
+    /// is of none, and one that states no band is in band zero. A `single`
+    /// binding's canary is served as in a host's own process: the frame
+    /// carries the key or the seed its share is drawn by, and the tenant
+    /// a canary by tenants asks. One a binding of which lists labels is
+    /// served too: each of that binding's requests is held to the workers
+    /// that carry them. One whose sessions rule stands beside a match on a
+    /// fact of the request is served too: a decision pins by the key its
+    /// client's frame states, and the controller derives none.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
@@ -443,6 +449,8 @@ impl Controller {
         // does not leave or the gateway's own end of the lease's end: a
         // stage that needs the calls hears every one. Each word is told off
         // the file of leases, which keeps a word for each side of a pair.
+        // A canary's lease needs no word more: every stage that takes a
+        // lease's words hears them, whichever profile decided.
         let catalog = Arc::new(Self::served_catalog(catalog));
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {

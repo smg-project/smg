@@ -304,16 +304,26 @@ mod neon {
 /// is dispatched by `multiversion`; the clone for a core without AVX2 is the
 /// pixel formula. No `unsafe` of its own: the words move through `bytemuck`
 /// casts of exact-size arrays.
+///
+/// A build with AVX2 on for all of its code runs the pixel formula and calls
+/// no kernel: `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
 mod avx2 {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16,
         _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
     };
 
-    use multiversion::{multiversion, target::match_target};
+    use multiversion::multiversion;
 
-    use crate::vision::rgb_runs::avx2::{interleave16, place};
+    use crate::vision::rgb_runs::avx2::{interleave16, kernel_or_plain, place};
 
     /// The leading whole blocks of sixteen CMYK pixels of `buf` (`4 * n`
     /// bytes) converted in place to RGB at `3i`; returns the pixels done, the
@@ -328,10 +338,7 @@ mod avx2 {
 
     #[multiversion(targets("x86_64+avx2"))]
     fn convert_blocks(buf: &mut [u8]) -> usize {
-        match_target! {
-            "x86_64+avx2" => convert_blocks_avx2(buf),
-            _ => super::convert_pixels(buf, 0),
-        }
+        kernel_or_plain!(convert_blocks_avx2(buf), super::convert_pixels(buf, 0))
     }
 
     /// The masks that gather plane `p` of sixteen four-byte pixels from the

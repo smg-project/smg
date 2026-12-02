@@ -266,7 +266,7 @@ fn the_header_walk_reads_the_orientation_the_decoder_reads() {
             .expect("the decoder reads the header");
         assert_eq!(read, expected, "{layout}: what the decoder reads");
         assert_eq!(
-            parsed_jpeg_orientation(&bytes),
+            walked_jpeg_header(&bytes).map(|header| header.orientation),
             Some(read),
             "{layout}: the walk"
         );
@@ -312,7 +312,7 @@ fn an_app0_segment_of_length_six_is_left_to_the_decoder() {
             .and_then(|mut decoder| decoder.orientation())
             .expect("the decoder reads the header");
         assert_eq!(read, expected, "{layout}: what the decoder reads");
-        assert_eq!(parsed_jpeg_orientation(&bytes), None, "{layout}: the walk");
+        assert_eq!(walked_jpeg_header(&bytes), None, "{layout}: the walk");
         assert_eq!(
             jpeg_orientation(&bytes),
             read,
@@ -341,7 +341,7 @@ fn a_header_cut_before_its_scan_is_left_to_the_decoder() {
         .position(|pair| pair == [0xFF, 0xDA])
         .expect("a scan header");
     let cut = &bytes[..scan];
-    assert_eq!(parsed_jpeg_orientation(cut), None);
+    assert_eq!(walked_jpeg_header(cut), None);
     assert!(encoded_image_size(cut, None).is_err());
     assert_eq!(
         jpeg_orientation(cut),
@@ -383,6 +383,26 @@ fn camera_jpeg() -> Vec<u8> {
     with_header(&[&plain[..2], rest].concat(), &header)
 }
 
+/// The JPEG files the header cases read: every orientation, every JPEG
+/// fixture, and what a camera uploads: a progressive file with an EXIF
+/// segment, and a header past a kibibyte whose EXIF body holds a thumbnail.
+fn jpeg_files() -> Vec<Vec<u8>> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    let mut files: Vec<Vec<u8>> = (1..=8).map(jpeg_with_orientation).collect();
+    for entry in std::fs::read_dir(&fixtures).expect("fixtures") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_some_and(|extension| extension == "jpg") {
+            files.push(std::fs::read(&path).expect("fixture"));
+        }
+    }
+    assert!(files.len() > 8, "the fixtures hold JPEG files");
+    let progressive = "../../e2e_test/fixtures/images/dog.jpg";
+    let progressive = Path::new(env!("CARGO_MANIFEST_DIR")).join(progressive);
+    files.push(std::fs::read(progressive).expect("the progressive file"));
+    files.push(camera_jpeg());
+    files
+}
+
 /// A JPEG's header read answers from the part before the first scan what the
 /// read of the whole file answers, the size, the tag and the refusal's words:
 /// for every JPEG fixture, every orientation, a progressive file and a
@@ -393,21 +413,7 @@ fn camera_jpeg() -> Vec<u8> {
 /// whole file reads from its part.
 #[test]
 fn a_jpeg_s_header_reads_from_the_part_before_the_first_scan_as_from_the_whole() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
-    let mut files: Vec<Vec<u8>> = (1..=8).map(jpeg_with_orientation).collect();
-    for entry in std::fs::read_dir(&fixtures).expect("fixtures") {
-        let path = entry.expect("entry").path();
-        if path.extension().is_some_and(|extension| extension == "jpg") {
-            files.push(std::fs::read(&path).expect("fixture"));
-        }
-    }
-    assert!(files.len() > 8, "the fixtures hold JPEG files");
-    // What a camera uploads: a progressive file with an EXIF segment, and a
-    // header past a kibibyte whose EXIF body holds a thumbnail.
-    let progressive = "../../e2e_test/fixtures/images/dog.jpg";
-    let progressive = Path::new(env!("CARGO_MANIFEST_DIR")).join(progressive);
-    files.push(std::fs::read(progressive).expect("the progressive file"));
-    files.push(camera_jpeg());
+    let files = jpeg_files();
     assert_eq!(
         read(&camera_jpeg()),
         Ok((2, 4, image::metadata::Orientation::Rotate270)),
@@ -452,5 +458,290 @@ fn a_jpeg_s_header_reads_from_the_part_before_the_first_scan_as_from_the_whole()
     assert!(
         longest > 1024,
         "a long header is walked in steps: {longest}"
+    );
+}
+
+/// The words the `image` crate's decoder refuses the header of `bytes` with,
+/// as the header read hands them on; `None` where it reads the header.
+fn refusal_of_the_decoder(bytes: &[u8]) -> Option<String> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .expect("a cursor reads")
+        .into_decoder()
+        .err()
+        .map(|error| MediaConnectorError::from(error).to_string())
+}
+
+/// JPEG headers that each break one rule of the decoder's header parse, with
+/// a part of that parse's words for it: a 4x2 file with one more segment laid
+/// in behind its SOI, or with one byte of its scan header changed.
+fn broken_headers() -> Vec<(&'static str, Vec<u8>, &'static str)> {
+    let plain = jpeg_with_orientation(1);
+    let laid = |marker: u8, body: &[u8]| with_header(&plain, &segment(marker, body));
+    // A Huffman definition: class and index, the count of codes of each
+    // length, the symbols.
+    let table = |info: u8, counts: &[(usize, u8)], symbols: &[u8]| {
+        let mut by_length = [0_u8; 16];
+        for &(length, count) in counts {
+            by_length[length - 1] = count;
+        }
+        laid(0xC4, &[&[info][..], &by_length[..], symbols].concat())
+    };
+    // A frame header of one component: its sampling factors and its table.
+    let frame = |precision: u8, width: u8, sampling: u8, quantization: u8| {
+        let body = [precision, 0, 2, 0, width, 1, 1, sampling, quantization];
+        laid(0xC0, &body)
+    };
+    let scan = plain
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xDA])
+        .expect("a scan header");
+    let components = usize::from(plain[scan + 4]);
+    let scan_byte = |offset: usize, byte: u8| {
+        let mut bytes = plain.clone();
+        bytes[scan + offset] = byte;
+        bytes
+    };
+    vec![
+        (
+            "a Huffman class of 2",
+            table(0x20, &[(1, 1)], &[0]),
+            "Invalid DHT position 2",
+        ),
+        (
+            "a Huffman index of 4",
+            table(0x04, &[(1, 1)], &[0]),
+            "Invalid DHT index 4",
+        ),
+        (
+            "two codes of one bit",
+            table(0x00, &[(1, 2)], &[0, 1]),
+            "Bad Huffman Table",
+        ),
+        (
+            "three codes of two bits behind one of one bit",
+            table(0x10, &[(1, 1), (2, 3)], &[0, 1, 2, 3]),
+            "Bad Huffman Table",
+        ),
+        (
+            "a DC symbol of 16",
+            table(0x00, &[(2, 1)], &[16]),
+            "Bad Huffman Table",
+        ),
+        (
+            "more Huffman symbols than the segment holds",
+            table(0x00, &[(8, 9)], &[0; 4]),
+            "Excessive Huffman table",
+        ),
+        (
+            "bytes behind the last Huffman definition",
+            table(0x00, &[(2, 1)], &[0, 0, 0, 0]),
+            "Bogus Huffman table definition",
+        ),
+        (
+            "257 Huffman symbols",
+            table(0x00, &[(15, 255), (16, 2)], &[0; 257]),
+            "excessive length",
+        ),
+        (
+            "a quantization precision of 2",
+            laid(0xDB, &[&[0x20][..], &[1; 192][..]].concat()),
+            "Expected QT precision value",
+        ),
+        (
+            "a quantization index of 4",
+            laid(0xDB, &[&[0x04][..], &[1; 64][..]].concat()),
+            "Too large table position for QT",
+        ),
+        (
+            "a quantization table cut short",
+            laid(0xDB, &[0; 64]),
+            "Invalid QT table bytes left",
+        ),
+        (
+            "a restart interval of four bytes",
+            laid(0xDD, &[0; 4]),
+            "Bad DRI length",
+        ),
+        (
+            "a frame of twelve bits",
+            frame(12, 4, 0x11, 0),
+            "8-bit images",
+        ),
+        (
+            "a second frame",
+            frame(8, 4, 0x11, 0),
+            "Two Start of Frame Markers",
+        ),
+        ("a frame with no width", frame(8, 0, 0x11, 0), "zero"),
+        (
+            "a horizontal factor of 3",
+            frame(8, 4, 0x31, 0),
+            "not a power of two",
+        ),
+        (
+            "a vertical factor of 5",
+            frame(8, 4, 0x15, 0),
+            "Bogus Vertical Sampling Factor 5",
+        ),
+        (
+            "a fifth quantization table of a frame",
+            frame(8, 4, 0x11, 4),
+            "Too large quantization number",
+        ),
+        (
+            "an arithmetic conditioning segment",
+            laid(0xCC, &[0; 2]),
+            "is not supported",
+        ),
+        (
+            "an end of image before the scan",
+            with_header(&plain, &[0xFF, 0xD9]),
+            "Premature End of image",
+        ),
+        (
+            "an Adobe transform of 3",
+            laid(0xEE, b"Adobe\0\x64\0\0\0\0\x03"),
+            "Unknown Adobe colorspace 3",
+        ),
+        (
+            "an Adobe segment cut short",
+            laid(0xEE, b"Adobe\0\x64"),
+            "Too short of a length for App14",
+        ),
+        (
+            "a short extended XMP segment",
+            laid(0xE1, b"http://ns.adobe.com/xmp/extension/\0abc"),
+            "Too small Extended XMP segment",
+        ),
+        (
+            "a scan header of a wrong length",
+            scan_byte(3, plain[scan + 3] + 1),
+            "Bad SOS length",
+        ),
+        (
+            "a scan of a component the frame does not hold",
+            scan_byte(5, 0x7F),
+            "Invalid component id",
+        ),
+        (
+            "a scan that names a component twice",
+            scan_byte(7, plain[scan + 5]),
+            "Duplicate ID",
+        ),
+        (
+            "a spectral end of 64",
+            scan_byte(6 + 2 * components, 64),
+            "Invalid Se parameter 64",
+        ),
+        (
+            "an approximation of 14 bits",
+            scan_byte(7 + 2 * components, 0x0E),
+            "Invalid Al parameter 14",
+        ),
+    ]
+}
+
+/// A JPEG header that breaks a rule of its decoder's header parse is refused
+/// in that decoder's words, whichever rule it breaks: the header read hands
+/// the refusal on as it stands.
+#[test]
+fn a_broken_jpeg_header_is_refused_in_the_decoder_s_words() {
+    let mut wrong = Vec::new();
+    for (what, bytes, words) in broken_headers() {
+        let refusal = refusal_of_the_decoder(&bytes);
+        if !refusal
+            .as_deref()
+            .is_some_and(|refusal| refusal.contains(words))
+        {
+            wrong.push(format!(
+                "{what}: the decoder says {refusal:?}, not {words:?}"
+            ));
+        }
+        if read(&bytes).err() != refusal {
+            wrong.push(format!("{what}: the header read says {:?}", read(&bytes)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The header as [`header_of`] read it before the walk stated a size: the
+/// decoder's size or refusal, and the tag the walk reads behind its parse.
+fn header_by_the_decoder(
+    bytes: &[u8],
+) -> Result<((u32, u32), image::metadata::Orientation, image::ColorType), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .expect("a cursor reads");
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| MediaConnectorError::from(error).to_string())?;
+    let orientation = walked_jpeg_header(bytes)
+        .filter(|_| jpeg)
+        .map(|header| header.orientation)
+        .or_else(|| decoder.orientation().ok())
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Ok((decoder.dimensions(), orientation, decoder.color_type()))
+}
+
+/// The walk of a JPEG's header states a size only where the decoder reads
+/// that header, and then the decoder's size, so the header read answers with
+/// or without the decoder what the decoder alone answered, the refusal's
+/// words too: for every file of [`jpeg_files`], whole, cut short at each
+/// length through the part before its first scan, and with each byte of that
+/// part changed in turn (a fill byte, a zero, a scan header, a table marker,
+/// one bit, the high bit, the next value). Every whole file gets its size
+/// from the walk; a header of [`broken_headers`] gets none.
+#[test]
+fn the_header_walk_states_the_size_the_decoder_reads_and_none_it_refuses() {
+    let size = |bytes: &[u8]| walked_jpeg_header(bytes).and_then(|header| header.size);
+    let (mut walked, mut decoded) = (0_usize, 0_usize);
+    let mut check = |bytes: &[u8], what: &str| {
+        let read = header_of(bytes).map_err(|error| error.to_string());
+        assert_eq!(read, header_by_the_decoder(bytes), "{what}");
+        match size(bytes) {
+            Some(_) => walked += 1,
+            None => decoded += 1,
+        }
+    };
+    for (index, file) in jpeg_files().iter().enumerate() {
+        assert!(
+            size(file).is_some(),
+            "file {index}: the walk states its size"
+        );
+        check(file, &format!("file {index}, whole"));
+        let part = header_part(file).expect("a scan header").len();
+        // A long header (a profile, a thumbnail) is walked in steps.
+        let step = part / 1024 + 1;
+        for length in (0..part + 2).step_by(step) {
+            let length = length.min(file.len());
+            check(&file[..length], &format!("file {index}, cut at {length}"));
+        }
+        let mut changed = file.clone();
+        for at in (0..part).step_by(step) {
+            let kept = changed[at];
+            let bytes = [
+                0xFF,
+                0x00,
+                0xDA,
+                0xC4,
+                kept ^ 0x01,
+                kept ^ 0x80,
+                kept.wrapping_add(1),
+            ];
+            for byte in bytes {
+                changed[at] = byte;
+                check(&changed, &format!("file {index}, {byte:#04X} at {at}"));
+            }
+            changed[at] = kept;
+        }
+    }
+    for (what, bytes, _) in broken_headers() {
+        assert_eq!(size(&bytes), None, "{what}: no size from the walk");
+    }
+    assert!(
+        walked > 0 && decoded > 0,
+        "both roads: {walked} by the walk, {decoded} by the decoder"
     );
 }

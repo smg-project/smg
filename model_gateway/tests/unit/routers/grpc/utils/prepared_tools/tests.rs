@@ -412,6 +412,7 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
         start: GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
         continues: false,
+        answer_opened: false,
     };
     let call = |len: usize| KeptCall {
         text: Arc::from("x".repeat(len)),
@@ -505,6 +506,7 @@ fn forced(one_call: bool) -> ForcedCallKey {
         start: GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
         continues: false,
+        answer_opened: false,
     }
 }
 
@@ -674,5 +676,37 @@ fn a_kept_sets_constraints_are_handed_its_weight_and_the_tables_generation() {
         PREPARED_TOOLS.read().weight,
         charged,
         "and charges the table that stands nothing"
+    );
+}
+
+/// The table has room for its bound from the first set it keeps to the start
+/// over, and behind it: a map that grows as it fills hashes every kept key
+/// again under the write lock, while every request with tools waits at its
+/// read.
+#[test]
+fn the_table_has_room_for_its_bound_and_never_grows() {
+    let _serial = SERIAL.lock().unwrap();
+    start_over("room_first");
+    let (room, generation) = {
+        let table = PREPARED_TOOLS.read();
+        (table.sets.capacity(), table.generation)
+    };
+    assert!(
+        room >= PREPARED_TOOLS_KEPT,
+        "a table that started over has room for {PREPARED_TOOLS_KEPT} sets, not {room}"
+    );
+    for i in 0..2 * PREPARED_TOOLS_KEPT {
+        prepare_tools(&[tool(&format!("room_{i}"), "one of many")]).unwrap();
+        let table = PREPARED_TOOLS.read();
+        assert_eq!(
+            table.sets.capacity(),
+            room,
+            "the table grew at set {i}, with {} kept",
+            table.sets.len()
+        );
+    }
+    assert!(
+        PREPARED_TOOLS.read().generation > generation,
+        "the sets crossed a start over"
     );
 }

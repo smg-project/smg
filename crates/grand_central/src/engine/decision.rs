@@ -479,8 +479,9 @@ pub struct Trace {
     pub top: [(WorkerId, f32); TRACE_TOP],
     /// How many rows of `top` are set, which can be none where the picker
     /// compared workers: the decision the placing call keeps for a single
-    /// request reads no best row of its scores where no stage of the
-    /// document takes its issue and the document keeps no sample.
+    /// request or for a pair reads no best row of its scores where no
+    /// stage of the document takes its issue and the document keeps no
+    /// sample.
     pub top_len: u8,
     pub seed: u64,
     pub generation: u64,
@@ -1031,6 +1032,12 @@ pub enum ShadowKind {
 
 impl ShadowKind {
     /// Compare the outcomes and, for two picks, their first targets.
+    ///
+    /// A shadow the engine declined for the frames its request has not
+    /// left made no decision
+    /// ([`Engine::shadow`](crate::engine::Engine::shadow), the stage
+    /// `shadow-frames`): its profile was not asked, and it is
+    /// [`Self::Skipped`]. Two picks read none of the test.
     pub fn of(live: &Decision, shadow: &Decision) -> Self {
         use Decision::{Pick, Queue, Shed};
 
@@ -1042,6 +1049,7 @@ impl ShadowKind {
                     Self::OtherTarget
                 }
             }
+            (_, Shed(shed)) if shed.emptied_by == SHADOW_FRAMES => Self::Skipped,
             (Shed(_), Shed(_)) | (Queue(_), Queue(_)) => Self::Agreed,
             (Pick(_), Shed(_) | Queue(_))
             | (Shed(_), Pick(_) | Queue(_))
@@ -1196,6 +1204,11 @@ pub(crate) const AFFINITY_COLUMN: &str = "affinity-column";
 /// plugin was handed rows that carry a mask beside them.
 pub(crate) const WRITTEN_ROWS: &str = "written-rows";
 
+/// The stage a shadow's decision names where its profile shows its rows to
+/// a plugin and the request's budget does not hold the plugins' frames:
+/// the shadow profile is not asked. No live decision names it.
+pub(crate) const SHADOW_FRAMES: &str = "shadow-frames";
+
 /// The crate's word, in a shed's `emptied_by`, for a pool no stage emptied.
 pub(crate) const NO_STAGE: &str = "none";
 
@@ -1267,6 +1280,13 @@ pub(crate) const ADMITS: &str = "admits";
 /// none of its budget (`PlaceRequest::budget_micros`).
 pub(crate) const BUDGET: &str = "budget";
 
+/// What a request is shed under where its binding holds its workers to
+/// labels (`match.labels`) and none of the workers its host lets it take
+/// carries them: with no endpoint, as under a route's rule that takes no
+/// worker ([`ADMITS`]). A worker that registers with the labels answers
+/// the next request.
+pub(crate) const BINDING_LABELS: &str = "binding-labels";
+
 /// What a shed reads under at a gateway that asks a controller, where the
 /// name the controller answered under is no stage of a demand and none of
 /// [`BINDING`], [`TARGET_WORKER`] and [`DECODE_LATER`]: the client's door
@@ -1289,7 +1309,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 29] = [
+pub(crate) const KEPT: [&str; 31] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1303,6 +1323,7 @@ pub(crate) const KEPT: [&str; 29] = [
     DECODING,
     AFFINITY_COLUMN,
     WRITTEN_ROWS,
+    SHADOW_FRAMES,
     NO_STAGE,
     PARTNERS,
     PARTNERED,
@@ -1318,6 +1339,7 @@ pub(crate) const KEPT: [&str; 29] = [
     ENCODE_ITEMS,
     ADMITS,
     BUDGET,
+    BINDING_LABELS,
     CONTROLLER,
 ];
 

@@ -42,7 +42,7 @@ use super::{
     next_applied, InProcess, PoolMembers,
 };
 use crate::{
-    document::spec::AppliedSpec,
+    document::spec::{AppliedSpec, Pairing},
     engine::{
         decision::{Decision, PairSide, ShadowKind},
         explain::{
@@ -101,6 +101,14 @@ pub(in crate::engine) struct InForce {
     /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
+    /// Whether a count of sends is all that takes a word of a lease under
+    /// the document, which keeps no sample
+    /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone)),
+    /// read once, here. A request decided with none made is then issued no
+    /// lease ([`super::single::issued_bare`]): its placement owes its send,
+    /// which each count takes as it takes a lease's dispatch
+    /// ([`Placement::sent`](crate::tracking::Placement::sent)).
+    pub(super) owes_sends_alone: bool,
     /// What the one call for a request asks first for a single request over
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
     /// and no other of the document ahead of its first ask.
@@ -115,9 +123,26 @@ pub(in crate::engine) struct InForce {
     /// ([`Needs::signal_cells`](crate::document::spec::Needs::signal_cells)),
     /// read once, here. Under such a document a single request whose
     /// profile reads one is decided with its list's signal cells in its
-    /// facts ([`super::signals::decide`]), and any other document pays one
-    /// test of this word.
+    /// facts ([`super::signals::decide`]). A made single request's
+    /// decision tests the one word that stands ahead
+    /// ([`Self::asks_ahead`]), and the labels' road tests this one for the
+    /// request it holds.
     pub(super) signals: bool,
+    /// Whether a binding of the document holds its workers to labels
+    /// (`match.labels`,
+    /// [`Engine::hold_to_labels`](crate::engine::Engine::hold_to_labels)),
+    /// read once, here. Under such a document a made single request is
+    /// held to the workers that carry its binding's labels ahead of its
+    /// decision ([`super::binding_labels::decide`]).
+    pub(super) holds_labels: bool,
+    /// Whether a made single request is asked a word ahead of its
+    /// decision: a stage of the document reads a named signal
+    /// ([`Self::signals`]), or a binding of it holds its workers to labels
+    /// ([`Self::holds_labels`]). Read once, here: such a request's
+    /// decision tests this one word, then its list's
+    /// ([`PoolMembers::asks_ahead`](super::PoolMembers::asks_ahead)), and
+    /// a document of neither pays no other for the two.
+    pub(super) asks_ahead: bool,
     /// Whether a stage of the document that keeps load reports keeps a
     /// signal's column too ([`Engine::keepers_read_signals`]), read once,
     /// here. Under such a document a report the task tells states its
@@ -168,9 +193,9 @@ pub(in crate::engine) struct InForce {
     /// `explain.sample` is not zero
     /// ([`Engine::explain_sample`](crate::engine::Engine::explain_sample)).
     /// Read once, here. A whole decision tests it once
-    /// ([`super::sample::whole`]), and a single request's kept behind a
-    /// placement once more, for the best rows of its trace
-    /// ([`super::single::decide`]).
+    /// ([`super::sample::whole`]), and a decision kept behind a placement
+    /// once more, for the best rows of its trace
+    /// ([`Self::reads_best_rows`]).
     pub(super) samples: bool,
     /// The decisions kept under the document, newest last
     /// ([`super::sample`]): one ring of them behind one lock. A kept
@@ -249,6 +274,34 @@ pub(super) enum SingleFirst {
     Target,
 }
 
+/// The bits of [`InForce::words`] that say the document's pairing: one of
+/// [`OFF`], [`LENIENT`] and [`STRICT`].
+const PAIRING: u8 = 0b11;
+/// [`Pairing::Off`] in the bits of [`PAIRING`].
+const OFF: u8 = 0;
+/// [`Pairing::Lenient`] in the bits of [`PAIRING`].
+const LENIENT: u8 = 1;
+/// [`Pairing::Strict`] in the bits of [`PAIRING`].
+const STRICT: u8 = 2;
+/// The bit of [`InForce::words`] that is set where the document keeps a
+/// sample of its decisions.
+const SAMPLES: u8 = 0b100;
+
+/// The pairing the byte `words` says ([`InForce::words`]).
+pub(super) const fn pairing_of(words: u8) -> Pairing {
+    match words & PAIRING {
+        OFF => Pairing::Off,
+        STRICT => Pairing::Strict,
+        _ => Pairing::Lenient,
+    }
+}
+
+/// Whether the byte `words` says that its document keeps a sample
+/// ([`InForce::words`]).
+pub(super) const fn samples_of(words: u8) -> bool {
+    words & SAMPLES != 0
+}
+
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -276,11 +329,13 @@ impl InForce {
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
+        let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
             && !samples
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
+        let owes_sends_alone = engine.owes_sends_alone();
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
@@ -292,9 +347,12 @@ impl InForce {
             hears,
             hears_beside_table,
             leases_or_samples,
+            owes_sends_alone,
             single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,
+            holds_labels,
+            asks_ahead: needs.signal_cells || holds_labels,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
@@ -308,6 +366,20 @@ impl InForce {
             named,
             thread_keeps_under: applied,
         }
+    }
+
+    /// The two words of the document that an engine's host reads by one
+    /// load, in one byte ([`InProcess::pairing`],
+    /// [`InProcess::keeps_sample`]): the pairing in the bits of
+    /// [`PAIRING`], and [`SAMPLES`] where the document keeps a sample
+    /// ([`Self::samples`]).
+    pub(super) fn words(&self) -> u8 {
+        let pairing = match self.spec.pairing() {
+            Pairing::Off => OFF,
+            Pairing::Lenient => LENIENT,
+            Pairing::Strict => STRICT,
+        };
+        pairing | if self.samples { SAMPLES } else { 0 }
     }
 
     /// What decides a request of the binding at `binding` that names the
@@ -396,6 +468,18 @@ impl InForce {
     #[inline]
     pub(super) fn takes(&self, kind: EventKind) -> bool {
         self.hears.contains(kind)
+    }
+
+    /// Whether somebody reads the best rows of the trace of a decision kept
+    /// behind a placement, which hands out no trace: a kept sample
+    /// ([`Self::samples`]) and a stage that takes the issue are its two
+    /// readers. Under a document with neither, such a decision names no
+    /// best row and no pass over its scores runs for them: a single
+    /// request's ([`super::single::decide`]) and a pair's
+    /// ([`super::pair::decided`]).
+    #[inline]
+    pub(super) fn reads_best_rows(&self) -> bool {
+        self.samples || self.takes(EventKind::Issued)
     }
 
     /// Whether a stage of the document, a count of sends or its session
@@ -1001,7 +1085,7 @@ impl InProcess {
         if let Some(ids) = &ids {
             self.told(&new, &Membership::Snapshot(ids));
         }
-        let number = next.applied;
+        let (number, words) = (next.applied, next.words());
         self.document.store(next);
         // The document first, its number second: an entry that reads the
         // new number finds the new document in the cell. Until the number
@@ -1011,6 +1095,10 @@ impl InProcess {
         // the standing document under the new number, keep it, and read
         // the cell again at its next entry.
         self.applied.store(number, Ordering::Release);
+        // The two words a host reads by one load, behind the number: an
+        // entry made behind a read of the next word finds the next
+        // document.
+        self.words.store(words, Ordering::Release);
         self.members.owe_read();
         self.loads.handed_again();
         Ok(())

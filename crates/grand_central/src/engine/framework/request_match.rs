@@ -123,6 +123,11 @@ impl RequestMatch {
     /// Whether every field holds for the request of `facts`. The prompt's
     /// size is the one every stage reads ([`RequestFacts::prompt_size`]):
     /// the count of token ids, else the text's bytes over four.
+    ///
+    /// Each fact read here is stated a second time where the placing call
+    /// finds a binding with no request made (`Made::matched`, in the
+    /// engine's `place` module): a field added here is stated there too.
+    /// A debug build asserts at each making that the two find one binding.
     fn holds(&self, facts: &RequestFacts<'_>) -> bool {
         let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
         let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
@@ -339,14 +344,9 @@ impl Engine {
 
     /// [`Self::binding_position`] by a request: the position in this
     /// generation of the binding the request of `facts` resolves to at
-    /// `phase` ([`Self::entry_of`]).
-    #[cfg_attr(
-        not(feature = "in-process"),
-        expect(
-            dead_code,
-            reason = "the engine over worker lists names a kept decision's binding by it"
-        )
-    )]
+    /// `phase` ([`Self::entry_of`]). It reads of `facts` what a binding's
+    /// match reads and no key, so a host asks it ahead of a request's keys
+    /// (`AppliedSpec::key_sources_of`).
     pub(crate) fn binding_position_of(
         &self,
         facts: &RequestFacts<'_>,
@@ -364,7 +364,7 @@ impl Engine {
     /// from the first to the first that asks nothing. None under a
     /// document that states no request field, and for a model no binding
     /// names.
-    fn takers<'a, 'm>(
+    pub(super) fn takers<'a, 'm>(
         &'a self,
         model: &'m str,
         phase: Phase,
@@ -393,9 +393,10 @@ impl Engine {
     /// the bindings a request of the model can take ([`Self::takers`]),
     /// each one's stages, shadow, canary and sessions rule, with the fact
     /// each request field reads. The marks are their union too: a host
-    /// that writes its rows for one of them writes them for each. Nothing
-    /// under a document that states no request field, and for a model no
-    /// binding names.
+    /// that writes its rows for one of them writes them for each, and a
+    /// canary's word of a stage that may refuse by a report of leases is
+    /// one of them ([`Self::with_canary_reads`]). Nothing under a document
+    /// that states no request field, and for a model no binding names.
     ///
     /// Where one of those bindings lets a request name its profile
     /// ([`Self::allow_override`]), the answer holds every profile's needs

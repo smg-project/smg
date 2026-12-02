@@ -1,6 +1,9 @@
 //! Streaming tool call handling for MCP interception.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use openai_protocol::event_types::{
     is_function_call_type, FunctionCallEvent, OutputItemEvent, OutputTextEvent, ResponseEvent,
@@ -208,10 +211,25 @@ pub(crate) struct StreamingToolHandler {
     /// (see [`Self::take_open_items`]).
     open_items: Vec<(usize, Value)>,
     /// The upstream output indices of the items other than function calls
-    /// that the upstream closed behind a hand-over. The loop keeps those
-    /// items for the final response, each at the output index the client
-    /// read for it (see [`Self::take_closed_items`]).
+    /// that the upstream closed in this turn, ahead of its first hand-over
+    /// or behind one. Where a call of the turn runs or is stopped, the loop
+    /// keeps those items for the final response, each at the output index
+    /// the client read for it (see [`Self::take_closed_items`]). A closed
+    /// call for a function the client runs is kept the same way, wherever in
+    /// the turn it closed: the loop does not render it.
     closed_items: Vec<usize>,
+    /// The names of the functions the client runs, where the request
+    /// declares any (see [`Self::with_client_functions`]).
+    client_functions: Option<Arc<HashSet<String>>>,
+    /// The upstream output indices of the calls this turn announced for
+    /// those functions.
+    client_call_indices: Vec<usize>,
+    /// The upstream output indices of the pending calls that a
+    /// `function_call_arguments.done` event with no arguments named while
+    /// their buffer was empty: each waits for the arguments of its closing
+    /// item, and for the end of the turn where none comes (see
+    /// [`Self::end_waiting_calls`]).
+    waiting_call_indices: Vec<usize>,
 }
 
 /// The text deltas of an item other than a function call: the event, the
@@ -259,7 +277,41 @@ impl StreamingToolHandler {
             dispatched_tool_call_indices: HashSet::new(),
             open_items: Vec::new(),
             closed_items: Vec::new(),
+            client_functions: None,
+            client_call_indices: Vec::new(),
+            waiting_call_indices: Vec::new(),
         }
+    }
+
+    /// Hands the handler the names of the functions the client runs: those
+    /// the request declares itself that the session does not expose. A call
+    /// for one is no pending call: its events pass as the upstream wrote
+    /// them and nothing is handed to the tool loop for it.
+    pub fn with_client_functions(mut self, names: Option<Arc<HashSet<String>>>) -> Self {
+        self.client_functions = names;
+        self
+    }
+
+    /// Whether the upstream announced, in this turn, a call for a function
+    /// the client runs: the turn is then the loop's last.
+    pub fn holds_client_call(&self) -> bool {
+        !self.client_call_indices.is_empty()
+    }
+
+    /// Whether the upstream closed a call for a function the client runs in
+    /// this turn: that call waits for the client's answer, in a turn cut
+    /// behind it too.
+    pub fn holds_closed_client_call(&self) -> bool {
+        self.closed_items
+            .iter()
+            .any(|index| self.client_call_indices.contains(index))
+    }
+
+    /// Whether `event` belongs to a call of this turn that the client runs.
+    pub fn is_client_call_event(&self, event: &Value) -> bool {
+        self.holds_client_call()
+            && extract_output_index(event)
+                .is_some_and(|index| self.client_call_indices.contains(&index))
     }
 
     pub fn ensure_output_index(&mut self, upstream_index: usize) -> usize {
@@ -428,21 +480,28 @@ impl StreamingToolHandler {
                     if let Some(output_index) = done_output_index {
                         self.open_items.retain(|(open, _)| *open != output_index);
                     }
-                    // Behind a hand-over an item that is no function call
-                    // reaches the client closed: the loop keeps it for the
-                    // final response, among its own items. The accumulator
-                    // holds the item; its index is noted here.
-                    if !self.dispatched_tool_call_indices.is_empty() {
-                        if let (Some(upstream_index), Some(item)) =
-                            (done_output_index, parsed.get("item"))
-                        {
-                            let is_function_call = item
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_function_call_type);
-                            if !is_function_call {
-                                self.closed_items.push(upstream_index);
-                            }
+                    // An item that is no function call reaches the client
+                    // closed, ahead of the turn's first hand-over or behind
+                    // one: where a call of the turn runs or is stopped, the
+                    // loop keeps it for the final response, among its own
+                    // items. The accumulator holds the item; its index is
+                    // noted here.
+                    if let (Some(upstream_index), Some(item)) =
+                        (done_output_index, parsed.get("item"))
+                    {
+                        let is_function_call = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_function_call_type);
+                        if !is_function_call {
+                            self.closed_items.push(upstream_index);
+                        }
+                    }
+                    // The closed call of a function the client runs is kept
+                    // the same way, ahead of a hand-over too.
+                    if let Some(upstream_index) = done_output_index {
+                        if self.client_call_indices.contains(&upstream_index) {
+                            self.closed_items.push(upstream_index);
                         }
                     }
                     StreamAction::Forward
@@ -505,9 +564,9 @@ impl StreamingToolHandler {
     }
 
     /// Takes the items other than function calls that the upstream closed
-    /// behind a hand-over, each under the output index the client read for
-    /// it and as the upstream closed it. They move out of the accumulator:
-    /// a final response built from this handler (the stop at the tool-call
+    /// in this turn, each under the output index the client read for it
+    /// and as the upstream closed it. They move out of the accumulator: a
+    /// final response built from this handler (the stop at the tool-call
     /// limit) lists each once, where the loop places it.
     pub fn take_closed_items(&mut self) -> Vec<(usize, Value)> {
         let closed_items = std::mem::take(&mut self.closed_items);
@@ -540,6 +599,8 @@ impl StreamingToolHandler {
                     item = closed;
                 } else {
                     let status = match item.get("type").and_then(Value::as_str) {
+                        // A call for a function the client runs.
+                        Some(item_type) if is_function_call_type(item_type) => "incomplete",
                         Some(item_type) if is_tool_call_item_type(item_type) => "failed",
                         _ => "incomplete",
                     };
@@ -606,6 +667,19 @@ impl StreamingToolHandler {
         let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
+        if self
+            .client_functions
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+        {
+            // The client runs this call: it is no pending call, so no event
+            // of it is held back or hands the turn to the tool loop. A turn
+            // cut behind a hand-over closes it if it is still open there.
+            self.client_call_indices.push(output_index);
+            self.open_items.push((output_index, item.clone()));
+            return StreamAction::Forward;
+        }
+
         let call = self.get_or_create_call(output_index, item);
         call.call_id = call_id.to_string();
         call.name = name.to_string();
@@ -634,9 +708,32 @@ impl StreamingToolHandler {
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
                 }
+            } else if self.client_call_indices.contains(&output_index) {
+                if let Some(written) = self.client_call_arguments_mut(output_index) {
+                    written.push_str(delta);
+                }
             }
         }
         StreamAction::Forward
+    }
+
+    /// The arguments in the open item of a call the client runs: each event
+    /// that carries arguments of the call lays them there, so a turn cut
+    /// behind it closes the call with the arguments that were streamed for
+    /// it.
+    fn client_call_arguments_mut(&mut self, output_index: usize) -> Option<&mut String> {
+        let item = self
+            .open_items
+            .iter_mut()
+            .find(|(open, _)| *open == output_index)
+            .and_then(|(_, item)| item.as_object_mut())?;
+        match item
+            .entry("arguments")
+            .or_insert_with(|| Value::String(String::new()))
+        {
+            Value::String(arguments) => Some(arguments),
+            _ => None,
+        }
     }
 
     fn handle_arguments_done(&mut self, parsed: &Value) -> StreamAction {
@@ -648,6 +745,25 @@ impl StreamingToolHandler {
                 call.lay_closing_arguments(arguments);
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
+                }
+                if call.arguments_buffer.is_empty() {
+                    // Neither a delta nor this event wrote arguments: the
+                    // closing item may carry them. The call is handed over
+                    // there, or at the end of the turn where none comes;
+                    // the event says nothing and is not relayed.
+                    self.waiting_call_indices.push(output_index);
+                    return StreamAction::Drop;
+                }
+            } else if self.client_call_indices.contains(&output_index) {
+                // The call is the client's: the whole arguments this event
+                // carries are laid into its open item where no delta wrote
+                // any, as for a pending call.
+                if let (Some(arguments), Some(written)) =
+                    (arguments, self.client_call_arguments_mut(output_index))
+                {
+                    if written.is_empty() {
+                        written.push_str(arguments);
+                    }
                 }
             }
         }
@@ -685,6 +801,17 @@ impl StreamingToolHandler {
         let item_type = delta.get("type").and_then(|v| v.as_str());
 
         if item_type.is_some_and(is_function_call_type) {
+            if self.client_call_indices.contains(&output_index) {
+                // A call the client runs: this event is the client's too.
+                // The arguments it streams are laid into the open item.
+                if let (Some(arguments), Some(written)) = (
+                    delta.get("arguments").and_then(Value::as_str),
+                    self.client_call_arguments_mut(output_index),
+                ) {
+                    written.push_str(arguments);
+                }
+                return StreamAction::Forward;
+            }
             // Get or create function call for this output index
             let call = self.get_or_create_call(output_index, delta);
             call.assigned_output_index = Some(assigned_index);
@@ -751,7 +878,8 @@ impl StreamingToolHandler {
     /// seen cannot tell which call it closes: it ends every pending call,
     /// the way each closing event did before one call was told from
     /// another. A second closing event of a call the loop took already
-    /// closes no other call.
+    /// closes no other call, and neither does the closing event of a call
+    /// the client runs.
     fn end_arguments(&mut self, output_index: Option<usize>) {
         let named = output_index.and_then(|index| {
             self.pending_calls
@@ -759,7 +887,10 @@ impl StreamingToolHandler {
                 .position(|call| call.output_index == index)
         });
         if named.is_none()
-            && output_index.is_some_and(|index| self.dispatched_tool_call_indices.contains(&index))
+            && output_index.is_some_and(|index| {
+                self.dispatched_tool_call_indices.contains(&index)
+                    || self.client_call_indices.contains(&index)
+            })
         {
             return;
         }
@@ -768,6 +899,30 @@ impl StreamingToolHandler {
                 call.arguments_ended = true;
             }
         }
+    }
+
+    /// Whether a call waits for its closing item (see
+    /// [`Self::end_waiting_calls`]).
+    pub fn has_waiting_calls(&self) -> bool {
+        !self.waiting_call_indices.is_empty()
+    }
+
+    /// Ends, where a turn ends (the end of its stream, an upstream terminal
+    /// other than `response.completed`, a stream error), the arguments of
+    /// every call an empty `function_call_arguments.done` event left
+    /// waiting for a closing item that never came, and says whether a call
+    /// can go to the tool loop: such a call runs with no arguments, as it
+    /// did when that event handed it over.
+    pub fn end_waiting_calls(&mut self) -> bool {
+        if self.waiting_call_indices.is_empty() {
+            return false;
+        }
+        for index in std::mem::take(&mut self.waiting_call_indices) {
+            if let Some(call) = self.find_call_mut(index) {
+                call.arguments_ended = true;
+            }
+        }
+        self.has_closed_calls()
     }
 
     /// Whether a pending call can go to the tool loop.
@@ -796,6 +951,11 @@ impl StreamingToolHandler {
         };
         self.dispatched_tool_call_indices
             .extend(closed.iter().map(|call| call.output_index));
+        // A call handed over waits for no closing item any more.
+        if !self.waiting_call_indices.is_empty() {
+            self.waiting_call_indices
+                .retain(|index| !closed.iter().any(|call| call.output_index == *index));
+        }
         closed
     }
 

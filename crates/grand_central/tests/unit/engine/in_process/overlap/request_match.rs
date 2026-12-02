@@ -14,7 +14,13 @@ use super::*;
 fn aware_by_size() -> AppliedSpec {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
-    let mut document = keyed_by_block(document);
+    by_size(keyed_by_block(document))
+}
+
+/// `document` with its one binding matched by the prompt's size, four
+/// blocks or more, and every other request under a profile that reads no
+/// holder.
+fn by_size(mut document: PolicySpec) -> AppliedSpec {
     let plain = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
     let plain: ProfileSpec = serde_json::from_str(plain).expect("a profile");
     document.profiles.insert("plain".to_owned(), plain);
@@ -95,6 +101,36 @@ fn a_fed_pick_states_its_overlap_where_the_requests_own_profile_reads_the_holder
     };
     assert_eq!(bed.states(&own, 1), holds(4, 4, OverlapSource::Index));
     assert_eq!(bed.states(&others, 1), Overlap::NONE);
+}
+
+/// The accounting time is read from the profile that reads who holds a
+/// prompt, where a binding picks that profile by a fact of the request:
+/// the list's table reads its time of the profile its naming goes by. Over
+/// a tree index that holds a block of another prompt, a long prompt's pick
+/// is named to an equal prompt inside the time, and behind the time the
+/// index decides alone. A request the other binding's profile decides is
+/// named no row and writes nothing, under the time too.
+#[test]
+fn an_accounting_time_is_read_from_the_profile_a_fact_of_the_request_picks() {
+    let (affinity, _, index) = hosted(true);
+    let other = prompt(900_000, 4);
+    store(&index.expect("the index"), 0, &hashes_of(&other));
+    let bed = Bed::new(affinity, by_size(accounted_document(Some(200))), 4);
+    let engine = bed.spec.engine();
+    assert!(engine.names_by_request(MODEL, Phase::Single));
+    assert_eq!(engine.accounting_for(MODEL, Phase::Single), 200);
+    let long = prompt(1_000, 4);
+    assert!(bed.holders(&long, NOW).is_empty());
+    bed.decide(&request(&long, 7, NOW), Some(2));
+    assert_eq!(bed.holders(&long, NOW + 200 * MS), [(2, 0, 4)]);
+    assert!(bed.holders(&long, NOW + 201 * MS).is_empty());
+    let held = kept(&bed);
+    assert_eq!(held, 4);
+
+    let short = prompt(5_000, 3);
+    assert!(!engine.names_holders(&request(&short, 7, NOW)));
+    assert_eq!(bed.decide(&request(&short, 7, NOW), Some(3)), None);
+    assert_eq!(kept(&bed), held, "the record's count does not move");
 }
 
 /// Under a document that states no request field every request of a phase

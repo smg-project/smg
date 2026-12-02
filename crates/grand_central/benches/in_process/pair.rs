@@ -80,6 +80,7 @@
 
 use std::{
     cell::OnceCell,
+    collections::BTreeMap,
     hint::black_box,
     ops::Deref,
     sync::{
@@ -91,7 +92,7 @@ use std::{
 
 use kv_index::TokenTree;
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
+    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
@@ -778,9 +779,10 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("pair_") {
         return false;
     }
-    // A shadow profile decides beside a single request's decision.
-    assert!(run.shadow == Shadowed::No, "a pair's cell runs no shadow");
+    let other = run.shadow == Shadowed::Other;
+    assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
+    assert!(run.labels == 0, "a pair's cell lists no label");
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
         (0..run.workers)
@@ -818,6 +820,19 @@ pub(super) fn runs(run: &Run) -> bool {
         }
     }
     let mut document = document();
+    if run.shadow == Shadowed::Twin {
+        // A copy of each side's profile shadows that side. The encode side
+        // takes none.
+        let sides = document.bindings[0].profiles.clone();
+        let mut shadows = BTreeMap::new();
+        for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+            let twin = format!("{side}-twin");
+            let profile = document.profiles[&live].clone();
+            document.profiles.insert(twin.clone(), profile);
+            shadows.insert(side, twin);
+        }
+        document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+    }
     if run.refused == Refused::Overload {
         for worker in decodes.iter() {
             worker.set_overloaded(true);

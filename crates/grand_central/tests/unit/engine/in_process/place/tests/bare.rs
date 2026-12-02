@@ -17,9 +17,9 @@ use crate::engine::{
 /// What a [`Level`] noted: the priority of each request it scored for, and
 /// the lease of each issue it heard.
 #[derive(Debug, Default)]
-struct Noted {
-    seen: Mutex<Vec<i32>>,
-    issued: Mutex<Vec<Lease>>,
+pub(super) struct Noted {
+    pub(super) seen: Mutex<Vec<i32>>,
+    pub(super) issued: Mutex<Vec<Lease>>,
 }
 
 /// A scorer that scores every row alike, row by row, so the picker of its
@@ -72,7 +72,10 @@ impl Scorer for Level {
 /// The `power_of_two` preset with [`Level`] in its scorer's place, as
 /// `edit` leaves its document, and what that scorer noted. `unread` is the
 /// scorer's word ([`Level::unread`]).
-fn leveled(unread: bool, edit: impl FnOnce(&mut PolicySpec)) -> (&'static InProcess, Arc<Noted>) {
+pub(super) fn leveled(
+    unread: bool,
+    edit: impl FnOnce(&mut PolicySpec),
+) -> (&'static InProcess, Arc<Noted>) {
     let noted = Arc::new(Noted::default());
     let kept = Arc::clone(&noted);
     let mut stages = StageRegistry::builtin();
@@ -96,7 +99,7 @@ fn leveled(unread: bool, edit: impl FnOnce(&mut PolicySpec)) -> (&'static InProc
 /// What the engine's value of a list says of [`MODEL`]'s single place
 /// under `engine`: what the short path asks ahead of the place's decision,
 /// and none where that decision reads a request made.
-fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
+pub(super) fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
     let members = PublishedList::new(pool(2));
     let loaded = engine.loaded();
     let own = loaded.members_of(members.lent());
@@ -107,7 +110,7 @@ fn word_under(engine: &'static InProcess) -> Option<AloneAsks> {
 /// A request of priority seven that states an id, a tenant and a header
 /// over `members`: facts a request made states and the bare facts leave
 /// at their defaults.
-fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> PlaceRequest<'a> {
+pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> PlaceRequest<'a> {
     PlaceRequest {
         prompt,
         headers: &[("x-team", "a-team")],
@@ -161,11 +164,14 @@ fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
 }
 
 /// The decision over a request's bare facts is the one the request made is
-/// given at the same seed and instant: the same decision, the same lease
-/// but for its id, due at the same instant, and no later decode. A stage
-/// that takes the issue hears the same lease of both. It holds for a
-/// request of token ids, of text and of no prompt, under the preset's own
-/// scorer and under one that scores every row alike, at every seed.
+/// given at the same seed and instant: the same decision, its targets and
+/// its trace, and no later decode. It holds for a request of token ids, of
+/// text and of no prompt, at every seed, with a lease and with none. Under
+/// a scorer that takes a lease's words and scores every row alike the bare
+/// decision is issued the made request's lease but for its id, due at the
+/// same instant, and the stage hears the same lease of both. Under the
+/// preset's own scorer a count of sends is all that takes a lease's word:
+/// the bare decision is issued none, and the made request's is.
 #[test]
 fn the_bare_decision_is_the_made_requests_at_one_seed() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -211,7 +217,17 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
 
                 assert_eq!(bare.decision, whole.decision, "seed {seed}");
                 assert_eq!(bare.decode_session, whole.decode_session);
-                let (bare, whole) = (bare.lease.expect("a lease"), whole.lease.expect("a lease"));
+                let whole = whole.lease.expect("a lease");
+                drawn.insert(whole.lease.booked);
+                // Where a count of sends is all that takes a lease's word
+                // the bare decision is issued none ([`single::issued_bare`]):
+                // its targets and its trace are the made request's all the
+                // same.
+                let Some(bare) = bare.lease else {
+                    assert!(noted.is_none(), "the preset's own scorer");
+                    continue;
+                };
+                assert!(noted.is_some(), "a stage takes the lease's words");
                 assert_ne!(bare.lease.id, whole.lease.id, "each issue takes an id");
                 let alike = Lease {
                     id: whole.lease.id,
@@ -219,7 +235,6 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 };
                 assert_eq!(alike, whole.lease, "seed {seed}");
                 assert_eq!(bare.due, whole.due);
-                drawn.insert(whole.lease.booked);
             }
         }
         // The seeds draw over the list: the decisions are not one worker's.

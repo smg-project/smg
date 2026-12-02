@@ -1,3 +1,7 @@
+//! These cases read each frame back as the controller reads it: a build
+//! that holds the controller runs them.
+#![cfg(feature = "controller")]
+
 use std::time::{Duration, Instant};
 
 use super::{decided_asking, encode_request, frame, placed, request, Asks, Unread};

@@ -6308,6 +6308,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let pair = pair.expect("the pair is placed");
             WorkerSelection::Disaggregated {

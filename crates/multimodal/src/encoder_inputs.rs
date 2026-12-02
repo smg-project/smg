@@ -403,8 +403,21 @@ impl EncoderInput {
     }
 
     /// Consume this input as wire bytes, preserving immutable cache storage.
+    /// A float tensor in row-major order asked as `float32` leaves as the
+    /// wire itself on a little-endian target: its storage is the payload,
+    /// where [`into_bytes_as`](Self::into_bytes_as) writes a copy of it into
+    /// a pooled buffer.
     pub fn into_wire_bytes_as(self, dtype: EncoderDtype) -> Result<WireBytes, String> {
         match self {
+            Self::F32(array)
+                if dtype == EncoderDtype::Float32
+                    && cfg!(target_endian = "little")
+                    && array.is_standard_layout() =>
+            {
+                let len = array.len();
+                let (values, start) = array.into_raw_vec_and_offset();
+                Ok(WireBytes::floats(values, start.unwrap_or(0), len))
+            }
             Self::SharedWire {
                 bytes,
                 dtype: own,
@@ -1888,6 +1901,75 @@ mod tests {
         }
         assert!(first.encoder_input_flat().iter().all(|&v| v == 16.0));
         assert!(PreprocessedEncoderInputs::concat_refs(&[], &HashMap::new()).is_err());
+    }
+
+    /// A tensor's values in row-major order as little-endian bytes, by no
+    /// writer of the crate.
+    fn row_major_le(tensor: &ArrayD<f32>) -> Vec<u8> {
+        tensor
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    fn float_tensor(shape: (usize, usize, usize, usize)) -> Array4<f32> {
+        Array4::from_shape_fn(shape, |(n, c, y, x)| {
+            (n * 1000 + c * 100 + y * 10 + x) as f32 * 0.25 - 7.0
+        })
+    }
+
+    /// A float tensor in row-major order asked as `float32` leaves as the
+    /// wire on a little-endian target: the wire and its payload begin at the
+    /// tensor's first value, a tensor that begins inside its storage
+    /// included. On every target they hold the bytes a write copies out.
+    #[test]
+    fn a_row_major_float_tensor_leaves_as_its_float32_wire() {
+        // The tensor's storage is the wire only where its bytes are the wire's.
+        let own_wire = cfg!(target_endian = "little");
+        let whole = float_tensor((3, 2, 4, 5));
+        let tail = whole.clone().slice_move(ndarray::s![1.., .., .., ..]);
+        for tensor in [whole, tail] {
+            let first = tensor.as_ptr().cast::<u8>();
+            let input = EncoderInput::from(tensor);
+            let expected = row_major_le(&input.as_f32());
+            assert_eq!(input.write_as(EncoderDtype::Float32), expected);
+            let wire = input.into_wire_bytes_as(EncoderDtype::Float32).unwrap();
+            if own_wire {
+                assert_eq!(wire.as_ptr(), first);
+            }
+            assert_eq!(wire.as_slice(), expected);
+            let payload = wire.into_payload();
+            if own_wire {
+                assert_eq!(payload.as_ptr(), first);
+            }
+            assert_eq!(payload.as_ref(), expected);
+        }
+    }
+
+    /// What is not its own `float32` wire is written into one, as before: a
+    /// tensor whose storage is out of row-major order, and a tensor asked in
+    /// a narrower dtype.
+    #[test]
+    fn a_float_tensor_that_is_not_its_wire_is_written_into_one() {
+        let permuted = float_tensor((2, 3, 4, 5)).permuted_axes([0, 2, 3, 1]);
+        assert!(!permuted.is_standard_layout());
+        let first = permuted.as_ptr().cast::<u8>();
+        let input = EncoderInput::from(permuted);
+        let expected = row_major_le(&input.as_f32());
+        let wire = input.into_wire_bytes_as(EncoderDtype::Float32).unwrap();
+        assert_ne!(wire.as_ptr(), first);
+        assert_eq!(wire.as_slice(), expected);
+        wire.recycle();
+
+        let tensor = float_tensor((2, 3, 4, 5));
+        let first = tensor.as_ptr().cast::<u8>();
+        let input = EncoderInput::from(tensor);
+        let expected = input.write_as(EncoderDtype::BFloat16);
+        let wire = input.into_wire_bytes_as(EncoderDtype::BFloat16).unwrap();
+        assert_ne!(wire.as_ptr(), first);
+        assert_eq!(wire.len(), 2 * 3 * 4 * 5 * 2);
+        assert_eq!(wire.as_slice(), expected);
+        wire.recycle();
     }
 
     /// Adjacent wire slices can rejoin their original allocation, including transport.

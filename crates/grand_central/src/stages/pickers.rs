@@ -143,21 +143,23 @@ fn draw_rank(
 ) -> usize {
     let left = rows - slot;
     let back = if left > 1 { draw.below(left) } else { 0 };
-    let mut rank = left - 1 - back;
-    let mut at = 0;
-    while at < slot && ranks[at] <= rank {
-        rank += 1;
-        at += 1;
+    let rank = left - 1 - back;
+    // One pass from the last rank down. With `at` ranks before it the
+    // slot's rank among all rows is `rank + at`. The ranks ascend and no
+    // two are equal, so once a rank stands at or before that place every
+    // rank before it does: the first such rank ends the pass. Each rank
+    // behind moves up a place, with its slot: three at the most, moved
+    // one by one. By count a call that moves a range costs more than
+    // every move here. A pass that counts the ranks before the slot first
+    // and moves the ranks behind it second costs more too: the second
+    // loop is laid wide, for four moves a pass that no draw makes.
+    let mut at = slot;
+    while at > 0 && ranks[at - 1] > rank + (at - 1) {
+        ranks[at] = ranks[at - 1];
+        slots[at] = slots[at - 1];
+        at -= 1;
     }
-    // The ranks behind it move up a place, each with its slot: three at
-    // the most, moved one by one. By count a call that moves a range
-    // costs more than every move here.
-    let mut gap = slot;
-    while gap > at {
-        ranks[gap] = ranks[gap - 1];
-        slots[gap] = slots[gap - 1];
-        gap -= 1;
-    }
+    let rank = rank + at;
     ranks[at] = rank;
     slots[at] = slot;
     rank
@@ -397,10 +399,28 @@ fn draw_left(
 fn alike(scores: &[f32], band: TieBand) -> bool {
     match scores {
         [first, second, behind @ ..] => {
-            first == second && band.0 >= 0.0 && behind.iter().all(|score| score == first)
+            first == second && band.0 >= 0.0 && all_score(behind, *first)
         }
         _ => false,
     }
+}
+
+/// Whether every row of `rows` scores `level`. The rows are read sixteen at
+/// a time, what that leaves four at a time, and the last of them one by
+/// one. A chunk's tests fold into one answer with no way out inside it, so
+/// they may be laid wide, and a pool that differs is left between chunks.
+#[inline(always)]
+fn all_score(rows: &[f32], level: f32) -> bool {
+    let whole = |chunk: &[f32]| {
+        chunk
+            .iter()
+            .fold(true, |all, &score| all & (score == level))
+    };
+    let (wide, rest) = rows.as_chunks::<16>();
+    let (narrow, last) = rest.as_chunks::<4>();
+    wide.iter().all(|chunk| whole(chunk))
+        && narrow.iter().all(|chunk| whole(chunk))
+        && last.iter().all(|&score| score == level)
 }
 
 /// The ranked push over `rows` rows that all score alike ([`alike`]). The

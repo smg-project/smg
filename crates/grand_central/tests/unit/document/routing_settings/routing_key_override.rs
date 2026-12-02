@@ -295,7 +295,7 @@ fn the_overrides_rule_keeps_a_place_from_one_pick() {
 /// costs the document nothing there. Says whether the catalog takes the
 /// document whole.
 fn taken_on_file_as_told(document: &PolicySpec, row: &str) -> bool {
-    let served = StageRegistry::builtin().without_lifecycle();
+    let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
     let told = edited(document.clone(), |document| {
         let bindings = document["bindings"].as_array_mut();

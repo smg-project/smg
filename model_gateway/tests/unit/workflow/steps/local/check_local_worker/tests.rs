@@ -150,7 +150,8 @@ fn a_workers_registration_resolves_the_table_whose_failure_classes_are_published
 
 /// A card that marks a table (`symphony::formats::table_for_card`) resolves that table at the
 /// registration of a gRPC or ZMQ worker, by each of its facts alone and whatever parser its
-/// labels name; an HTTP worker and the legacy parser choice resolve none, as for every model.
+/// labels name, under the legacy parser choice too (the table reads the model under either
+/// choice); an HTTP worker resolves none, as for every model.
 #[test]
 fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_worker_alone() {
     let table = |card: &ModelCard, parser, connection_mode| {
@@ -180,6 +181,12 @@ fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_wor
         );
         assert_eq!(
             table(&card, ParserChoice::Legacy, ConnectionMode::Grpc),
+            Some("gpt_oss"),
+            "{}",
+            card.id
+        );
+        assert_eq!(
+            table(&card, ParserChoice::Legacy, ConnectionMode::Http),
             None,
             "{}",
             card.id
@@ -338,6 +345,68 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     labeled.tool_parser = Some("passthrough".to_string());
     let later = said(&labeled, symphony, grpc, &flags, &registry)
         .expect("a later worker's own names are said");
+    assert!(
+        later.contains("the worker's tool_parser 'passthrough'")
+            && !later.contains("the gateway's"),
+        "{later}"
+    );
+}
+
+/// The model's mark is the walk's: the card in hand or the card of a registered worker of the
+/// model. A worker whose own card marks nothing is read by the table a registered worker's card
+/// marks, and the registration that brings the model's first mark says the flags and the names
+/// the registered workers carry.
+#[test]
+fn the_table_the_cards_mark_is_the_models_at_registration() {
+    let said = |card: &ModelCard, flags: &Names, registry: &WorkerRegistry| {
+        mark_reads_over_the_names(
+            card,
+            "grpc://b:1",
+            ParserChoice::Symphony,
+            ConnectionMode::Grpc,
+            flags,
+            registry,
+        )
+    };
+    let flags = Names {
+        table: None,
+        tool: Some("hermes".to_string()),
+        reasoning: None,
+    };
+    let mut unmarked = ModelCard::new("served");
+    unmarked.tool_parser = Some("passthrough".to_string());
+    let marked = ModelCard::new("served").with_hf_model_type("gpt_oss");
+
+    // An unmarked worker with a label registers first: nothing reads over its names yet.
+    let registry = WorkerRegistry::new();
+    assert_eq!(said(&unmarked, &flags, &registry), None);
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(unmarked.clone())
+                .build(),
+        ))
+        .expect("register");
+    // The worker whose card brings the model's first mark says the flags and the label of the
+    // worker already registered.
+    let first_mark = said(&marked, &flags, &registry).expect("the first mark is said");
+    assert!(
+        first_mark.contains("the gateway's --tool-call-parser 'hermes'")
+            && first_mark.contains("a registered worker's tool_parser 'passthrough'"),
+        "{first_mark}"
+    );
+
+    // A marked worker registers first and an unmarked worker with a label joins: its own names
+    // are said, the flags are not said again.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(marked.clone())
+                .build(),
+        ))
+        .expect("register");
+    let later = said(&unmarked, &flags, &registry).expect("the later worker's names are said");
     assert!(
         later.contains("the worker's tool_parser 'passthrough'")
             && !later.contains("the gateway's"),

@@ -66,7 +66,7 @@ impl Said {
             .try_iter()
             .filter_map(|word| match word {
                 Word::StepDown(above) => above,
-                Word::HandOver(..) | Word::Named(_) | Word::Stop => None,
+                Word::HandOver(..) | Word::Named(..) | Word::Stop => None,
             })
             .collect()
     }
@@ -77,7 +77,7 @@ impl Said {
         self.heard
             .try_iter()
             .filter_map(|word| match word {
-                Word::Named(own) => Some(own),
+                Word::Named(own, _) => Some(own),
                 Word::StepDown(_) | Word::HandOver(..) | Word::Stop => None,
             })
             .collect()
@@ -90,7 +90,7 @@ impl Said {
             .try_iter()
             .filter_map(|word| match word {
                 Word::HandOver(under, told) => Some((under, told.is_some())),
-                Word::StepDown(_) | Word::Named(_) | Word::Stop => None,
+                Word::StepDown(_) | Word::Named(..) | Word::Stop => None,
             })
             .collect()
     }

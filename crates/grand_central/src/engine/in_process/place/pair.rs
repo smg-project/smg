@@ -55,7 +55,7 @@ use crate::{
         view::{Phase, WorkerId},
         EncodeLists, PairLists, WorkerLists,
     },
-    tracking::Placement,
+    tracking::{Encoders, Placement},
 };
 
 /// The label of the profile that picks a pair's decode side under the
@@ -168,7 +168,11 @@ pub(super) fn ask<'a>(
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides(request, lists, target, &kept);
     let unsent = Some(&mut call.unsent);
-    let placement = walk_naming_side(engine, decided, later, now, &mut call.missed, unsent, held)?;
+    // A pair's pick is leased wherever a count of sends takes a dispatch:
+    // its placement owes no send of its own.
+    let no_send = |_| Encoders::default();
+    let missed = &mut call.missed;
+    let placement = walk_naming_side(engine, &decided, later, now, missed, unsent, no_send, held)?;
     Ok(placement.map(|mut placement| {
         placement.routing_key = key;
         placement.decode_profile = Some(decode_label(engine, request.model));

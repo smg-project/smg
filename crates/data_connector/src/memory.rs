@@ -668,6 +668,11 @@ struct InnerStore {
     responses: HashMap<ResponseId, Arc<StoredResponse>>,
     /// Index of response IDs by safety identifier
     identifier_index: HashMap<String, Vec<ResponseId>>,
+    /// Whether a record that had a safety identifier was stored again under
+    /// its id with another, or with none, since the store was last cleared:
+    /// the list of the old identifier may then hold an id whose record left,
+    /// so from that store on `insert` walks a list before an id joins it.
+    identifier_moved: bool,
     /// The responses in insertion order (a record replaced under its id keeps
     /// its place), for the bound.
     order: Order<ResponseId>,
@@ -694,30 +699,92 @@ impl InnerStore {
             return false;
         };
         self.order.forget(response_id);
-        if let Some(ref safety_identifier) = response.safety_identifier {
-            if let Some(user_responses) = self.identifier_index.get_mut(safety_identifier) {
-                user_responses.retain(|id| id != response_id);
-                if user_responses.is_empty() {
-                    self.identifier_index.remove(safety_identifier);
-                }
-            }
+        self.unlink_one(&response, false);
+        true
+    }
+
+    /// Takes one dropped record out of the list of its safety identifier, a
+    /// list left empty with it, and answers whether it is out. With
+    /// `short_only` a list above `SHORT_LIST` ids is left as it stands, for
+    /// `unlink` to walk once for all of its dropped records.
+    fn unlink_one(&mut self, response: &StoredResponse, short_only: bool) -> bool {
+        let Some(identifier) = &response.safety_identifier else {
+            return true;
+        };
+        let Some(listed) = self.identifier_index.get_mut(identifier) else {
+            return true;
+        };
+        if short_only && listed.len() > SHORT_LIST {
+            return false;
+        }
+        listed.retain(|id| {
+            #[cfg(test)]
+            count_listed_id_read();
+            *id != response.id
+        });
+        if listed.is_empty() {
+            self.identifier_index.remove(identifier);
         }
         true
+    }
+
+    /// Takes `gone`, records dropped from the store, out of the lists of their
+    /// safety identifiers, a list left empty with them. Each list is walked
+    /// once, whatever the count of its records in `gone`.
+    fn unlink(&mut self, gone: &[Arc<StoredResponse>]) {
+        let mut by_identifier: HashMap<&str, HashSet<&ResponseId>> = HashMap::new();
+        for response in gone {
+            if let Some(identifier) = &response.safety_identifier {
+                by_identifier
+                    .entry(identifier.as_str())
+                    .or_default()
+                    .insert(&response.id);
+            }
+        }
+        for (identifier, ids) in by_identifier {
+            self.unlink_where(identifier, |id| ids.contains(id));
+        }
+    }
+
+    /// Drops the ids `went` names from the list of `identifier`, and the list
+    /// where that leaves it empty.
+    fn unlink_where(&mut self, identifier: &str, went: impl Fn(&ResponseId) -> bool) {
+        if let Some(listed) = self.identifier_index.get_mut(identifier) {
+            listed.retain(|id| {
+                #[cfg(test)]
+                count_listed_id_read();
+                !went(id)
+            });
+            if listed.is_empty() {
+                self.identifier_index.remove(identifier);
+            }
+        }
     }
 
     fn evict(&mut self, bounds: &Bounds, now: DateTime<Utc>) -> usize {
         let len = self.responses.len();
         let mut order = std::mem::take(&mut self.order);
+        // The first record a pass drops leaves the list of its identifier at
+        // once (a write over the count bound drops one), and so does every
+        // record of a short list; the others leave together behind the pass,
+        // one walk a list.
+        let mut first = true;
+        let mut later: Vec<Arc<StoredResponse>> = Vec::new();
         let evicted = order.evict(bounds, now, len, |id, why| {
             if why == Why::Over && self.running(id) {
                 Fate::Stays
-            } else if self.remove(id) {
+            } else if let Some(response) = self.responses.remove(id) {
+                if !self.unlink_one(&response, !first) {
+                    later.push(response);
+                }
+                first = false;
                 Fate::Removed
             } else {
                 Fate::Absent
             }
         });
         self.order = order;
+        self.unlink(&later);
         if evicted > 0 {
             tracing::debug!(
                 evicted,
@@ -727,6 +794,31 @@ impl InnerStore {
         }
         evicted
     }
+}
+
+/// A safety identifier list of at most this many ids is walked for each of
+/// its dropped records at once: that costs less than gathering them. A longer
+/// list is walked once for all the records a pass drops from it.
+const SHORT_LIST: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// The ids of safety identifier lists this thread read to take dropped
+    /// records out of them: the work a unit test counts, with the harness
+    /// running each test on a thread of its own.
+    static LISTED_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one listed id read on this thread.
+#[cfg(test)]
+fn count_listed_id_read() {
+    LISTED_IDS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The listed ids this thread read so far.
+#[cfg(test)]
+fn listed_ids_read() -> u64 {
+    LISTED_IDS_READ.with(std::cell::Cell::get)
 }
 
 /// In-memory implementation of response storage; bounded by the response
@@ -856,6 +948,8 @@ impl MemoryResponseStorage {
         let mut store = self.store.write();
         store.responses.clear();
         store.identifier_index.clear();
+        // No list is left, so no list holds an id whose record left.
+        store.identifier_moved = false;
         store.order.clear();
     }
 }
@@ -881,21 +975,41 @@ impl InnerStore {
     /// Answers the record as stored.
     fn insert(&mut self, response: StoredResponse, now: DateTime<Utc>) -> Arc<StoredResponse> {
         let response_id = response.id.clone();
-        if let Some(ref safety_identifier) = response.safety_identifier {
-            let ids = self
-                .identifier_index
-                .entry(safety_identifier.clone())
-                .or_default();
-            if !ids.contains(&response_id) {
-                ids.push(response_id.clone());
+        let stored = Arc::new(response);
+        let replaced = self.responses.insert(response_id.clone(), stored.clone());
+        // A record stored again with its identifier is listed already. A new
+        // id stands in no list, since every drop takes an id out of the list
+        // of its record's identifier: only a record that had an identifier
+        // and is stored again with another, or with none, leaves its id in
+        // the old list, and from the first such store on a list is walked
+        // before an id joins it. A record that had none leaves no id behind.
+        let same_identifier = replaced
+            .as_ref()
+            .is_some_and(|old| old.safety_identifier == stored.safety_identifier);
+        let had_identifier = replaced
+            .as_ref()
+            .is_some_and(|old| old.safety_identifier.is_some());
+        if had_identifier && !same_identifier {
+            self.identifier_moved = true;
+        }
+        if !same_identifier {
+            if let Some(safety_identifier) = &stored.safety_identifier {
+                let ids = self
+                    .identifier_index
+                    .entry(safety_identifier.clone())
+                    .or_default();
+                let listed = self.identifier_moved
+                    && ids.iter().any(|id| {
+                        #[cfg(test)]
+                        count_listed_id_read();
+                        *id == response_id
+                    });
+                if !listed {
+                    ids.push(response_id.clone());
+                }
             }
         }
-        let stored = Arc::new(response);
-        if self
-            .responses
-            .insert(response_id.clone(), stored.clone())
-            .is_none()
-        {
+        if replaced.is_none() {
             self.order.push(now, response_id);
         }
         tracing::debug!(
@@ -988,8 +1102,9 @@ impl ResponseStorage for MemoryResponseStorage {
 
         // Single lock acquisition: walk the chain and collect responses atomically
         // to prevent concurrent writers from causing silent data loss between reads.
+        // Each hop reads the next id in the record the lock holds: no id is copied.
         let store = self.store.read();
-        let mut current_id = Some(response_id.clone());
+        let mut current_id = Some(response_id);
         let mut depth = 0;
 
         while let Some(id) = current_id {
@@ -997,14 +1112,8 @@ impl ResponseStorage for MemoryResponseStorage {
                 break;
             }
 
-            if let Some(response) = store.responses.get(&id) {
-                #[expect(
-                    clippy::assigning_clones,
-                    reason = "false positive: while-let moves out of current_id, making clone_from invalid"
-                )]
-                {
-                    current_id = response.previous_response_id.clone();
-                }
+            if let Some(response) = store.responses.get(id) {
+                current_id = response.previous_response_id.as_ref();
                 chain.add_shared(Arc::clone(response));
                 depth += 1;
             } else {
@@ -1099,11 +1208,19 @@ impl ResponseStorage for MemoryResponseStorage {
             .filter(|(_, response)| unstored_terminal_before(response, cutoff))
             .map(|(id, _)| id.clone())
             .collect();
-        // Through the one remover: the order forgets the id and an emptied
-        // identifier index entry goes with the record.
+        // As the one remover does for each: the order forgets the id and an
+        // emptied identifier index entry goes with the record; the list of an
+        // identifier is walked once for all of its records that go.
+        let mut later: Vec<Arc<StoredResponse>> = Vec::new();
         for id in &expired {
-            store.remove(id);
+            if let Some(response) = store.responses.remove(id) {
+                store.order.forget(id);
+                if !store.unlink_one(&response, true) {
+                    later.push(response);
+                }
+            }
         }
+        store.unlink(&later);
         Ok(expired.len())
     }
 

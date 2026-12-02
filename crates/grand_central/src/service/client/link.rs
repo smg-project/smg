@@ -19,22 +19,19 @@ use tokio_stream::{
 use tonic::{transport::Endpoint, Status};
 
 use super::{
-    dial_leader, fit, hello, numbered, reads_demands, Answer, Decide, Error, Session, Stub,
-    VetoRefused, Watch, ANSWER_WAIT, KEEPALIVE,
+    dial_leader, fit, hello, kept_alive, numbered, reads_demands, Answer, Decide, Error, Session,
+    Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
     engine::view::{Phase, WorkerId},
     service::{
-        controller::{
-            wire::{self, Refusal},
-            VETOES_MAX,
-        },
         proto::{
             busy, controller_frame, decide_answer, gateway_frame, gateway_veto, released, Busy,
             ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
             GatewayFrame, GatewayVeto, Released, Side, SpecAck, SpecPush, VetoAssertion,
             WatchWorkersRequest, Welcome,
         },
+        protocol::frame_ranges::{self, Refusal, VETOES_MAX},
     },
 };
 
@@ -126,10 +123,10 @@ impl Link {
     /// stream, and starts their readers on the calling runtime.
     ///
     /// The link sets its own keepalive on the endpoint, over any the caller
-    /// set: a ping every [`KEEPALIVE`], idle or not, and [`ANSWER_WAIT`]
-    /// for its answer. The link's readers wait with no bound of their own,
-    /// as a watch does, so the keepalive is what ends a session whose
-    /// controller went silent.
+    /// set: a ping every [`KEEPALIVE`](super::KEEPALIVE), idle or not, and
+    /// [`ANSWER_WAIT`] for its answer. The link's readers wait with no
+    /// bound of their own, as a watch does, so the keepalive is what ends
+    /// a session whose controller went silent.
     pub async fn connect(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
         let link = Self::idle();
         link.redial(endpoint, gateway_id).await?;
@@ -178,10 +175,7 @@ impl Link {
         // one's welcome, so the controller and the link keep the same
         // session.
         let _turn = shared.dialing.lock().await;
-        let endpoint = endpoint
-            .http2_keep_alive_interval(KEEPALIVE)
-            .keep_alive_timeout(ANSWER_WAIT)
-            .keep_alive_while_idle(true);
+        let endpoint = kept_alive(endpoint);
         let (mut stub, floor) = dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
@@ -513,15 +507,15 @@ impl Link {
 /// with no facts reads as one that leaves every field of them unset, a
 /// single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
-    let checked = wire::asked_decode(request.decode_of).and_then(|decode_of| {
+    let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
-            Some(facts) => wire::ranges(facts)?.0,
+            Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
-        wire::stated_items(request.encode.as_ref(), phase, decode_of)?;
+        frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         match &request.demands {
             None => Ok(()),
-            Some(stated) => wire::stated_demands(stated).map(|_| ()),
+            Some(stated) => frame_ranges::stated_demands(stated).map(|_| ()),
         }
     });
     match checked {

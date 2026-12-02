@@ -67,7 +67,7 @@ impl PipelineStage for TranscriptionPreparationStage {
         // Synthesize the chat-shaped backend request from the family's prompt
         // convention. This is the audio->chat construction that used to live
         // in the router; it now runs inside the pipeline.
-        let chat_request = build_chat_request(&request, &audio, family)?;
+        let chat_request = std::sync::Arc::new(build_chat_request(&request, &audio, family)?);
 
         // Run the shared chat preparation (template + multimodal audio
         // expansion + tokenize + stop decoder), then store the transcription
@@ -79,7 +79,7 @@ impl PipelineStage for TranscriptionPreparationStage {
         ctx.state.preparation = Some(PreparationOutput::Transcription {
             token_ids,
             processed_messages,
-            chat_request: std::sync::Arc::new(chat_request),
+            chat_request,
             format,
             family,
         });
