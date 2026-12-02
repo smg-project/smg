@@ -1,11 +1,12 @@
 //! What the Responses id generator, the read of a rerank answer, the strict
 //! schema walk, the cleanup of a replayed history, the merge of the root
-//! messages of a chat request and the read of the text of message evidence
-//! allocate, pinned at today's counts, so the next change that formats an id
-//! or a path piece by piece, copies the keys of an answer or the call ids of a
-//! history, builds a new text for every merged message, or lets the text of
-//! the evidence grow push by push, fails a test rather than moving a number
-//! inside a benchmark's noise.
+//! messages of a chat request, the read of the text of message evidence and
+//! the path a refused body is answered with allocate, pinned at today's
+//! counts, so the next change that formats an id or a path piece by piece,
+//! copies the keys of an answer or the call ids of a history, builds a new
+//! text for every merged message, or lets the text of the evidence grow push
+//! by push, fails a test rather than moving a number inside a benchmark's
+//! noise.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
