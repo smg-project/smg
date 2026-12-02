@@ -959,10 +959,11 @@ impl Compiler<'_> {
             .iter()
             .map(|(state, slack, scope, own)| (*state, slack, scope, Some(own.as_str())));
         let mut out = Vec::new();
+        let rows = self.table.by_state();
         for (state, slack, scope, own) in after.chain(before) {
-            for &(from, on, _) in &self.table.rows {
+            for &(on, _) in Table::rows_of(&rows, state) {
                 let marker = self.table.terminals[on].as_str();
-                if from != state || own == Some(marker) {
+                if own == Some(marker) {
                     continue;
                 }
                 let Some(first) = marker.chars().next() else {
@@ -1222,6 +1223,13 @@ struct Table {
     calls: Option<Calls>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The rows the lowering was handed to read, the rows of one state at a time: for a test
+    /// to count.
+    static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Table {
     fn terminal(&mut self, text: &str) -> usize {
         match self.terminals.iter().position(|t| t == text) {
@@ -1231,6 +1239,26 @@ impl Table {
                 self.terminals.len() - 1
             }
         }
+    }
+
+    /// The rows of each state, in their order: the marker and where it moves.
+    fn by_state(&self) -> Vec<Vec<(usize, usize)>> {
+        let mut out = vec![Vec::new(); self.states.len()];
+        for &(from, on, to) in &self.rows {
+            if from >= out.len() {
+                out.resize(from + 1, Vec::new());
+            }
+            out[from].push((on, to));
+        }
+        out
+    }
+
+    /// The rows of `state` among the rows `by_state` gave; none where no row leaves it.
+    fn rows_of(rows: &[Vec<(usize, usize)>], state: usize) -> &[(usize, usize)] {
+        let rows = rows.get(state).map_or(&[][..], Vec::as_slice);
+        #[cfg(test)]
+        ROWS_READ.with(|read| read.set(read.get() + rows.len()));
+        rows
     }
 
     fn next(&self, from: usize, on: usize) -> Option<usize> {
@@ -1258,10 +1286,10 @@ impl Table {
     /// goes on from its end: `<|end|><|start|>assistant`, in a state that `<|end|>` closes, closes
     /// it, and the rest is dropped where the state after it drops its text.
     fn derive(&mut self) {
-        let direct = self.rows.clone();
+        let direct = self.by_state();
         for from in 0..self.states.len() {
             for on in 0..self.terminals.len() {
-                if direct.iter().any(|&(f, o, _)| f == from && o == on) {
+                if Self::rows_of(&direct, from).iter().any(|&(o, _)| o == on) {
                     continue;
                 }
                 if let Some(to) = self.walk(&direct, from, &self.terminals[on]) {
@@ -1275,18 +1303,19 @@ impl Table {
     /// read marker by marker, the longest first; a rest that begins with no marker is text of the
     /// state reached, which is fine only where that state drops its text and no marker that moves
     /// it could begin inside that rest.
-    fn walk(&self, direct: &[(usize, usize, usize)], from: usize, text: &str) -> Option<usize> {
+    fn walk(&self, direct: &[Vec<(usize, usize)>], from: usize, text: &str) -> Option<usize> {
         let (mut state, mut rest, mut steps) = (from, text, 0);
         loop {
             if rest.is_empty() {
                 return (steps > 0).then_some(state);
             }
-            let step = direct
+            let rows = Self::rows_of(direct, state);
+            let step = rows
                 .iter()
-                .filter(|&&(f, on, _)| f == state && rest.starts_with(self.terminals[on].as_str()))
-                .max_by_key(|&&(_, on, _)| self.terminals[on].len());
+                .filter(|&&(on, _)| rest.starts_with(self.terminals[on].as_str()))
+                .max_by_key(|&&(on, _)| self.terminals[on].len());
             match step {
-                Some(&(_, on, to)) => {
+                Some(&(on, to)) => {
                     rest = &rest[self.terminals[on].len()..];
                     state = to;
                     steps += 1;
@@ -1295,9 +1324,9 @@ impl Table {
                     if steps == 0 || !self.states[state].framing {
                         return None;
                     }
-                    let read = direct
+                    let read = rows
                         .iter()
-                        .any(|&(f, on, _)| f == state && runs_into(rest, &self.terminals[on], 0));
+                        .any(|&(on, _)| runs_into(rest, &self.terminals[on], 0));
                     return (!read).then_some(state);
                 }
             }
@@ -1310,15 +1339,14 @@ impl Table {
     /// table would read it as text where the template reads the other.
     fn hidden_markers(&self) -> Vec<Refused> {
         let mut out = Vec::new();
+        let rows = self.by_state();
         for from in 0..self.states.len() {
-            let moving: Vec<&str> = self
-                .rows
+            let moving: Vec<&str> = Self::rows_of(&rows, from)
                 .iter()
-                .filter(|&&(f, _, _)| f == from)
-                .map(|&(_, on, _)| self.terminals[on].as_str())
+                .map(|&(on, _)| self.terminals[on].as_str())
                 .collect();
             for (on, text) in self.terminals.iter().enumerate() {
-                if self.next(from, on).is_some() {
+                if Self::rows_of(&rows, from).iter().any(|&(o, _)| o == on) {
                     continue;
                 }
                 let hides = moving.iter().find(|marker| {
