@@ -38,7 +38,7 @@ flowchart TD
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. No built-in issues one, and a host that meets one refuses the request. | An issuer, the tickets' order and a ticket's turn. |
 | The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
 | The spec's block | `admission: { enabled }`. The validator refuses `true`. | Every other field. |
-| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states none with its priority scheduler off. | A binding's word on the bands it holds. |
+| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states none yet, with its priority scheduler on or off. | A binding's word on the bands it holds. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A rule that a spec writes over one side's pool. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. | Its use for a pool's room. |
 | Log-only | A `shadow` profile decides beside the live one and is only counted. | Such a mode for a hold. |
@@ -66,7 +66,7 @@ A binding that takes its requests by a match can carry the block too, under any 
 
 **A line is the rule of `has-room`, read over one pool.** The block lists one to four lines. Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
-- **Which values.** The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` and a declared `signal.<name>`. There is no second vocabulary.
+- **Which values.** The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens` and a declared `signal.<name>`. `candidate.in_flight` is left out: it moves at each request's end, where no line is restated. There is no second vocabulary.
 - **Which pool.** A pool is the workers of one side of the binding's plan, for one model. A pair has two. Write a line for the prefill pool's queue or work, and one for the decode pool's KV usage.
 - **The sums.** A line's *use* is `used` summed over the pool's workers. Its *limit* is `(1 - headroom) * capacity`, summed the same way.
 - **Which workers.** A line counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto. Of these it counts the ones with a fresh value of every name it reads. `view.max_report_age_ms` says what fresh is.
@@ -105,7 +105,7 @@ The block stands on a binding. Its fields:
 | `priority` | The bands the binding may hold: `min` and `max`, both inclusive. | `min` at or under `max`. | `{ max: -1 }` |
 | `lines` | The pressure lines. | 1 to 4. | Required |
 | `lines[].pool` | The side whose pool the line reads. | A side of the binding's plan. | The one side of `single` |
-| `lines[].used` | Named values and their coefficients, as in `has-room`. | No `request.` name and no zero coefficient. | Required |
+| `lines[].used` | Named values and their coefficients, as in `has-room`. | No `request.` or `candidate.` name. No zero coefficient, and none under zero on a `sent.` term. | Required |
 | `lines[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `lines[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `lines[].reopen` | The share of the limit at which a crossed line clears. | Above 0, at most 1. | 0.9 |
@@ -210,7 +210,7 @@ This section is a host's own process. [Under a controller](#under-a-controller) 
 - **Longest wait.** A ticket past `max_wait_ms` ends. Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
 - **Cap.** At `max_held` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`. No held ticket is put out for it, and no shed reason is new.
 - **Workers that leave.** Tickets belong to a binding and a model, not to a set of workers. Replaced workers only move the sums. A pool left with no worker gives every ticket its turn at once, and each is shed with no endpoint.
-- **Shutdown.** A host closes the step as the first act of its shutdown. Every ticket ends at once, and the host refuses each request with the retry hint. No ticket waits out its time. Behind the close, a request that would take a ticket is shed as at the cap.
+- **Shutdown.** A host closes the step as the first act of its shutdown. Every ticket ends at once, and the host refuses each request with the retry hint. A request that would take a ticket behind the close is refused the same way.
 - **A request that had its turn** is not held again. A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
 
 **A pushed spec.** A ticket lives under the spec in force. It stays with the binding whose `match` it was issued under.
@@ -267,7 +267,7 @@ At its turn the request is placed again by the same call, with a new field `Plac
 
 **Late, gone, or a new leader.** Only the controller places a request of a held band. For those bands that changes the design's decision 6, which lets a gateway decide by itself.
 
-- With no answer in time, the gateway's own engine decides, as today. Under a controller that engine reads no load report. So it gives a held band's request a ticket of its own, and never a turn.
+- With no answer in time, the gateway's own engine decides. Under a controller it takes every line as crossed, whatever the line reads: it gets no load report, and its counts are one gateway's. So a held band's request gets its own ticket, and never a turn.
 - The gateway holds that request and takes the controller's answer when it comes. A pick is placed. A ticket takes the place of the gateway's own.
 - Where no answer comes, the gateway asks again: when a session stands, or behind a `Busy` answer's retry time. The ask names the ticket it has.
 - When its session with a new leader stands, a gateway asks once for each request it holds, in its own order. So a held request waits out a change of leader, and not its whole time.
@@ -298,12 +298,12 @@ At its turn the request is placed again by the same call, with a new field `Plac
 
 - Write a line that closes before the prefill slots are full. A request that waits for a slot stands in that gate's one queue, with every other band.
 - The start refuses a `max_held` that is not under `--max-concurrent-requests`, where that bound is on.
-- With its priority scheduler off the gateway states no band. This design refuses a holding spec beside that scheduler, so it needs the band there.
+- On main the gateway states no band, with its priority scheduler on or off. This design refuses a holding spec beside that scheduler, so it needs the band with the scheduler off.
 - The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant. Each is then read with the scheduler off, and the contract's "0 without a scheduler" changes.
 
 **The HTTP answer.** A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own. The caller marked the request as one that may wait, so the refusal is a limit and no fault. The gateway's own queues answer 503 at a timeout, so this is a decision.
 
-**At a shutdown.** Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`. A held request gets that answer too, at the close and with `Retry-After`. One event then has one answer. That is a decision as well.
+**At a shutdown.** Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`. A held request gets that answer too, at the close and with `Retry-After`. So does a request that the step refuses behind the close. One event then has one answer, and that is a decision as well.
 
 **What stays the gateway's, outside this design:** a whole-request deadline by class, and the first-token and inter-token timers of a held request.
 
@@ -311,7 +311,7 @@ At its turn the request is placed again by the same call, with a new field `Plac
 
 `mode: log-only` is the default of a block that is on. The engine judges each request of a held band as under `enforce`, counts what it would have done, and places the request at once.
 
-- No ticket is issued and no request waits. So it runs in any host, one that cannot hold a request among them.
+- No ticket is issued and no request waits. So it runs in any host that states bands, one that cannot hold a request among them.
 - The series of the next section read the same lines. An operator sets the lines on live traffic, then writes `mode: enforce`.
 - The count overstates a hold. Work that `enforce` would have held stays in the pool here, and keeps the lines crossed for longer.
 
@@ -395,7 +395,7 @@ The cells to count, head against parent:
 12. The block's new fields: `mode`, `priority`, `lines`, `max_wait_ms`, `max_held`, `retry_after_s` and `share`. Recommended: as [The spec](#the-spec) lists them.
 13. Each default: `mode: log-only`, `priority: { max: -1 }`, `headroom: 0`, `reopen: 0.9` and `share: 1`. Recommended: these. The longest wait, the cap and the retry range have none: they are an operator's promises.
 14. The HTTP answer of a full hold and of a wait that ran out. Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`. The gateway's own queues answer 503 at a timeout.
-15. The answer to a held request at a shutdown. Main answers a request that waits at its drain's end 503, `server_shutting_down`. Recommended: that answer, sent at the close with `Retry-After`. A code of the hold's own would give one event two answers.
+15. The answer to a held request at a shutdown, and to one refused behind the close. Main answers a request that waits at its drain's end 503, `server_shutting_down`. Recommended: that answer, sent at the close with `Retry-After`. A code of the hold's own gives one event two answers.
 16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees). Recommended: all of them, the series read at a scrape. The shed's name `admission` is new too, wherever a shed's stage is counted.
 17. A `model` label on the two line gauges. Recommended: yes. Without it a binding of many models shows no one pool. The cost: the crate's first model label, and a series for each model.
 18. The start refuses a holding spec beside `--priority-scheduler-enabled`. Recommended: yes.
