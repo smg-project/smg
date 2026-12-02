@@ -4146,8 +4146,10 @@ too, over the registry's two lists of its model. Its answer carries a lease a si
 prefill side's alone where its frame stated the later decode.
 
 A frame's model is read as the worker crate's registry reads a request's. A host states the
-wildcard `unknown` for a request that names no model. For a body it streams through unread, an
-SMG gateway states the one model its workers name, and the wildcard where they name none. A frame
+wildcard `unknown` for a request that names no model. An SMG gateway's regular HTTP router
+states the one model its workers name instead: for a typed request that names none, and for a
+body it streams through unread. Where they name none or more than one, it states the wildcard.
+A frame
 that states the wildcard is decided over the registry's lists of every worker: a single
 request's, a pair's and a decode call's alike. Any other name is read as written, an alias with
 it. A frame whose name nobody serves is decided over no list, and shed `NoEndpoints`.
