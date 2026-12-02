@@ -3453,6 +3453,110 @@ fn turn_whole(
     })
 }
 
+/// How many rows of workers tried a retry's turn at rest names
+/// ([`turn_at_rest`]). A retry that tried more is the whole pass's.
+#[cfg(feature = "in-process")]
+const TRIED_ROWS: usize = 8;
+
+/// The whole pass's answer to a retry over a list at rest, under the
+/// crate's own rotation ([`TURNS_ITS_SET`]): no row is written and no
+/// worker is read. `fixed` are the list's rows with no live value, in the
+/// list's order. Its caller says the list rests
+/// ([`Engine::decide_turned`]): every worker of it publishes its routing
+/// state available, and the host states no veto, no exclusion and no
+/// places beside the rows.
+///
+/// Every row then passes the tests of a row's health. A profile of those
+/// tests and the test of the workers tried keeps every row but the rows of
+/// those workers, and the pass takes the turn of that set by the key of
+/// the rows it kept ([`RoundRobin::set_key`]). Here one fold over the
+/// fixed rows makes that key, and the turn is the picker's own
+/// ([`Picker::pick_among`]): the same rotation, stepped once. The targets
+/// are the row at the turn and the rows kept behind it ([`push_turn`]).
+/// The trace counts the set and names its first rows at a score of zero,
+/// as the pass's does under no scorer, and names none for a caller that
+/// reads none (`unread`).
+///
+/// `None` where the pass alone answers. That is a profile that holds a
+/// scorer or a test of another kind, and one that lists no test of the
+/// workers tried: its pass keeps those workers. It is a list every worker
+/// of which was tried: the test of the workers tried is a soft filter's,
+/// and steps aside there. It is also a retry that tried more rows than
+/// [`TRIED_ROWS`].
+///
+/// Cold and out of line: a first attempt holds nothing of it.
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
+fn turn_at_rest(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    unread: bool,
+) -> Option<Decision> {
+    let at = usize::from(index);
+    if !engine.turns_at_rest(at) {
+        return None;
+    }
+    let profile = &engine.profiles[at];
+    // The rows of the workers tried, by place and ascending, and the key
+    // of every other row in the list's order.
+    let mut tried = [0u32; TRIED_ROWS];
+    let mut gone = 0;
+    let mut set = RoundRobin::KEY_OF_NONE;
+    for (place, row) in fixed.iter().enumerate() {
+        if facts.tried.contains(&row.id) {
+            *tried.get_mut(gone)? = place as u32;
+            gone += 1;
+        } else {
+            set = RoundRobin::key_with(set, RoundRobin::name_of(row));
+        }
+    }
+    let passed = fixed.len() - gone;
+    if passed == 0 {
+        return None;
+    }
+    // The row at a place among the rows kept: each row tried at or ahead
+    // of it moves it one place on.
+    let tried = &tried[..gone];
+    let kept = |among: usize| {
+        let mut place = among;
+        for &row in tried {
+            if row as usize > place {
+                break;
+            }
+            place += 1;
+        }
+        &fixed[place]
+    };
+    let turn = profile.picker.pick_among(set, passed);
+    let mut targets = Targets::new();
+    for step in 0..MAX_TARGETS.min(passed) {
+        targets.push(target_of(kept((turn + step) % passed)));
+    }
+    let mut trace = Trace {
+        profile: index,
+        survivors: Survivors::counted(passed as u32),
+        seed: facts.seed,
+        generation: pool.generation,
+        ..Trace::default()
+    };
+    if !unread {
+        let named = TRACE_TOP.min(passed);
+        for (among, top) in trace.top.iter_mut().enumerate().take(named) {
+            *top = (kept(among).id, 0.0);
+        }
+        trace.top_len = named as u8;
+    }
+    Some(Decision::Pick(Pick {
+        targets,
+        trace,
+        session_verdict: SessionVerdict::None,
+    }))
+}
+
 /// One profile over one side of a pair: the filter half of its run, then
 /// the scoring half. The pair plans run their sides through here; the single
 /// plan runs the same two halves from its own opening ([`run_single`]).
@@ -4487,6 +4591,8 @@ impl Engine {
         #[cfg(feature = "in-process")]
         {
             self.turns_a_set = self.set_turns.contains(&true);
+            self.every_retry_turns = !self.profiles.is_empty()
+                && (0..self.profiles.len()).all(|at| self.turns_at_rest(at));
             for (in_order, profile) in self.picks_in_order.iter_mut().zip(&self.profiles) {
                 *in_order = profile.picker.name() == PICKS_IN_ORDER;
             }
@@ -4749,6 +4855,21 @@ impl Drawn {
     pub(crate) const fn claims(self) -> bool {
         self.claims
     }
+}
+
+/// What the draw of a retry is, as [`Engine::drawn_retried`] found it.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RetryDraw {
+    /// A draw that claims nothing, under a profile that takes the crate's
+    /// own rotation's turns ([`TURNS_ITS_SET`]). It keeps nobody for a
+    /// retry, so it is asked of none: the set of the workers the retry is
+    /// left takes its turn ([`Engine::decide_turned`]) or every record is
+    /// written at once.
+    Turns(Drawn),
+    /// Every other retry: the draw [`Engine::drawn_for`] finds for it over
+    /// the pool's rows, or none.
+    Draws(Option<Drawn>),
 }
 
 /// A record no decision wrote, as a debug build leaves every row before a
@@ -5905,6 +6026,11 @@ pub struct Engine {
     /// Whether any profile's is ([`Self::turns_a_set`]).
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
+    /// Whether every profile answers a retry over a list at rest by its
+    /// set's turn ([`Self::every_retry_turns`]), by the same builder's
+    /// word. No engine built in code says so.
+    #[cfg(feature = "in-process")]
+    every_retry_turns: bool,
     /// Per profile, whether its picker is the crate's own that picks in a
     /// list's order ([`PICKS_IN_ORDER`]), by the same builder's word
     /// ([`Self::picks_in_order`]). No profile's is in an engine built in
@@ -7848,6 +7974,8 @@ impl Engine {
             set_turns,
             #[cfg(feature = "in-process")]
             turns_a_set: false,
+            #[cfg(feature = "in-process")]
+            every_retry_turns: false,
             #[cfg(feature = "in-process")]
             picks_in_order,
             #[cfg(feature = "in-process")]
@@ -9852,6 +9980,118 @@ impl Engine {
         rows: usize,
     ) -> Option<Drawn> {
         self.drawn_as::<false>(facts, pool, rows)
+    }
+
+    /// Whether [`Self::drawn_for`] is asked of a retry over a pool of
+    /// `rows` rows: the two tests of the size its host and that question
+    /// read ahead of the request's binding. A retry names a worker tried,
+    /// so under the floor of every profile's draw ([`DRAW_FROM`]) it is
+    /// asked no draw: its records are written whole and no binding is
+    /// resolved for a draw.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn asks_a_retry(&self, rows: usize) -> bool {
+        !self.asks_standing(rows) && rows >= self.written_least
+    }
+
+    /// Whether a retry of the profile at `at` over a list at rest is its
+    /// set's turn ([`turn_at_rest`]): the profile takes the crate's own
+    /// rotation's turns ([`TURNS_ITS_SET`]), holds no scorer, and its
+    /// filters fold into tests of a row's health and of the workers tried.
+    /// The test of the workers tried must be among them
+    /// ([`RowTests::tests_tried`]): the turn leaves those workers, and a
+    /// profile that does not list that filter keeps them, so its retry is
+    /// the whole pass's.
+    #[cfg(feature = "in-process")]
+    fn turns_at_rest(&self, at: usize) -> bool {
+        self.set_turns[at]
+            && self.profiles[at].scorers.is_empty()
+            && self.row_tests[at].is_some_and(|tests| {
+                tests.tests_tried() && tests.health_or(RowTests::held_by_a_pass(Phase::Single))
+            })
+    }
+
+    /// Whether every profile of the document answers a retry over a list
+    /// at rest by its set's turn ([`Self::turns_at_rest`]), by the word of
+    /// the builder that made the pickers ([`Self::made_by_a_catalog`]).
+    /// The engine's decision of a single request in its host's process
+    /// decides a retry by the records' own form for one under such a
+    /// document alone, so a retry under a profile of another kind runs
+    /// the code it ran. Under the draw's floor the host of the records
+    /// asks [`Self::drawn_retried`] under such a document alone too: there
+    /// a retry's binding is resolved for the turn, and under any other
+    /// document it is resolved once, by the whole pass, as before.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn every_retry_turns(&self) -> bool {
+        self.every_retry_turns
+    }
+
+    /// The draw of a retry of `facts` over a pool of `rows` rows, for the
+    /// host of the records: what [`Self::drawn_for`] finds for these
+    /// facts, resolved once with the pool's size left out.
+    ///
+    /// A draw that claims nothing under a profile that takes the crate's
+    /// own rotation's turns ([`TURNS_ITS_SET`]) keeps nobody for a retry
+    /// at any size of its pool: a retry takes no turn of the pool, and the
+    /// whole pass turns the set of the workers it is left. So that draw is
+    /// asked of no retry ([`RetryDraw::Turns`]). Its host asks the set's
+    /// turn where its list rests ([`Self::decide_turned`]), and else
+    /// writes every record at once and asks [`Self::decide`]. The size is
+    /// left out because that pass is the same one under the draw's floor
+    /// and past it.
+    ///
+    /// Every other retry is answered as [`Self::drawn_for`] answers it
+    /// over `rows` rows ([`RetryDraw::Draws`]): the profile's own floor is
+    /// read here, behind the binding. The host reads the floor of every
+    /// profile first ([`Self::asks_a_retry`]).
+    ///
+    /// Cold and out of line, and the one place a retry's draw is found:
+    /// [`Self::drawn_for`] keeps the one caller it had, and a first
+    /// attempt runs it in line there.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn drawn_retried(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        rows: usize,
+    ) -> RetryDraw {
+        let Some(drawn) = self.drawn_as::<false>(facts, pool, usize::MAX) else {
+            return RetryDraw::Draws(None);
+        };
+        let at = usize::from(drawn.index);
+        if !drawn.claims && self.set_turns[at] {
+            return RetryDraw::Turns(drawn);
+        }
+        let sized = rows >= self.written_from.get(at).copied().unwrap_or(usize::MAX);
+        RetryDraw::Draws(sized.then_some(drawn))
+    }
+
+    /// [`Self::decide`] for a retry the crate's own rotation's draw leaves
+    /// ([`Self::drawn_retried`] said so of these facts: `drawn`), over a
+    /// list its host says rests: every worker of the list publishes its
+    /// routing state available, and the host states no veto, no exclusion
+    /// and no places beside the rows. `fixed` are the pool's rows with no
+    /// live value, in the pool's order. `unread` says that the decision's
+    /// caller reads no best row of its trace.
+    ///
+    /// The decision is the one [`Self::decide`] makes over the same rows
+    /// written whole, target for target and in its trace, and the set of
+    /// the workers the retry is left takes the same one turn
+    /// ([`turn_at_rest`]). No record is written and no worker is read.
+    /// `None` where the whole pass alone answers: the host then writes
+    /// every record and asks [`Self::decide`].
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_turned(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        unread: bool,
+    ) -> Option<Decision> {
+        turn_at_rest(self, drawn.index, facts, pool, fixed, unread)
     }
 
     /// The body of [`Self::drawn_for`], and of [`Self::drawn_by_request`]
