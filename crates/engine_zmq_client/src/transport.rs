@@ -305,6 +305,7 @@ pub async fn connect_handshake(
                         &engine_id,
                         &input_address,
                         &output_address,
+                        &clock,
                     )
                     .await?;
                     engines.insert(engine_id, EngineStartupState::HelloReceived);
@@ -327,6 +328,7 @@ pub async fn connect_handshake(
                         &engine_id,
                         &input_address,
                         &output_address,
+                        &clock,
                     )
                     .await?;
                 }
@@ -419,11 +421,14 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
 }
 
 /// Send an INIT message giving the engine the frontend's data-plane addresses.
+/// The send waits under `clock`, as the handshake's receives do: a send that
+/// cannot end fails the handshake at its startup bound.
 async fn send_init_message(
     handshake_socket: &mut RouterSocket,
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
+    clock: &StartupClock,
 ) -> Result<()> {
     let init_message = HandshakeInitMessage {
         addresses: HandshakeAddresses {
@@ -439,7 +444,9 @@ async fn send_init_message(
 
     let mut message = ZmqMessage::from(engine_id.to_frame());
     message.push_back(Bytes::from(payload));
-    handshake_socket.send(message).await?;
+    clock
+        .wait("INIT send", handshake_socket.send(message))
+        .await??;
     debug!(?engine_id, "sent INIT to engine");
     Ok(())
 }
@@ -762,6 +769,56 @@ mod tests {
             .unwrap();
         let received = out_rx.recv().await.expect("sentinel delivered");
         assert!(matches!(received, Err(Error::EngineCoreDead)));
+    }
+
+    /// The INIT send waits under the startup clock, as the receives do: a
+    /// send that cannot end fails the handshake at the clock's bound.
+    #[tokio::test(start_paused = true)]
+    async fn the_init_send_waits_under_the_startup_clock() {
+        let ns = IpcNamespace::new().unwrap();
+        let (handshake, input, output) = (
+            ns.handshake_endpoint(),
+            ns.input_endpoint(),
+            ns.output_endpoint(),
+        );
+        let engine = async {
+            wait_for_endpoint(&handshake).await.expect("endpoint");
+            let engine_id = EngineId::from_engine_index(0);
+            let mut options = SocketOptions::default();
+            options.peer_identity(PeerIdentity::try_from(engine_id).expect("identity"));
+            let mut engine = DealerSocket::with_options(options);
+            engine.connect(&handshake).await.expect("dial");
+            let hello = ReadyMessage {
+                status: Some("HELLO".to_string()),
+                ..ReadyMessage::default()
+            };
+            let hello = encode_msgpack(&hello).expect("handshake message");
+            // A rounds bound on the engine's greetings: the case ends by the
+            // handshake's clock.
+            for _ in 0..120_000 {
+                let greeting = ZmqMessage::from(hello.clone());
+                engine.send(greeting).await.expect("HELLO");
+            }
+            std::future::pending::<()>().await;
+        };
+        // A bound on the paused clock far beyond the startup budget: a
+        // handshake that outlives it did not end by its own clock.
+        let frontend = tokio::time::timeout(
+            Duration::from_secs(3600),
+            connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
+        );
+        let outcome = tokio::select! {
+            outcome = frontend => outcome.map(|connected| connected.err()),
+            () = engine => panic!("the engine's greetings ended"),
+        };
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(Error::HandshakeTimeout { stage: "INIT send", timeout }))
+                    if timeout == TIMEOUT
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// READY may overlap the HELLO phase: the first engine says HELLO and
