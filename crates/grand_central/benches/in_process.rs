@@ -55,9 +55,10 @@
 //! Under a pair's cell the canary names a copy of each side's profile.
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
-//! those workers. Under the cell `round_robin` one pick among them answers
-//! a plain request of the placing call (`--entry place`). Under any other
-//! cell, and by the host's own entry, the request is made. `0`, the
+//! those workers. Under the cells `round_robin`, `random` and
+//! `passthrough` one pick among them answers a plain request of the
+//! placing call (`--entry place`). Under any other cell, and by the
+//! host's own entry, the request is made. `0`, the
 //! default, lists none, and a run under an `N` over 0 says `N` on its
 //! row. A single
 //! request's cell alone takes the switch. `--labels-at K` has the

@@ -109,8 +109,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Canary, Engine, Issuing, NotAlone, Picker, Place,
-        PoolWord, ShadowRows,
+        release, AloneAsks, AloneProfile, Canary, Engine, Issuing, NotAlone, OwnPicker, Picker,
+        Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -321,8 +321,10 @@ type ShadowWord = (u32, ShadowRows);
 type AloneWord = (AloneProfile, AloneAsks);
 
 /// A labelled place as a list keeps it ([`PoolMembers::labelled`]): its
-/// profile, and the place of the list's cut for its binding's mask.
-type LabelledWord = (AloneProfile, u8);
+/// profile, the place of the list's cut for its binding's mask, and the
+/// kind of its profile's picker, which says how one pick is made among
+/// the cut's workers.
+type LabelledWord = (AloneProfile, u8, OwnPicker);
 
 /// The document's word of the second profile a binding names.
 #[derive(Clone, Copy, Debug)]
@@ -498,9 +500,10 @@ impl PoolMembers {
     }
 
     /// The labelled place of a single request of `model` over this list
-    /// ([`Engine::labelled_for`]): its profile, and the place of its
+    /// ([`Engine::labelled_for`]): its profile, the place of its
     /// binding's mask among the document's masks, which is the place of
-    /// the list's cut for it ([`PoolRecords::cut_at`]). Found once a list,
+    /// the list's cut for it ([`PoolRecords::cut_at`]), and the kind of
+    /// its profile's picker. Found once a list,
     /// for the model of the first request that asks, as [`Self::alone`]
     /// is. Asked under a document that names such a place alone
     /// ([`InForce::picks_labelled`]), behind a short path that named no
@@ -1127,8 +1130,8 @@ impl Loaded<'_, '_> {
 
     /// One pick under `profile` among the workers of `members` at `places`,
     /// a cut of the list, by the cut's own turn: the short path of a place
-    /// whose binding asks nothing but its labels ([`single::labelled`],
-    /// [`PoolMembers::labelled`]).
+    /// whose binding asks nothing but its labels, under the crate's own
+    /// rotation ([`single::labelled`], [`PoolMembers::labelled`]).
     /// `key` names the set of the cut's every row, as the list made it
     /// once.
     ///
@@ -1158,6 +1161,50 @@ impl Loaded<'_, '_> {
             return Some(place);
         }
         self.pick_held(profile, members, places, admits)
+    }
+
+    /// One pick under `profile` among the workers of `members` at `places`,
+    /// a cut of the list, by the picker's own pick over the cut
+    /// ([`Picker::pick_alone`]): the short path of a place whose binding
+    /// asks nothing but its labels, under the crate's own picker that
+    /// picks in a list's order and under one that draws
+    /// ([`single::labelled`], [`OwnPicker`]). The rotation's pick of a cut
+    /// is its turn ([`Self::pick_cut`]), and no other picker is asked
+    /// over a cut.
+    ///
+    /// The picker is handed the cut's size, and each place it asks of is
+    /// read as the worker at that place of the cut: one read, tested by
+    /// `admits`. The picker that picks in order reads the cut in its order
+    /// to the first worker that passes. One that draws reads the workers
+    /// its draws land on, as many draws as it makes of a pool. Neither
+    /// steps a word: the list's own is handed, and stands as it stood.
+    ///
+    /// No pass follows, and `None` leaves the request to be made. Where
+    /// the picker asked every worker of the cut, none of them passes, and
+    /// the made road names the shed. Where its draws all landed on workers
+    /// that do not pass, the whole decision draws among the rows its
+    /// filters keep: the two together are a uniform draw over those
+    /// workers.
+    #[inline]
+    pub(super) fn pick_cut_alone(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        places: &[u32],
+        admits: impl Fn(RoutingState) -> bool,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        let workers = &members.workers;
+        let pool = PoolWord {
+            rows: places.len(),
+            word: &members.rotation.0,
+        };
+        let at = picker.pick_alone(&pool, &mut |at| {
+            let place = places.get(at).map(|&place| place as usize);
+            let worker = place.and_then(|place| workers.get(place));
+            worker.is_some_and(|worker| admits(worker.routing_state()))
+        })?;
+        places.get(at).map(|&place| place as usize)
     }
 
     /// The draws of the assignment `random` over `members`, ahead of a

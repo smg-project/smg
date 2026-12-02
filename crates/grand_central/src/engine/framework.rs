@@ -1031,6 +1031,15 @@ pub trait Picker: Lifecycle + Debug {
     /// request's one turn where it steps the word: a request that draw
     /// leaves ahead of the word takes no turn of the pool. A caller that
     /// runs no decision behind the pick keeps the turn.
+    ///
+    /// The pool handed may be a part of a list: the workers a binding's
+    /// labels leave of it, in the list's order, with the list's own word.
+    /// The engine asks so of the crate's own pickers that step no word of
+    /// a list, by the word of the builder that made them, and of no other
+    /// picker. The crate's own rotation is never asked it over such a
+    /// part: its turn there is its pick among a set
+    /// ([`Picker::pick_among`]). A host's own picker is asked it over a
+    /// whole pool alone.
     fn pick_alone(
         &self,
         pool: &PoolWord<'_>,
@@ -4785,8 +4794,59 @@ const TURNS_ITS_SET: &str = "round-robin";
 /// them in another order. The name is read as the rotation's is
 /// ([`TURNS_ITS_SET`]): only for an engine whose builder says a catalog
 /// made its pickers ([`Engine::made_by_a_catalog`]).
-#[cfg(feature = "in-process")]
 const PICKS_IN_ORDER: &str = "passthrough";
+
+/// The crate's own pickers whose pick over a pool is one uniform draw over
+/// the workers its caller's test keeps ([`Picker::pick_alone`]), by name.
+/// `random` draws so at every place. `best` draws so where no stage of its
+/// profile orders a place's rows: every row ties there, and its pick is
+/// the draw between them. The draw reads a pool's size and no word of the
+/// pool. The names are read as the rotation's is ([`TURNS_ITS_SET`]): only
+/// for an engine whose builder says a catalog made its pickers
+/// ([`Engine::made_by_a_catalog`]).
+const DRAWS_ONE: [&str; 2] = ["best", "random"];
+
+/// Which of the crate's own pickers a profile's picker is, of the three
+/// kinds that pick among a part of a list as among a list: one kind at the
+/// most. The builder that made the pickers says it
+/// ([`Engine::made_by_a_catalog`]), and [`Self::named`] is the one reader
+/// of a picker's name for it. So no two tables of names can say two kinds
+/// of one profile. The call that places a request picks by it among the
+/// workers that carry a binding's labels, where nothing but the labels
+/// stands between a place and one pick (`Engine::labelled_for`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnPicker {
+    /// The rotation ([`TURNS_ITS_SET`]): its pick among a set of workers
+    /// is the next turn of that set's own rotation
+    /// ([`Picker::pick_among`]), which a whole decision that kept the same
+    /// rows turns too.
+    Turns,
+    /// The one that picks in a list's order ([`PICKS_IN_ORDER`]): its pick
+    /// over a part of a list is the part's first worker that its caller's
+    /// test keeps ([`Picker::pick_alone`]), the one a whole decision held
+    /// to the part names.
+    InOrder,
+    /// One that draws ([`DRAWS_ONE`]): its pick over a part of a list is a
+    /// uniform draw over the part's workers that its caller's test keeps
+    /// ([`Picker::pick_alone`]), as a whole decision held to the part
+    /// draws among the rows it keeps.
+    Draws,
+}
+
+impl OwnPicker {
+    /// The kind of the crate's own picker of `name`, and none for any
+    /// other name. Asked of a picker a catalog made, and of no other: a
+    /// host's own picker may answer any name
+    /// ([`Engine::made_by_a_catalog`]).
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            TURNS_ITS_SET => Some(Self::Turns),
+            PICKS_IN_ORDER => Some(Self::InOrder),
+            _ if DRAWS_ONE.contains(&name) => Some(Self::Draws),
+            _ => None,
+        }
+    }
+}
 
 impl Engine {
     /// States that a catalog made this engine's every picker, as the
@@ -4794,12 +4854,18 @@ impl Engine {
     /// crate's own ([`TURNS_ITS_SET`]), and a whole pass that kept every
     /// row of a list its front wrote whole turns the set by the key the
     /// list made once ([`turn_whole`]). So is a picker of the name that
-    /// picks in a list's order ([`PICKS_IN_ORDER`]). An engine built in
-    /// code states nothing: its picker of either name is asked for its
-    /// `pick`, as ever.
+    /// picks in a list's order ([`PICKS_IN_ORDER`]), and one of a name
+    /// that draws ([`DRAWS_ONE`]). Each profile's kind is read once, by
+    /// the one reader of a picker's name ([`OwnPicker::named`]), and the
+    /// rotation's table says its kind again. The order's table is filled
+    /// by its own line, of the one name. An engine built in code states
+    /// nothing: its picker of any of those names is asked for its `pick`,
+    /// as ever.
     pub(crate) fn made_by_a_catalog(&mut self) {
-        for (turns, profile) in self.set_turns.iter_mut().zip(&self.profiles) {
-            *turns = profile.picker.name() == TURNS_ITS_SET;
+        let tables = self.own_pickers.iter_mut().zip(self.set_turns.iter_mut());
+        for ((own, turns), profile) in tables.zip(&self.profiles) {
+            *own = OwnPicker::named(profile.picker.name());
+            *turns = *own == Some(OwnPicker::Turns);
         }
         #[cfg(feature = "in-process")]
         {
@@ -4810,6 +4876,17 @@ impl Engine {
                 *in_order = profile.picker.name() == PICKS_IN_ORDER;
             }
         }
+    }
+
+    /// Which of the crate's own pickers that pick among a part of a list
+    /// the picker of the profile at `position` is, by its builder's word
+    /// ([`Self::made_by_a_catalog`]): the one word a labelled place reads.
+    /// None for a position past this document's profiles, and for every
+    /// profile of an engine built in code.
+    #[inline]
+    pub(crate) fn own_picker(&self, position: u16) -> Option<OwnPicker> {
+        let own = self.own_pickers.get(usize::from(position));
+        own.copied().flatten()
     }
 
     /// Whether the picker of the profile at `position` is the crate's own
@@ -6230,6 +6307,18 @@ pub struct Engine {
     /// ([`keep_folded`]), and a pair's side the rows of its classes
     /// ([`keep_side_folded`]).
     row_tests: Vec<Option<RowTests>>,
+    /// Per profile, which of the crate's own pickers that pick among a
+    /// part of a list its picker is ([`OwnPicker`]), by the word of the
+    /// builder that made the pickers ([`Self::made_by_a_catalog`]): one
+    /// kind at the most. A labelled place reads this one word
+    /// ([`Self::own_picker`]). No profile's is in an engine built in code.
+    own_pickers: Box<[Option<OwnPicker>]>,
+    /// Each mask a binding is held to ([`Self::hold_to_labels`]), once and
+    /// ascending, kept as the validator holds each binding. A list reads
+    /// the order of its cuts here ([`Self::label_masks`]), and a labelled
+    /// place its mask's place by one search ([`Self::mask_place`]).
+    #[cfg(feature = "in-process")]
+    held_masks: Vec<u64>,
     /// Per profile, whether its picker is the crate's own rotation
     /// ([`TURNS_ITS_SET`]), by the word of the builder that made the
     /// pickers ([`Self::made_by_a_catalog`]): a whole pass that kept every
@@ -7841,6 +7930,7 @@ impl Engine {
         // No profile's until the builder that made the pickers says whose
         // they are ([`Self::made_by_a_catalog`]): a picker handed in here
         // may be a host's, whatever name it answers.
+        let own_pickers: Box<[Option<OwnPicker>]> = profiles.iter().map(|_| None).collect();
         let set_turns: Box<[bool]> = profiles.iter().map(|_| false).collect();
         #[cfg(feature = "in-process")]
         let picks_in_order = set_turns.clone();
@@ -8184,6 +8274,9 @@ impl Engine {
             profile_needs,
             named_by,
             row_tests,
+            own_pickers,
+            #[cfg(feature = "in-process")]
+            held_masks: Vec::new(),
             set_turns,
             #[cfg(feature = "in-process")]
             turns_a_set: false,

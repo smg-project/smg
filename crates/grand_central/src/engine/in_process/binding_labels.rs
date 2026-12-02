@@ -14,12 +14,15 @@
 //! those workers, by the rule of a request held to places.
 //!
 //! One place is decided ahead of a request's making, for a request the
-//! engine's own call states. A binding that asks nothing but its labels,
-//! under the crate's own rotation, takes the next turn of the list's cut
-//! (`single::labelled`): the rotation a whole decision held to those
-//! workers turns where it keeps them all. The pick keeps no record: under
-//! a document that keeps a sample or takes a word on a lease the request
-//! is made. A host's own maker makes its request too, as before.
+//! engine's own call states: that of a binding that asks nothing but its
+//! labels, under one of the crate's own pickers that pick among a part of
+//! a list (`single::labelled`). Under the rotation it takes the next turn
+//! of the list's cut: the rotation a whole decision held to those workers
+//! turns where it keeps them all. Under the picker that picks in a list's
+//! order it takes the cut's first worker that is eligible, and under one
+//! that draws a draw among the eligible ones. The pick keeps no record:
+//! under a document that keeps a sample or takes a word on a lease the
+//! request is made. A host's own maker makes its request too, as before.
 //!
 //! The places are the list's own cut: the positions of the rows that carry
 //! a mask are made once a list, beside its records

@@ -216,10 +216,18 @@ binding takes the requests its other fields take. The engine over worker lists h
 the workers whose rows carry every label, as places of the request (`Constraints::places`), behind
 the one call the function that decides a made single request makes and ahead of every way that
 decision runs (`engine/in_process/binding_labels.rs`). Such a request is made, but for one
-place. A binding that asks nothing but its labels, under the crate's own rotation, is decided by
-one pick where the call that places a request states it (`InProcess::place`): the next turn of
-the list's cut, a rotation that a whole decision held to those workers turns too while it keeps
-them all. A turn that lands on a worker out of service is left to a pass over the cut. The pick
+place. A binding that asks nothing but its labels is decided by one pick where the call that
+places a request states it (`InProcess::place`), under four of the crate's own pickers. Under
+round robin the pick is the next turn of the list's cut, a rotation that a whole decision held
+to those workers turns too while it keeps them all. A turn that lands on a worker out of
+service is left to a pass over the cut. Under `passthrough` the pick is the cut's first worker
+that is eligible, the one a whole decision held to the cut names. Under `random`, and under
+`best` where no scorer orders the rows, it is a draw among the cut's workers, eight draws at
+the most: a uniform draw over the eligible ones, as that whole decision draws. The pick draws
+from the calling thread's own sequence and the decision from the request's seed, and a pick
+names no alternate. A pick whose draws all land on workers out of service leaves the request
+to be made. The builder that made the pickers says which kind a profile's picker is, in one
+word (`OwnPicker`): a host's own picker of any name is never asked over a cut. The pick
 keeps no record, so a document that keeps a sample or takes a word on a lease has the request
 made. A host's own maker makes its request too, as before, and so does the standalone service,
 which decides each frame whole. A list asks the labels' word of a request where a binding its

@@ -2570,12 +2570,23 @@ const fn shed_under_admits() -> Unplaced {
 /// under a document that keeps a sample or takes a word on a lease, whose
 /// record of the pick stands, and for a call that holds places already. In
 /// line: a pick refused under another picker pays this test and no call.
+///
+/// A pick among the workers that carry a binding's labels is not asked
+/// on: the walk reads the list in its order and no label, so it would
+/// pass on to a worker the labels leave out. The call goes on as before
+/// for it, held to the rule's workers, and its next decision meets them
+/// with the labels. A model's pick is such a pick where the binding that
+/// takes its requests lists a label
+/// ([`Engine::holds_labels_for`](crate::engine::framework::Engine::holds_labels_for)),
+/// one read under a document that lists none.
 #[inline]
-fn asks_on(engine: Loaded<'static, '_>, pick: AlonePick, call: &Call) -> bool {
+fn asks_on(engine: Loaded<'static, '_>, model: &str, pick: AlonePick, call: &Call) -> bool {
     let document = engine.document;
-    document.spec.engine().picks_in_order(pick.profile)
+    let rules = document.spec.engine();
+    rules.picks_in_order(pick.profile)
         && !document.leases_or_samples
         && call.admitted.is_none()
+        && !rules.holds_labels_for(model, Phase::Single)
 }
 
 /// Behind a pick its route's rule refused ([`ask`]), where the rule is
@@ -3311,7 +3322,7 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
                 // next decision would name it. The request's key is read
                 // ahead of it: the walk writes in the call.
                 let on = match list {
-                    Some(list) if asks_on(engine, pick, call) => {
+                    Some(list) if asks_on(engine, request.model, pick, call) => {
                         let key = made.key();
                         asked_on(request, list, pick, call)?.map(|next| (next, key))
                     }
