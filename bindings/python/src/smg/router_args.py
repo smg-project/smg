@@ -2302,8 +2302,8 @@ class RouterArgs:
             action="store_true",
             default=False,
             help=(
-                "Report worker-reported token usage by authenticated tenant on HTTP"
-                " workers (smg_tenant_tokens_total and"
+                "Report worker-reported token usage by authenticated tenant on regular"
+                " HTTP workers (smg_tenant_tokens_total and"
                 " smg_tenant_token_usage_outcomes_total). Only configured"
                 " tenant_api_keys tenants are labelled."
             ),
