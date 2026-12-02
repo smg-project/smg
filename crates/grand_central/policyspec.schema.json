@@ -830,7 +830,7 @@
           "minimum": 0
         },
         "uncached_credit": {
-          "description": "Credit a hit with its uncached remainder only (default false).",
+          "description": "Count a send to a worker that holds the request's head at the\nprompt it has left to prefill (default false). The profile's tally\nof sends counts the send's tokens less the tokens its decision says\nthe worker holds, never under the mean prefill of the profile's\n`least-load` and never over the whole prompt. A decode's send, a\nsend that states no size and a send whose decision states no\nholding count whole.",
           "type": [
             "boolean",
             "null"

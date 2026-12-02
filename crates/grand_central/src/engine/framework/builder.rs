@@ -116,6 +116,7 @@ impl Engine {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         engine.max_report_age_ms = build.max_report_age_ms;
         engine.sent_credits = build.sent_credits;
+        engine.count_sends();
         engine.made_by_a_catalog();
         #[cfg(feature = "in-process")]
         {

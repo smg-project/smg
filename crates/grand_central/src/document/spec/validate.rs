@@ -404,7 +404,8 @@ fn side(glob: &str) -> Option<(usize, usize)> {
 
 /// The first thing this build lacks on the validator's walk (profiles in
 /// name order, then bindings in their order), kept until the whole
-/// document's shape has been read: a shape error outranks it.
+/// document's shape has been read: a shape error outranks it. The uncached
+/// credit beside a hash index is noted ahead of the walk.
 #[derive(Default)]
 struct Deferred(Option<SpecError>);
 
@@ -1481,6 +1482,22 @@ impl PolicySpec {
         Ok(engine)
     }
 
+    /// The refusal of a document that writes the uncached credit where
+    /// the build cannot serve it: not in this build, at the first
+    /// `prefix-affinity` entry that writes the word, in the profiles' name
+    /// order. It is the answer a document whose one fault was the word was
+    /// given before the credit was built, word for word. The validator
+    /// gives it beside a hash index, ahead of every other note of its
+    /// walk. A served controller's own pass gives it wherever the word
+    /// stands, behind the stock pass. `None`: no profile writes the word.
+    pub(crate) fn credit_refusal(&self) -> Option<SpecError> {
+        let at = |(name, p)| Some((name, profile::credited_at(p)?));
+        let (name, entry): (&String, usize) = self.profiles.iter().find_map(at)?;
+        let what = "the prefix-affinity uncached credit";
+        let path = format!("profiles.{name}.score[{entry}].prefix-affinity");
+        Some(SpecError::NotInBuild { path, what })
+    }
+
     /// [`PolicySpec::validate_in`], and beside the engine how deep its
     /// stages read a request's block hashes and the document's signals,
     /// resolved.
@@ -1517,6 +1534,14 @@ impl PolicySpec {
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
+        // A single request under a hash index may be decided inside a
+        // placement map its host lends, and a pick made there states no
+        // share: a count that credits a remainder would take each such
+        // send whole, where the classic policy credits a holder of the
+        // map its boundary. So beside a hash index the credit is not in
+        // this build ([`Self::credit_refusal`]).
+        let hashed = (self.index.values()).any(|index| index.kind == IndexKind::Hash);
+        deferred.0 = self.credit_refusal().filter(|_| hashed);
         let mut depth = HashDepths::default();
         // What no stage declares: the sessions rules' counts and the view's
         // headers. The engine folds every profile's stages in.
@@ -1551,46 +1576,39 @@ impl PolicySpec {
         // binding matches by a fact of the request.
         let mut holders = 0_u32;
         for (name, profile) in &self.profiles {
-            let built = check_profile(
-                name,
-                profile,
-                &self.view,
-                from,
-                &mut deferred,
-                &mut depth,
-                |settings| build.sent_under(settings),
-            )?;
-            if let Some((built, by_key, asked)) = built {
-                // A host states a request's place on a lent ring by what it
-                // asks of the request's model alone: beside a binding that
-                // matches by a fact of the request, no profile that reads a
-                // ring is in this build. A host keeps one table of a list's
-                // holders, read by one profile's cap, record and ruling: such
-                // a document holds one profile that reads who holds a
-                // prompt, bound or not, and the second in the names' order
-                // is refused.
-                let reads = built.needs();
-                if matches_requests && reads.ring {
-                    deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
-                } else if matches_requests && reads.affinity {
-                    holders += 1;
-                    if holders > 1 {
-                        let path = format!("profiles.{name}");
-                        deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
-                    }
+            let (built, by_key, asked) =
+                check_profile(name, profile, &self.view, from, &mut depth, |settings| {
+                    build.sent_under(settings)
+                })?;
+            // A host states a request's place on a lent ring by what it
+            // asks of the request's model alone: beside a binding that
+            // matches by a fact of the request, no profile that reads a
+            // ring is in this build. A host keeps one table of a list's
+            // holders, read by one profile's cap, record and ruling: such
+            // a document holds one profile that reads who holds a
+            // prompt, bound or not, and the second in the names' order
+            // is refused.
+            let reads = built.needs();
+            if matches_requests && reads.ring {
+                deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
+            } else if matches_requests && reads.affinity {
+                holders += 1;
+                if holders > 1 {
+                    let path = format!("profiles.{name}");
+                    deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
                 }
-                if built.picker.by_assignment() {
-                    by_assignment.push(name.as_str());
-                }
-                if by_key {
-                    keyed.push(build.len());
-                }
-                let within = accounting_of(profile);
-                if within != 0 {
-                    accounted.push((build.len(), within));
-                }
-                build.push(built, asked);
             }
+            if built.picker.by_assignment() {
+                by_assignment.push(name.as_str());
+            }
+            if by_key {
+                keyed.push(build.len());
+            }
+            let within = accounting_of(profile);
+            if within != 0 {
+                accounted.push((build.len(), within));
+            }
+            build.push(built, asked);
         }
         // A binding addresses its profile by position in the built vector,
         // which holds every document profile once the deferred check below

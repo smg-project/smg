@@ -387,12 +387,12 @@ them:
   that size, and the document binds both families. A gateway lends its ring, and leaves no
   family out for a ring's sake.
 - In the encode mode of many routers, the controller's check refuses the document of both
-  families, whatever it refuses. One such main policy sets what the build does not run. Under a
-  host that lends no ring another places by a prefix ring the view carries no block for: its
-  depth, or any cache boundary of the view, holds no whole block of the view's size or more
-  blocks than a request carries. The mode's own document is checked where it is applied, and its
-  refusal still ends a start: sides that state no policy run the main one, except an encode
-  side, which is placed by consistent hashing.
+  families, whatever it refuses. One such main policy sets what the build does not run: the
+  uncached credit beside a hash index. Under a host that lends no ring another places by a
+  prefix ring the view carries no block for: its depth, or any cache boundary of the view,
+  holds no whole block of the view's size or more blocks than a request carries. The mode's own
+  document is checked where it is applied, and its refusal still ends a start: sides that state
+  no policy run the main one, except an encode side, which is placed by consistent hashing.
 
 A request of the family left out is then refused: the token count in a gateway of one router,
 each single request in a gateway of many routers.

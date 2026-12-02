@@ -483,3 +483,73 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
     );
     assert!(bare.1, "the side of no lease hands an empty handle");
 }
+
+/// The `cache_aware` preset over a tree index, under a host that lends its
+/// token tree. Where `credits`, its `prefix-affinity` writes the uncached
+/// credit, so the profile's count of sends credits a send's remainder.
+fn cache_aware(credits: bool) -> &'static InProcess {
+    use crate::{document::spec::ScoreSpec, engine::in_process::single::tests::lending};
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = credits.then_some(true);
+        }
+    }
+    let spec = AppliedSpec::validate(&document);
+    hosted(lending(spec.expect("the document validates")).0)
+}
+
+/// A count that credits a send's remainder loses nothing to the placements
+/// that owe a send under no lease. The uncached credit is a word of a
+/// profile's `prefix-affinity`, and that stage reads the request: a
+/// request of the profile is made, and its pick keeps its lease, under a
+/// document whose sends alone are counted too. So the placing call's send
+/// of a prompt its worker holds whole counts the mean prefill of the
+/// profile's `least-load`, by the lease's dispatch, where it counts the
+/// whole prompt with the word unset. The document says the same of its
+/// sends with the credit and without: a request decided with none made
+/// states no holding, and is issued no lease under either.
+#[test]
+fn a_send_under_the_uncached_credit_keeps_its_lease_and_counts_what_is_left() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::stages::DEFAULT_MEAN_PREFILL_TOKENS;
+    const PROMPT: u32 = 4_096;
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let left = [
+        (false, u64::from(PROMPT)),
+        (true, u64::from(DEFAULT_MEAN_PREFILL_TOKENS)),
+    ];
+    for (credits, second) in left {
+        let engine = cache_aware(credits);
+        let owes = engine.loaded().document.owes_sends_alone;
+        assert!(
+            owes,
+            "credits {credits}: a count alone takes a lease's word"
+        );
+        let word = word_under(engine);
+        assert_ne!(word, Some(AloneAsks::Bare), "its requests are made");
+        let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
+        let before = ids();
+        let members = PublishedList::new(pool(2));
+        let entry = Entry::of(&tokens);
+        let request = stating(&members, &entry, None);
+        let send = || {
+            let mut placement = engine.place(&request).expect("a placement");
+            placement.sent(Side::Single);
+            placement.id()
+        };
+        // The prompt's first send is a miss, and counts whole.
+        let holder = send();
+        let whole = counted(engine, holder).0[1];
+        assert_eq!(whole, u64::from(PROMPT), "credits {credits}");
+        // Its second names the holder: the pick states the tree's match.
+        assert_eq!(send(), holder, "the prompt goes back to its worker");
+        let sent = counted(engine, holder).0[1] - whole;
+        assert_eq!(sent, second, "credits {credits}: the second send");
+        // A thread takes its ids a run at once: the counter moved.
+        assert!(ids() > before, "credits {credits}: its picks are leased");
+    }
+}

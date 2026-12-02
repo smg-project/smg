@@ -1699,6 +1699,85 @@ fn a_count_of_sends_takes_a_sides_dispatch_by_the_sides_own_word() {
     }
 }
 
+/// Under a prefill profile that writes the uncached credit, a count of
+/// sends takes a pair's prefill dispatch at what its worker has left to
+/// prefill: the tokens the lease states less the share of them the
+/// pair's decision says the worker holds. It takes the pair's decode
+/// dispatch whole, as a decode worker prefills nothing. The decode
+/// profile writes no such word, so its count is another one, and it
+/// takes both dispatches whole.
+#[test]
+fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole() {
+    use crate::{
+        document::spec::{ScoreSpec, ScoreStage},
+        engine::decision::{Overlap, OverlapSource},
+    };
+    const PROMPT: u32 = 4_096;
+    let document = PolicySpec::pair_presets("cache_aware", "least_load");
+    let mut document = document.expect("the pair presets");
+    let prefill = document.profiles.get_mut("prefill");
+    for stage in &mut prefill.expect("the prefill profile").score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = Some(true);
+        }
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let engine = spec.engine();
+    // The pair's decision states that its prefill holds half the prompt.
+    let mut decision = placed(None, None);
+    let Decision::Pick(pick) = &mut decision else {
+        panic!("the pair's pick");
+    };
+    pick.targets.state(Overlap {
+        blocks: 128,
+        of: 256,
+        source: OverlapSource::Index,
+        margin_held: false,
+    });
+    let stated = RequestFacts {
+        prompt_tokens: PROMPT,
+        ..facts()
+    };
+    let sides = first_sides(&stated, &decision, LeaseId(9));
+    let (lease, _, session) = sides.expect("a pair's lease");
+    assert_eq!(lease.tokens, PROMPT);
+    let taken = first_target(&decision);
+    let held = HeldDecision {
+        decision: &decision,
+        lease: &lease,
+        index: 0,
+        target: &taken,
+        decode: HeldDecode {
+            session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    tell(engine, &held, dispatched(Side::Prefill, 0));
+    tell(engine, &held, dispatched(Side::Decode, 0));
+    // The tokens each count reads of a worker: the count that credits a
+    // remainder first, then the count that counts every send whole.
+    let counted = |worker: u64| {
+        let row = Candidate {
+            id: WorkerId(worker),
+            ..Default::default()
+        };
+        let facts = RequestFacts::default();
+        let counts = engine.sent_credits.iter();
+        let mut read: Vec<(bool, u64)> = counts
+            .map(|count| (!count.credits_remainder(), count.read(&facts, &row).tokens))
+            .collect();
+        read.sort_unstable();
+        read
+    };
+    let (half, whole) = (u64::from(PROMPT / 2), u64::from(PROMPT));
+    assert_eq!(counted(1), [(false, half), (true, whole)], "the prefill");
+    assert_eq!(counted(101), [(false, whole), (true, whole)], "the decode");
+}
+
 /// A picker that picks as [`Best`] and panics at the issue of the side
 /// it names.
 #[derive(Debug)]

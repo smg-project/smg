@@ -389,6 +389,19 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware_held` cell under the uncached credit. A turn's pick
+    // states what its worker holds of the prompt, and the profile's count
+    // of sends takes the turn's dispatch at what is left to prefill.
+    Cell {
+        name: "cache_aware_held_credited",
+        document: credited,
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The cache-aware preset over one prompt at every turn, under a tree
     // index and a host that lends no tree and keeps no index. A turn is
     // named no holder, asked by the one call (`--entry place`) or with its
@@ -1084,6 +1097,22 @@ fn accounted() -> PolicySpec {
     let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
     assert_eq!(*slot, plain, "the preset's second scorer");
     *slot = stage(r#"{"prefix-affinity":{"weight":4,"accounting_ttl_ms":60000}}"#);
+    document
+}
+
+/// The `cache_aware_held_credited` cell's document: the `cache_aware`
+/// preset whose `prefix-affinity` stage writes the uncached credit.
+fn credited() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the word
+    // joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(r#"{"prefix-affinity":{"weight":4,"spill":{"uncached_credit":true}}}"#);
     document
 }
 

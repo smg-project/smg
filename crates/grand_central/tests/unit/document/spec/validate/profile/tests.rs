@@ -32,7 +32,7 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     .expect("a built-in scorer") else {
         panic!("a typed scorer");
     };
-    let Resolved::Built(scorer) = scorer_of(
+    let scorer = scorer_of(
         &stage,
         Gates::of(None, None, None),
         &spec.view.boundaries,
@@ -40,9 +40,7 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
         || panic!("no term reads sends"),
         &At::new("profiles.p.score[0].least-cost"),
     )
-    .expect("valid parameters") else {
-        panic!("least-cost is built");
-    };
+    .expect("valid parameters");
     assert_eq!(scorer.name(), "least-cost");
     assert!(scorer.row_wise());
     assert!(!scorer.front_wise());
@@ -109,7 +107,7 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
         .expect("a built-in scorer") else {
             panic!("a typed scorer");
         };
-        let Resolved::Built(scorer) = scorer_of(
+        let scorer = scorer_of(
             &stage,
             Gates::of(None, None, None),
             &spec.view.boundaries,
@@ -117,9 +115,7 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
             || panic!("resident-work reads no sends"),
             &At::new("profiles.p.score[0].resident-work"),
         )
-        .expect("valid parameters") else {
-            panic!("resident-work is built");
-        };
+        .expect("valid parameters");
         let scores = |rows: &[Candidate]| {
             let mut out = [0.0; 3];
             scorer.score(&facts, rows, &[0, 1, 2], &mut out);
@@ -174,7 +170,7 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     .expect("a built-in scorer") else {
         panic!("a typed scorer");
     };
-    let Resolved::Built(scorer) = scorer_of(
+    let scorer = scorer_of(
         &stage,
         Gates::of(None, None, None),
         &[256, 1_024, 4_096],
@@ -182,9 +178,7 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
         || panic!("the ring reads no sends"),
         &At::new("profiles.p.score[0].consistent-hash"),
     )
-    .expect("valid parameters") else {
-        panic!("the ring is built");
-    };
+    .expect("valid parameters");
     let rule = scorer.places_by_heads().expect("a ring keyed by a prefix");
     assert_eq!(
         (rule.depth, rule.boundaries),

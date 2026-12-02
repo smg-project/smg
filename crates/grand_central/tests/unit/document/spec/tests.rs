@@ -1302,22 +1302,39 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
         .expect("a sum in the normal range");
 }
 
-/// A profile with a stage this build does not carry is judged by the
-/// weights the build does carry only where a part decides for the
-/// whole. A part with no finite reciprocal defers with the profile:
-/// the stage left out may bring the sum into range. An infinite part
-/// is refused: no weight left out can bring it back.
+/// The uncached credit beside a hash index is not in this build, and is
+/// refused as a document whose one fault was the credit was refused before
+/// the credit was built: by the same kind and the same words, at the stage
+/// that writes it. A single request under a hash index may be decided
+/// inside a placement map its host lends, and a pick made there states no
+/// share, so the count would take each such send whole. The classic policy
+/// credits a holder of its map the boundary it holds (`select_worker_hash`,
+/// model_gateway/src/policies/cache_aware.rs). Under a tree index the same
+/// profile validates, and so does a hash index beside a profile that
+/// writes no credit.
 #[test]
-fn a_deferred_profile_is_refused_for_an_infinite_part_of_its_weights_alone() {
-    let deferred = r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#;
-    let small = format!(r#"{{"least-load":{{"weight":1e-40}}}},{deferred}"#);
-    let (path, what) = not_in_build(&spec_with_score(&small));
-    assert_eq!(path, "profiles.p.score[1].prefix-affinity");
-    assert!(what.contains("prefix-affinity"), "{what}");
-    let large = format!(
-        r#"{{"least-load":{{"weight":3e38}}}},{{"least-requests":{{"weight":3e38}}}},{deferred}"#
+fn the_uncached_credit_beside_a_hash_index_is_refused_as_not_in_this_build() {
+    let with = |index: &str, spill: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"boundaries":[512,2048]}},"index":{index},"profiles":{{"p":{{"score":["least-load",{{"prefix-affinity":{{"spill":{spill}}}}}],"pick":"best"}}}}}}"#
+        ))
+    };
+    let (hash, credit) = (
+        r#"{"chat-*":{"kind":"hash"}}"#,
+        r#"{"uncached_credit":true}"#,
     );
-    assert_eq!(bad_field(&spec_with_score(&large)), "profiles.p.score");
+    assert_eq!(
+        not_in_build(&with(hash, credit)),
+        (
+            "profiles.p.score[1].prefix-affinity".to_string(),
+            "the prefix-affinity uncached credit"
+        )
+    );
+    assert!(with(r#"{"chat-*":{}}"#, credit).validate().is_ok());
+    assert!(with("{}", credit).validate().is_ok());
+    let unset = r#"{"uncached_credit":false}"#;
+    assert!(with(hash, unset).validate().is_ok());
+    assert!(with(hash, "{}").validate().is_ok());
 }
 
 #[test]
@@ -1837,18 +1854,10 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
         r#"{"prefix-affinity":{"accounting_ttl_ms":200,"source":"predictor"}}"#,
         r#"{"prefix-affinity":{"accounting_ttl_ms":200,"decay":0.9,"temperature":0.05}}"#,
+        r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
-    }
-    let with_params = [(
-        r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
-        "prefix-affinity",
-    )];
-    for (score, name) in with_params {
-        let (path, what) = not_in_build(&spec_with_score(score));
-        assert_eq!(path, format!("profiles.p.score[0].{name}"), "{score}");
-        assert!(what.contains(name), "{what}");
     }
     // The resident-work scorer is in the build with its parameter, and
     // reads the load reports.
