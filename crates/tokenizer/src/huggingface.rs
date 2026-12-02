@@ -1731,6 +1731,22 @@ impl HuggingFaceTokenizer {
         false
     }
 
+    /// Whether a window with no text emitted from it is empty, or ends in a
+    /// replacement character for certain: the last of its ids that adds
+    /// text ends every window in one
+    /// ([`Self::ends_window_in_replacement`]). Each skipped id at the end of
+    /// the window is asked once by the first such token behind it.
+    fn window_held(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> bool {
+        let last = ids
+            .iter()
+            .rev()
+            .find(|&&id| !self.skipped_in_window(id, skip_special_tokens));
+        match last {
+            Some(&id) => self.ends_window_in_replacement(id, skip_special_tokens),
+            None => ids.is_empty(),
+        }
+    }
+
     /// The window's end through a decoder chain that contains ByteLevel: the
     /// same chain as `decode`, except that its incomplete final bytes are
     /// removed before their lossy conversion. Other decoder kinds use the
@@ -2734,8 +2750,12 @@ impl HuggingFaceTokenizer {
                 // then, held now. With text emitted from the window the full
                 // step does nothing but take the id, which it takes here
                 // without the two renders: a run of such ids costs each its
-                // push, not the window so far.
-                if !prefix.is_empty() {
+                // push, not the window so far. With no text emitted, a prefix
+                // index below the window's length says the last step took an
+                // id and released nothing: the window is held, or renders
+                // nothing, and the full step would do no more than lay that
+                // empty prefix again, which the next full step does.
+                if !prefix.is_empty() || *prefix_index < ids.len() {
                     ids.push(id);
                     return Ok(DecodeStep::default());
                 }
@@ -2745,9 +2765,9 @@ impl HuggingFaceTokenizer {
                     return Ok(DecodeStep::default());
                 }
             }
-            if !prefix.is_empty()
-                && self.ends_window_in_replacement(id, skip_special_tokens)
+            if self.ends_window_in_replacement(id, skip_special_tokens)
                 && !step_renders_every_token()
+                && (!prefix.is_empty() || self.window_held(ids, skip_special_tokens))
             {
                 // The token's own text ends in a replacement character, or
                 // it is a byte no character ends with (its run cannot be
@@ -2755,7 +2775,10 @@ impl HuggingFaceTokenizer {
                 // renders the window, holds it as a possibly incomplete
                 // character and returns with the id taken and nothing else
                 // changed. Taken here without the render, a run of such
-                // tokens costs each its push, not the window so far.
+                // tokens costs each its push, not the window so far. With
+                // no text emitted the step would first lay the prefix, so
+                // the id is taken only behind a window that is held for
+                // certain ([`Self::window_held`]).
                 ids.push(id);
                 return Ok(DecodeStep::default());
             }

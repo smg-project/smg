@@ -44,16 +44,34 @@ pub struct Sequence {
     /// Steps and finishes whose decode no longer started with the emitted text
     /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
     prefix_mismatches: u32,
+    /// What a stream behind a context keeps of that context
+    /// ([`Self::behind_context`]); a plain sequence carries none and steps
+    /// behind one test of this field.
+    behind: Option<Box<Behind>>,
+}
+
+/// The state of a [`Sequence`] behind the context of a stream, where the
+/// text of that context ends in a replacement character or leaves ids
+/// pending.
+#[derive(Default)]
+struct Behind {
     /// The replacement characters the context of a stream rendered for the
-    /// ids its window keeps pending ([`Self::behind_context`]): text sent
+    /// ids its window keeps pending ([`Sequence::behind_context`]): text sent
     /// already, taken off the first text the steps or the end release.
     held: String,
-    /// The ids [`Self::held`] stands for and the first ids stepped behind
+    /// The ids [`Behind::held`] stands for and the first ids stepped behind
     /// them that render text, [`OPEN_IDS`] at most: they tell a character
     /// those ids completed from a replacement character sent already.
     open: Vec<TokenIdType>,
     /// How many ids of [`Self::open`] the context left pending.
     pending: usize,
+    /// The ids stepped behind a context whose text ends in a replacement
+    /// character, until the stream sends text: a stream that ends before it
+    /// sent any reads them alone ([`Sequence::finish`]).
+    own: Option<Vec<TokenIdType>>,
+    /// The text of those ids while it ends in a replacement character: kept
+    /// back until text follows that ends otherwise ([`keep_back`]).
+    waiting: String,
 }
 
 /// How many ids behind the pending ones are kept to read whether they
@@ -109,9 +127,7 @@ impl Sequence {
             total_tokens: 0,
             prefix_index: 0,
             cached_prefix: String::new(),
-            held: String::new(),
-            open: Vec::new(),
-            pending: 0,
+            behind: None,
             skip_special_tokens,
         }
     }
@@ -170,9 +186,7 @@ impl Sequence {
             total_tokens: len,
             prefix_index: len,
             cached_prefix: String::new(),
-            held: String::new(),
-            open: Vec::new(),
-            pending: 0,
+            behind: None,
             skip_special_tokens,
         };
         (sequence, settled)
@@ -202,7 +216,15 @@ impl Sequence {
             return sequence;
         };
         match sequence.incremental.take() {
-            None => sequence.lay_prefix(sent),
+            None => {
+                if sent.ends_with('\u{FFFD}') {
+                    sequence.behind = Some(Box::new(Behind {
+                        own: Some(Vec::new()),
+                        ..Behind::default()
+                    }));
+                }
+                sequence.lay_prefix(sent);
+            }
             // The backend's own decoder stands behind the context; the text
             // of what it still keeps back of the context is sent as well.
             Some(decoder) => {
@@ -211,6 +233,10 @@ impl Sequence {
                     Some(kept) => Box::new(BehindContext {
                         decoder,
                         sent: kept.to_owned(),
+                        own: Some(Vec::new()),
+                        waiting: String::new(),
+                        tokenizer: Arc::clone(&sequence.tokenizer),
+                        skip_special_tokens,
                     }),
                     None => decoder,
                 };
@@ -226,7 +252,7 @@ impl Sequence {
     /// ahead of them, as the step's own tokens leave an open character: an
     /// id that completes it streams the character, and bytes that cannot
     /// become valid are lost where the step finds them lost behind its own
-    /// tokens. Their replacement characters are text sent ([`Self::held`]).
+    /// tokens. Their replacement characters are text sent ([`Behind::held`]).
     /// Whole byte-token characters at the head of such ids leave the window:
     /// a run of byte tokens decodes as one, so they would be sent again
     /// with the character a later byte completes behind them. Every other
@@ -236,9 +262,10 @@ impl Sequence {
             self.cached_prefix = sent;
             return;
         };
-        self.held = "\u{FFFD}".repeat(held);
-        self.open = self.token_ids[open..].to_vec();
-        self.pending = self.open.len();
+        let behind = self.behind.get_or_insert_default();
+        behind.held = "\u{FFFD}".repeat(held);
+        behind.open = self.token_ids[open..].to_vec();
+        behind.pending = behind.open.len();
         self.token_ids.drain(start..open);
         self.prefix_index = start;
         self.cached_prefix = ahead;
@@ -289,43 +316,83 @@ impl Sequence {
     /// Keeps `token_id` with the pending ids while fewer than [`OPEN_IDS`]
     /// ids that render text stand behind them.
     fn note_open(&mut self, token_id: TokenIdType) {
-        if self.open.len() < self.pending + OPEN_IDS
+        let Some(behind) = self.behind.as_deref_mut() else {
+            return;
+        };
+        if behind.open.len() < behind.pending + OPEN_IDS
             && self
                 .tokenizer
                 .decode(&[token_id], self.skip_special_tokens)
                 .is_ok_and(|text| !text.is_empty())
         {
-            self.open.push(token_id);
+            behind.open.push(token_id);
         }
     }
 
-    /// Takes [`Self::held`] off `text[from..]`, the first text released
-    /// behind the pending ids, where those ids are lost. Where they completed
-    /// a character, a literal replacement character among them, the text
-    /// holds that character whole and nothing is taken off.
+    /// Takes [`Behind::held`] off `text[from..]`, the first text released
+    /// behind the pending ids, as far as the two agree: the replacement
+    /// characters of pending ids that are lost. A literal replacement
+    /// character the pending ids completed with the ids behind them
+    /// ([`Self::completed_literal`]) is new text: only the characters of the
+    /// pending ids ahead of it come off.
     fn take_held(&mut self, text: &mut String, from: usize) {
-        let open = std::mem::take(&mut self.open);
-        if text[from..].starts_with('\u{FFFD}') && self.completed(&open) {
-            self.held.clear();
-            self.open.clear();
-            self.pending = 0;
+        let Some(behind) = self.behind.as_deref_mut() else {
             return;
+        };
+        let open = std::mem::take(&mut behind.open);
+        let pending = std::mem::take(&mut behind.pending);
+        let marks = text[from..]
+            .chars()
+            .take_while(|&character| character == '\u{FFFD}')
+            .count();
+        let ahead = self.completed_literal(&open, pending, marks);
+        let Some(behind) = self.behind.as_deref_mut() else {
+            return;
+        };
+        if let Some(ahead) = ahead {
+            behind.held.truncate(ahead * '\u{FFFD}'.len_utf8());
         }
-        take_off(&mut self.held, text, from);
+        take_off(&mut behind.held, text, from);
     }
 
-    /// Whether the pending ids at the head of `open` completed a character
-    /// with the ids behind them: the text of all of them is shorter than the
-    /// replacement characters of the pending ids and the text of the ids
-    /// behind them apart. Lost ids keep one replacement character each.
-    fn completed(&self, open: &[TokenIdType]) -> bool {
+    /// How many replacement characters the pending ids at the head of `open`
+    /// rendered ahead of a literal replacement character that the last of
+    /// them completed with the ids behind them; `None` where they completed
+    /// none. The ids of such a character render it alone, and without their
+    /// last id one replacement character each, two ids at least: a decoder
+    /// that renders a cut sequence an id at a time cannot render ids that
+    /// are cut or lost as one character. The text itself must hold it: it
+    /// begins with `marks` replacement characters, fewer than those ids
+    /// render where the bytes behind them left their run no text. A decoder
+    /// that renders a cut sequence as one replacement character gives no
+    /// such sign, and its text reads as the characters of the pending ids.
+    fn completed_literal(
+        &self,
+        open: &[TokenIdType],
+        pending: usize,
+        marks: usize,
+    ) -> Option<usize> {
         let decode =
             |ids: &[TokenIdType]| self.tokenizer.decode(ids, self.skip_special_tokens).ok();
-        let Some((joint, behind)) = decode(open).zip(open.get(self.pending..).and_then(decode))
-        else {
-            return false;
-        };
-        joint.chars().count() < self.held.chars().count() + behind.chars().count()
+        let renders = |id: &TokenIdType| decode(&[*id]).is_some_and(|text| !text.is_empty());
+        let pending = pending.min(open.len());
+        if marks == 0 {
+            return None;
+        }
+        (0..pending).find_map(|head| {
+            (pending + 1..=open.len()).find_map(|end| {
+                let (cut, _) = open[head..end].split_at(end - head - 1);
+                let rendering = cut.iter().filter(|id| renders(id)).count();
+                let literal = decode(&open[head..end])? == "\u{FFFD}"
+                    && rendering >= 2
+                    && replacement_run(&decode(cut)?, rendering);
+                literal
+                    .then(|| decode(&open[..head]))
+                    .flatten()
+                    .map(|ahead| ahead.chars().count())
+                    .filter(|ahead| marks <= ahead + rendering)
+            })
+        })
     }
 
     /// Check if the sequence is empty
@@ -346,9 +413,7 @@ impl Sequence {
         self.total_tokens = 0;
         self.prefix_index = 0;
         self.cached_prefix.clear();
-        self.held.clear();
-        self.open.clear();
-        self.pending = 0;
+        self.behind = None;
         self.prefix_mismatches = 0;
         if let Some(decoder) = self.incremental.as_mut() {
             decoder.reset();
@@ -388,30 +453,63 @@ impl Sequence {
             self.total_tokens += 1;
             return Ok(text);
         }
-        if !self.held.is_empty() {
+        if self.behind.is_some() {
+            return self.append_token_behind(token_id);
+        }
+        Ok(self.step_generic(token_id)?.into_text())
+    }
+
+    /// Whether replacement characters of the context still stand as text
+    /// sent ([`Behind::held`]).
+    fn holds(&self) -> bool {
+        self.behind
+            .as_deref()
+            .is_some_and(|behind| !behind.held.is_empty())
+    }
+
+    /// The ids a stream stepped while it sent no text yet, where its end
+    /// would read them alone ([`Behind::own`]).
+    fn own(&mut self) -> Option<&mut Vec<TokenIdType>> {
+        self.behind
+            .as_deref_mut()
+            .and_then(|behind| behind.own.as_mut())
+    }
+
+    /// [`Self::append_token`] behind a context that left state
+    /// ([`Self::behind`]): the generic step, with the text of the context
+    /// taken off and replacement characters kept back.
+    #[inline(never)]
+    fn append_token_behind(&mut self, token_id: TokenIdType) -> Result<String> {
+        if let Some(own) = self.own() {
+            own.push(token_id);
+        }
+        if self.holds() {
             self.note_open(token_id);
         }
         let mut text = self.step_generic(token_id)?.into_text();
-        if !self.held.is_empty() && !text.is_empty() {
+        if !text.is_empty() && self.holds() {
             self.take_held(&mut text, 0);
+        }
+        if let Some(behind) = self.behind.as_deref_mut() {
+            if behind.own.is_some() {
+                keep_back(&mut behind.own, &mut behind.waiting, &mut text, 0);
+            }
         }
         Ok(text)
     }
 
-    /// [`append_token`](Self::append_token), with the newly decoded text
-    /// appended to `out`; says whether there was any. A stream that collects
-    /// its text in one buffer takes each token's text without a string per
-    /// token: the backend's own decoder appends it, and so does the generic
-    /// step where the backend writes it from its tables
-    /// (`Decoder::decode_step_into`).
-    #[inline]
-    pub fn append_token_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
-        if let Some(decoder) = self.incremental.as_mut() {
-            let appended = decoder.step_into(token_id, out)?;
-            self.total_tokens += 1;
-            return Ok(appended);
+    /// [`Self::append_token_into`] behind a context that left state
+    /// ([`Self::behind`]).
+    #[inline(never)]
+    fn append_token_into_behind(
+        &mut self,
+        token_id: TokenIdType,
+        out: &mut String,
+    ) -> Result<bool> {
+        if let Some(own) = self.own() {
+            own.push(token_id);
         }
-        if !self.held.is_empty() {
+        if self.holds() {
             self.note_open(token_id);
         }
         let from = out.len();
@@ -428,9 +526,45 @@ impl Sequence {
         if step.prefix_mismatch {
             self.prefix_mismatches += 1;
         }
-        if !self.held.is_empty() && step.appended {
+        if step.appended && self.holds() {
             self.take_held(out, from);
-            return Ok(out.len() > from);
+        }
+        if let Some(behind) = self.behind.as_deref_mut() {
+            if behind.own.is_some() {
+                return Ok(keep_back(&mut behind.own, &mut behind.waiting, out, from));
+            }
+        }
+        Ok(out.len() > from)
+    }
+
+    /// [`append_token`](Self::append_token), with the newly decoded text
+    /// appended to `out`; says whether there was any. A stream that collects
+    /// its text in one buffer takes each token's text without a string per
+    /// token: the backend's own decoder appends it, and so does the generic
+    /// step where the backend writes it from its tables
+    /// (`Decoder::decode_step_into`).
+    #[inline]
+    pub fn append_token_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+        if let Some(decoder) = self.incremental.as_mut() {
+            let appended = decoder.step_into(token_id, out)?;
+            self.total_tokens += 1;
+            return Ok(appended);
+        }
+        if self.behind.is_some() {
+            return self.append_token_into_behind(token_id, out);
+        }
+        let step = self.tokenizer.decode_step_into(
+            token_id,
+            &mut self.token_ids,
+            &mut self.cached_prefix,
+            &mut self.prefix_index,
+            self.skip_special_tokens,
+            self.eager_stop_matching,
+            out,
+        )?;
+        self.total_tokens += 1;
+        if step.prefix_mismatch {
+            self.prefix_mismatches += 1;
         }
         Ok(step.appended)
     }
@@ -486,7 +620,18 @@ impl Sequence {
             self.prefix_mismatches += 1;
         }
         let mut text = step.into_text();
-        if !self.held.is_empty() {
+        if let Some(mut own) = self.own().map(std::mem::take) {
+            // Nothing left the stream behind its context: the end reads the
+            // stream's own ids alone, as a stream read its end before it
+            // read the context's open bytes.
+            self.behind = None;
+            let (mut prefix, mut index) = (String::new(), 0);
+            text = self
+                .tokenizer
+                .finish_decode(&mut own, &mut prefix, &mut index, self.skip_special_tokens)?
+                .into_text();
+        }
+        if self.holds() {
             self.take_held(&mut text, 0);
         }
         Ok(text)
@@ -542,6 +687,13 @@ struct BehindContext {
     decoder: Box<dyn IncrementalDecoder>,
     /// The sent text the decoder still keeps back; empty once it left.
     sent: String,
+    /// The ids stepped until the stream sends text: a stream that ends
+    /// before it sent any reads them alone.
+    own: Option<Vec<TokenIdType>>,
+    /// The text of those ids while it ends in a replacement character.
+    waiting: String,
+    tokenizer: Arc<dyn TokenizerTrait>,
+    skip_special_tokens: bool,
 }
 
 /// Takes `sent`, text of a stream's context sent already, off `text[from..]`,
@@ -558,17 +710,66 @@ fn take_off(sent: &mut String, text: &mut String, from: usize) {
     text.drain(from..from + agreed);
 }
 
+/// The first text of a stream whose end would read its `own` ids alone,
+/// called while `own` stands: `text[from..]` is kept back in `waiting`
+/// while it ends in a replacement character, so such a stream that ends
+/// there has sent nothing its end reads otherwise. The first text that ends
+/// in anything else leaves behind the text kept back, and `own` is dropped.
+/// Says whether text stands behind `from`.
+fn keep_back(
+    own: &mut Option<Vec<TokenIdType>>,
+    waiting: &mut String,
+    text: &mut String,
+    from: usize,
+) -> bool {
+    if text.len() == from {
+        return false;
+    }
+    if text.ends_with('\u{FFFD}') {
+        waiting.push_str(&text[from..]);
+        text.truncate(from);
+        return false;
+    }
+    text.insert_str(from, waiting);
+    waiting.clear();
+    *own = None;
+    true
+}
+
 impl IncrementalDecoder for BehindContext {
     fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+        if let Some(own) = self.own.as_mut() {
+            own.push(token_id);
+        }
         let mut text = self.decoder.step(token_id)?;
         if !self.sent.is_empty() && !text.is_empty() {
             take_off(&mut self.sent, &mut text, 0);
+        }
+        if self.own.is_some() {
+            keep_back(&mut self.own, &mut self.waiting, &mut text, 0);
         }
         Ok(text)
     }
 
     fn finish_into(&mut self, out: &mut String) -> Result<bool> {
         let from = out.len();
+        if let Some(mut own) = self.own.take() {
+            // Nothing left the stream behind its context: the end reads the
+            // stream's own ids alone, as a stream read its end before it
+            // read the context's open bytes.
+            self.sent.clear();
+            self.waiting.clear();
+            self.decoder.reset();
+            let (mut prefix, mut index) = (String::new(), 0);
+            let step = self.tokenizer.finish_decode(
+                &mut own,
+                &mut prefix,
+                &mut index,
+                self.skip_special_tokens,
+            )?;
+            out.push_str(&step.into_text());
+            return Ok(out.len() > from);
+        }
         self.decoder.finish_into(out)?;
         take_off(&mut self.sent, out, from);
         Ok(out.len() > from)
@@ -576,6 +777,8 @@ impl IncrementalDecoder for BehindContext {
 
     fn reset(&mut self) {
         self.sent.clear();
+        self.own = None;
+        self.waiting.clear();
         self.decoder.reset();
     }
 }
@@ -695,5 +898,40 @@ mod tests {
             output, expected,
             "Drained incremental output must match full decode"
         );
+    }
+
+    /// Renders every id as it comes: 0 a replacement character, any other
+    /// id a letter.
+    struct Eager;
+
+    impl IncrementalDecoder for Eager {
+        fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+            Ok(if token_id == 0 { "\u{FFFD}" } else { "a" }.to_owned())
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    /// A decoder of the backend that sends a replacement character at once
+    /// still sends none behind a context it keeps text of, until text that
+    /// is none follows: the replacement characters leave with that text.
+    #[test]
+    fn behind_context_keeps_back_replacement_characters_of_its_decoder() {
+        let mut stream = super::BehindContext {
+            decoder: Box::new(Eager),
+            sent: "\u{FFFD}".to_owned(),
+            own: Some(Vec::new()),
+            waiting: String::new(),
+            tokenizer: Arc::new(MockTokenizer::new()),
+            skip_special_tokens: false,
+        };
+        // The first replacement character is the one the context sent.
+        assert_eq!(stream.step(0).unwrap(), "");
+        assert_eq!(stream.step(0).unwrap(), "");
+        assert_eq!(stream.step(0).unwrap(), "");
+        assert_eq!(stream.own.as_deref(), Some(&[0, 0, 0][..]));
+        assert_eq!(stream.step(1).unwrap(), "\u{FFFD}\u{FFFD}a");
+        assert_eq!(stream.own, None);
+        assert_eq!(stream.step(0).unwrap(), "\u{FFFD}");
     }
 }

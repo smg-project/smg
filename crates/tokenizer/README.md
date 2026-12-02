@@ -200,8 +200,10 @@ gateway's request schema.
   `tokens()`. The decode of those IDs counts as text already sent: the first token returns what
   the decode gains behind it, with the leading space it has behind the prompt.
 - Each `step` returns the text its token completes, or `None` while the stream holds the token
-  back (an incomplete UTF-8 character, a special token it skips). A step reads a window of the
-  last IDs alone, so a run of tokens that add no text costs each token its own step.
+  back (an incomplete UTF-8 character, a special token it skips, a replacement character behind
+  a prompt that ends in one, until other text follows). A step reads a window of the last IDs
+  alone, so a run of special tokens the stream skips, or of bytes that never complete a
+  character, costs each token its own step.
 - `step_batch` and `flush` offer convenience for batching and draining remaining text.
 
 ### `Sequence` (`sequence.rs`)
