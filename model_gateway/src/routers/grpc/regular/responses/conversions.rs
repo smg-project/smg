@@ -729,15 +729,19 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
             a.push_str(&b);
             MessageContent::Text(a)
         }
-        (a, b) => MessageContent::Parts(
-            [a, b]
-                .into_iter()
-                .flat_map(|content| match content {
-                    MessageContent::Text(text) => vec![ContentPart::Text { text }],
-                    MessageContent::Parts(parts) => parts,
-                })
-                .collect(),
-        ),
+        // The parts `a` holds stay where they stand: each merge of a turn
+        // of many items adds its own parts and moves none of the others.
+        (a, b) => {
+            let mut parts = match a {
+                MessageContent::Text(text) => vec![ContentPart::Text { text }],
+                MessageContent::Parts(parts) => parts,
+            };
+            match b {
+                MessageContent::Text(text) => parts.push(ContentPart::Text { text }),
+                MessageContent::Parts(more) => parts.extend(more),
+            }
+            MessageContent::Parts(parts)
+        }
     }
 }
 
