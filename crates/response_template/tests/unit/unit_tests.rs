@@ -422,7 +422,8 @@ fn deeply_nested_groups_are_refused() {
 /// that, however many names the pattern holds. Each name here is looked up
 /// three times (where its group opens, where its reference is read, and
 /// where the reference is resolved at the end); the last name opens a
-/// second time and stays one group.
+/// second time and stays one group. No lookup goes uncounted, and each
+/// reference reads the group of its name.
 #[test]
 fn a_group_name_is_found_in_a_bounded_number_of_steps() {
     for names in [16, 128, 1_024] {
@@ -435,9 +436,16 @@ fn a_group_name_is_found_in_a_bounded_number_of_steps() {
         let regex = Regex::parse(&source.concat()).unwrap();
         let steps = NAME_STEPS.with(std::cell::Cell::get);
         assert_eq!((regex.names.len(), regex.groups), (names, names));
+        let node = format!("{:?}", regex.node);
+        let read: Vec<usize> = node
+            .split("Backref(")
+            .skip(1)
+            .map(|rest| rest.split_once(')').unwrap().0.parse().unwrap())
+            .collect();
+        assert_eq!(read, (1..=names).collect::<Vec<_>>());
         let lookups = 3 * names + 1;
         assert!(
-            steps <= lookups * (WALKED_NAMES + 1),
+            (lookups..=lookups * (WALKED_NAMES + 1)).contains(&steps),
             "{names} names: {steps} steps"
         );
     }
