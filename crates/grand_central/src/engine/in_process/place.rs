@@ -480,7 +480,12 @@ pub struct PlaceRequest<'a> {
     /// states it. Where a stage reads the count of the request's key on a
     /// worker, that decode is read with one of the key's requests less
     /// too, where the call reads the key the first decision read: the
-    /// caller's guard counts the request under that key. A call that reads
+    /// caller's guard counts the request under that key. A caller whose
+    /// guard counts under another key, as under its route's own where the
+    /// first decision named none, hands that guard to the answer's call:
+    /// the key is then the guard's
+    /// ([`Placed::decode_again`](crate::tracking::Placed::decode_again)).
+    /// A call that reads
     /// another key takes the request off no count of it, and names that
     /// key for the caller's guard
     /// ([`Placement::decode_again_keyed`](crate::tracking::Placement::decode_again_keyed)).

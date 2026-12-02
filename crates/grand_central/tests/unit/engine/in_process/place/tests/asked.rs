@@ -961,6 +961,89 @@ async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halve
     assert_eq!(counted, (1, 1), "under the key the engine read");
 }
 
+/// A decode the host's own engine takes by the two halves reads its first
+/// decode without the request under the key its host's guard counts under,
+/// as behind the engine's own call. Here the first decision is made under a
+/// document that states no sessions rule, and the host's guard counts the
+/// request under its route's own key. A document that states a rule by that
+/// key's header under a cap of two comes in force behind the prefill's
+/// send, and the session's first request runs on the same decode. The pin
+/// holds one other request: the decode stands, and the guard keeps its key.
+/// Read with the request itself, the pin would stand at its cap and the
+/// decode would move.
+#[tokio::test(start_paused = true)]
+async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_guards_key() {
+    const KEY: &str = "talk-9";
+    let talks = [("x-talk", KEY)];
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    // The decode is picked by the fewest requests: a load on the other
+    // decode names the first.
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let pair = PairHost::of(engine_of(&document), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let (held, other) = (pair.workers(0).1, pair.workers(1).1);
+    let request = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    (0..2).for_each(|_| other.increment_load());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    assert!(
+        Arc::ptr_eq(answers.decode.worker(), held),
+        "the first decode"
+    );
+    let _prefill = answers.prefill.guard(None);
+    let ahead = answers.decode.ahead(Some(KEY));
+    assert_eq!(held.routing_key_inflight(KEY), 1, "under the route's key");
+
+    document.generation = 2;
+    document.view.headers = vec!["x-talk".to_owned()];
+    for binding in &mut document.bindings {
+        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#);
+        binding.sessions = Some(rule.expect("a sessions rule"));
+    }
+    let ruled = AppliedSpec::validate(&document).expect("the document validates");
+    let applied = host.engine.apply(ruled);
+    applied.expect("a number above the standing one");
+    // The session's first request under the rule runs on the same decode.
+    let first = PlaceRequest {
+        headers: &talks,
+        ..PairHost::request("\u{2}", pair.lists(&Open))
+    };
+    let session = host.engine.place(&first).expect("the session's first");
+    (0..2).for_each(|_| other.decrement_load());
+    let session = PlacedPair::by_engine(session, Stated::nothing()).expect("two answers");
+    assert!(
+        Arc::ptr_eq(session.decode.worker(), held),
+        "the pin's decode"
+    );
+    let _guards = (session.prefill.guard(None), session.decode.guard(None));
+    assert_eq!(held.routing_key_inflight(KEY), 2, "the session's two");
+
+    let mut called = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    called.counted_on_decode = true;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &called, WAIT));
+    let ask = ask.expect("a call is owed");
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let (moved, guard) = answers.decode.decode_placed(ahead, |side, _, _| {
+        side.decode_placed(unasked, &called).ok()
+    });
+    assert!(moved.is_none() && guard.counts(held), "the pin had room");
+    let counted = [held, other].map(|decode| decode.routing_key_inflight(KEY));
+    assert_eq!(counted, [2, 0], "the key's count stands");
+}
+
 /// A controller's shed is the request's answer, under its reason and its
 /// retry hint, and its queue too: the host's engine decides neither.
 #[tokio::test(start_paused = true)]

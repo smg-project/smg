@@ -21,7 +21,7 @@ use super::{picked, sendable, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
         decision::PROFILE_OVERRIDE,
-        decision_engine::{DecideOutcome, Decides, DecisionRefused, DecodeRefused, HeldDecision},
+        decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
         in_process::{encode::EncodeLists, single, InProcess, LendsLists, WorkerLists},
         records::worker_id,
     },
@@ -43,6 +43,15 @@ impl InProcess {
     /// then made under the document held for that name
     /// ([`Self::decode_named`]).
     ///
+    /// `counted` is the fingerprint of the routing key the host's load
+    /// guard counts the request under on its first decode, `0` for a guard
+    /// under no key, where the holder of that guard said it
+    /// ([`Placed::decode_again`](crate::tracking::Placed::decode_again)).
+    /// The decision reads that decode's count of this call's key without
+    /// the request where that key is this call's, and whole where it is
+    /// another. With `None` it goes by the key the pair's first decision
+    /// read: a host that drives the placement itself states no other.
+    ///
     /// # Errors
     ///
     /// The decision's shed or its queue, by its own name. A decision none
@@ -54,6 +63,7 @@ impl InProcess {
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'a>,
         named: Option<NonZeroU16>,
+        counted: Option<u64>,
     ) -> Result<(Arc<dyn Worker>, Option<&'a str>), Unplaced> {
         // The engine's own call places no decode of a guard over a link:
         // that decode is asked again over the link.
@@ -76,9 +86,12 @@ impl InProcess {
         };
         let mut taken = None;
         let now = Instant::now();
-        let decide = |door: &Self, gateway, lease: &HeldDecision<'_>| match named {
-            None => door.decide_decode_under(gateway, &made, lease, now),
-            Some(named) => door.decode_named(named, request, &made, lease, now),
+        let decide = |door: &Self, _, lease: &HeldDecision<'_>| {
+            let held = (lease, counted);
+            match named {
+                None => door.decode_decided(&door.in_force(), &made, held, now),
+                Some(named) => door.decode_named(named, request, &made, held, now),
+            }
         };
         let placed = held.decode_placed_under(now, decide, |target| {
             let place = target.pair.map(|pair| pair.decode_position);
@@ -115,8 +128,9 @@ impl InProcess {
         }
     }
 
-    /// The engine's decode entry ([`Decides::decide_decode_under`]) for a
-    /// pair that named its profile, whose placement kept the name by
+    /// The engine's decode entry
+    /// ([`Decides::decide_decode_under`](crate::engine::decision_engine::Decides::decide_decode_under))
+    /// for a pair that named its profile, whose placement kept the name by
     /// `named`. The call reads the document in force once, and decides
     /// under the document that one holds for the name, as a first call
     /// does ([`Self::place_overriding`]): the named profile decides the
@@ -128,13 +142,14 @@ impl InProcess {
     ///
     /// A binding that says the word and cannot take the name declines the
     /// call under [`PROFILE_OVERRIDE`]: the request takes the profile it
-    /// named or none.
+    /// named or none. `held` is the pair's first decision beside the decode
+    /// entry's `counted` ([`Self::decode_placed`]).
     fn decode_named(
         &self,
         named: NonZeroU16,
         request: &PlaceRequest<'_>,
         maker: &impl LendsLists,
-        held: &HeldDecision<'_>,
+        held: (&HeldDecision<'_>, Option<u64>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         let document = self.in_force();

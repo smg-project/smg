@@ -2118,7 +2118,7 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided(&self.in_force(), maker, held, now)
+        self.decode_decided(&self.in_force(), maker, (held, None), now)
     }
 }
 
@@ -2130,12 +2130,18 @@ impl InProcess {
     /// The guard asks only where the pair's prefill is held and its decode
     /// stands chosen. A call that hands no pair's lists is decided over no
     /// worker, and its guard keeps the decode the first pick named.
+    ///
+    /// `held` is the pair's first decision, beside the key the host's load
+    /// guard counts the request under on its first decode, as a
+    /// placement's call hands it (`InProcess::decode_placed`): the pair's
+    /// decision reads that decode by it ([`pair::decided`]). The entry a
+    /// guard asks states no key.
     #[inline(always)]
     fn decode_decided(
         &self,
         document: &InForce,
         maker: &impl LendsLists,
-        held: &HeldDecision<'_>,
+        held: (&HeldDecision<'_>, Option<u64>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         let own = self.under(document);

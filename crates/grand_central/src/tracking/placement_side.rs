@@ -91,7 +91,7 @@ use super::{
 };
 use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
-    PlaceRequest, Unplaced,
+    fingerprint, PlaceRequest, Unplaced,
 };
 #[cfg(feature = "follower")]
 use crate::{
@@ -151,6 +151,12 @@ struct Pair {
     /// ([`PlacementSide::decode_key`]). The call's request is gone by
     /// then, so the key is copied here, for such a call alone.
     decode_key: Option<Box<str>>,
+    /// The fingerprint of the routing key the decode's load guard counts
+    /// the request under, as the holder of that guard says it ahead of the
+    /// decode call ([`PlacementSide::counted_under`]): `0` for a guard
+    /// that counts under no key. `None` where nobody says it: a host that
+    /// drives the placement itself.
+    counted: Option<u64>,
 }
 
 /// A side's end, as it is said: the outcome a handle reported and the
@@ -262,7 +268,8 @@ impl Of {
             return Err(Unplaced::Refused(refused));
         };
         let mut pair = pair.lock();
-        let (decode, key) = pair.placement.decode_taken(request)?;
+        let counted = pair.counted;
+        let (decode, key) = pair.placement.decode_taken(request, counted)?;
         let decode = Arc::clone(decode);
         // The key the call read where the first decision read another: the
         // decode's load guard counts the request under it from here.
@@ -278,6 +285,14 @@ impl Of {
         match self {
             Self::Whole(_) => None,
             Self::Shared(pair) => pair.lock().decode_key.take(),
+        }
+    }
+
+    /// [`PlacementSide::counted_under`].
+    fn counted_under(&self, key: Option<&str>) {
+        if let Self::Shared(pair) = self {
+            let key = key.map_or(0, |key| fingerprint(key.as_bytes()));
+            pair.lock().counted = Some(key);
         }
     }
 
@@ -402,6 +417,7 @@ impl Placement<'static> {
             placement: self,
             held_end: None,
             decode_key: None,
+            counted: None,
         }));
         let shared = Arc::clone(&pair);
         if !told {
@@ -552,6 +568,23 @@ impl PlacementSide {
             Kept::Told(told) => told.lock().of.decode_key(),
         }
     }
+
+    /// Says the routing key the decode's load guard counts the request
+    /// under, ahead of the side's decode call: the answer that holds that
+    /// guard says it ([`Placed::decode_again`](super::Placed::decode_again)).
+    /// The call's decision then reads its first decode without the request
+    /// under that key, and under no other. `None` says a guard that counts
+    /// under no key. A side that shares no pair's placement keeps nothing.
+    ///
+    /// A host that drives the placement itself says nothing here: its call
+    /// goes by the key the pair's first decision read
+    /// ([`PlaceRequest::counted_on_decode`]).
+    pub(crate) fn counted_under(&self, key: Option<&str>) {
+        match &self.kept {
+            Kept::Own(of) => of.counted_under(key),
+            Kept::Told(told) => told.lock().of.counted_under(key),
+        }
+    }
 }
 
 #[cfg(feature = "follower")]
@@ -652,7 +685,8 @@ impl PlacementSide {
                 return Err(Unplaced::Refused(refused));
             };
             let mut pair = pair.lock();
-            let (decode, key) = asked.placed(&mut pair.placement, request, gave_up)?;
+            let counted = pair.counted;
+            let (decode, key) = asked.placed(&mut pair.placement, request, gave_up, counted)?;
             // The key the host's own engine read where the first decision
             // read another, kept for the decode's load guard as the
             // engine's own call keeps it.

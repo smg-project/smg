@@ -1091,12 +1091,15 @@ impl<G: Generation> DecodeAsked<'_, G> {
     /// Beside the decode stands the routing key the host's own engine read
     /// where it took the decode and the pair's first decision read
     /// another ([`Placement::decode_again_keyed`]). A controller's answer
-    /// names none: its leases count the request.
+    /// names none: its leases count the request. `counted` is handed on to
+    /// the host's own engine where it takes the decode
+    /// ([`Placement::decode_taken`]).
     pub(crate) fn placed<'k>(
         mut self,
         placement: &mut Placement<'_>,
         request: &PlaceRequest<'k>,
         gave_up: &mut Option<GivenUp>,
+        counted: Option<u64>,
     ) -> Result<(Arc<dyn Worker>, Option<&'k str>), Unplaced> {
         let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
         let Some(answer) = self.answer.take() else {
@@ -1107,7 +1110,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
                     // that tells its controller each side's end tells this
                     // decode's under the row of the very object taken: the
                     // row is read for such a placement and for no other.
-                    let (decode, key) = placement.decode_taken(request)?;
+                    let (decode, key) = placement.decode_taken(request, counted)?;
                     let decode = Arc::clone(decode);
                     placement.tells_decode(|| self.objects.row_standing(&decode));
                     Ok((decode, key))

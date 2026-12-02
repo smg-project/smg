@@ -388,6 +388,55 @@ fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
     }
 }
 
+/// A host's guard counts a request under its route's own key where the
+/// engine names none ([`Placed::ahead`]). A decode call that reads that
+/// very key finds the request in the key's count on its first decode, and
+/// reads the pin without it. Here a long request's first call reads no key,
+/// and its guard counts it under the route's key, the session's. Its decode
+/// call states a short prompt under a cap of two, while the session's first
+/// request runs on the same decode. The pin holds one other request, so the
+/// decode stands and the guard keeps its key. Read with the request itself,
+/// the pin would stand at its cap and the decode would move.
+///
+/// A guard under another key of the route stands in no count the call
+/// reads. Under a cap of one the pin stands at its cap by the session's
+/// first request: the decode moves, and the guard counts the request under
+/// the call's key on the decode it moved to.
+#[test]
+fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key() {
+    // The route's own key, the cap, whether the decode moves, and each
+    // decode's counts behind the call.
+    let cases = [
+        (KEY, 2, false, [(2, 2), (0, 0)]),
+        ("another", 1, true, [(1, 1), (1, 1)]),
+    ];
+    for (own, cap, moves, behind) in cases {
+        let engine = hosted(InProcess::new(talks(Some(cap), 1)));
+        let lists = Lists::of(1, 2);
+        let classes = lists.every();
+        let _session = placed(engine, &lists, &classes, SHORT, false);
+        // The long request, placed as [`placed`] places one, with its
+        // decode's guard made ahead under the route's own key.
+        let other = &lists.decodes[1];
+        (0..2).for_each(|_| other.increment_load());
+        let request = talk(&lists, &classes, LONG, true);
+        let placement = engine.place(&request).expect("a placement");
+        (0..2).for_each(|_| other.decrement_load());
+        assert_eq!(lists.places(&placement), (0, 0), "the route's {own}");
+        let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+        let _prefill = answers.prefill.guard(None);
+        let ahead = answers.decode.ahead(Some(own));
+        assert_eq!(ahead.routing_key(), Some(own), "the route's {own}");
+        let (moved, guard) = called(&answers, ahead, &lists, &classes, SHORT);
+        assert_eq!(moved.is_some(), moves, "the route's {own}");
+        let taken = &lists.decodes[usize::from(moves)];
+        assert!(guard.counts(taken), "the route's {own}");
+        assert_eq!(guard.routing_key(), Some(KEY), "the route's {own}");
+        let counted = [&lists.decodes[0], &lists.decodes[1]].map(counts);
+        assert_eq!(counted, behind, "the route's {own}");
+    }
+}
+
 /// The placement's own call names the key its decode call read, where the
 /// pair's first decision read another or none: what a host that holds its
 /// own guard counts the decode under from that call on

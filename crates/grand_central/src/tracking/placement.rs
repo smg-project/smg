@@ -999,6 +999,12 @@ impl Placement<'_> {
     /// keeps moves its guard by itself
     /// ([`Placed::decode_again`](super::Placed::decode_again)).
     ///
+    /// This call goes by the key the first call read. A host whose guard
+    /// counts the request under another key, as under its route's own where
+    /// the first call named none, is read right through that answer alone:
+    /// it holds the guard and says the guard's key. Here such a request
+    /// stays in the count of the key the call reads.
+    ///
     /// **A named pair.** A pair that named its profile
     /// ([`InProcess::place_overriding`]) is decided again by the profile of
     /// that name, as the spec in force at this call decides with both
@@ -1063,7 +1069,7 @@ impl Placement<'_> {
     /// - [`Unplaced::Refused`] with any other reason: the engine made no
     ///   decision, as at a first call.
     pub fn decode_again(&mut self, request: &PlaceRequest<'_>) -> Result<(), Unplaced> {
-        self.decode_taken(request).map(|_| ())
+        self.decode_taken(request, None).map(|_| ())
     }
 
     /// [`Self::decode_again`], and beside its answer the routing key the
@@ -1081,15 +1087,25 @@ impl Placement<'_> {
         &mut self,
         request: &PlaceRequest<'k>,
     ) -> Result<Option<&'k str>, Unplaced> {
-        self.decode_taken(request).map(|(_, key)| key)
+        self.decode_taken(request, None).map(|(_, key)| key)
     }
 
     /// [`Self::decode_again_keyed`], answering the decode it took as the
     /// placement holds it: a pair's decode side copies that handle for its
     /// host, and the public calls copy none.
+    ///
+    /// `counted` is the fingerprint of the key the host's load guard counts
+    /// the request under on its first decode, `0` for no key, where the
+    /// holder of that guard said it ([`PlacementSide::counted_under`]): the
+    /// decision reads that decode without the request under that key. With
+    /// `None`, as from the public calls, it goes by the key the pair's
+    /// first decision read.
+    ///
+    /// [`PlacementSide::counted_under`]: super::PlacementSide::counted_under
     pub(crate) fn decode_taken<'k>(
         &mut self,
         request: &PlaceRequest<'k>,
+        counted: Option<u64>,
     ) -> Result<(&Arc<dyn Worker>, Option<&'k str>), Unplaced> {
         // An answer of which nothing is owed: a single request's, or a
         // pair's that holds no lease.
@@ -1100,7 +1116,7 @@ impl Placement<'_> {
         // The pair's decode session ahead of the call: a call that leaves
         // another read another key than the pair's first decision read.
         let first = held.decode_session();
-        let (decode, key) = InProcess::decode_placed(held, request, self.named)?;
+        let (decode, key) = InProcess::decode_placed(held, request, self.named, counted)?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row, and nothing here reads the
         // row of the decode taken: its end is told nobody, unless the
@@ -1221,7 +1237,7 @@ impl Placement<'_> {
         asked: DecodeAsked<'_, G>,
         request: &PlaceRequest<'_>,
     ) -> Result<(), Unplaced> {
-        asked.placed(self, request, &mut None).map(|_| ())
+        asked.placed(self, request, &mut None, None).map(|_| ())
     }
 
     /// [`Self::decode_placed`], and beside its answer why the call gave a
@@ -1257,7 +1273,7 @@ impl Placement<'_> {
         request: &PlaceRequest<'_>,
     ) -> (Result<(), Unplaced>, Option<GivenUp>) {
         let mut gave_up = None;
-        let placed = asked.placed(self, request, &mut gave_up).map(|_| ());
+        let placed = asked.placed(self, request, &mut gave_up, None).map(|_| ());
         (placed, gave_up)
     }
 

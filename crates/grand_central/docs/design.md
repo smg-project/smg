@@ -3733,6 +3733,9 @@ makes one itself.
    that key: the caller counted it under the first. `decode_again_keyed` answers the key, and
    the caller counts the decode under it from then on, where it stands and where it moved.
    An answer a host keeps (`Placed::decode_again`) moves its load guard there by itself.
+   That answer holds the guard across the call and says the key the guard counts under: the
+   engine's, or the route's own where the first call named none. The call reads its first
+   decode without the request under that very key, and under no other.
 
 The order is part of the contract. The caller asks the decode again, or says the send of the
 first decision's decode, before it says the prefill's end: a decode still chosen at that end

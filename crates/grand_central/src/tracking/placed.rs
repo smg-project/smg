@@ -844,6 +844,11 @@ impl ByEngine {
         if !side.decode_chosen() {
             return (None, ahead);
         }
+        // The call's decision reads its first decode without the request
+        // under the key `ahead` counts it under: the engine's where the
+        // first decision named one, and the route's own where it named
+        // none ([`Self::key`]).
+        side.counted_under(ahead.routing_key());
         let asked = ask(side, self.stated, &ahead);
         let (ahead, key) = Self::keyed(side, asked.as_ref(), ahead);
         self.moved(held, asked, ahead, key)
@@ -927,6 +932,8 @@ impl ByEngine {
         let Some(side) = held.as_mut() else {
             return (None, ahead);
         };
+        // As the engine's own call is told ([`Self::decode_again`]).
+        side.counted_under(ahead.routing_key());
         let taken = place(side, self.stated, &ahead);
         let (ahead, key) = Self::keyed(side, taken.as_ref(), ahead);
         self.moved(held, taken, ahead, key)
@@ -945,6 +952,13 @@ impl Placed {
     /// that worker. Where the first decode stands, the answer is none and
     /// `ahead` as it came: an answer of the host's own pick pays the test
     /// of its one empty word.
+    ///
+    /// The call's decision reads its first decode's count of the key it
+    /// reads without the request, where `ahead` counts the request under
+    /// that very key ([`WorkerLoadGuard::routing_key`]). The engine's key
+    /// is one such, and so is the route's own, which `ahead` counts under
+    /// where the first decision named none ([`Self::ahead`]). Under any
+    /// other key of `ahead`, or none, the count is read whole.
     ///
     /// A call that took a decode under another routing key than the pair's
     /// first decision read hands the guard back counted under that key,
