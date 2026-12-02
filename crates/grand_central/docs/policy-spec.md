@@ -368,7 +368,7 @@ In this build a spec that states one of the four is refused where it also holds 
 
 | Beside the field | The refusal names |
 |---|---|
-| A binding under `pd-pair` or `epd`. | `bindings[N].plan` |
+| A binding under `epd`. | `bindings[N].plan` |
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
@@ -382,6 +382,55 @@ A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profi
 A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
 A binding of such a spec can state a `sessions` rule in a host whose catalog says `StageRegistry::keying_by_binding`. [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
+
+### A pair beside a match on the request
+
+A binding under `pd-pair` can state `match.prompt_tokens` or `match.header`, where the engine runs in its host's own process.
+
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  long:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+  short:
+    filter: [healthy, not-tried]
+    pick: round-robin
+  decode:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "chat-*", prompt_tokens: { min: 4096 } }
+    plan: pd-pair
+    profiles: { prefill: long, decode: decode }
+  - match: { model: "chat-*" }
+    plan: pd-pair
+    profiles: { prefill: short, decode: decode }
+```
+
+Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `long`. Every other `chat-` pair picks its prefill by `short`. Both pick their decode by `decode`.
+
+- A pair's first decision is made under the first binding that takes its request.
+- The bindings that can take one model's requests state the same plan. Under `pd-pair` they also name the same `profiles.decode` and state the same `overload` block.
+- So such bindings differ in `match` and in `profiles.prefill` alone. No fact of a request chooses its decode profile yet.
+- A decode picked after its prefill reads no fact of its request. It runs that one decode profile, whatever size its call states.
+
+In this build such a spec is refused where it holds one of these:
+
+| What the spec holds | The refusal names |
+|---|---|
+| A `pd-pair` binding, in the standalone service. | `bindings[N].plan` |
+| A `pd-pair` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
+| A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
+| A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
+| A `pd-pair` binding with `sessions`, in any host. | `bindings[N].sessions` |
+| Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
+| Two such `pd-pair` bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
+| Two such `pd-pair` bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
+
+The last three refusals also name the earlier binding, the one the field differs from.
 
 ### The workers' labels
 
@@ -545,6 +594,7 @@ A binding with no block says the defaults.
 - A request whose binding states no rule carries no key and moves no pin.
 - A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. `AppliedSpec::key_sources_for` answers none for a model whose first binding matches on such a fact.
 - Over any other catalog the validator refuses the rule by its path, `bindings[N].sessions`. A host that keys by the model would pin no request of a model whose first binding matches on such a fact.
+- A binding under `pd-pair` cannot state the rule there, in any host. A decode picked after its prefill reads the first binding its model's requests can take, and that binding's rule may be another.
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`). The standalone controller says it too, by its clients' word: a decision takes the key a client's frame states. [The service page](service.md) says what a client owes for it.
 
 ### The request's key
@@ -890,6 +940,7 @@ A request that names no profile is decided by `chat`.
 - That binding is the first in the spec's order that names the request's model and phase and whose every request field holds for it.
 - Where it says `allowed`, the named profile decides the request. Where it says `locked`, the name is ignored. A name it cannot take declines the request.
 - Several bindings can take one model's requests there. Where one of them says the word, the engine tells its host every profile's needs for that model.
+- A `pd-pair` binding of such a spec cannot say the word yet. The spec is refused by `bindings[N].override`, and a pair's name is ignored there.
 
 **Limits.**
 

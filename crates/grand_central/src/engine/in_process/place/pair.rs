@@ -52,7 +52,7 @@ use crate::{
         framework::ShedOver,
         in_process::{lists::LentList, pair::shed_over, Loaded},
         prefills_full,
-        view::{Phase, WorkerId},
+        view::WorkerId,
         EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
@@ -60,11 +60,13 @@ use crate::{
 
 /// The label of the profile that picks a pair's decode side under the
 /// decision's document: the decode profile of the binding `model` resolves
-/// to, and that binding's one profile where it names no other. The empty
-/// label where no binding matches.
+/// to, and that binding's one profile where it names no other. Where a
+/// request's facts choose among the model's pair bindings, the first of
+/// them answers: they name one decode profile
+/// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)).
+/// The empty label where no binding matches.
 pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
-    let binding = engine.document.spec.engine().binding(model, Phase::Prefill);
-    let position = binding.map(|binding| binding.decode_profile.unwrap_or(binding.profile));
+    let position = engine.document.spec.engine().decode_profile_of(model);
     position.map_or("", |position| engine.label_at(position))
 }
 

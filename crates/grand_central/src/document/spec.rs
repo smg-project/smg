@@ -1841,6 +1841,15 @@ pub enum SpecError {
     BadStage { path: String, reason: String },
     #[error("{path}: {what} is not in this build")]
     NotInBuild { path: String, what: &'static str },
+    /// A field this build takes where the bindings one model's requests can
+    /// take state it alike. `other` is the place of an earlier binding that
+    /// takes requests of the same model and states another.
+    #[error("{path}: {what} is not in this build: it differs from that of bindings[{other}], which takes requests of the same model")]
+    NotAlikeInBuild {
+        path: String,
+        what: &'static str,
+        other: usize,
+    },
     #[error("{path}: header {name:?} is on the deny-list")]
     DeniedHeader { path: String, name: String },
     #[error("{path}: header {name:?} is not in view.headers")]
@@ -1919,6 +1928,7 @@ impl SpecError {
             Self::BadField { path, .. }
             | Self::BadStage { path, .. }
             | Self::NotInBuild { path, .. }
+            | Self::NotAlikeInBuild { path, .. }
             | Self::DeniedHeader { path, .. }
             | Self::HeaderNotAllowed { path, .. }
             | Self::LabelNotListed { path, .. }

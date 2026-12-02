@@ -17,6 +17,8 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
+mod pairs;
+
 /// A document of the three profiles `first`, `second` and `third`, in
 /// that order of their names, under `bindings`. `first` reads load
 /// reports, and the others read nothing a host feeds.
@@ -516,14 +518,15 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it: a
-/// plan of several sides, a routing key and a shadow, and a profile that
-/// reads a hash ring. Each of the four request fields is such a match, a
-/// tenant and a band under a host that states them. A document that
-/// states no request field takes each of them as before. A canary is
-/// taken beside such a match, and one under a pair's plan is still refused
-/// by the canary's own word. A sessions rule is taken beside such a match
-/// over a catalog that says its host keys a request by the request's own
-/// binding, and refused by its path over any other.
+/// routing key and a shadow, and a profile that reads a hash ring. Each of
+/// the four request fields is such a match, a tenant and a band under a
+/// host that states them. A document that states no request field takes
+/// each of them as before. A canary is taken beside such a match, and one
+/// under a pair's plan is still refused by the canary's own word. A
+/// sessions rule is taken beside such a match over a catalog that says its
+/// host keys a request by the request's own binding, and refused by its
+/// path over any other. A plan of several sides has its own cases
+/// ([`pairs`]).
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -533,11 +536,6 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     };
     let beside = |binding: &str| refused(&format!("{sized},{binding}"));
     for (binding, path, what) in [
-        (
-            r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"}}"#,
-            "bindings[1].plan",
-            "a plan of several sides in a document that matches by a fact of the request",
-        ),
         (
             r#"{"profile":"second","routing_key":{"sources":[{"header":"x-routing-key"}]}}"#,
             "bindings[1].routing_key",

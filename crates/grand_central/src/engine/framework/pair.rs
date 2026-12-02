@@ -266,10 +266,11 @@ impl Engine {
         ) else {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         };
-        // One binding for both sides: the prefill's lookup, whose decode
+        // One binding for both sides: the prefill's lookup, by the
+        // request's own facts where a binding asks one, whose decode
         // profile is the pair's decode side. A binding of the single plan
         // declines a pair decision: the host and the spec disagree.
-        let Some(entry) = self.pair_entry(facts.model) else {
+        let Some(entry) = self.pair_entry_of(facts) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         // The binding's word for a pool a soft veto empties: the live
@@ -962,7 +963,8 @@ impl Engine {
         if states_more_than_its_lists(facts, cx) {
             return None;
         }
-        let entry = self.pair_entry(facts.model)?;
+        // The request's own binding, as its whole decision finds it.
+        let entry = self.pair_entry_of(facts)?;
         // The binding's one byte says its kind ([`Entry::pair_drawn`]). A
         // pair whose draws are their passes' is not asked where a list
         // does not stand or a stage counts a session's requests: the
@@ -1829,7 +1831,13 @@ impl Engine {
         let Some((decodes, mut decode_facts)) = pools.side(PairSide::Decode, facts) else {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         };
-        let Some(entry) = self.pair_entry(facts.model) else {
+        // The call asks no fact of its request. What it reads of its
+        // binding, a model's pair bindings state alike, and the first of
+        // them answers: the decode profile, the word for a pool the
+        // overload veto empties and the sessions rule. The byte of a placed
+        // side differs between them by a prefill's picker alone, and the
+        // decode side is placed by its own picker's mark behind that byte.
+        let Some(entry) = self.pair_first_taker(facts.model) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         let binding = &entry.binding;
