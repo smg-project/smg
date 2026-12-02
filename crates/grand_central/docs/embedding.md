@@ -238,6 +238,7 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - It books the new first target and gives the decode five seconds to dispatch.
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
 - `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
+- A lease the sweep took whole stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most. A dispatch in that time files it again, books each side that waited and answers `true`. A pair takes its prefill's dispatch for that.
 
 `issue_decode` refuses with a reason:
 

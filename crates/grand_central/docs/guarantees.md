@@ -65,15 +65,19 @@ This page says what a decision books and what the service refuses. It also cover
 | The snapshots that wait | 32 |
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
+| The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
+| How long a file remembers such a lease | 120 seconds from the deadline's end |
 | The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
 
-**What three of the numbers bound.**
+**What five of the numbers bound.**
 
 - A gateway's decide streams are counted at each replica.
 - A gateway's grace runs up to 20 seconds while a session it replaced still runs. A new leadership term starts it anew.
 - A watch page's first row passes at any size.
+- A file remembers a lease that its dispatch deadline gave up whole. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
+- A controller keeps one file of leases for each deciding thread.
 
 ### The decide stream
 
@@ -162,6 +166,10 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 
 - As a rule a side that no dispatch names within five seconds is given up.
 - A pair's decode side that was issued with its prefill is held while that prefill is dispatched. Once the prefill has ended, the side has at least five seconds to be dispatched.
+- A lease given up whole is remembered for 120 seconds: a single's, or a pair's with neither side sent or ended. A dispatch said in that time files it again, for a pair its prefill's dispatch.
+- Each side that waited then books its worker again, and the request is counted until its end.
+- Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease. The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
+- A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
 
 A stream can end with requests unanswered. Two rules keep one lease standing for one request.
 

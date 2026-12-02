@@ -332,6 +332,107 @@ impl Sides {
         }
     }
 
+    /// The read of the dispatch `said`, where that dispatch filed the lease
+    /// again: the store hands the lease as the end of its dispatch deadline
+    /// left a lease it took whole. The dispatch names the record's own
+    /// side, a single's lease or a pair's prefill, and that side stands
+    /// released as abandoned. A store hands a lease so with the one
+    /// dispatch that filed it again, and with no other: a dispatch it tells
+    /// of a lease on file found the side it names waiting, or a decode side
+    /// chosen. `None` for any other word.
+    ///
+    /// The record's state is read first: where it stands otherwise, the
+    /// answer is `None` whatever the word says.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn filed_again_by(&self, said: Said) -> Option<Instant> {
+        if self.record.state != LeaseState::Released(ReleaseReason::Abandoned) {
+            return None;
+        }
+        let Said::Dispatched(dispatch, at) = said else {
+            return None;
+        };
+        (self.decode.is_none() || dispatch.side == Side::Prefill).then_some(at)
+    }
+
+    /// The lease as its store filed it again ahead of the dispatch that
+    /// names it ([`Self::filed_again_by`]): each side the deadline's end
+    /// released stands issued, and a decode side that stood chosen stands
+    /// chosen. The dispatch is told over this lease, by the rule of a lease
+    /// on file.
+    #[cfg(feature = "controller")]
+    pub(crate) fn issued_again(&self) -> Self {
+        let again = |state| match state {
+            LeaseState::Released(ReleaseReason::Abandoned) => LeaseState::Issued,
+            state => state,
+        };
+        Self {
+            record: LeaseRecord {
+                state: again(self.record.state),
+                ..self.record
+            },
+            decode: self.decode.map(|decode| DecodeSide {
+                state: again(decode.state),
+                ..decode
+            }),
+        }
+    }
+
+    /// Calls `told` with the issue of each side that stands issued, the
+    /// record's own first: for a lease its store filed again
+    /// ([`Self::issued_again`]), whose stages heard each of those sides
+    /// released at its deadline. Each call lends the side's lease as its
+    /// first issue was told under, and the pick as the file keeps it.
+    ///
+    /// - **A single's lease** is the record's own, under a pick of the
+    ///   targets the record keeps, each by its worker and its rank
+    ///   ([`Self::single_on_file`]).
+    /// - **A pair's prefill** is the record's own too. **Its decode side**
+    ///   is told under the lease the side lends ([`DecodeSide::lease`]),
+    ///   the one its first issue was told under: a side that stands chosen
+    ///   has no issue, and none is told. Both go under the pick a chosen
+    ///   decode's dispatch lends ([`Self::pick_on_file`]).
+    ///
+    /// Each pick states its sides' words of who hears, as the file keeps
+    /// them ([`LeaseRecord::untold`], [`DecodeSide::untold`]): the caller
+    /// asks the pick, as the teller of a first issue does. A file keeps no
+    /// position and no trace, so each target bears the default position
+    /// and the pick no trace beside its generation.
+    #[cfg(feature = "controller")]
+    pub(crate) fn with_issues(&self, mut told: impl FnMut(&Lease, &Decision)) {
+        let record = &self.record;
+        let own = record.own();
+        let targets = match &self.decode {
+            Some(decode) => self.pick_on_file(decode),
+            None => self.single_on_file(),
+        };
+        let pick = lent_pick(targets, own.generation);
+        if record.state.is_issued() {
+            told(&own, &pick);
+        }
+        if let Some(decode) = self.decode.filter(|decode| decode.state.is_issued()) {
+            told(&decode.lease(&record.lease), &pick);
+        }
+    }
+
+    /// The targets of a single's pick as its record keeps them, lent with
+    /// the issue of a lease its store filed again ([`Self::with_issues`]):
+    /// each target's worker and rank, in the pick's order, under the
+    /// record's word of who hears ([`LeaseRecord::untold`]).
+    #[cfg(feature = "controller")]
+    fn single_on_file(&self) -> Targets {
+        let record = &self.record;
+        let mut targets = targets_under(record.untold);
+        for (id, dp_rank) in (0..=u8::MAX).map_while(|index| record.target_at(index)) {
+            targets.push(Target {
+                id,
+                dp_rank,
+                ..Target::default()
+            });
+        }
+        targets
+    }
+
     /// Calls `told` with a single's lease as a host that held its decision
     /// would lend it with `said` ([`HeldDecision`]): the view a request's
     /// guard lends its engine, made from the record on file. `None`, and
