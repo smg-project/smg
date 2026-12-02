@@ -361,7 +361,9 @@ impl Sequence {
     /// none. The ids of such a character render it alone, and without their
     /// last id one replacement character each, two ids at least: a decoder
     /// that renders a cut sequence an id at a time cannot render ids that
-    /// are cut or lost as one character. The text itself must hold it: it
+    /// are cut or lost as one character. The first of them renders a
+    /// character: an id that renders nothing ahead of them (a special token
+    /// the stream skips) is no id of the literal. The text itself must hold it: it
     /// begins with `marks` replacement characters, fewer than those ids
     /// render where the bytes behind them left their run no text. Where
     /// `text` begins with more, replacement characters of the stream may
@@ -383,7 +385,8 @@ impl Sequence {
         if marks == 0 {
             return None;
         }
-        (0..pending).find_map(|head| {
+        let heads = (0..pending).filter(|&head| renders(&open[head]));
+        heads.into_iter().find_map(|head| {
             (pending + 1..=open.len()).find_map(|end| {
                 let (cut, _) = open[head..end].split_at(end - head - 1);
                 let rendering = cut.iter().filter(|id| renders(id)).count();

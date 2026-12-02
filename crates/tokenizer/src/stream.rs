@@ -11,7 +11,7 @@ use crate::{
 
 /// The prompt ids a stream decodes behind: the text of its first token
 /// depends on the tokens before it.
-const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
+pub(crate) const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
 
 /// DecodeStream will keep the state necessary to produce individual chunks of
 /// strings given an input stream of token_ids

@@ -3606,6 +3606,66 @@ fn decode_stream_steps_a_run_behind_an_open_character_without_reading_the_run_ag
     }
 }
 
+/// The ids a stream lays pending behind its prompt were read by no step: the
+/// first held steps behind them read them whole, so a run that is lost in
+/// the prompt ends there and no step behind it reads a growing window. The
+/// prompts begin inside a character (five and four ids pending) or hold a
+/// literal replacement character behind the end of one; a special token the
+/// stream skips stands ahead of the run in one row.
+#[test]
+fn decode_stream_reads_the_pending_ids_of_its_prompt_whole_before_their_last_ids_answer() {
+    use crate::huggingface::rendered_ids;
+    let table = piece_table_tokenizer(false);
+    let rows: [(&[u32], &[u32]); 4] = [
+        (&[8, 9, 10, 8, 9, 10], &[]),
+        (&[8, 9, 10, 8, 9, 10], &[1]),
+        (&[9, 10, 8, 9], &[]),
+        (&[12, 13, 11, 12, 13], &[]),
+    ];
+    for (prompt, ahead) in rows {
+        let read = [500, 1000, 2000].map(|steps| {
+            let mut stream = crate::DecodeStream::new(table.clone(), prompt, true);
+            for &id in ahead {
+                stream.step(id).expect("step");
+            }
+            let before = rendered_ids();
+            for _ in 0..steps {
+                stream.step(15).expect("step");
+            }
+            rendered_ids() - before
+        });
+        assert!(
+            read.iter().all(|&ids| ids <= 32),
+            "prompt {prompt:?} ahead {ahead:?}: {read:?} ids rendered over 500, 1000 and 2000 steps"
+        );
+    }
+}
+
+/// A special token the stream skips renders nothing and is the head of no
+/// literal replacement character: behind a lost byte and such a token, the
+/// prompt bytes that begin a literal stay lost with the byte behind them,
+/// and their characters come off as text sent, as without the token. Behind
+/// a literal piece and such a token the bytes complete their literal, which
+/// is text of the stream (the last row): the same text, one character each.
+#[test]
+fn decode_stream_takes_no_skipped_token_for_the_head_of_a_completed_literal() {
+    let tokenizer = byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]);
+    let rows: [&[u32]; 5] = [
+        &[257, 241, 193],
+        &[257, 258, 241, 193],
+        &[257, 258, 258, 241, 193],
+        &[257, 241, 258, 193],
+        &[259, 258, 241, 193],
+    ];
+    for prompt in rows {
+        assert_eq!(
+            decode_stream_chunks(&tokenizer, prompt, &[191, 1], true).concat(),
+            "\u{FFFD}x",
+            "prompt {prompt:?}"
+        );
+    }
+}
+
 /// An id that renders nothing behind the open bytes of the prompt (a special
 /// token the stream skips) leaves them pending all the same: the id that
 /// completes the character sends it, and the characters behind it stream

@@ -3261,13 +3261,14 @@ impl HuggingFaceTokenizer {
     /// a window. Pending bytes no step took come two ways. The open bytes
     /// of a seed are read whole by the first step behind them
     /// ([`Self::step_behind_open_seed`]). The open bytes of a context that
-    /// a stream lays pending are read whole by no step: there the short
-    /// answer can leave a run open that the whole read reports lost, and
-    /// what such a stream sends is settled by the text it keeps back
-    /// (`keep_back` in `sequence.rs`). A caller of the trait that steps
-    /// one window by both `decode_step` and `decode_step_eager`, or that
-    /// changes the flag between two steps, can likewise read a lost run
-    /// later than the whole read would read it.
+    /// a stream lays pending (the ids of its context at most) are read
+    /// whole by every held step until more ids stand pending than those
+    /// and one step: the short answer is given behind a whole read alone,
+    /// and the whole read reports such a run lost at the first step behind
+    /// it. A caller of the trait that lays more ids pending without a
+    /// step, that steps one window by both `decode_step` and
+    /// `decode_step_eager`, or that changes the flag between two steps,
+    /// can read a lost run later than the whole read would read it.
     #[inline(never)]
     fn lost_asked_run(
         &self,
@@ -3278,7 +3279,11 @@ impl HuggingFaceTokenizer {
         skip_special_tokens: bool,
         count: bool,
     ) -> Option<DecodeStep> {
+        // The most pending ids no step has read whole: the context of a
+        // stream and the id of its first step.
+        const UNREAD: usize = crate::stream::INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET + 1;
         if !step_renders_every_token()
+            && ids.len() - *prefix_index > UNREAD
             && self.pending_run_open(&ids[*prefix_index..], skip_special_tokens)
         {
             return None;
