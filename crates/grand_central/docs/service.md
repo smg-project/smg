@@ -280,8 +280,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
 - Its `--model-alias` names a followed worker's model as it names a registered worker's: a request that names an alias finds the worker.
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
+- Its `/loads` and `/get_loads` answer their usual object with no load in it: `loads` is empty and `dp_rank_count` is 0. This gateway polls no worker's load.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
+- Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so. The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
 - Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. It waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
 - A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue. A pick is placed where a target holds and its prefill has a slot.
