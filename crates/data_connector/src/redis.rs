@@ -613,7 +613,12 @@ async fn read_on_to_cursor<R: LinkReads + Send>(
         .before
         .checked_rem(step)
         .map_or(step, |past| (tied.before - past).max(step));
-    if place > step {
+    // A count that tells as many links before the cursor as share its score, or more,
+    // names no place among them: the cursor was written again behind the read of its
+    // score and stands behind them all. Where they fill a step or more, the read at
+    // that place starts past the cursor and is not asked.
+    let past_the_links = tied.before >= tied.links && tied.links >= step;
+    if place > step && !past_the_links {
         let on = reads.links(Some(cursor), count, place).await?;
         if !holds_none_behind(&on, cursor) && on.ids.iter().any(|id| id == cursor) {
             return Ok(on);

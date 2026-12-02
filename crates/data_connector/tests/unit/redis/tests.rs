@@ -1498,6 +1498,119 @@ async fn a_read_on_whose_cursor_left_its_step_takes_every_step_from_the_first() 
     assert_eq!((index.asked, index.counted), (vec![1, 1, 1], 1));
 }
 
+/// A scripted index whose count tells more links before a cursor than share its score:
+/// what a cursor written again between the read of its score and the count leaves.
+struct TellsAPlacePastTheLinks {
+    index: ScriptedIndex,
+    /// The links of the score the count tells, where not those of the index.
+    links: Option<usize>,
+}
+
+impl LinkReads for TellsAPlacePastTheLinks {
+    fn newest_first(&self) -> bool {
+        self.index.newest_first()
+    }
+
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
+        self.index.links(after, count, skip).await
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
+        let tied = self.index.tied(after).await?;
+        let links = self.links.unwrap_or(tied.links);
+        Ok(Tied {
+            before: tied.before + links,
+            links,
+        })
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        self.index.rows(ids, items, limit).await
+    }
+}
+
+/// 64 links that share the score of K and read before it, K, then three rows, under a
+/// count that tells a place past the links of the score, `links` of them where set.
+fn a_cursor_behind_64_tied_links(links: Option<usize>) -> TellsAPlacePastTheLinks {
+    let mut tied: Vec<_> = (0..64).map(|i| (format!("S{i}"), true)).collect();
+    tied.push(("K".to_string(), true));
+    tied.extend((0..3).map(|i| (format!("A{i}"), true)));
+    TellsAPlacePastTheLinks {
+        index: ScriptedIndex {
+            links: tied,
+            ties: 64,
+            leaves: None,
+            moves: None,
+            newer: 0,
+            newest_first: false,
+            asked: Vec::new(),
+            counted: 0,
+        },
+        links,
+    }
+}
+
+/// A count that tells more links before the cursor than share its score names no place:
+/// where those links fill more than one step no read is asked at it, and the further
+/// reads take every step from the first, so the page lists the row a walk of every step
+/// lists.
+#[tokio::test]
+async fn a_place_past_the_links_of_the_score_asks_no_read_of_its_own() {
+    // The count tells the 65 links of the index and 129 before the cursor.
+    let mut index = a_cursor_behind_64_tied_links(None);
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (vec!["A0"], false));
+    // The first read, then the two steps that reach the cursor: none at the place told.
+    assert_eq!((index.index.asked, index.index.counted), (vec![1, 1, 1], 1));
+}
+
+/// Where the links of the score fill no step, the walk of every step has no step to
+/// take, so the read at the place is still asked: it alone can hold the cursor, and the
+/// page lists the row behind it.
+#[tokio::test]
+async fn a_place_past_links_that_fill_no_step_is_still_read() {
+    // The count tells 8 links of the score and 72 before the cursor: the place is 64,
+    // where K stands.
+    let mut index = a_cursor_behind_64_tied_links(Some(8));
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (vec!["A0"], false));
+    // The first read and the read at the place told.
+    assert_eq!((index.index.asked, index.index.counted), (vec![1, 1], 1));
+}
+
+/// Where the links of the score fill exactly one step, the read at the place starts past
+/// the cursor and the walk of every step has no step to take: no further read is asked,
+/// and the page lists nothing of the first read while more may follow, as with that read.
+#[tokio::test]
+async fn a_place_past_links_that_fill_one_step_asks_no_read_of_its_own() {
+    // The count tells 32 links of the score and 96 before the cursor: the place is 96,
+    // past K, which stands at 64.
+    let mut index = a_cursor_behind_64_tied_links(Some(32));
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (Vec::<&str>::new(), false));
+    // The first read alone: none at the place told and no step to walk.
+    assert_eq!((index.index.asked, index.index.counted), (vec![1], 1));
+}
+
 /// The place the index tells, on a live server and in both orders: of five links that
 /// share a score, with one link of an earlier score and one of a later beside them, it
 /// tells five links and how many of them read before the cursor in the order of the
