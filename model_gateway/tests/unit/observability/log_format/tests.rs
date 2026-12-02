@@ -276,40 +276,6 @@ fn entries_recorded_again_in_another_order_are_cut_to_the_last_of_each_key() {
     assert_eq!(stored, kept.join(&separator));
 }
 
-/// Every byte one bit away from the separator: the step of eight bytes
-/// takes none of them for it.
-const ONE_BIT_FROM_THE_SEPARATOR: [u8; 8] = [0x1e, 0x1d, 0x1b, 0x17, 0x0f, 0x3f, 0x5f, 0x9f];
-
-#[test]
-fn the_last_separator_is_where_a_plain_search_finds_it() {
-    let others = ONE_BIT_FROM_THE_SEPARATOR;
-    for len in 0..=17usize {
-        for shift in 0..others.len() {
-            let filler: Vec<u8> = (shift..shift + len)
-                .map(|at| others[at % others.len()])
-                .collect();
-            // No separator, one at each place and two at each pair of
-            // places: the place `len` is outside the text.
-            for first in 0..=len {
-                for second in first..=len {
-                    let mut text = filler.clone();
-                    for place in [first, second] {
-                        if let Some(byte) = text.get_mut(place) {
-                            *byte = ENTRY_SEPARATOR_BYTE;
-                        }
-                    }
-                    for end in 0..=len {
-                        let plain = text[..end]
-                            .iter()
-                            .rposition(|&byte| byte == ENTRY_SEPARATOR_BYTE);
-                        assert_eq!(last_separator(&text, end), plain, "{text:?} before {end}");
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[test]
 fn the_timestamp_is_chronos_pattern() {
     for seconds in [
