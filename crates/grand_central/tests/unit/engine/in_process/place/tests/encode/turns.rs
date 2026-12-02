@@ -97,6 +97,102 @@ fn a_ruled_encode_request_takes_no_turn_of_the_list_its_rule_narrows() {
     }
 }
 
+/// An encode request whose rule takes no worker of a list of its pair
+/// takes no turn of either list, as a pair takes none, with an item or
+/// with none. Run 600 times over three prefills, three decodes and two
+/// encoders, two requests with no rule and then one whose rule takes no
+/// prefill, or no decode: the requests with no rule go 400, 400 and 400 on
+/// each list of the pair.
+#[test]
+fn an_encode_request_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_either() {
+    for (kind, item) in KINDS {
+        for list in 0..2 {
+            let engine = turning();
+            let three = Three::of([3, 3, 2], |_, _| false);
+            let none_of_it = |worker: &dyn Worker| {
+                let id = worker_id(worker);
+                (0..3).all(|place| three.id(list, place) != id)
+            };
+            let keys = [Identity::plain("item")];
+            let items = EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            };
+            let mut shares = [[0_usize; 3]; 2];
+            for _ in 0..600 {
+                for _ in 0..2 {
+                    let [prefill, decode] = placed_under(engine, &three, item, None);
+                    shares[0][prefill] += 1;
+                    shares[1][decode] += 1;
+                }
+                let lists = three.lists((&[PLAIN; 2], &[1, 1, 1]));
+                let request = PlaceRequest {
+                    admits: Some(&none_of_it),
+                    encode: item.then_some(items),
+                    ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+                };
+                assert!(engine.place(&request).is_err(), "{kind}, list {list}");
+            }
+            assert_eq!(shares, [[400; 3]; 2], "{kind}, list {list}");
+        }
+    }
+}
+
+/// A request that a stage places on the thread at an issue is decided
+/// under no word, where the issue is of the first decision of an encode
+/// request nobody can take, with an item or with none: that decision gives
+/// the word back with the thread's buffers too, as a pair's does. The
+/// decode profile's picker hears the issue of a request whose rule takes
+/// no prefill, and places a request with no item there, held to two of
+/// three prefills. With one such held request ahead of the call and with
+/// two, one at the issue and one behind the call, every held request goes
+/// to the two prefills turn about, each round on a thread of its own.
+#[test]
+fn a_request_a_stage_places_at_an_encode_requests_issue_is_decided_under_no_word() {
+    use super::super::pair::turns::{
+        on_a_thread_of_its_own, turn_about, turning_beside_an_issue_hook, AT_ISSUE,
+    };
+    for (kind, item) in KINDS {
+        for before in [1, 2] {
+            let (turns, faults) = on_a_thread_of_its_own(move || {
+                let preset = "round_robin";
+                let document = PolicySpec::epd_presets(preset, preset, preset);
+                let engine = turning_beside_an_issue_hook(document.expect("the presets"));
+                let three = Three::of([3, 3, 2], |_, _| false);
+                let three: &'static Three = Box::leak(Box::new(three));
+                let first = Some(three.id(0, 0));
+                let held = move || placed_under(engine, three, false, first)[0];
+                let mut turns: Vec<usize> = (0..before).map(|_| held()).collect();
+                let at_issue: &'static Cell<Option<usize>> = Box::leak(Box::default());
+                AT_ISSUE.set(Some(Box::new(move || at_issue.set(Some(held())))));
+                let no_prefill = |worker: &dyn Worker| {
+                    let id = worker_id(worker);
+                    (0..3).all(|place| three.id(0, place) != id)
+                };
+                let keys = [Identity::plain("item")];
+                let items = EncodeItems {
+                    keys: &keys,
+                    ..EncodeItems::default()
+                };
+                let lists = three.lists((&[PLAIN; 2], &[1, 1, 1]));
+                let nobody = PlaceRequest {
+                    admits: Some(&no_prefill),
+                    encode: item.then_some(items),
+                    ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+                };
+                assert!(engine.place(&nobody).is_err(), "nobody takes it");
+                turns.extend(at_issue.get());
+                turns.push(held());
+                (turns, engine.faults())
+            });
+            let case = format!("{kind}, {before} ahead");
+            assert_eq!(turns.len(), before + 2, "{case}: one at the issue");
+            assert!(turn_about(&turns), "{case}: {turns:?}");
+            assert_eq!(faults, 0, "{case}: no stage panicked");
+        }
+    }
+}
+
 /// A fresh engine under the stock encode document of the preset `picks` on
 /// each of its three sides, under bindings that shed a list wholly over
 /// its thresholds.

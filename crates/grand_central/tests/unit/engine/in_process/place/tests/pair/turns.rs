@@ -388,45 +388,410 @@ fn a_pairs_rule_that_panics_in_the_hold_reaches_its_caller_and_leaves_no_lease()
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The corner that stays, a defect with its cure owed. A pair whose rule
-/// takes no worker of a list still has its first decision made over the
-/// lists whole, and that decision takes a turn of each list before the
-/// request is shed. Run 600 times over three prefills and three decodes,
-/// two pairs with no rule and then one whose rule takes no worker of a
-/// list: the pairs with no rule go to two workers of each list 600 times
-/// each, and never to the third.
+/// A pair whose rule takes no worker of a list takes no turn of either
+/// list. Its call's first decision is made with every place of both lists
+/// stated and under the word, so its picks turn a rotation of such
+/// requests' own. A decision behind it is held to the rule's workers and
+/// says no word: behind a rule that takes every prefill and no decode it
+/// is lent no decode, and takes no turn of the prefills. Run 600 times,
+/// two pairs with no rule and then one whose rule takes no prefill, or no
+/// decode: the pairs with no rule share each list evenly. Over three
+/// prefills and three decodes they go 400, 400 and 400, and over twelve
+/// and twelve 100 to each. Before the word stood they went to two workers
+/// of every three, and never to the third.
 ///
 /// The gateway's own pair selection asks no policy for such a request. Run
 /// through it on main `943e7a38d`, the pairs with no rule go 400, 400 and
 /// 400 on each list.
 #[test]
-fn a_pair_whose_rule_takes_no_worker_of_a_list_still_takes_a_turn_of_each() {
-    for list in 0..2 {
+fn a_pair_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_either() {
+    for workers in [3, 12] {
+        for list in 0..2 {
+            let engine = turning();
+            let lists = Lists::of(workers, workers);
+            let classes = lists.every();
+            let none_of_it = |worker: &dyn Worker| {
+                let id = worker_id(worker);
+                (0..workers).all(|place| id_at(&lists, list, place) != id)
+            };
+            let mut shares = [vec![0_usize; workers], vec![0_usize; workers]];
+            for _ in 0..600 {
+                for _ in 0..2 {
+                    let [prefill, decode] = placed_by(engine, &lists, None);
+                    shares[0][prefill] += 1;
+                    shares[1][decode] += 1;
+                }
+                let request = PlaceRequest {
+                    admits: Some(&none_of_it),
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                };
+                let placed = engine.place(&request);
+                assert!(placed.is_err(), "{workers} a list, list {list}");
+            }
+            let even = vec![1200 / workers; workers];
+            for (at, side) in shares.iter().enumerate() {
+                assert_eq!(*side, even, "{workers} a list, list {list}, side {at}");
+            }
+        }
+    }
+}
+
+/// The prefills six pairs held to the last two of three prefills are
+/// placed on, `before` of them ahead of `between` and the others behind
+/// it: the pairs' rule refuses the first prefill.
+fn held_around(
+    engine: &'static InProcess,
+    lists: &Lists,
+    before: usize,
+    between: impl FnOnce(),
+) -> Vec<usize> {
+    let first = Some(lists.prefill_id(0));
+    let held = || placed_under(engine, lists, first)[0];
+    let mut six: Vec<usize> = (0..before).map(|_| held()).collect();
+    between();
+    six.extend((before..6).map(|_| held()));
+    six
+}
+
+/// Whether `turns` go to two prefills turn about, neither of them the
+/// first.
+pub(in super::super) fn turn_about(turns: &[usize]) -> bool {
+    let (one, other) = (turns[0], turns[1]);
+    let about = |turn: usize| if turn.is_multiple_of(2) { one } else { other };
+    one != 0
+        && other != 0
+        && one != other
+        && (0..turns.len()).all(|turn| turns[turn] == about(turn))
+}
+
+/// What `case` answers, run on a thread of its own: a thread's scratch
+/// holds what its last call left there, so a case of what a call leaves
+/// behind starts on a thread no call has been made on. A panic of the
+/// case is handed on as it is.
+pub(in super::super) fn on_a_thread_of_its_own<T: Send>(case: impl FnOnce() -> T + Send) -> T {
+    match thread::scope(|scope| scope.spawn(case).join()) {
+        Ok(answer) => answer,
+        Err(panic) => resume_unwind(panic),
+    }
+}
+
+/// The word that a decision's picks take no turn of a list stands for the
+/// one decision it is said for and for no other. A pair held to two of
+/// three prefills by its rule takes those two turn about. With a pair
+/// whose rule takes no prefill decided on the same thread between two of
+/// them, six such pairs go turn about still: behind one of them and behind
+/// two, each round on a thread of its own. A word left standing moves the pairs behind it to
+/// another rotation, whose start falls on one of the two prefills: one of
+/// the two rounds then breaks its order. On one thread the second round
+/// would run under the word the first left, whole, and break nothing.
+#[test]
+fn a_held_pair_behind_a_pair_nobody_can_take_takes_its_own_turn() {
+    for before in [1, 2] {
+        let six = on_a_thread_of_its_own(|| {
+            let engine = turning();
+            let lists = Lists::of(3, 3);
+            let classes = lists.every();
+            let no_prefill = |worker: &dyn Worker| {
+                let id = worker_id(worker);
+                (0..3).all(|place| lists.prefill_id(place) != id)
+            };
+            held_around(engine, &lists, before, || {
+                let nobody = PlaceRequest {
+                    admits: Some(&no_prefill),
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                };
+                assert!(engine.place(&nobody).is_err(), "nobody takes it");
+            })
+        });
+        assert!(turn_about(&six), "{before} ahead: {six:?}");
+    }
+}
+
+/// A picker that names every worker the filters keep, in the list's order,
+/// and panics while its cue stands.
+#[derive(Debug)]
+struct PanicsOnCue(Arc<atomic::AtomicBool>);
+
+impl Lifecycle for PanicsOnCue {}
+
+impl Picker for PanicsOnCue {
+    fn name(&self) -> &'static str {
+        "panics-on-cue"
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        assert!(
+            !self.0.load(atomic::Ordering::Relaxed),
+            "this picker panics"
+        );
+        push_drawn(candidates, kept, out);
+    }
+}
+
+/// [`turning`] with [`PanicsOnCue`] in the place of the decode profile's
+/// pick, under `cue`.
+fn turning_beside_a_panic(cue: &Arc<atomic::AtomicBool>) -> &'static InProcess {
+    let cue = Arc::clone(cue);
+    let mut stages = StageRegistry::builtin();
+    let added = stages.picker("panics-on-cue", move || {
+        Box::new(PanicsOnCue(Arc::clone(&cue)))
+    });
+    added.expect("a free name");
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("decode");
+    profile.expect("the side's profile").pick = "panics-on-cue".into();
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    hosted(InProcess::new(spec.expect("the stages hold the picker")))
+}
+
+/// The word does not outlive a decision that panics. Under a rotation of
+/// the prefills and a decode picker of its host's, a pair whose rule takes
+/// no decode is decided under the word, and its decision panics at the
+/// decode's pick: the engine's catch refuses the request. Six pairs held
+/// to two of three prefills, one or two of them ahead of that request and
+/// the others behind it, go to the two turn about still. Each round runs
+/// on a thread of its own, as the rounds of a word left behind a decision
+/// that ends do
+/// ([`a_held_pair_behind_a_pair_nobody_can_take_takes_its_own_turn`]).
+#[test]
+fn a_decision_that_panics_under_the_word_leaves_none_behind() {
+    for before in [1, 2] {
+        let (six, faults) = on_a_thread_of_its_own(|| {
+            let cue = Arc::new(atomic::AtomicBool::new(false));
+            let engine = turning_beside_a_panic(&cue);
+            let lists = Lists::of(3, 3);
+            let classes = lists.every();
+            let no_decode = |worker: &dyn Worker| {
+                let id = worker_id(worker);
+                (0..3).all(|place| lists.decode_id(place) != id)
+            };
+            let six = held_around(engine, &lists, before, || {
+                let nobody = PlaceRequest {
+                    admits: Some(&no_decode),
+                    ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+                };
+                cue.store(true, atomic::Ordering::Relaxed);
+                let refused = engine.place(&nobody).err();
+                cue.store(false, atomic::Ordering::Relaxed);
+                let faulted = Unplaced::Refused(DecisionRefused::Faulted);
+                assert_eq!(refused, Some(faulted), "{before} ahead");
+            });
+            (six, engine.faults())
+        });
+        assert!(turn_about(&six), "{before} ahead: {six:?}");
+        assert_eq!(faults, 1, "the one decision that panicked");
+    }
+}
+
+/// A request the route's rule places on the thread is decided under no
+/// word, where that rule is asked by the call of a pair nobody can take.
+/// Such a pair's rule, which takes no prefill, places a pair held to two
+/// of three prefills each time it is asked: ahead of the call's first
+/// decision, of that decision's picks, and of the list behind them. With
+/// one such held pair ahead of the call and with two, and one behind it,
+/// every held pair goes to the two prefills turn about.
+#[test]
+fn a_request_the_rule_places_is_decided_under_no_word() {
+    for before in [1, 2] {
         let engine = turning();
         let lists = Lists::of(3, 3);
         let classes = lists.every();
-        let none_of_it = |worker: &dyn Worker| {
-            let id = worker_id(worker);
-            (0..3).all(|place| id_at(&lists, list, place) != id)
+        let first = Some(lists.prefill_id(0));
+        let held = RefCell::new(Vec::new());
+        let place_one = || {
+            let prefill = placed_under(engine, &lists, first)[0];
+            held.borrow_mut().push(prefill);
         };
-        let mut shares = [[0_usize; 3]; 2];
-        for _ in 0..600 {
-            for _ in 0..2 {
-                let [prefill, decode] = placed_by(engine, &lists, None);
-                shares[0][prefill] += 1;
-                shares[1][decode] += 1;
-            }
-            let request = PlaceRequest {
-                admits: Some(&none_of_it),
-                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
-            };
-            assert!(engine.place(&request).is_err(), "list {list}");
-        }
-        for mut side in shares {
-            side.sort_unstable();
-            assert_eq!(side, [0, 600, 600], "list {list}");
+        (0..before).for_each(|_| place_one());
+        let no_prefill = |worker: &dyn Worker| {
+            place_one();
+            let id = worker_id(worker);
+            (0..3).all(|place| lists.prefill_id(place) != id)
+        };
+        let nobody = PlaceRequest {
+            admits: Some(&no_prefill),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        assert!(engine.place(&nobody).is_err(), "nobody takes it");
+        place_one();
+        let turns = held.take();
+        assert_eq!(turns.len(), before + 12 + 1, "one at each ask of the rule");
+        assert!(turn_about(&turns), "{before} ahead: {turns:?}");
+    }
+}
+
+thread_local! {
+    /// What [`RunsAtIssue`] runs at the next issue it hears on this thread,
+    /// once.
+    pub(in super::super) static AT_ISSUE: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+/// A picker that names every worker the filters keep, in the list's order,
+/// and hears the issue of a lease: at the next one it runs what a case
+/// left on the thread for it ([`AT_ISSUE`]). So a case places a request
+/// from inside another's issue, on that request's thread.
+#[derive(Debug)]
+struct RunsAtIssue;
+
+impl Lifecycle for RunsAtIssue {
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        if let Some(run) = AT_ISSUE.take() {
+            run();
         }
     }
+}
+
+impl Picker for RunsAtIssue {
+    fn name(&self) -> &'static str {
+        "runs-at-issue"
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        push_drawn(candidates, kept, out);
+    }
+}
+
+/// A fresh engine under `document`, a stock one of round robin on each
+/// side, with [`RunsAtIssue`] in the place of its decode profile's pick.
+pub(in super::super) fn turning_beside_an_issue_hook(
+    mut document: PolicySpec,
+) -> &'static InProcess {
+    let mut stages = StageRegistry::builtin();
+    let added = stages.picker("runs-at-issue", || Box::new(RunsAtIssue));
+    added.expect("a free name");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("decode");
+    profile.expect("the side's profile").pick = "runs-at-issue".into();
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    hosted(InProcess::new(spec.expect("the stages hold the picker")))
+}
+
+/// A request that a stage places on the thread at an issue is decided
+/// under no word, where the issue is of the first decision of a pair
+/// nobody can take. That decision gives the word back with the thread's
+/// buffers, ahead of its issue. Under a rotation of the prefills, the
+/// decode profile's picker hears the issue of a pair whose rule takes no
+/// prefill, and places a pair held to two of three prefills there
+/// ([`RunsAtIssue`]). With one such held pair ahead of the call and with
+/// two, one at the issue and one behind the call, every held pair goes to
+/// the two prefills turn about. Each round runs on a thread of its own.
+/// Under a word that stood across the issue, the pair placed there took a
+/// turn of such picks' own rotation, and the pair behind it broke the
+/// order.
+#[test]
+fn a_request_a_stage_places_at_an_issue_is_decided_under_no_word() {
+    for before in [1, 2] {
+        let (turns, faults) = on_a_thread_of_its_own(move || {
+            let document = PolicySpec::pair_presets("round_robin", "round_robin");
+            let engine = turning_beside_an_issue_hook(document.expect("presets"));
+            let lists: &'static Lists = Box::leak(Box::new(Lists::of(3, 3)));
+            let first = Some(lists.prefill_id(0));
+            let held = move || placed_under(engine, lists, first)[0];
+            let mut turns: Vec<usize> = (0..before).map(|_| held()).collect();
+            let at_issue: &'static Cell<Option<usize>> = Box::leak(Box::default());
+            AT_ISSUE.set(Some(Box::new(move || at_issue.set(Some(held())))));
+            let classes = lists.every();
+            let no_prefill = |worker: &dyn Worker| {
+                let id = worker_id(worker);
+                (0..3).all(|place| lists.prefill_id(place) != id)
+            };
+            let nobody = PlaceRequest {
+                admits: Some(&no_prefill),
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            assert!(engine.place(&nobody).is_err(), "nobody takes it");
+            turns.extend(at_issue.get());
+            turns.push(held());
+            (turns, engine.faults())
+        });
+        assert_eq!(turns.len(), before + 2, "{before} ahead: one at the issue");
+        assert!(turn_about(&turns), "{before} ahead: {turns:?}");
+        assert_eq!(faults, 0, "{before} ahead: no stage panicked");
+    }
+}
+
+/// [`turning`] under a canary that takes the pairs which carry a header.
+/// The canary's prefill profile is the binding's own with [`InOrder`] in
+/// the place of its pick, a picker that keeps no order, and its decode
+/// profile is the binding's own. With it, the budget each decision of that
+/// picker was given.
+fn turning_under_a_canary_in_order() -> (&'static InProcess, Budgets) {
+    let budgets = Budgets::default();
+    let told = Arc::clone(&budgets);
+    let mut stages = StageRegistry::builtin().following_first_decisions();
+    let added = stages.picker("in-order", move || {
+        Box::new(InOrder {
+            heard: Heard::default(),
+            budgets: Arc::clone(&told),
+            panics: false,
+        })
+    });
+    added.expect("a free name");
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.view.headers.insert(0, "x-canary".to_owned());
+    let own = document.profiles.get("prefill");
+    let mut next = own.expect("the side's profile").clone();
+    next.pick = "in-order".into();
+    document.profiles.insert("next-prefill".to_owned(), next);
+    let sides = r#"{ "prefill": "next-prefill" }"#;
+    let canary = format!(r#"{{ "profiles": {sides}, "header": {{ "name": "x-canary" }} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = InProcess::new(spec.expect("a valid document"));
+    (hosted(engine), budgets)
+}
+
+/// Under a binding that names a canary, a side is said to take no turn of
+/// a list where the canary's profile of it is the crate's own rotation
+/// too. A pair the canary takes is decided by the canary's profiles, under
+/// the word its call said ahead. Here the canary's prefill profile picks
+/// by a picker that keeps no order, and a pair whose rule takes no decode
+/// carries the canary's header. That picker is asked for its pick at the
+/// call's first decision, as under no word. A word said of the binding's
+/// own rotation there took the first prefill the stages kept, and asked
+/// that picker nothing.
+#[test]
+fn a_side_a_canary_of_another_picker_decides_is_said_no_word() {
+    let (engine, budgets) = turning_under_a_canary_in_order();
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let no_decode = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        (0..3).all(|place| lists.decode_id(place) != id)
+    };
+    let carried: &dyn HeaderRead = &[("x-canary", "on")];
+    let nobody = PlaceRequest {
+        admits: Some(&no_decode),
+        headers: carried,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    assert!(engine.place(&nobody).is_err(), "nobody takes it");
+    assert_eq!(budgets.lock().len(), 1, "a pick at the first decision");
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
 /// The hold asks the rule among the places a pair's caller states for a

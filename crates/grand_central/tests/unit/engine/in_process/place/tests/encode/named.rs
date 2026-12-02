@@ -1641,3 +1641,63 @@ fn an_encode_request_whose_number_counts_no_prefill_is_not_held_ahead_of_its_fir
         (ruled, 5)
     );
 }
+
+/// An encode request that names its worker takes no turn of a list of its
+/// pair where its rule alone left no prefill to count, as a pair takes
+/// none, with an item or with none. Here the prefills' side reads the
+/// number and the decodes turn, over three prefills, three decodes and two
+/// encoders, and the rule refuses every prefill. Run 600 times, two
+/// requests with no rule and then one such request: the requests with no
+/// rule go 400, 400 and 400 on the decodes, and each such request is shed
+/// under the rule's name.
+#[test]
+fn a_named_encode_request_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() {
+    /// A request over `lists` that carries `headers`: of one item where
+    /// `item` says so, and with its three lists alone otherwise.
+    fn asked<'a>(
+        lists: EncodeLists<'a>,
+        headers: &'a dyn HeaderRead,
+        item: bool,
+    ) -> PlaceRequest<'a> {
+        let carries = carrying(lists, headers);
+        PlaceRequest {
+            encode: carries.encode.filter(|_| item),
+            ..carries
+        }
+    }
+    for item in [true, false] {
+        let engine = stock("consistent_hashing", "round_robin");
+        let three = Three::of([3, 3, 2], |_, _| false);
+        let no_prefill = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            (0..3).all(|place| three.id(0, place) != id)
+        };
+        let key = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "0")];
+        let ruled = Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            emptied_by: "admits",
+            retry_after_secs: 1,
+            side: None,
+        });
+        let items = usize::from(item);
+        let mut decodes = [0_usize; 3];
+        for _ in 0..600 {
+            for _ in 0..2 {
+                let plain = asked(three.lists((&[PLAIN; 2], &[1, 1, 1])), &key, item);
+                let (_, decode) = placed(engine, &three, &plain, items).expect("a placement");
+                decodes[decode] += 1;
+            }
+            let request = PlaceRequest {
+                admits: Some(&no_prefill),
+                ..asked(three.lists((&[PLAIN; 2], &[1, 1, 1])), &headers, item)
+            };
+            assert_eq!(
+                placed(engine, &three, &request, items),
+                ruled,
+                "item: {item}"
+            );
+        }
+        assert_eq!(decodes, [400; 3], "item: {item}");
+    }
+}

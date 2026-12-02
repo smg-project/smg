@@ -59,7 +59,11 @@ use crate::{
         decision::{PairSide, ShedReason, Target},
         decision_engine::{DecideOutcome, DecisionRefused},
         framework::{ShedOver, PAIR_CANARIES},
-        in_process::{lists::LentList, pair::shed_over, Loaded},
+        in_process::{
+            lists::LentList,
+            pair::{shed_over, Turnless},
+            Loaded,
+        },
         prefills_full,
         view::WorkerId,
         EncodeLists, PairLists, WorkerLists,
@@ -171,7 +175,18 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// `RULE` says whether the request may state a rule, as a single
 /// request's ask is told ([`super::ask`]): the instance that asks none
 /// reads each side of a target by its state alone ([`sides`]).
-pub(super) fn ask<'a, const RULE: bool>(
+///
+/// `TURNLESS` says whether the ask's picks take no turn of a list: the
+/// instance of the first ask of a call for a request nobody can take
+/// ([`asks_turnless`]).
+/// It says so to the thread's scratch for its one decision, of the sides
+/// the crate's own rotation picks ([`Turnless`]). The decision takes the
+/// word back with the thread's buffers, ahead of its issue, and a panic
+/// that leaves it takes the word back here. The stages that hear the
+/// issue and the walk behind it, which asks the route's rule, run under
+/// no word: a request that either places on this thread takes the turn
+/// any request takes. Every other instance holds nothing of it.
+pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
@@ -185,6 +200,9 @@ pub(super) fn ask<'a, const RULE: bool>(
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;
+    // The decision takes the word back with the thread's buffers. This
+    // value takes it back where a panic leaves the decision ahead of that.
+    let _word = TURNLESS.then(|| turnless_for(engine, request));
     // No one pick decides a pair's place: the decision is asked for none,
     // and the request's plain test is not made.
     let decided = decide(engine, &made, None, &mut whole);
@@ -295,9 +313,9 @@ pub(super) fn place<'a>(
         if engine.document.spec.engine().some_take_turns() {
             return held_first(engine, request, lists, call);
         }
-        return asks::<true>(engine, request, lists, &request.lists, call);
+        return asks::<true, false>(engine, request, lists, &request.lists, call);
     }
-    asks::<false>(engine, request, lists, &request.lists, call)
+    asks::<false, false>(engine, request, lists, &request.lists, call)
 }
 
 /// The asks of one call for a pair that states a route's rule
@@ -315,7 +333,9 @@ pub(super) fn place<'a>(
 /// ([`again`]). So it asks the rule of the kept places alone, and acts on
 /// no word of a list that decision counted: the decision was handed a
 /// part. Where the hold kept none, the first ask is lent the request's own
-/// lists.
+/// lists. Where it found that nobody the rule takes can be paired
+/// ([`Ahead::nobody`]), the call's first decision takes no turn of a list
+/// ([`asks_turnless`]).
 ///
 /// Where the rule takes a worker of each list ([`Ahead::takes_of_both`]),
 /// the call's first decision judges the rule's workers alone, whether the
@@ -341,7 +361,10 @@ fn held_first<'a>(
         call.named = super::Named::ByRule;
     }
     let Some(held) = ahead.held(lists) else {
-        return asks::<true>(engine, request, lists, &request.lists, call);
+        if ahead.nobody {
+            return asks_turnless(engine, request, lists, call);
+        }
+        return asks::<true, false>(engine, request, lists, &request.lists, call);
     };
     let lent = match request.lists {
         // Three lists with no item are decided as their pair, over the
@@ -352,7 +375,154 @@ fn held_first<'a>(
         }),
         _ => WorkerLists::Pair(held),
     };
-    asks::<true>(engine, request, &held, &lent, call)
+    asks::<true, false>(engine, request, &held, &lent, call)
+}
+
+/// The asks of one call for a pair nobody can take: one whose rule takes
+/// no worker of a list, or no prefill that pairs with a decode
+/// ([`Ahead::nobody`]), and a ruled pair that names its worker where its
+/// rule alone left no prefill to count ([`unnamed`]). The call goes on as it did
+/// before: its first decision is made over the lists whole, the rule is
+/// asked of both behind it, and the answer is that routine's ([`again`]),
+/// which reads the request's own lists. But that first decision takes no
+/// turn of a list: the gateway's own pair selection makes no decision over
+/// lists its filter has not narrowed.
+///
+/// It is lent the lists with every place of both stated ([`EveryPlace`]):
+/// under the word a side held to places is decided by its stages, and
+/// never by its fold. And it is made by the instance that says so to the
+/// thread's scratch ([`ask`], `TURNLESS`). Under the crate's own rotation
+/// a side's pick then turns a rotation of such requests' own, and steps
+/// no rotation a request that is placed turns. A host's own picker that
+/// takes turns is asked for its pick over the workers its stages keep:
+/// the turn it takes there is its own to say. No word is said of a side
+/// that the binding's canary may decide by another picker
+/// ([`turnless_for`]): that side takes the turn it took.
+///
+/// A decision behind the first is held to the rule's workers, and says no
+/// word ([`asks`]). Behind a rule that takes no decode it is lent no
+/// decode and picks nobody, and behind one whose prefills pair with no
+/// decode it turns a set no placed request turns. Behind a named worker
+/// it can place the request, among workers the rule takes that stand over
+/// their thresholds: it then takes the turn that selection's own policy
+/// takes for such a request.
+///
+/// The first decision's pick can hold behind a named worker alone, whose
+/// count reads the fleet's state: where that state changed between the
+/// count and the decision. The request is then placed by that pick, and
+/// took no turn of a list.
+/// Out of line: a request somebody can take runs none of it.
+#[inline(never)]
+pub(super) fn asks_turnless<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &PairLists<'_>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let every = EveryPlace::of(lists);
+    let stated = every.stated(lists);
+    let lent = match request.lists {
+        // Three lists with no item are decided as their pair, over the
+        // three: the encoders' list is lent as it stands.
+        WorkerLists::Encode(three) => WorkerLists::Encode(EncodeLists {
+            pair: stated,
+            ..three
+        }),
+        _ => WorkerLists::Pair(stated),
+    };
+    asks::<true, true>(engine, request, lists, &lent, call)
+}
+
+/// Every place of a pair's two lists, as the call of a request nobody can
+/// take states them beside the lists ([`asks_turnless`]): each list's
+/// places in its order, or the places its caller states for it.
+pub(super) struct EveryPlace {
+    prefills: Vec<u32>,
+    decodes: Vec<u32>,
+}
+
+impl EveryPlace {
+    /// The places of `lists`.
+    pub(super) fn of(lists: &PairLists<'_>) -> Self {
+        let every = |list: LentList<'_>, stated: Option<&[u32]>| -> Vec<u32> {
+            stated.map_or_else(|| (0..).take(list.workers.len()).collect(), <[u32]>::to_vec)
+        };
+        Self {
+            prefills: every(lists.prefill, lists.prefill_places),
+            decodes: every(lists.decode, lists.decode_places),
+        }
+    }
+
+    /// `lists` with those places beside each list.
+    pub(super) fn stated<'w>(&'w self, lists: &PairLists<'w>) -> PairLists<'w> {
+        PairLists {
+            prefill_places: Some(&self.prefills),
+            decode_places: Some(&self.decodes),
+            ..*lists
+        }
+    }
+}
+
+/// The word that a decision's picks take no turn of a list, said for one
+/// decision of `request` ([`Turnless`]): of the sides of its pair that
+/// the crate's own rotation picks. A pair's ask and an encode request's
+/// say it so ([`ask`], [`super::encode::ask`]).
+pub(super) fn turnless_for(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Turnless {
+    let spec = engine.document.spec.engine();
+    Turnless::said(spec.pair_sides_turn_a_set(request.model))
+}
+
+/// The asks of one call for a pair that names its worker where no prefill
+/// is counted for it, or none opens it: the pair leaves its hold, and is
+/// placed as one that names no worker
+/// ([`target::pair`](super::target::pair)). No rule is asked ahead of its
+/// first ask ([`Ahead`]): its count asked the rule of each worker it read.
+/// Where the rule alone left that count nobody (`ruled_out`), no worker
+/// the rule takes that can be sent to pairs with another, and the call's
+/// first decision, made over the lists whole, takes no turn of a list
+/// ([`nobody_named`], [`asks_turnless`]). A decision behind it, held to
+/// the rule's workers, places the pair where those stand over their
+/// thresholds alone. Else its first ask is lent the request's own lists,
+/// and the pair is placed as it was before: by the pair's default, or,
+/// where no decode can be sent to, behind the prefill its own profile
+/// picks, which takes its list's turn.
+pub(super) fn unnamed<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &PairLists<'_>,
+    ruled_out: &dyn Fn() -> bool,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    if nobody_named(engine, request, lists, ruled_out) {
+        return asks_turnless(engine, request, lists, call);
+    }
+    asks::<true, false>(engine, request, lists, &request.lists, call)
+}
+
+/// Whether the first decision of a pair that left its hold takes no turn
+/// of a list ([`unnamed`]), over the pair's two `lists`, a pair's own or
+/// an encode request's. The request states a rule, a picker of its pair's
+/// binding takes turns, and a prefill of the lists pairs with a decode:
+/// the hold's own opening ([`Ahead::of`]). Under pickers that keep no
+/// order no turn is taken, and over lists where nothing pairs the first
+/// decision refuses the request ahead of any pick.
+///
+/// And the rule alone left the count nobody: `ruled_out` says whether the
+/// same count, asking no rule, counts a prefill. It is asked behind the
+/// three tests above, and reads the two lists' state once more. Where
+/// that count finds nobody either, the fleet's state left the pair its
+/// default, and a pick of the first decision may hold: such a request
+/// takes the turn a pair with no rule takes.
+pub(super) fn nobody_named(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    ruled_out: &dyn Fn() -> bool,
+) -> bool {
+    request.admits.is_some() && {
+        let spec = engine.document.spec.engine();
+        spec.pair_turns_for(request.model) && !nothing_pairs(lists) && ruled_out()
+    }
 }
 
 /// What a route's rule takes of a pair's two lists, asked ahead of the
@@ -378,12 +548,12 @@ fn held_first<'a>(
 /// Where the rule takes no worker of a list, nothing is kept of either
 /// list, and the decodes are not asked behind such prefills. So it is
 /// where the prefills it takes pair with no decode ([`ruled`]): no
-/// decision among its workers can pair. The call
-/// goes on as under a picker that keeps no order: its first decision is
-/// made over the lists whole, the rule is asked of both again behind it,
-/// and the answer is that routine's ([`again`]). Such a request takes a
-/// turn of each whole list where that decision picks. That selection asks
-/// no policy for it.
+/// decision among its workers can pair. The hold says so
+/// ([`Self::nobody`]). The call goes on as under a picker that keeps no
+/// order: its first decision is made over the lists whole, the rule is
+/// asked of both again behind it, and the answer is that routine's
+/// ([`again`]). But that first decision takes no turn of a list
+/// ([`asks_turnless`]): that selection asks no policy for such a request.
 ///
 /// A list its host holds to no place, by an empty list of places beside
 /// it, holds no worker for the rule to refuse and none for it to take.
@@ -413,6 +583,13 @@ pub(super) struct Ahead {
     /// asked or nothing could be held, and where the host holds a list to
     /// no place: the rule takes no worker of such a list.
     pub(super) takes_of_both: bool,
+    /// Whether the rule takes no worker of a list, or no prefill that pairs
+    /// with a decode: nothing is kept, no decision among its workers can
+    /// pair, and the call's first decision takes no turn of a list
+    /// ([`asks_turnless`]). A list its host holds to no place does not
+    /// say it: the rule is asked of no worker of such a list, and refuses
+    /// none.
+    pub(super) nobody: bool,
 }
 
 impl Ahead {
@@ -431,13 +608,21 @@ impl Ahead {
         // Of the prefills it takes, none pairs with a decode: so it is
         // where it takes no prefill.
         let pairs_nowhere = |taken: &[u32]| ruled(lists, taken).next().is_none();
+        // Nothing is kept, and the call's first decision takes no turn of a
+        // list.
+        let nobody = || Self {
+            prefills: None,
+            decodes: None,
+            takes_of_both: false,
+            nobody: true,
+        };
         if prefills.as_deref().is_some_and(pairs_nowhere) {
-            return Self::default();
+            return nobody();
         }
         let decodes = taken_ahead(request, lists.decode, lists.decode_places);
         // A list of no place: the rule refuses a decode and takes none.
         if decodes.as_deref().is_some_and(<[u32]>::is_empty) {
-            return Self::default();
+            return nobody();
         }
         // A list its host holds to no place: the rule refuses no worker of
         // it and takes none. What is kept of the other list stands, and
@@ -448,6 +633,7 @@ impl Ahead {
             prefills,
             decodes,
             takes_of_both: !held_to_none,
+            nobody: false,
         }
     }
 
@@ -486,23 +672,34 @@ impl Ahead {
 /// Where the rule takes a worker of each list, an ask's shed or wait
 /// answers such a call as it is ([`again`]).
 ///
-/// `RULE` is each ask's ([`ask`]): a request that may state a rule is
-/// asked by the instance that asks it.
-pub(super) fn asks<'a, const RULE: bool>(
+/// A pair nobody can take has its first ask made by the instance whose
+/// picks take no turn of a list ([`asks_turnless`]): that ask's decision
+/// is made over the lists whole. The asks behind it are held to the
+/// rule's places, and are made by the instance that says no word. Where
+/// one of them places the request, among workers the rule takes that
+/// stand over their thresholds, its picks take the turn the gateway's own
+/// pair selection takes there: that selection asks its prefill policy once
+/// for a request whose admitted decodes stand over their thresholds alone
+/// (`pair_pass` in `model_gateway/src/routers/common/placement.rs`).
+///
+/// `RULE` is each ask's, and `TURNLESS` the first's ([`ask`]): a request
+/// that may state a rule is asked by the instance that asks it.
+pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let shed = match ask::<RULE>(engine, request, lists, lent, call) {
+    let shed = match ask::<RULE, TURNLESS>(engine, request, lists, lent, call) {
         Ok(Some(placement)) => return Ok(placement),
         Ok(None) => None,
         Err(shed) if goes_to_the_rule(request, lists, call, &shed) => Some(shed),
         Err(unplaced) => return Err(unplaced),
     };
-    let next =
-        |lent: &WorkerLists<'_>, call: &mut Call| asks::<RULE>(engine, request, lists, lent, call);
+    let next = |lent: &WorkerLists<'_>, call: &mut Call| {
+        asks::<RULE, false>(engine, request, lists, lent, call)
+    };
     again(request, lists, lent, call, shed, &next)
 }
 

@@ -121,7 +121,7 @@ fn asked(
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
     let mut call = Call::default();
-    let placed = ask::<false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let placed = ask::<false, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     let placed = placed.expect("no refusal").expect("a placement");
     let stated = (placed.overlap.blocks, placed.overlap.of);
     (lists.places(&placed), hashed_by(&call), stated)

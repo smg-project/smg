@@ -554,7 +554,7 @@ pub struct PlaceRequest<'a> {
     /// under the crate's own `round-robin`: each of them is read once,
     /// and no whole decision is made for it. A retry, a request that
     /// states a demand, and every such request under a host's own picker
-    /// is decided whole among them. Where it takes every
+    /// are decided whole among them. Where it takes every
     /// worker, the request takes its list's turn, and the rule is asked
     /// of the list a second time behind a first decision none of whose
     /// picks can be sent to. Where it takes none, the request is shed
@@ -584,8 +584,10 @@ pub struct PlaceRequest<'a> {
     /// Where it takes no worker of a list, or no prefill that pairs with
     /// a decode, nothing is held and no request is shed ahead: the first
     /// decision is made over the lists whole, and the rule is asked of
-    /// both lists again behind it. The time those calls take is counted
-    /// in no budget: each decision of a pair's call is given the
+    /// both lists again behind it. That first decision takes no turn of
+    /// a list: under the crate's own `round-robin` its picks turn a
+    /// rotation of such requests' own. The time those calls take is
+    /// counted in no budget: each decision of a pair's call is given the
     /// request's whole budget.
     ///
     /// For a single request that names its
@@ -605,7 +607,11 @@ pub struct PlaceRequest<'a> {
     /// thresholds, the prefills that pass every veto but the overload one
     /// are asked so too, an available one a second time. Where a prefill
     /// opens the pair, the rule is then asked of every prefill at the
-    /// places the caller states, ready or not.
+    /// places the caller states, ready or not. Where the rule alone
+    /// leaves a pair no prefill to count, or none that opens it, the
+    /// first decision of its call takes no turn of a list either. A
+    /// decision behind it is made among the rule's workers: where it
+    /// places the pair, it takes the turn any decision takes.
     ///
     /// Where a pair's decode is decided again on its decode side
     /// ([`PlacementSide::decode_again`](crate::tracking::PlacementSide::decode_again)),
