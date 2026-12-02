@@ -267,7 +267,9 @@ pub enum ReleaseReason {
 /// A lease still issued past it is released as abandoned. A pair's decode
 /// side that was issued with its prefill has at least that time from the
 /// prefill's end: a whole deadline from its file's first sweep behind that
-/// end. A controller's file holds it while the prefill is dispatched.
+/// end. A controller's file holds it while the prefill is dispatched. It
+/// holds a pair's sides too while the prefill waits behind an encode its
+/// host said to be out: the pair is sent when that encode has ended.
 pub(crate) const DISPATCH_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How many leases a store's file remembers behind the end their dispatch

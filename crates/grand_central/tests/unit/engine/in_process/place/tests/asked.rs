@@ -2281,6 +2281,113 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(placement.encoders.workers().is_empty());
 }
 
+/// An encode request placed by its controller's answer says the
+/// controller the encode side's dispatch where the answer is taken: once,
+/// under the pair's lease and the index of the target taken, and ahead of
+/// every word of the pair. Its items go out from there, and the
+/// controller's file keeps the pair's lease while the encode runs. The
+/// handle owes what it owed: the prefill's send is the next word, and a
+/// placement let go unsent says the pair's release. Three lists with no
+/// item stated say no such word, and neither does a pair's request: the
+/// prefill's send is the first word of each.
+#[tokio::test(start_paused = true)]
+async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
+    let keys = [Identity::NONE; 2];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let side_of = |frame: Frame| {
+        let Frame::Dispatched(said) = frame else {
+            panic!("a dispatch: {frame:?}");
+        };
+        let side = proto::Side::try_from(said.side).expect("a side");
+        (said.lease_id, said.target_index, side)
+    };
+
+    // Sent: the encode's word, then the prefill's own. The pick's second
+    // target is the one that holds: its first names a decode's row for its
+    // prefill.
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let off = (pair.rows(0).1, pair.rows(0).1);
+    let told = pairs_of(&[off, pair.rows(1)]);
+    let beside = Some(placed_on(&[pair.encoder(1).0, pair.encoder(0).0], false));
+    let asked = pair.host.asked_beside(&mut peer, &request, told, beside);
+    let (_, asked) = asked.await;
+    let mut placement = asked.place(&request).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, pair.workers(1).0));
+    let out = side_of(report(&mut peer).await);
+    assert_eq!(out, (LEASE, 1, proto::Side::Encode));
+    assert!(silent(&mut peer), "said once, and no word of the pair yet");
+    placement.sent(Side::Prefill);
+    let sent = side_of(report(&mut peer).await);
+    assert_eq!(sent, (LEASE, 1, proto::Side::Prefill));
+    drop(placement);
+
+    // Let go unsent: the encode's word, then the pair's release. The
+    // handle still owed the prefill's dispatch.
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let told = pairs_of(&[pair.rows(0)]);
+    let beside = Some(placed_on(&[pair.encoder(0).0, pair.encoder(1).0], false));
+    let asked = pair.host.asked_beside(&mut peer, &request, told, beside);
+    let (_, asked) = asked.await;
+    let placement = asked.place(&request).expect("a placement");
+    let out = side_of(report(&mut peer).await);
+    assert_eq!(out, (LEASE, 0, proto::Side::Encode));
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    // Three lists with no item stated, and a pair's two: no encode goes
+    // out, and the prefill's send is the first word.
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let no_item = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let two = PairHost::request("\u{2}", lists);
+    for request in [no_item, two] {
+        let told = pairs_of(&[pair.rows(0)]);
+        let asked = pair.host.asked_beside(&mut peer, &request, told, None);
+        let (_, asked) = asked.await;
+        let mut placement = asked.place(&request).expect("a placement");
+        assert!(placement.encoders.workers().is_empty());
+        placement.sent(Side::Prefill);
+        let sent = side_of(report(&mut peer).await);
+        assert_eq!(sent, (LEASE, 0, proto::Side::Prefill));
+        placement.sent(Side::Decode);
+        let sent = side_of(report(&mut peer).await);
+        assert_eq!(sent, (LEASE, 0, proto::Side::Decode));
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+        placement.ended(Side::Prefill, ok());
+        placement.ended(Side::Decode, ok());
+        for _ in 0..2 {
+            assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        }
+    }
+}
+
 /// Behind an encoder that does not hold no target is taken: the answer is
 /// given up whole and the host's engine decides. What the host states
 /// beside its encoders crosses in no frame, and is read of the encoders
@@ -2701,6 +2808,13 @@ async fn an_encode_request_states_its_later_decode_as_its_pair_does() {
     let encoders = placement.encoders.workers();
     assert_eq!(encoders.len(), 1);
     assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
+    // The placement said its encode out, under the prefill's lease, and
+    // no word more.
+    let Frame::Dispatched(out) = report(&mut peer).await else {
+        panic!("the encode side's dispatch");
+    };
+    let encode = i32::from(proto::Side::Encode);
+    assert_eq!((out.lease_id, out.side), (LEASE, encode));
     assert!(silent(&mut peer), "nothing is booked for the decode yet");
 
     placement.sent(Side::Prefill);
@@ -2857,6 +2971,10 @@ async fn an_encode_requests_decode_call_states_no_item() {
     let (_, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
     let mut placement = asked.place(&request).expect("a placement");
     assert!(placement.decode_chosen());
+    let Frame::Dispatched(out) = report(&mut peer).await else {
+        panic!("the encode side's dispatch");
+    };
+    assert_eq!(out.side, i32::from(proto::Side::Encode));
     placement.sent(Side::Prefill);
     let Frame::Dispatched(_) = report(&mut peer).await else {
         panic!("the prefill's dispatch");

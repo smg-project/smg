@@ -20,6 +20,14 @@
 //! side's issue again ahead of the dispatch ([`lease_words`]). A
 //! `Completed` or a `Released` that names a remembered lease finds none.
 //!
+//! A `Dispatched` that names the encode side of a pair's lease dispatches
+//! no side: it says that the request's encode is out ahead of its pair.
+//! Met while the pair's prefill waits, it keeps the lease past its
+//! dispatch deadline until the prefill's own `Dispatched`, a `Released`,
+//! or the end of its gateway. It books nothing more, and no stage hears
+//! it. A gateway built on this crate's client says it where it places an
+//! encode request by its controller's answer.
+//!
 //! What a frame says of a lease is handed to the leases' file, never
 //! written by its session ([`MemoryStore::hand`]): the file's decider
 //! applies it where it is at work or keeps its watch over the file, and

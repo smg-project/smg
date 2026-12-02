@@ -796,6 +796,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// For a pair this says the prefill's dispatch. A decode side issued
     /// with that prefill stands on a controller's file from here while the
     /// prefill runs, and has the deadline's span from the prefill's end.
+    ///
+    /// The deadline does not run for an encode request placed by its
+    /// controller's answer (`Asked::place`, under the feature `follower`):
+    /// that call says the encode side's dispatch where it takes the
+    /// answer, and the controller's file keeps the pair's lease from there
+    /// until this word, however long the encode runs.
     pub fn dispatched(&mut self, now: Instant) {
         self.owed = self.dispatch(self.owed, self.target.id, now);
     }
@@ -819,6 +825,33 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if let Some(pair) = self.target.pair {
             self.decode = self.dispatch(self.decode.sent_later(), pair.decode_id, now);
         }
+    }
+
+    /// The request's items went out to their encoders at `now`, ahead of
+    /// its pair's send: the encode side's dispatch, said over the link of
+    /// a pair's lease whose prefill still owes its own. A controller's
+    /// file keeps the pair's sides from here while the prefill waits: no
+    /// dispatch deadline ends them, however long the encode runs. The
+    /// handle owes what it owed: the prefill's dispatch, or the release
+    /// its drop says.
+    ///
+    /// Nothing is said of a single's lease, which is dispatched under any
+    /// side, nor behind the prefill's dispatch, nor by a handle of a
+    /// decision made in its host's own process: no deadline runs there.
+    #[cfg(feature = "follower")]
+    pub(crate) fn encode_out(&self, now: Instant) {
+        let (Arm::Link(_), Owed::Dispatch { lease, decided, .. }) = (&self.arm, self.owed) else {
+            return;
+        };
+        if self.target.pair.is_none() {
+            return;
+        }
+        let dispatch = Dispatch {
+            target_index: self.index,
+            side: Side::Encode,
+            since_decision_micros: micros(now.saturating_duration_since(decided)),
+        };
+        self.say(lease, Side::Encode, Said::Dispatched(dispatch, now), now);
     }
 
     /// Says a dispatch and keeps the worker it named for a cancelled end.

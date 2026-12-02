@@ -387,6 +387,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A `single` binding's canary decides its requests there too, by the key, the seed, the tenant and the headers the frame carries: see [a canary profile](policy-spec.md#a-canary-profile).
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
+- A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out. While the pair's prefill waits, the controller keeps the lease past its dispatch deadline. The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 - A controller that holds no spec answers every request so. It sheds nothing: a shed is a spec's own word.
 - A leader that holds a watch for its unproven worker list answers every request so too, until that list is proven. Its gateways decide over the lists they kept. The `WatchWorkers` list below says when.
@@ -626,6 +627,7 @@ let placement = asked.place(&request)?;
 - A worker's place in a list of more than 21 workers is looked up by its object's address, with no walk of the list. The list's cell keeps the places: a map of under 40 bytes a worker, made by the list's first answer and never written again.
 - A pair's target needs both its workers, each in its own list. It also needs the host's own word of the pair: the places a side may take, the host's vetoes, its pair classes and its admission.
 - An encode request's items go to the encoders the answer names beside its pair. Each must stand in the host's encoder list, be ready, and take the items by the host's own word of it.
+- A placement that names an encoder says the controller the encode side's dispatch at this call, and the host says nothing for it. The controller keeps the pair's lease from there while the encode runs, however long it runs.
 - The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.
 - Its `profile` reads `controller`, and its `id` is the host's own id of the worker.
 - A controller's shed is the request's answer, as the engine's own shed is.

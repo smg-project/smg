@@ -2600,6 +2600,11 @@ struct FiledDecode {
     /// was issued with ([`Leases::waits_on`]). The door's next pass ends a
     /// side that still waits.
     own_deadline: bool,
+    /// Whether the request's encode was said to be out while the prefill
+    /// waited for its dispatch ([`Leases::dispatched_side`]). The
+    /// deadline's door keeps the lease while the prefill waits under that
+    /// word ([`Leases::waits_on`]).
+    encode_out: bool,
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
@@ -2649,6 +2654,7 @@ impl FiledDecode {
             issues: 0,
             taken: 0,
             own_deadline: false,
+            encode_out: false,
         }
     }
 
@@ -3465,7 +3471,10 @@ impl Leases {
     /// of a pair's pick names the same prefill, so only the decode's
     /// booking can move. A chosen decode books its target at a dispatch
     /// that names one, and stays chosen at an index its pick holds no
-    /// target at.
+    /// target at. A dispatch that names the encode side dispatches
+    /// neither: met while the prefill waits, it says that the request's
+    /// encode is out, and the deadline's door keeps the lease from there
+    /// ([`Self::waits_on`]).
     fn dispatched_side(
         counts: Counts<'_>,
         held: &mut Held,
@@ -3516,6 +3525,10 @@ impl Leases {
                     book(booked.as_ref(), keyed_decode(held.keyed, side));
                 }
             }
+            // The request's encode is out ahead of its pair: no side
+            // moves and no count, and the deadline's door keeps the lease
+            // while its prefill waits ([`Self::waits_on`]).
+            Side::Encode if held.record.state.is_issued() => decode.encode_out = true,
             _ => {}
         }
     }
@@ -3644,8 +3657,9 @@ impl Leases {
     /// whose lease waits inside its deadline, at an empty queue and once
     /// the steps are spent. A lease waits while a side of it does
     /// ([`Leases::abandon`]). A pair's decode side that waits behind its
-    /// prefill is not ended: its lease is queued again, a step as any
-    /// place stepped over ([`Leases::waits_on`]).
+    /// prefill is not ended, nor a pair whose request's encode is out: the
+    /// lease is queued again, a step as any place stepped over
+    /// ([`Leases::waits_on`]).
     fn end_due(&mut self, now: Instant, steps: &mut usize) -> Option<Sides> {
         while *steps > 0 {
             let &(due, key) = self.due.front()?;
@@ -3690,11 +3704,12 @@ impl Leases {
     }
 
     /// Whether the pair's lease under `key`, whose deadline the door found
-    /// due at `now`, waits on for its decode side alone: the lease's
-    /// deadline is then written one span behind `now` and queued again,
-    /// and nothing ends.
+    /// due at `now`, waits on: the lease's deadline is then written one
+    /// span behind `now` and queued again, and nothing ends. A pair waits
+    /// on in two cases.
     ///
-    /// A decode side issued with its prefill is sent when that prefill has
+    /// The first is for its decode side alone. A decode side issued with
+    /// its prefill is sent when that prefill has
     /// answered, so the time to name its dispatch starts at the prefill's
     /// end. The side stands while its prefill is dispatched, as it stands
     /// in a gateway's own process, where no deadline runs. At the door's
@@ -3703,29 +3718,47 @@ impl Leases {
     /// ends a side that still waits. An end hands the file no instant: the
     /// door's own pass dates the side's deadline, and no clock is read.
     ///
+    /// The second is a pair whose prefill waits while its request's encode
+    /// is out ([`FiledDecode::encode_out`]): its host sends the pair when
+    /// the encode has ended, however long that takes. The prefill stands
+    /// with its count, and with it a decode issued beside it and one that
+    /// stands chosen. The hold ends at the prefill's dispatch, from where
+    /// the first case holds a decode issued with it, at a release, and
+    /// with the lease's gateway. It has no bound of its own, as a
+    /// dispatched side has none.
+    ///
     /// `false` for every other lease, which the deadline ends as it did: a
-    /// single's, a pair whose prefill waits too, and a side a decode call
-    /// issued, whose deadline the call wrote ([`Leases::issue_decode`]).
+    /// single's, a pair whose prefill waits too with no encode said to be
+    /// out, and a side a decode call issued, whose deadline the call wrote
+    /// ([`Leases::issue_decode`]).
     /// Cold, as [`Leases::abandon`] is: a due deadline alone reaches it.
     #[cold]
     fn waits_on(&mut self, key: &Key, now: Instant) -> bool {
         let Some(held) = self.records.get_mut(key) else {
             return false;
         };
-        if held.record.decode.is_none() || held.record.state.is_issued() {
+        if held.record.decode.is_none() {
             return false;
         }
         let Some(decode) = self.decodes.get_mut(held.decode, key) else {
             return false;
         };
-        if decode.filed_chosen || !decode.side.state.is_issued() {
-            return false;
-        }
-        if !matches!(held.record.state, LeaseState::Dispatched { .. }) {
-            if decode.own_deadline {
+        if held.record.state.is_issued() {
+            // The prefill waits: it stands behind an encode that is out,
+            // whatever its decode's state, and for nothing else.
+            if !decode.encode_out {
                 return false;
             }
-            decode.own_deadline = true;
+        } else {
+            if decode.filed_chosen || !decode.side.state.is_issued() {
+                return false;
+            }
+            if !matches!(held.record.state, LeaseState::Dispatched { .. }) {
+                if decode.own_deadline {
+                    return false;
+                }
+                decode.own_deadline = true;
+            }
         }
         let deadline = now + DISPATCH_TTL;
         held.record.dispatch_deadline = deadline;
@@ -4532,10 +4565,16 @@ impl MemoryStore {
     /// index, and where that target is another worker the record's target
     /// and the count the lease books. On a pair's lease the dispatch moves
     /// the side it names and no other: a decode's on another target moves
-    /// the decode's booking alone, and a side the lease does not hold
-    /// changes nothing. A dispatch on a chosen decode side books the
-    /// target it names. At an index the pick holds no target at, that
-    /// side stays chosen and books none.
+    /// the decode's booking alone. A dispatch on a chosen decode side
+    /// books the target it names. At an index the pick holds no target at,
+    /// that side stays chosen and books none.
+    ///
+    /// A dispatch that names the encode side of a pair's lease moves no
+    /// side and no count. It says that the request's encode is out ahead
+    /// of its pair. Met while the prefill waits for its dispatch, it keeps
+    /// the lease past its dispatch deadline ([`Self::expire`]) until the
+    /// prefill's own dispatch, a release, or the end of the lease's
+    /// gateway. Behind the prefill's dispatch it changes nothing.
     ///
     /// A lease the dispatch deadline's end took whole is known a while
     /// longer: its file remembers it inside two bounds, a time from that
@@ -4626,9 +4665,11 @@ impl MemoryStore {
     /// them. A pair's decode side that was issued with its prefill is not
     /// released while that prefill is dispatched, nor at the first
     /// deadline behind the prefill's end: it has a whole deadline from
-    /// there. A file whose decider is at work is left to its decider, who
-    /// ends due leases at its issues. The store tells the lifecycle of
-    /// each end itself.
+    /// there. No side of a pair is released while its prefill waits behind
+    /// an encode its host said to be out ([`Self::dispatched`]). A file
+    /// whose decider is at work is left to its decider, who ends due
+    /// leases at its issues. The store tells the lifecycle of each end
+    /// itself.
     ///
     /// The store's pass over its files, none held back by a host.
     pub fn expire(&self, now: Instant) -> Vec<Sides> {
