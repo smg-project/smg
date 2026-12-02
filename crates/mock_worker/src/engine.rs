@@ -2526,7 +2526,8 @@ impl SchedulerState {
         request_id: &str,
         p: &EngineParams,
     ) -> Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> {
-        // An id this engine holds nothing of ends here: neither list is read.
+        // An id under whose hash nothing is counted ends here: neither list
+        // is read.
         let key = fnv_hash_str(request_id);
         let Some(held) = self.held_ids.remove(&key) else {
             return Vec::new();
@@ -3002,6 +3003,11 @@ impl SchedulerState {
             }
         }
         self.running = still;
+        debug_assert_eq!(
+            self.held_ids.values().sum::<usize>(),
+            self.in_flight(),
+            "every running or queued entry is counted under its id"
+        );
 
         // ---- 5. Timing + bookkeeping ----
         // A slower or faster engine's scale stretches both parts, so the
@@ -4500,7 +4506,11 @@ mod tests {
         assert_eq!(counted(&st), st.in_flight());
         // An abort takes the entries of its id alone.
         let aborted = st.abort("pair", &p);
-        assert!(aborted.len() <= 2, "the choices of the pair alone");
+        assert_eq!(
+            aborted.len(),
+            1,
+            "the one choice of the pair still in flight"
+        );
         assert!(!st.held_ids.contains_key(&fnv_hash_str("pair")));
         assert_eq!(counted(&st), st.in_flight());
         // What is left runs to its end.
