@@ -324,6 +324,7 @@ fn a_backend_that_changes_pools_is_replaced_by_the_reconciler() {
         endpoint: old.endpoint.clone(),
         revision: 3,
         drain: Drain::None,
+        model_id_unknown: false,
     }];
     assert!(compute_actions(&before, &registered).add.is_empty());
 
