@@ -390,6 +390,9 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-06-02 | [minimax-m3](https://github.com/smg-project/bellwether/tree/main/fixtures/minimax-m3) | MiniMaxAI/MiniMax-M3 | MiniMax-M3.1-Flash | `minimax_m3` | 589,314 | replaying the set | `minimax_m3`, `minimax_m3` |
 | 2026-06-02 | [taskmem](https://github.com/smg-project/bellwether/tree/main/fixtures/taskmem) | ByteDance-Seed/TaskMem |  | `qwen3` | 554,276 | replaying the set | none |
 | 2026-05-22 | [caprl-video-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/caprl-video-4b) | internlm/CapRL-Video-4B | inclusionAI/ArmorOCR | `qwen3` | 576,772 | replaying the set | none |
+| 2026-05-21 | [minicpm5-1b](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-1b) | openbmb/MiniCPM5-1B |  | `minicpm5` | 589,265 | replaying the set | none |
+| 2026-05-21 | [minicpm5-1b-base](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-1b-base) | openbmb/MiniCPM5-1B-Base |  | `minicpm5` | 589,265 | replaying the set | none |
+| 2026-05-21 | [minicpm5-1b-sft](https://github.com/smg-project/bellwether/tree/main/fixtures/minicpm5-1b-sft) | openbmb/MiniCPM5-1B-SFT |  | `minicpm5` | 589,265 | replaying the set | none |
 | 2026-05-18 | [bitcpm-cann-3b-unquantized](https://github.com/smg-project/bellwether/tree/main/fixtures/bitcpm-cann-3b-unquantized) | openbmb/BitCPM-CANN-3B-unquantized | BitCPM-CANN-1B, BitCPM-CANN-1B-unquantized, BitCPM-CANN-3B | `plain` | 328,662 | replaying the set | none |
 | 2026-05-18 | [ernie-image-aes](https://github.com/smg-project/bellwether/tree/main/fixtures/ernie-image-aes) | baidu/ERNIE-Image-Aes |  | `qwen2.5` | 576,772 | replaying the set | none |
 | 2026-05-12 | [fara1.5-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/fara1.5-9b) | microsoft/Fara1.5-9B | Fara1.5-4B | `qwen3`, tagged calls | 474,543 | replaying the set | none |

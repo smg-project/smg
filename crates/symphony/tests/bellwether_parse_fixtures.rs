@@ -630,6 +630,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // MiniCPM5: the model writes its own `<think>`, as Qwen3 does; thinking off closes it in the
     // prompt.
     ("minicpm5-2b", GenerationPrompt::ModelWritesTheThought),
+    // MiniCPM5-1B and its Base and SFT checkpoints: the prompt shapes of MiniCPM5-2B.
+    ("minicpm5-1b", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-base", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-sft", GenerationPrompt::ModelWritesTheThought),
     // colgrep-agent-2B (a MiniCPM5-2B fine-tune) writes the MiniCPM5-2B base template: the same
     // prompt shapes, the model writing its own `<think>`.
     ("colgrep-agent-2b", GenerationPrompt::ModelWritesTheThought),
