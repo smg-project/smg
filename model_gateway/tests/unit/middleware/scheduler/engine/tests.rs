@@ -208,11 +208,10 @@ async fn test_admit_timeout_kicks_dispatcher_to_reap_stale_head() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_admit_timeout_marks_waiter_for_gc() {
-    // After QueueTimeout fires, the Waiter still sits in the FIFO
-    // until something reaps it. The cancel token on the Waiter must
-    // be fired so a future drop_cancelled_head call evicts it,
-    // preventing false QueueFull on later admissions.
+async fn test_admit_timeout_takes_waiter_out_of_queue() {
+    // After QueueTimeout fires, the waiter leaves the queue at once:
+    // nothing has to reap it, and no later admission is refused as
+    // QueueFull against a waiter that is gone.
     let s = settings_with(Class::Default, 16, 1);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let _held = scheduler
@@ -227,13 +226,10 @@ async fn test_admit_timeout_marks_waiter_for_gc() {
         AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
     ));
 
-    // The waiter is still in the queue (one entry), but cancelled.
-    assert_eq!(scheduler.class_queues[Class::Default as usize].depth(), 1);
-    scheduler.class_queues[Class::Default as usize].drop_cancelled_head();
     assert_eq!(
         scheduler.class_queues[Class::Default as usize].depth(),
         0,
-        "drop_cancelled_head must reap the timed-out waiter"
+        "the timed-out waiter is no longer counted"
     );
 }
 
@@ -714,6 +710,48 @@ fn test_small_pool_gives_interactive_more_headroom_than_bulk_without_locking_bul
         "Interactive has the shorter wait"
     );
     assert_eq!(room(Class::System), 8);
+}
+
+#[tokio::test]
+async fn test_queued_admission_that_left_is_no_longer_counted() {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+    };
+
+    // One slot, held, and a queue of three places, all taken. The client
+    // of the middle admission goes away while the head still waits.
+    let s = settings_with(Class::Bulk, 3, 30);
+    let scheduler = PriorityScheduler::new(&s, 1).unwrap();
+    let _held = scheduler
+        .acquire_inflight(Class::Bulk, rid("held"))
+        .expect("the slot");
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut queued = Vec::new();
+    for name in ["first", "second", "third"] {
+        let mut admit = Box::pin(scheduler.admit(Class::Bulk, rid(name), CancellationToken::new()));
+        assert!(
+            matches!(admit.as_mut().poll(&mut cx), Poll::Pending),
+            "{name} waits in the queue"
+        );
+        queued.push(admit);
+    }
+    let queue = &scheduler.class_queues[Class::Bulk as usize];
+    assert_eq!(queue.depth(), 3);
+
+    drop(queued.remove(1));
+    assert_eq!(queue.depth(), 2, "the count reads the two that stay");
+
+    // The place is free for the next arrival: it queues where it was
+    // refused as full against a waiter that had left.
+    let mut fourth =
+        Box::pin(scheduler.admit(Class::Bulk, rid("fourth"), CancellationToken::new()));
+    assert!(
+        matches!(fourth.as_mut().poll(&mut cx), Poll::Pending),
+        "the fourth arrival is queued"
+    );
+    assert_eq!(queue.depth(), 3);
 }
 
 #[tokio::test]
