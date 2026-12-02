@@ -1051,6 +1051,10 @@ async fn execute_tool_loop_streaming_internal(
     // stamp has none on any turn.
     let mut turn_entered = entered;
 
+    // What the turns so far folded of the request: a turn folds the items the
+    // last one appended, not the whole input again.
+    let mut folded = conversions::FoldedInput::default();
+
     let turns = 'turns: loop {
         trace!("Streaming MCP tool loop iteration {}", state.iteration);
 
@@ -1076,9 +1080,10 @@ async fn execute_tool_loop_streaming_internal(
         }
 
         // Convert to chat request, the MCP tools in its tool list
-        let mut chat_request = match conversions::responses_to_chat_with_mcp_tools(
+        let mut chat_request = match conversions::responses_to_chat_in_tool_loop(
             &current_request,
             &mcp_chat_tools,
+            &mut folded,
         ) {
             Ok(request) => request,
             Err(e) => {

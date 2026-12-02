@@ -1248,7 +1248,7 @@ fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_to
     };
 
     let request = namespace_test_request();
-    let chat = responses_to_chat_with_mcp_tools(&request, std::slice::from_ref(&mcp)).unwrap();
+    let chat = responses_to_chat_with_tools(&request, Some(std::slice::from_ref(&mcp))).unwrap();
     assert_eq!(
         names(&chat).unwrap(),
         ["weather.lookup", "travel.lookup", "mcp_echo"]
@@ -1256,13 +1256,13 @@ fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_to
 
     let mut forbidden = namespace_test_request();
     forbidden.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
-    let chat = responses_to_chat_with_mcp_tools(&forbidden, std::slice::from_ref(&mcp)).unwrap();
+    let chat = responses_to_chat_with_tools(&forbidden, Some(std::slice::from_ref(&mcp))).unwrap();
     assert_eq!(names(&chat).unwrap(), ["mcp_echo"]);
 
     let bare: ResponsesRequest =
         serde_json::from_value(serde_json::json!({"model": "test-model", "input": "hi"})).unwrap();
     assert_eq!(
-        names(&responses_to_chat_with_mcp_tools(&bare, &[]).unwrap()),
+        names(&responses_to_chat_with_tools(&bare, Some(&[])).unwrap()),
         Some(Vec::new())
     );
     assert_eq!(names(&responses_to_chat(&bare).unwrap()), None);
@@ -1344,4 +1344,123 @@ fn responses_to_chat_converts_plaintext_agent_message_and_rejects_encrypted() {
     .unwrap();
     let err = responses_to_chat(&encrypted).expect_err("encrypted agent_message must fail");
     assert_eq!(err.code(), "unsupported_content_part");
+}
+
+/// The requests of a tool loop's turns over one user message of four large
+/// parts, images or texts of the same bytes: turn `k` holds the message, then
+/// `k` calls with their outputs, appended as `build_next_request` appends
+/// them.
+fn tool_loop_requests(images: bool, part_bytes: usize, turns: usize) -> Vec<ResponsesRequest> {
+    let text = format!("data:image/jpeg;base64,{}", "A".repeat(part_bytes));
+    let part = if images {
+        serde_json::json!({"type": "input_image", "image_url": text})
+    } else {
+        serde_json::json!({"type": "input_text", "text": text})
+    };
+    let mut content =
+        vec![serde_json::json!({"type": "input_text", "text": "What do these four show?"})];
+    content.extend(vec![part; 4]);
+    let mut input =
+        vec![serde_json::json!({"type": "message", "role": "user", "content": content})];
+    let mut requests = Vec::new();
+    for turn in 0..turns {
+        requests.push(items_request(
+            "test-model",
+            serde_json::Value::Array(input.clone()),
+        ));
+        input.push(
+            serde_json::json!({"type": "function_call", "call_id": format!("call_{turn}"),
+            "name": "lookup", "arguments": "{}"}),
+        );
+        input.push(serde_json::json!({"type": "function_call_output",
+            "call_id": format!("call_{turn}"), "output": "done"}));
+    }
+    requests
+}
+
+/// A turn of the tool loop folds the items behind those the turns before it
+/// folded: the chat request of every turn equals the one the whole conversion
+/// builds, and a turn behind the first copies no image text again.
+#[test]
+fn a_tool_loop_turn_folds_the_new_items_alone() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const IMAGE_TEXT: usize = 4 << 20;
+    let requests = tool_loop_requests(true, IMAGE_TEXT, 5);
+
+    let mut folded = FoldedInput::default();
+    for request in &requests {
+        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let kept =
+            responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the kept road");
+        assert_eq!(
+            serde_json::to_value(&whole).expect("a chat request"),
+            serde_json::to_value(&kept).expect("a chat request"),
+        );
+    }
+
+    for turns in [1_usize, 5] {
+        let whole = bytes_allocated_during(|| {
+            for request in requests.iter().take(turns) {
+                drop(responses_to_chat_with_tools(request, Some(&[])).expect("the whole road"));
+            }
+        });
+        let mut folded = FoldedInput::default();
+        let kept = bytes_allocated_during(|| {
+            for request in requests.iter().take(turns) {
+                drop(
+                    responses_to_chat_in_tool_loop(request, &[], &mut folded)
+                        .expect("the kept road"),
+                );
+            }
+        });
+        if turns > 1 {
+            // Four image texts a turn behind the first on the whole road.
+            assert!(
+                whole >= kept + (turns as u64 - 1) * 4 * IMAGE_TEXT as u64,
+                "whole {whole}, kept {kept}"
+            );
+        }
+    }
+}
+
+/// A tool loop over a message with no image keeps no list: the chat request
+/// of every turn equals the one the whole conversion builds, the state holds
+/// no message behind any turn, and five turns allocate what five whole
+/// conversions allocate.
+#[test]
+fn a_tool_loop_without_an_image_keeps_no_list() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let requests = tool_loop_requests(false, 1 << 20, 5);
+
+    let mut folded = FoldedInput::default();
+    for request in &requests {
+        let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the conversion");
+        let in_loop =
+            responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn");
+        assert_eq!(
+            serde_json::to_value(&whole).expect("a chat request"),
+            serde_json::to_value(&in_loop).expect("a chat request"),
+        );
+        assert!(folded.messages.is_empty(), "the loop keeps a message");
+    }
+
+    let whole = bytes_allocated_during(|| {
+        for request in &requests {
+            drop(responses_to_chat_with_tools(request, Some(&[])).expect("the conversion"));
+        }
+    });
+    let mut folded = FoldedInput::default();
+    let in_loop = bytes_allocated_during(|| {
+        for request in &requests {
+            drop(
+                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+            );
+        }
+    });
+    assert_eq!(
+        whole, in_loop,
+        "five turns without an image allocate what five whole conversions allocate"
+    );
 }
