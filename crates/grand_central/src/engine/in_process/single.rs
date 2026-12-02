@@ -305,11 +305,12 @@ pub(super) fn alone_by(
 }
 
 /// The pick of a plain single request of a place whose binding asks
-/// nothing but its labels, under the crate's own rotation
-/// ([`PoolMembers::labelled`]): the place in `members` of a worker of the
-/// list's cut for the binding's mask ([`PoolRecords::cut_at`]), and the
-/// profile whose pick it is. `None` where the place of `model` is no such
-/// place, and where the request is made for another cause, named below.
+/// nothing but its labels, under one of the crate's own pickers that pick
+/// among a part of a list ([`PoolMembers::labelled`], [`super::OwnPicker`]): the
+/// place in `members` of a worker of the list's cut for the binding's mask
+/// ([`PoolRecords::cut_at`]), and the profile whose pick it is. `None`
+/// where the place of `model` is no such place, and where the request is
+/// made for another cause, named below.
 ///
 /// The decision's pass asks it behind the short path ([`alone`]), where
 /// that path answered that the request is made ([`Ahead::Made`]), under a
@@ -325,7 +326,7 @@ pub(super) fn alone_by(
 /// whose every single place one pick decides, and a labelled place is none
 /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)).
 ///
-/// The cut's own turn comes first ([`Loaded::pick_cut`]): one step of the
+/// The rotation takes the cut's turn ([`Loaded::pick_cut`]): one step of the
 /// rotation of the set of the cut's every row, and one read of the worker
 /// the turn lands on. A whole decision held to the cut turns that rotation
 /// where it keeps every row of it. So while every labelled worker is
@@ -334,12 +335,29 @@ pub(super) fn alone_by(
 /// over the cut: the workers that pass take turns by the rotation of
 /// their own set, the one a whole decision turns among them.
 ///
+/// Under the picker that picks in a list's order, and under one that
+/// draws, the pick is the picker's own over the cut
+/// ([`Loaded::pick_cut_alone`]). The first names the cut's first worker
+/// that is eligible, as a whole decision held to the cut names it. The
+/// second draws among the cut's workers and reads the ones its draws land
+/// on: a uniform draw over the eligible ones, as a whole decision held to
+/// the cut draws among the rows it keeps. That decision draws by the
+/// request's seed, and the pick by the calling thread's own sequence, as
+/// the pick of a place that lists no label does. A pick names no
+/// alternate.
+///
 /// A pick leaves no record, so under a document that keeps a sample or
 /// takes a word on a lease the request is made, as before: the document's
 /// word is no, and this is not asked. So is one whose cut holds no
-/// eligible worker: its shed is the made road's to name. So is one that
+/// eligible worker: its shed is the made road's to name. So is one whose
+/// draws all land on workers that are not eligible. So is one that
 /// states a wire a worker of the list is not dialed on: the whole pass
 /// declines such a list by name, as the short path leaves it.
+///
+/// The rotation's place is told by one test of the list's word, where the
+/// word was tested for a place, and its turn runs as it ran. Every other
+/// answer of the word is read behind that test, out of line
+/// ([`labelled_alone`]).
 ///
 /// Out of line, and marked cold for its place in its caller's code alone:
 /// the paths of a pick and of a request made are laid as they were, and a
@@ -360,9 +378,36 @@ pub(super) fn labelled(
         return None;
     }
     let spec = &own.document.spec;
-    let (profile, at) = members.labelled(spec, model)?;
+    let word = members.labelled(spec, model);
+    let Some((profile, at, super::OwnPicker::Turns)) = word else {
+        let (profile, at, _) = word?;
+        return labelled_alone(own, members, profile, at);
+    };
     let (cut, key) = members.records(spec, &own.clock).cut_at(at)?;
     let position = own.pick_cut(profile, members, cut, key, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: spec.generation(),
+    })
+}
+
+/// [`labelled`] under the crate's own picker that picks in a list's order,
+/// and under one that draws: the picker's own pick over the list's cut at
+/// `at` ([`Loaded::pick_cut_alone`]), answered as the rotation's turn is.
+/// `None` where no pick keeps a worker: the request is made.
+///
+/// Out of line: the rotation's turn runs none of it.
+#[inline(never)]
+fn labelled_alone(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    profile: super::AloneProfile,
+    at: u8,
+) -> Option<AlonePick> {
+    let spec = &own.document.spec;
+    let (cut, _) = members.records(spec, &own.clock).cut_at(at)?;
+    let position = own.pick_cut_alone(profile, members, cut, |state| state.eligible())?;
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,

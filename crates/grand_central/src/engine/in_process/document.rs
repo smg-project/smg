@@ -138,8 +138,8 @@ pub(in crate::engine) struct InForce {
     /// Whether one pick decides a labelled place of the document for a
     /// request the engine's own call states
     /// ([`single::labelled`](super::single::labelled)): a single place
-    /// where nothing but its binding's labels stands in the way, under the
-    /// crate's own rotation
+    /// where nothing but its binding's labels stands in the way, under one
+    /// of the crate's own pickers that pick among a part of a list
     /// ([`Engine::picks_labelled`](crate::engine::Engine::picks_labelled)),
     /// and a document that takes no word on a lease and keeps no sample
     /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read

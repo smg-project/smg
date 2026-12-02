@@ -165,11 +165,12 @@ enum OnePick {
     Unread(InTheWay),
     /// Every request, among the workers that carry the binding's labels:
     /// nothing but the labels stands in the way, and the profile's picker
-    /// is the crate's own rotation, which turns the set it is handed. The
-    /// call that places a request cuts its list to those workers first
-    /// and picks among them, ahead of the request's making. The labels
-    /// stand in the way of a caller that asks for picks of a picker alone:
-    /// its pick is made over every worker it hands.
+    /// is one of the crate's own that pick among a part of a list as
+    /// among a list ([`super::OwnPicker`]). The call that places a
+    /// request cuts its list to those workers first and picks among them
+    /// by the picker's kind, ahead of the request's making. The labels
+    /// stand in the way of a caller that asks for picks of a picker
+    /// alone: its pick is made over every worker it hands.
     Labelled(InTheWay),
     /// No request: what stands in the way.
     No(InTheWay),
@@ -332,7 +333,8 @@ impl Engine {
     /// for it.
     ///
     /// A place where the binding's labels alone stand in the way, under
-    /// the crate's own rotation ([`OnePick::Labelled`]), is answered apart
+    /// one of the crate's own pickers that pick among a part of a list
+    /// ([`OnePick::Labelled`]), is answered apart
     /// ([`Self::labelled_for`]): it reads `None` here, as before, so the
     /// short path is the one it was.
     #[cfg(feature = "in-process")]
@@ -350,22 +352,31 @@ impl Engine {
     }
 
     /// The place of `model` and `phase` where nothing but its binding's
-    /// labels stands between it and one pick, under the crate's own
-    /// rotation ([`OnePick::Labelled`]): the place's profile, and the place
-    /// of the binding's mask among the document's masks
-    /// ([`Self::label_masks`]), the order a list keeps its cuts in. The
-    /// call that places a request takes the next turn of that cut, for a
+    /// labels stands between it and one pick, under one of the crate's own
+    /// pickers that pick among a part of a list ([`OnePick::Labelled`]):
+    /// the place's profile, the place of the binding's mask among the
+    /// document's masks ([`Self::label_masks`]), the order a list keeps
+    /// its cuts in, and the kind of the picker. The call that places a
+    /// request picks by that kind among the workers of that cut, for a
     /// request it states itself. `None` for any other place, and for a
     /// mask past the 256th of a document: the request is made.
+    ///
+    /// The mask's place is one search of the masks the engine keeps
+    /// ([`Self::mask_place`]): no list of the masks is made here, where a
+    /// request of a list's second model asks at each call.
     #[cfg(feature = "in-process")]
-    pub(crate) fn labelled_for(&self, model: &str, phase: Phase) -> Option<(AloneProfile, u8)> {
+    pub(crate) fn labelled_for(
+        &self,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(AloneProfile, u8, super::OwnPicker)> {
         let place = self.named(model, phase).ok()?;
         let OnePick::Labelled(_) = self.one_pick(place) else {
             return None;
         };
-        let mask = self.labels_at(place.at);
-        let at = self.label_masks().iter().position(|&held| held == mask)?;
-        Some((AloneProfile(place.index), u8::try_from(at).ok()?))
+        let by = self.own_picker(place.index)?;
+        let at = self.mask_place(self.labels_at(place.at));
+        Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
     }
 
     /// The picker of the assignment `random`: a sessions rule of that
@@ -433,7 +444,8 @@ impl Engine {
 
     /// Whether one pick decides a single place the document names among
     /// the workers that carry its binding's labels: nothing but the labels
-    /// stands in the way, under the crate's own rotation
+    /// stands in the way, under one of the crate's own pickers that pick
+    /// among a part of a list
     /// ([`OnePick::Labelled`], [`Self::labelled_for`]). The engine of a
     /// gateway's own process asks it once, where a document is put in
     /// force: under a document that names no such place the call that
@@ -632,13 +644,19 @@ impl Engine {
     /// made, and one pick, or a decision of no request made, would step
     /// past them ([`Self::asks_more_of_a_keyless_request`]).
     ///
-    /// A binding that asks nothing but its labels, under the crate's own
-    /// rotation, is answered apart ([`OnePick::Labelled`]). One pick of a
-    /// caller's own is still made over every worker it hands, so the
-    /// labels stand in its way. The call that places a request cuts the
-    /// list to the labelled workers first and takes the next turn of their
-    /// rotation, which a whole decision held to them turns too while it
-    /// keeps them all. A host's own maker makes its request, as before.
+    /// A binding that asks nothing but its labels is answered apart
+    /// ([`OnePick::Labelled`]), under one of the crate's own pickers that
+    /// pick among a part of a list as among a list: the rotation, the one
+    /// that picks in a list's order, and one that draws. The builder that
+    /// made the pickers says which kind a profile's is, in one word
+    /// ([`Self::own_picker`]), and says none of a host's own picker. One
+    /// pick of a caller's own is still made over every worker it hands, so
+    /// the labels stand in its way. The call that places a request cuts the
+    /// list to the labelled workers first and picks among them by the
+    /// kind: the next turn of their rotation, the first of them that
+    /// passes, or a draw among those that pass. A whole decision held to
+    /// them names its worker by the same rule. A host's own maker makes
+    /// its request, as before.
     fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
@@ -689,13 +707,12 @@ impl Engine {
             return OnePick::No(InTheWay::Canary);
         }
         if self.labels_at(place.at) != 0 {
-            // The crate's own rotation turns the set it is handed, and a
-            // whole decision held to the labelled workers turns that set
-            // too: the placing call takes the next turn of that rotation.
-            let rotation = self.set_turns.get(usize::from(place.index));
-            let turns = rotation.is_some_and(|turns| *turns);
+            // One word says whether the profile's picker is one of the
+            // crate's own that pick among a part of a list, and which
+            // kind: the placing call picks by it among the labelled
+            // workers, as a whole decision held to them names its worker.
             let alone = binding.plan == Plan::Single && !self.asks_at(place.at);
-            return if turns && alone {
+            return if alone && self.own_picker(place.index).is_some() {
                 OnePick::Labelled(InTheWay::Labels)
             } else {
                 OnePick::No(InTheWay::Labels)

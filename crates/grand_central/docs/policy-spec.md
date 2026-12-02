@@ -453,8 +453,10 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - Each entry is a selector that `view.labels` lists, written the same way. A worker must carry every one.
 - Where no worker of the request's list carries them, the request is shed with no endpoint. The shed names `binding-labels`, and a worker that registers with the labels takes the next request.
 - A request the engine declines for a subset hint or for its wires is declined ahead of that shed. A list of no worker is shed as under any binding.
-- The engine makes a whole decision for such a binding's requests, with one exception. A host that asks for one pick of a picker gets none for it.
-- The exception: under `round-robin`, a binding that states nothing but its labels is decided by one pick among the workers that carry them, the next turn of their rotation. The call that places a request takes it. A host's own maker, the standalone service's too, gets a whole decision.
+- A host that asks for one pick of a picker gets none for such a binding. The engine makes a whole decision for its requests, with one exception.
+- The exception: a binding that states nothing but its labels, under `round-robin`, `random`, `passthrough` or `best`. One pick among the workers that carry the labels decides its requests. The call that places a request takes it. A host's own maker, the standalone service's too, gets a whole decision.
+- The pick is their rotation's next turn under `round-robin`. Under `passthrough` it is the first of them in the list's order that passes the health tests. Under `random` and `best` it is a draw among those that pass, of the calling thread's own sequence. A pick names no alternate.
+- The exception holds for a profile that one pick decides: no scorer orders a single request's workers, and no filter stands beyond the health tests. Under a spec that keeps a sample, or one of whose stages is told when a request is sent or ends, the request is made.
 - A request that names its worker by a number counts every worker, the ones the labels leave out too. A number that reaches one of those is shed.
 - A binding under `pd-pair` or `epd` that lists labels is refused.
 - The standalone service and the SMG gateway take the field.

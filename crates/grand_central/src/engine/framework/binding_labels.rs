@@ -40,6 +40,9 @@ impl Engine {
     /// binding's requests to those workers. A host that builds its
     /// bindings itself has no door to the mask yet.
     ///
+    /// The engine over worker lists keeps each mask it is told, once and
+    /// ascending (`Engine::label_masks`): a binding is held once.
+    ///
     /// The index is the validator's own: one the engine does not hold is a
     /// bug, and a debug build refuses it.
     pub(crate) fn hold_to_labels(&mut self, at: usize, mask: u64) {
@@ -49,6 +52,10 @@ impl Engine {
         entry.labels = mask;
         if mask != 0 {
             self.seat_flags |= LABELS;
+            #[cfg(feature = "in-process")]
+            if let Err(at) = self.held_masks.binary_search(&mask) {
+                self.held_masks.insert(at, mask);
+            }
         }
     }
 
@@ -102,17 +109,21 @@ impl Engine {
     /// Each mask a binding of the document holds its workers to, once,
     /// ascending: what a list cuts its places by, once a list
     /// (`PoolRecords::carrying_among`). None under a document that holds
-    /// no binding to labels.
+    /// no binding to labels. A copy of the list the engine keeps
+    /// ([`Self::hold_to_labels`]).
     #[cfg(feature = "in-process")]
     pub(crate) fn label_masks(&self) -> Vec<u64> {
-        if !self.holds_labels() {
-            return Vec::new();
-        }
-        let held = self.bindings.iter().map(|entry| entry.labels);
-        let mut masks: Vec<u64> = held.filter(|&mask| mask != 0).collect();
-        masks.sort_unstable();
-        masks.dedup();
-        masks
+        self.held_masks.clone()
+    }
+
+    /// The place of `mask` among the document's masks
+    /// ([`Self::label_masks`]): how many of them stand below it. One
+    /// search of the list the engine keeps, and no list made: a request
+    /// of a list's second model asks it at each call
+    /// ([`Self::labelled_for`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn mask_place(&self, mask: u64) -> usize {
+        self.held_masks.partition_point(|&held| held < mask)
     }
 }
 

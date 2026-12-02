@@ -6,11 +6,20 @@
 
 #![cfg(feature = "in-process")]
 
-use super::super::{Engine, InTheWay, NotAlone, Place};
+use super::super::{
+    Binding, Engine, InTheWay, NotAlone, OwnPicker, Picker, Place, Profile, TieBand,
+};
 use crate::{
-    document::spec::{PolicySpec, SpecError},
-    engine::view::Phase,
-    stages::registry::StageRegistry,
+    document::spec::{Needs, PolicySpec, SpecError},
+    engine::{
+        decision::Targets,
+        view::{Candidate, Phase, RequestFacts},
+    },
+    stages::{
+        filters::{Healthy, NotOverloaded, NotTried},
+        registry::StageRegistry,
+        Lifecycle,
+    },
 };
 
 /// A document whose view lists the selectors `tier=gold`, `zone` and
@@ -57,6 +66,21 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     assert_eq!(held, [0b101, 0b010, 0b101, 0, 0]);
     assert!(engine.holds_labels());
     assert_eq!(engine.label_masks(), [0b010, 0b101]);
+    // A mask's place among them is one search of the list the engine
+    // keeps: a mask that two bindings hold stands in it once.
+    let places = [0b010, 0b101].map(|mask| engine.mask_place(mask));
+    assert_eq!(places, [0, 1]);
+    let twice_below = engine_of(
+        r#"{"match":{"model":"a-*","labels":["zone"]},"profile":"turns"},
+           {"match":{"model":"b-*","labels":["zone"]},"profile":"turns"},
+           {"match":{"model":"c-*","labels":["pool=fast","tier=gold"]},"profile":"turns"},
+           {"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}"#,
+    );
+    let masks = twice_below.label_masks();
+    assert_eq!(masks, [0b001, 0b010, 0b101]);
+    for (at, mask) in masks.into_iter().enumerate() {
+        assert_eq!(twice_below.mask_place(mask), at, "mask {mask:#b}");
+    }
     // A model's requests can be held where the binding that takes them
     // lists a label.
     let models = ["gold-1", "zoned-1", "other-1", "m"];
@@ -168,7 +192,7 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert!(engine.alone_for("gold-1", Phase::Single).is_none());
     let labelled = |engine: &Engine, model| {
         let place = engine.labelled_for(model, Phase::Single);
-        place.map(|(_, at)| at)
+        place.map(|(_, at, _)| at)
     };
     assert_eq!(labelled(&engine, "gold-1"), Some(0));
 
@@ -185,6 +209,99 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(labelled(&two, "gold-1"), Some(0));
     assert_eq!(labelled(&two, "zoned-1"), Some(1));
     assert_eq!(labelled(&two, "chat-1"), None);
+}
+
+/// A host's picker that says it picks alone and answers the name it was
+/// made with. Every other word of the trait is the default's, and its
+/// `pick` names nobody: no case asks it.
+#[derive(Debug)]
+struct Named(&'static str);
+
+impl Lifecycle for Named {}
+
+impl Picker for Named {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[Candidate],
+        _: &[u32],
+        _: &[f32],
+        _: TieBand,
+        _: &mut Targets,
+    ) {
+    }
+
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    // It places, and refuses nothing by a report: a stage that says
+    // nothing is taken as one that may, and stands in the way of one pick.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+}
+
+/// One pick decides a labelled place under a picker of one of three kinds,
+/// and the kind is the word of the builder that made the pickers: no word
+/// of a picker says it. An engine built in code holds whatever picker its
+/// host handed it. Here five pickers that say they pick alone answer the
+/// names of the crate's own four and a name of the host's, each under a
+/// binding held to a label.
+///
+/// Told nothing, the engine answers no labelled place: a host's own picker
+/// of any name is never asked over a part of a list. Told that a catalog
+/// made its pickers, it answers one kind for each of the four names, and
+/// none for the host's name. The caller of picks alone is named the labels
+/// at every one of the five places, told or not.
+#[test]
+fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
+    let names = ["round-robin", "passthrough", "random", "best", "mine"];
+    let profile = |name: &'static str| {
+        let mut profile = Profile::of(name.to_owned(), Box::new(Named(name)));
+        profile.filters = vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(NotTried),
+        ];
+        profile
+    };
+    let bound = |(at, name): (u16, &str)| Binding::of(format!("{name}-*"), at);
+    let bindings = (0..).zip(names).map(bound).collect();
+    let profiles = names.map(profile).into();
+    let mut engine = Engine::new(profiles, bindings, 1, Needs::default());
+    for at in 0..names.len() {
+        engine.hold_to_labels(at, 0b1);
+    }
+    let kinds = |engine: &Engine| {
+        names.map(|name| {
+            let model = format!("{name}-1");
+            let in_the_way = match engine.place_for(&model, Phase::Single) {
+                Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+                _ => None,
+            };
+            assert_eq!(in_the_way, Some(InTheWay::Labels), "{name}");
+            let place = engine.labelled_for(&model, Phase::Single);
+            place.map(|(_, _, by)| by)
+        })
+    };
+    assert_eq!(kinds(&engine), [None; 5], "an engine built in code");
+    assert!(!engine.picks_labelled());
+
+    engine.made_by_a_catalog();
+    let told = [
+        Some(OwnPicker::Turns),
+        Some(OwnPicker::InOrder),
+        Some(OwnPicker::Draws),
+        Some(OwnPicker::Draws),
+        None,
+    ];
+    assert_eq!(kinds(&engine), told);
+    assert!(engine.picks_labelled());
 }
 
 /// A request that states no key is one pick's at two places whose profile
