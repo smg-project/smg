@@ -2401,20 +2401,21 @@ async fn a_counted_clip_of_unknown_rate_over_the_decoded_bytes_is_decoded_withou
     .await;
 }
 
-/// A clip that states a frame count and no rate, whose selection fails for no
-/// budget and whose decode without a selection a budget then refuses: that
-/// decode ran once, and its refusal ends the clip. The clip is not there, so
-/// the selection fails with or without the tools; the pass without a
-/// selection answers by the switch.
-#[tokio::test]
-async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_after_one_pass() {
+/// The decode of a clip that is not there and states `frames` frames and no
+/// rate, under the rounded even spread, where the pass without a selection
+/// answers `refusal` by the switch: what the decode answers, and the passes
+/// without a selection that ran.
+async fn an_absent_clip_decoded_at_an_assumed_rate(
+    frames: usize,
+    refusal: fn() -> MediaConnectorError,
+) -> (Result<DecodedVideoFrames, MediaConnectorError>, usize) {
     let stated = ProbedVideoInfo {
         width: Some(64),
         height: Some(48),
         duration_seconds: Some(1.0),
         source_fps: None,
-        total_frames: Some(24),
-        container_frames: Some(24),
+        total_frames: Some(frames),
+        container_frames: Some(frames),
     };
     let cfg = VideoFetchConfig {
         sampling: FrameSampling::EvenRounded,
@@ -2428,23 +2429,63 @@ async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_afte
     let dir = tempfile::tempdir().expect("temp dir");
     probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
     unselected_switch::PASSES.with(|passes| passes.set(0));
-    unselected_switch::REFUSAL.with(|refusal| {
-        refusal.set(Some(|| MediaConnectorError::DecodedTooLarge {
+    unselected_switch::REFUSAL.with(|switch| switch.set(Some(refusal)));
+    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg, None).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    unselected_switch::REFUSAL.with(|switch| switch.set(None));
+    let passes = unselected_switch::PASSES.with(|passes| passes.get());
+    (decoded, passes)
+}
+
+/// A clip that states a frame count and no rate, whose selection fails for no
+/// budget and whose decode without a selection a budget then refuses: that
+/// decode ran once, and its refusal ends the clip. The clip is not there, so
+/// the selection fails with or without the tools; the pass without a
+/// selection answers by the switch.
+#[tokio::test]
+async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_after_one_pass() {
+    let (decoded, passes) =
+        an_absent_clip_decoded_at_an_assumed_rate(24, || MediaConnectorError::DecodedTooLarge {
             media: "video RGB",
             bytes: 2,
             limit: 1,
             knob: VIDEO_DECODED_BYTES_KNOB,
-        }));
-    });
-    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg, None).await;
-    probe_switch::ANSWER.with(|answer| answer.set(None));
-    unselected_switch::REFUSAL.with(|refusal| refusal.set(None));
-    let passes = unselected_switch::PASSES.with(|passes| passes.get());
+        })
+        .await;
     let Err(refusal) = decoded else {
         panic!("the budget refuses the decode without a selection");
     };
     assert!(
         matches!(refusal, MediaConnectorError::DecodedTooLarge { .. }),
+        "{refusal}"
+    );
+    assert_eq!(passes, 1, "the passes without a selection");
+}
+
+/// A clip that states a frame count and no rate, whose selection the work cap
+/// refuses before a decoder starts: the decode without a selection then runs
+/// once, and what it answers ends the clip. The clip is not there, so no tool
+/// is needed; the pass without a selection answers by the switch, and the
+/// refusal read is that pass's, not the cap's.
+#[tokio::test]
+async fn a_work_cap_refusal_at_an_assumed_rate_runs_one_pass_without_a_selection() {
+    // A quarter more frames of 64x48 than the cap holds, as in the case of
+    // the work cap above.
+    let claimed = (video_max_decode_pixels() / (64 * 48)) as usize / 4 * 5;
+    // The pass behind a refusal of the cap hands back what it answers as it
+    // comes; the resampling fallback behind a selection that failed for no
+    // budget would wrap a decode error in its own message. So the exact text
+    // tells which of the two ran.
+    let (decoded, passes) = an_absent_clip_decoded_at_an_assumed_rate(claimed, || {
+        MediaConnectorError::VideoDecode("the pass without a selection".to_string())
+    })
+    .await;
+    let Err(refusal) = decoded else {
+        panic!("the switch refuses the decode without a selection");
+    };
+    assert!(
+        matches!(&refusal, MediaConnectorError::VideoDecode(message)
+            if message == "the pass without a selection"),
         "{refusal}"
     );
     assert_eq!(passes, 1, "the passes without a selection");
