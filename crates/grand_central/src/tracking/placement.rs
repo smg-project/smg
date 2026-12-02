@@ -22,7 +22,11 @@
 //! said by [`Placement::sent`], enters every count of sends in force, by
 //! the function a lease's dispatch counts it by. What it keeps for that
 //! rides the pointer of its encoders, as a controller's tell does
-//! ([`Encoders`]).
+//! ([`Encoders`]). So does the placement of a single request that call
+//! made, where no count credits a send's remainder: such a count reads
+//! what the decision says the worker holds, and under it a request made
+//! keeps its lease. An owed send states that share all the same: the
+//! count in force at the send may be a later document's.
 //!
 //! **Who makes one.** The host contract has one call for a request, which
 //! answers a placement ([`InProcess::place`], the design's section 8.2).
@@ -72,14 +76,9 @@ use super::{
     lease::{EventKind, Outcome, Side},
     rank_credit::{RankSend, SendSize},
 };
-#[cfg(feature = "follower")]
-use crate::{
-    engine::{decision::CONTROLLER, DecodeAsked, GivenUp},
-    service::client::{wire, Link},
-    worker_host::Objects,
-};
 use crate::{
     engine::{
+        decision::Share,
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
         in_process::{InProcess, Loaded},
         records::worker_id,
@@ -87,6 +86,12 @@ use crate::{
         Overlap, PlaceRequest, Unplaced,
     },
     store::GatewayId,
+};
+#[cfg(feature = "follower")]
+use crate::{
+    engine::{decision::CONTROLLER, DecodeAsked, GivenUp},
+    service::client::{wire, Link},
+    worker_host::Objects,
 };
 
 /// [`Placement::decode_parts`].
@@ -113,27 +118,20 @@ pub(crate) type DecodeParts<'p> = (
 #[derive(Debug, Default)]
 pub struct Encoders(Option<Box<Named>>);
 
-/// What a placement keeps behind its one pointer: what an encode request's
-/// placement names of its encoders, and what else rides the pointer, in a
-/// room of its own ([`Rides`]). The encoders' room keeps the class it had
-/// with no such thing.
+/// What a placement keeps behind its one pointer, in one room: what an
+/// encode request's placement names of its encoders, and the send a
+/// placement owes under no lease ([`SendOwed`]). A placement that owes
+/// its send allocates this room and no other, as a lease's guard is one
+/// room. The tell of a placement its controller did not place
+/// (`Placement::tells`, under the feature `follower`) rides the pointer
+/// too, in a room of its own.
 #[derive(Debug)]
 struct Named {
     workers: Box<[Arc<dyn Worker>]>,
     one: bool,
-    rides: Option<Box<Rides>>,
-}
-
-/// What rides a placement's one pointer and is no encoder: the tell of a
-/// placement its controller did not place (`Placement::tells`, under the
-/// feature `follower`), and the send a placement owes under no lease
-/// ([`SendOwed`]). One room for both: a placement that tells and owes its
-/// send allocates it once.
-#[derive(Debug, Default)]
-struct Rides {
-    #[cfg(feature = "follower")]
-    tell: Option<Tell>,
     send: Option<SendOwed>,
+    #[cfg(feature = "follower")]
+    tell: Option<Box<Tell>>,
 }
 
 /// What the call that placed a request states of a send its placement owes
@@ -165,8 +163,9 @@ enum Owes {
 
 /// The send a placement owes its engine's counts of sends under no lease
 /// ([`Placement::taken`]): the door of the engine that decided, the rank
-/// of the target taken, and what dates and sizes the send as a lease's
-/// dispatch would. It rides the pointer of the placement's encoders
+/// of the target taken, what dates and sizes the send as a lease's
+/// dispatch would, and the share of the prompt its decision said the
+/// worker holds. It rides the pointer of the placement's encoders
 /// ([`Encoders`]): a placement that owes no send keeps none of it and
 /// tests that pointer alone.
 struct SendOwed {
@@ -182,6 +181,14 @@ struct SendOwed {
     /// ([`Dispatch::since_decision_micros`](super::lease::Dispatch::since_decision_micros)).
     decided: Instant,
     owes: Owes,
+    /// The share of the prompt the decision said the worker holds, by the
+    /// test a lease's dispatch reads its pick by
+    /// ([`Pick::share_at`](crate::engine::Pick::share_at) of the target
+    /// taken, as [`Placement::taken`] writes it): a count that credits a
+    /// send's remainder counts the send less it. Four bytes inside the 56.
+    /// The send keeps its own: a host may write its placement's statement
+    /// ([`Placement::overlap`]).
+    share: Share,
 }
 
 impl fmt::Debug for SendOwed {
@@ -208,6 +215,7 @@ impl SendOwed {
             rank: (self.worker, self.dp_rank),
             at_micros: self.stated.issued_micros + u64::from(since),
             size: self.stated.size,
+            share: self.share,
         });
     }
 
@@ -229,24 +237,29 @@ impl Encoders {
     /// `one`.
     #[must_use]
     pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool) -> Self {
-        Self(Some(Box::new(Named {
-            workers: workers.into_boxed_slice(),
-            one,
-            rides: None,
-        })))
+        Self(Some(Self::room(workers.into_boxed_slice(), one, None)))
     }
 
-    /// No encoder behind the pointer, and nothing that rides it yet.
-    fn bare() -> Box<Named> {
+    /// The room behind the pointer: the encoders named, the send owed
+    /// where one is, and no tell yet.
+    fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<SendOwed>) -> Box<Named> {
         Box::new(Named {
-            workers: Box::default(),
-            one: false,
-            rides: None,
+            workers,
+            one,
+            send,
+            #[cfg(feature = "follower")]
+            tell: None,
         })
     }
 
+    /// No encoder behind the pointer, and nothing that rides it yet.
+    #[cfg(feature = "follower")]
+    fn bare() -> Box<Named> {
+        Self::room(Box::default(), false, None)
+    }
+
     /// No encoder, and one send owed under no lease, behind the pointer:
-    /// the two rooms of a placement that owes its send. `door` is the
+    /// the one room of a placement that owes its send. `door` is the
     /// engine that decided at `decided`, `rank` the worker and the rank of
     /// the target taken, as the decision named them, and `stated` what the
     /// call states of the send. The send is dated from the decision's
@@ -267,31 +280,36 @@ impl Encoders {
             stated,
             decided,
             owes: Owes::Send,
+            share: Share::default(),
         };
-        let mut rides = Box::<Rides>::default();
-        rides.send = Some(send);
-        let mut named = Self::bare();
-        named.rides = Some(rides);
-        Self(Some(named))
+        Self(Some(Self::room(Box::default(), false, Some(send))))
     }
 
-    /// What rides the pointer beside the encoders: one test for a
+    /// These encoders, with the send owed behind the pointer stating
+    /// `share`: what its decision said of the worker it goes to
+    /// ([`Placement::taken`]). Nothing is written where no send is owed.
+    #[inline]
+    #[must_use]
+    pub(crate) fn stating(mut self, share: Share) -> Self {
+        if let Some(send) = self.send() {
+            send.share = share;
+        }
+        self
+    }
+
+    /// Whether a send owed or a tell rides the pointer: one test for a
     /// placement that names nothing here.
+    #[cfg(feature = "follower")]
     #[inline]
-    fn rides(&self) -> Option<&Rides> {
-        self.0.as_deref()?.rides.as_deref()
-    }
-
-    /// [`Self::rides`], to say a word through it.
-    #[inline]
-    fn rides_mut(&mut self) -> Option<&mut Rides> {
-        self.0.as_deref_mut()?.rides.as_deref_mut()
+    fn rides(&self) -> bool {
+        let rides = |named: &Named| named.send.is_some() || named.tell.is_some();
+        self.0.as_deref().is_some_and(rides)
     }
 
     /// The send owed behind the pointer, for a placement that owes one.
     #[inline]
     fn send(&mut self) -> Option<&mut SendOwed> {
-        self.rides_mut()?.send.as_mut()
+        self.0.as_deref_mut()?.send.as_mut()
     }
 
     /// `side` of a request placed under no lease went out: a send owed
@@ -313,16 +331,16 @@ impl Encoders {
     /// the end of a placement keeps the body it had beside a tell alone.
     #[inline(never)]
     fn riders_end(&mut self, side: Side, told: Option<&Outcome>, at: impl FnOnce() -> Instant) {
-        let Some(rides) = self.rides_mut() else {
+        let Some(named) = self.0.as_deref_mut() else {
             return;
         };
         #[cfg(feature = "follower")]
-        if let Some(tell) = rides.tell.as_mut() {
+        if let Some(tell) = named.tell.as_deref_mut() {
             tell.ended(side, told);
         }
         #[cfg(not(feature = "follower"))]
         let _ = told;
-        if let Some(send) = rides.send.as_mut().filter(|_| side != Side::Encode) {
+        if let Some(send) = named.send.as_mut().filter(|_| side != Side::Encode) {
             send.ended(at);
         }
     }
@@ -332,11 +350,11 @@ impl Encoders {
     /// One test for a placement that names nothing here.
     #[inline]
     fn owes(&self) -> bool {
-        self.rides().is_some_and(|rides| {
-            let send = rides.send.as_ref();
+        self.0.as_deref().is_some_and(|named| {
+            let send = named.send.as_ref();
             let owes = send.is_some_and(|send| send.owes != Owes::Nothing);
             #[cfg(feature = "follower")]
-            let owes = owes || rides.tell.as_ref().is_some_and(Tell::owes);
+            let owes = owes || named.tell.as_deref().is_some_and(Tell::owes);
             owes
         })
     }
@@ -345,7 +363,7 @@ impl Encoders {
     /// target's, as its decision knew it. `None` for a placement that
     /// owes no send under no lease.
     fn sends_to(&self) -> Option<WorkerId> {
-        self.rides()?.send.as_ref().map(|send| send.worker)
+        self.0.as_deref()?.send.as_ref().map(|send| send.worker)
     }
 
     /// The tell behind the pointer, for a placement that tells: one test
@@ -353,7 +371,7 @@ impl Encoders {
     #[cfg(feature = "follower")]
     #[inline]
     fn tell(&mut self) -> Option<&mut Tell> {
-        self.rides_mut()?.tell.as_mut()
+        self.0.as_deref_mut()?.tell.as_deref_mut()
     }
 
     /// Whether a side's end is still to tell: a row its tell has not taken
@@ -361,7 +379,7 @@ impl Encoders {
     #[cfg(feature = "follower")]
     #[inline]
     pub(super) fn owes_tell(&self) -> bool {
-        let tell = self.rides().and_then(|rides| rides.tell.as_ref());
+        let tell = self.0.as_deref().and_then(|named| named.tell.as_deref());
         tell.is_some_and(Tell::owes)
     }
 
@@ -712,8 +730,12 @@ impl Placement<'_> {
                 Encoders::default()
             }
             // No lease: the call is asked, on this arm alone, whether the
-            // placement owes its send.
-            None => owes((target.id, target.dp_rank)),
+            // placement owes its send. The send states its pick's share by
+            // the test a lease's dispatch reads it by.
+            None => {
+                let share = pick.map_or_else(Share::default, |pick| pick.share_at(index));
+                owes((target.id, target.dp_rank)).stating(share)
+            }
         };
         debug_assert_eq!(
             (worker_id(worker.as_ref()), decode.as_deref().map(worker_id)),
@@ -809,11 +831,10 @@ impl Placement<'_> {
             pair: self.decode.is_some(),
         };
         // Behind the encoders' pointer: a placement that names no encoder
-        // allocates the room, and the encoders one names stay as named.
-        // The tell takes the room a send owed under no lease stands in,
-        // or one of its own.
+        // and owes no send allocates the room, and the encoders one names
+        // stay as named. The tell takes a room of its own behind it.
         let named = self.encoders.0.get_or_insert_with(Encoders::bare);
-        named.rides.get_or_insert_with(Box::default).tell = Some(tell);
+        named.tell = Some(Box::new(tell));
     }
 
     /// The controller's row of the decode a call took again, for the
@@ -1293,10 +1314,10 @@ impl Placement<'_> {
         // it names the controller's row. So the outcome of a placement that
         // tells nothing is written out once, for its lease's word, as it
         // was, and what its host wrote as the served worker is read nowhere.
-        // A send the placement owes under no lease rides the tell's room
+        // A send the placement owes under no lease rides the same pointer
         // and hears the end by the same call.
         #[cfg(feature = "follower")]
-        if self.encoders.rides().is_some() {
+        if self.encoders.rides() {
             let told = Outcome {
                 side,
                 served: WorkerId(0),

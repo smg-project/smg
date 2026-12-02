@@ -1306,9 +1306,15 @@ mod in_process {
     /// allocates is its decision's own.
     const SENDS_KEPT: usize = 8_192;
 
+    /// What a placement that owes its send under no lease allocates: the
+    /// one room behind its encoders' pointer, which keeps the send
+    /// (`tracking::Encoders`). A lease's guard is one room too.
+    const OWED_SEND: usize = 1;
+
     /// Places `request`, holds it to its end, and says the place in `list`
-    /// of the worker it went to. The preset's load stages count sends, so
-    /// the request holds a lease, and allocates its guard.
+    /// of the worker it went to. The preset's load stages count sends, and
+    /// nothing else of the document takes a word of a lease: the request
+    /// holds none, and its placement owes its send ([`OWED_SEND`]).
     fn served(
         engine: &'static InProcess,
         request: &PlaceRequest<'_>,
@@ -1348,9 +1354,33 @@ mod in_process {
         counted
     }
 
+    /// Under the `power_of_two` preset a first attempt is decided with no
+    /// request made: it holds no lease, and its placement owes its send.
+    /// It allocates that send's room ([`OWED_SEND`]) and nothing more, and
+    /// frees the room at its end. The list's one worker has its count of
+    /// sends full ahead of the count ([`SENDS_KEPT`]).
+    #[test]
+    fn a_request_decided_with_none_made_allocates_its_owed_send_alone() {
+        let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        for _ in 0..=SENDS_KEPT {
+            served(engine, &request, &list);
+        }
+        for _ in 0..256 {
+            let freed = frees();
+            let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+            let counted = (allocations, frees() - freed);
+            assert_eq!(counted, (OWED_SEND, OWED_SEND), "its owed send, once");
+        }
+    }
+
     /// Under a hash index a request decided inside the placement map its
-    /// host lends allocates its lease's guard, once, and nothing more once
-    /// its prompt has a holder. The read
+    /// host lends allocates the send its placement owes ([`OWED_SEND`]),
+    /// and nothing more once its prompt has a holder. The read
     /// names the holder, the pass's own test keeps it, the decision follows
     /// it, and the write touches it where it stands. The first requests
     /// size the thread's buffers and write the holder at both of the
@@ -1360,7 +1390,7 @@ mod in_process {
     /// ([`SENDS_KEPT`]). Each request is counted alone, but one a table's
     /// read fell into ([`each_alone`]).
     #[test]
-    fn a_request_decided_inside_a_lent_placement_map_allocates_its_guard_alone() {
+    fn a_request_decided_inside_a_lent_placement_map_allocates_its_owed_send_alone() {
         for n in [8usize, 64] {
             let map = Arc::new(PlacementMap::default());
             let (engine, host) = engine_inside(&map);
@@ -1380,20 +1410,21 @@ mod in_process {
             let counted = each_alone(&host, || {
                 assert_eq!(served(engine, &request, &list), holder);
             });
-            let guards = vec![1; counted.len()];
-            assert_eq!(counted, guards, "{n} workers: its guard and no more");
+            let owed = vec![OWED_SEND; counted.len()];
+            assert_eq!(counted, owed, "{n} workers: its owed send and no more");
             assert_eq!(map.len(), 2, "{n} workers: no key was added");
         }
     }
 
     /// A request whose deepest head's one holder left the ready workers is
-    /// decided at its next head, where another holder stands. Beside its
-    /// lease's guard it allocates what the map's write of that holder at
-    /// the deepest head keeps, the holder's address, and nothing more: the
+    /// decided at its next head, where another holder stands. Beside the
+    /// send it owes ([`OWED_SEND`]) it allocates what the map's write of
+    /// that holder at the deepest head keeps, the holder's address, and
+    /// nothing more: the
     /// store's own write of a new holder beside one keeps as much
     /// (`crates/kv_index/src/placements.rs`, `record_in`). The requests
     /// behind it find that holder at the deepest head and allocate their
-    /// guards alone. The worker that stays has its
+    /// owed sends alone. The worker that stays has its
     /// count of sends full ahead of the request ([`SENDS_KEPT`]). Three
     /// prompts pass a head so, once each. Each count is held to the
     /// write's, but one a table's read fell into ([`between_tables`]).
@@ -1403,7 +1434,7 @@ mod in_process {
     /// boundary the request reaches (`select_worker_hash`,
     /// `model_gateway/src/policies/cache_aware.rs`).
     #[test]
-    fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_guard() {
+    fn a_head_passed_for_the_next_allocates_its_new_holders_write_beside_its_owed_send() {
         let map = Arc::new(PlacementMap::default());
         let (engine, host) = engine_inside(&map);
         let list = ready_list(8);
@@ -1458,13 +1489,13 @@ mod in_process {
         });
         let counted: Vec<usize> = passed.into_iter().flatten().collect();
         assert!(!counted.is_empty(), "a table was read inside each request");
-        let own = vec![written + 1; counted.len()];
-        assert_eq!(counted, own, "the decision's own, and its guard");
+        let own = vec![written + OWED_SEND; counted.len()];
+        assert_eq!(counted, own, "the decision's own, and its owed send");
         let behind = each_alone(&host, || {
             assert_eq!(served(engine, &asked[0], &list), stays);
         });
-        let guards = vec![1; behind.len()];
-        assert_eq!(behind, guards, "a guard each behind the new holder");
+        let owed = vec![OWED_SEND; behind.len()];
+        assert_eq!(behind, owed, "an owed send each behind the new holder");
         assert_eq!(map.len(), 5, "no key was added");
     }
 

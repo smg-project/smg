@@ -680,6 +680,34 @@ pub struct Overlap {
     pub margin_held: bool,
 }
 
+/// The share of a prompt its worker holds, as a pick states it: the
+/// blocks held, of the blocks counted ([`Overlap::blocks`] of
+/// [`Overlap::of`]). It is what a count of sends that credits a send's
+/// remainder reads of a decision ([`Pick::share_at`]), for a lease's
+/// dispatch and for the send of a placement that holds no lease alike.
+/// Four bytes: such a placement keeps it with its owed send.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Share {
+    blocks: u16,
+    of: u16,
+}
+
+#[cfg(feature = "in-process")]
+impl Share {
+    /// The tokens its worker holds of a prompt that states `tokens`: the
+    /// share of those tokens, and never more than them. Nothing where no
+    /// share is stated.
+    #[must_use]
+    pub(crate) fn held_of(self, tokens: u32) -> u32 {
+        if self.of == 0 {
+            return 0;
+        }
+        let held = u64::from(tokens) * u64::from(self.blocks) / u64::from(self.of);
+        u32::try_from(held).map_or(tokens, |held| held.min(tokens))
+    }
+}
+
 impl Overlap {
     /// Nothing is stated.
     pub const NONE: Self = Self {
@@ -899,6 +927,22 @@ impl Pick {
     /// [`Overlap::NONE`] where nothing is stated.
     pub const fn overlap(&self) -> Overlap {
         self.targets.overlap
+    }
+
+    /// The share the pick states of its target at `index` ([`Share`]): the
+    /// statement is of the first target ([`Self::overlap`]), and a later
+    /// one is stated nothing. A lease's dispatch and the send a placement
+    /// owes under no lease both read the pick by this one test.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) const fn share_at(&self, index: usize) -> Share {
+        if index != 0 {
+            return Share { blocks: 0, of: 0 };
+        }
+        Share {
+            blocks: self.targets.overlap.blocks,
+            of: self.targets.overlap.of,
+        }
     }
 
     /// Who placed the pick ([`PlacedBy`]): the profile's stages, unless the

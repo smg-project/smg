@@ -72,7 +72,7 @@ pub(super) fn six() -> Arc<[Arc<dyn Worker>]> {
 
 /// The engine of `document` under a host that holds a binding's labels
 /// and hands the engine the profile a request names, as its catalog says.
-fn holding(document: &PolicySpec) -> &'static InProcess {
+pub(super) fn holding(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin().holding_labels().naming_profiles();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
@@ -527,7 +527,7 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
 /// workers. The requests of `zoned-*` are held to `tier=gold` and a `zone`,
 /// and those of every other model to `tier=gold`. With `sampled`, every
 /// decision is kept as a sample.
-fn turned_among_gold(sampled: bool) -> &'static InProcess {
+pub(super) fn turned_among_gold(sampled: bool) -> &'static InProcess {
     let explain = if sampled {
         r#""explain":{"sample":1},"#
     } else {

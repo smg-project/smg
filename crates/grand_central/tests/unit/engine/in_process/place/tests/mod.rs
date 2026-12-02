@@ -606,7 +606,7 @@ fn a_placement_states_what_its_pick_states_of_the_worker_taken() {
 /// A decision kept behind a placement, which hands out no trace, reads no
 /// best row for it where no stage of the document takes its issue and the
 /// document keeps no sample: the debug text of the placement names none,
-/// under a profile that draws first and beside a shadow profile too. A
+/// under a profile that scores and under one that draws first. A
 /// caller that is handed a decision reads them, right behind such a
 /// placement too, and so do a stage that takes the issue and the record of
 /// a document that keeps a sample. A placement that holds no lease keeps
@@ -621,10 +621,11 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
     // The debug text of a placement prints the decision its lease keeps.
-    // Each preset here takes a word of a lease: `least_load` and
-    // `power_of_two` the dispatch alone, `bucket` the issue too. Under
-    // `power_of_two` a count of sends alone takes it, so a plain request
-    // holds no lease there, and a second attempt holds one.
+    // `bucket` takes the issue of a lease. Under `least_load` and
+    // `power_of_two` a count of sends alone takes a lease's word: a single
+    // request the call decides holds no lease there, decided with none
+    // made or made by the call, and its placement keeps no decision. A
+    // request decided beside a shadow profile keeps its lease under both.
     let kept =
         |engine: &'static InProcess| format!("{:?}", engine.place(&request).expect("a placement"));
     // The best rows of a decision its caller is handed.
@@ -637,7 +638,7 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         handed.0.decision.pick().expect("a pick").trace.top_len
     };
     let scores = hosted(preset("least_load"));
-    assert!(kept(scores).contains("top_len: 0"), "nobody reads them");
+    assert!(!kept(scores).contains("top_len"), "no decision is kept");
     assert_eq!(handed(scores), 3, "a caller reads them");
     let draws = hosted(preset("power_of_two"));
     assert!(!kept(draws).contains("top_len"), "no decision is kept");
@@ -647,19 +648,25 @@ fn a_trace_names_its_best_rows_for_whoever_can_read_them() {
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
     };
     let again = format!("{:?}", draws.place(&again).expect("a placement"));
-    assert!(again.contains("top_len: 0"), "nor behind a draw");
-    // Beside a shadow profile the front of the two decisions states that
-    // nobody reads them, for that placement alone.
-    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
-    let twin = document.profiles.values().next().cloned();
-    document
-        .profiles
-        .insert("twin".into(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
-    document.generation = 1;
-    let shadowed = hosted(engine_of(&document));
-    assert!(kept(shadowed).contains("top_len: 0"), "nor beside a shadow");
-    assert_eq!(handed(shadowed), 3, "a caller reads them behind it");
+    assert!(!again.contains("top_len"), "nor of a request the call made");
+    // Beside a shadow profile the pick keeps its lease, and the front of
+    // the two decisions states that nobody reads them, for that placement
+    // alone: under a profile that scores, and under one that draws first.
+    let shadowed = |name: &str| {
+        let mut document = PolicySpec::preset(name).expect("a built-in preset");
+        let twin = document.profiles.values().next().cloned();
+        document
+            .profiles
+            .insert("twin".into(), twin.expect("the preset's profile"));
+        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.generation = 1;
+        hosted(engine_of(&document))
+    };
+    let scored = shadowed("least_load");
+    assert!(kept(scored).contains("top_len: 0"), "nobody reads them");
+    assert_eq!(handed(scored), 3, "a caller reads them behind it");
+    let drawn = shadowed("power_of_two");
+    assert!(kept(drawn).contains("top_len: 0"), "nor behind a draw");
     // `bucket` takes the issue. Its preset's place is one pick's, which
     // reads no row, so `least-load` orders the rows beside it here.
     let mut document = PolicySpec::preset("bucket").expect("a built-in preset");

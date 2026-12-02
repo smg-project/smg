@@ -20,6 +20,8 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxBuildHasher;
 
+#[cfg(feature = "in-process")]
+use crate::engine::decision::Share;
 use crate::{
     engine::{
         decision::Target,
@@ -1248,6 +1250,11 @@ pub(crate) struct RankSend {
     pub(super) rank: (WorkerId, u16),
     pub(super) at_micros: u64,
     pub(super) size: SendSize,
+    /// The share of the prompt the send's decision said that worker
+    /// holds, as a lease's dispatch states its pick's: none where the
+    /// decision stated none. A tally reads none of it: a count that
+    /// credits a send's remainder does.
+    pub(super) share: Share,
 }
 
 /// A slot of a [`RankTable`]: a rank beside its entry, or free.

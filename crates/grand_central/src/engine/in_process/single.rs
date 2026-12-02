@@ -1412,18 +1412,36 @@ pub(super) fn issued_bare(
     if !own.document.owes_sends_alone {
         return issued_into(own, decision, request, now, false, whole);
     }
+    unleased(decision, false, whole);
+}
+
+/// A decision written into `whole` beside `later` with no lease, where
+/// the placement it goes into owes its send: the one over a request's
+/// bare facts ([`issued_bare`]), and the one over the single request the
+/// engine's own call made ([`Loaded::placed_or`]) under a document none
+/// of whose counts credits a send's remainder
+/// ([`InForce::owes_made_sends`]). A request made states in its facts the
+/// instant and the size its placement states at its send, which its lease
+/// would carry. The decision states what the worker holds, which a lease's
+/// dispatch reads of it: the placement keeps that share for its send. No
+/// binding of such a document states a sessions rule: one makes the
+/// engine's session table take a lease's words.
+///
+/// [`InForce::owes_made_sends`]: super::document::InForce
+#[inline(always)]
+pub(super) fn unleased(decision: Decision, later: bool, whole: &mut Option<(DecideOutcome, bool)>) {
     debug_assert!(
         decision
             .pick()
             .is_none_or(|pick| { pick.session_verdict == SessionVerdict::None && !pick.untold() }),
-        "a place decided with no request made states no sessions rule"
+        "no binding states a sessions rule where a count of sends alone takes a lease's word"
     );
     let decided = DecideOutcome {
         decision,
         lease: None,
         decode_session: Session::NONE,
     };
-    *whole = Some((decided, false));
+    *whole = Some((decided, later));
 }
 
 #[cfg(test)]
