@@ -1,7 +1,7 @@
 //! The matcher: a [`Pattern`] run over text as it arrives, decided as soon as the text decides it;
 //! and the same machine run as a search, for where a pattern that must end at a given place starts.
 
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 
 use super::{Atom, Class, End, Pattern, Slot};
 
@@ -44,6 +44,15 @@ impl Match {
     /// The bytes the run captured as `slot`, if a run did.
     pub fn span(&self, slot: Slot) -> Option<Range<usize>> {
         self.spans[slot_index(slot)].map(|(start, end)| start..end)
+    }
+
+    /// The same match in a text that starts `by` bytes later, where every byte of it stands.
+    fn moved(&mut self, by: usize) {
+        self.end = self.end.saturating_sub(by);
+        for (start, end) in self.spans.iter_mut().flatten() {
+            *start = start.saturating_sub(by);
+            *end = end.saturating_sub(by);
+        }
     }
 }
 
@@ -88,7 +97,27 @@ pub struct Matcher<'p> {
     answer: Option<Option<Match>>,
     /// Room the threads reuse, so that reading a character allocates nothing.
     spare: Vec<Thread>,
+    /// The place behind the opener fed last ([`feed_opener`](Self::feed_opener)), until this
+    /// matcher reads the character after it and a new matcher starts there beside it.
+    opener: Option<usize>,
+    /// The places [`restart`](Self::restart) can move to, in order, each as its distance from the
+    /// one before it, the first from the start of the text.
+    restarts: VecDeque<usize>,
+    /// The last place of `restarts`, in `held`.
+    restarted: usize,
+    /// The threads of a new matcher started behind an opener fed again and read beside this one:
+    /// empty once the two stand alike or no longer can.
+    fresh: Vec<Thread>,
+    /// The place the matcher of `fresh` started at, in `held`.
+    fresh_from: usize,
+    /// How many more characters the matcher of `fresh` reads.
+    fresh_left: usize,
 }
+
+/// How many characters a new matcher started behind an opener fed again is read beside the one
+/// that reads on, for a place where the two stand alike. A header that begins with a captured run
+/// stands as a new one a character behind its opener, not at it.
+const BESIDE: usize = 16;
 
 /// How many slots a match captures.
 const SLOTS: usize = 3;
@@ -147,6 +176,39 @@ impl Thread {
             end: start,
             open: [start; SLOTS],
             spans: [None; SLOTS],
+        }
+    }
+
+    /// Whether this thread, [`moved`](Self::moved) to a text that starts at `from`, is `new`, a
+    /// thread of a matcher started there: it reads the same instruction next, and every place it
+    /// has noted, one before `from` taken as `from`, is the place `new` has noted. Where a thread
+    /// started is left out: for a matcher that is the start of its text, and no matcher reads it.
+    fn stands_as(&self, new: &Self, from: usize) -> bool {
+        let moved = |place: usize| place.max(from);
+        self.pc == new.pc
+            && moved(self.end) == new.end
+            && self
+                .open
+                .iter()
+                .zip(&new.open)
+                .all(|(open, new)| moved(*open) == *new)
+            && self
+                .spans
+                .iter()
+                .zip(&new.spans)
+                .all(|(span, new)| span.map(|(start, end)| (moved(start), moved(end))) == *new)
+    }
+
+    /// The same thread over a text that starts `by` bytes later: a place it noted before that
+    /// start falls to the start, which is where [`stands_as`](Self::stands_as) held it.
+    fn moved(&mut self, by: usize) {
+        self.end = self.end.saturating_sub(by);
+        for open in &mut self.open {
+            *open = open.saturating_sub(by);
+        }
+        for (start, end) in self.spans.iter_mut().flatten() {
+            *start = start.saturating_sub(by);
+            *end = end.saturating_sub(by);
         }
     }
 }
@@ -283,6 +345,12 @@ impl<'p> Matcher<'p> {
             found: None,
             answer: None,
             spare: Vec::new(),
+            opener: None,
+            restarts: VecDeque::new(),
+            restarted: 0,
+            fresh: Vec::new(),
+            fresh_from: 0,
+            fresh_left: 0,
         }
     }
 
@@ -302,12 +370,58 @@ impl<'p> Matcher<'p> {
         self.verdict()
     }
 
+    /// Append `opener`, the text this matcher started right after, written again, and say what
+    /// the text fed so far decides. A new matcher of the same pattern would start behind it; where
+    /// this one comes to stand as that one does, there or a few characters on,
+    /// [`restart`](Self::restart) can move it there.
+    pub(crate) fn feed_opener(&mut self, opener: &str) -> Verdict {
+        let verdict = self.feed(opener);
+        // Noted also where the cap ended the reading inside the opener: started again, this
+        // matcher reads on to the place.
+        self.opener = Some(self.held.len());
+        verdict
+    }
+
     /// No more text will come: the answer for the text fed.
     pub fn finish(&mut self) -> Verdict {
         if self.answer.is_none() {
             self.answer = Some(self.at_end());
         }
         self.verdict()
+    }
+
+    /// Once there is no match: become the matcher that started behind the first opener fed
+    /// ([`feed_opener`](Self::feed_opener)) behind which this one came to stand as that new
+    /// matcher does, and that has been fed every byte after it. The bytes before that place leave and are returned;
+    /// the cap is counted from it, and the answer is the one the remaining text decides. `None`,
+    /// and nothing moves, where there is a match, no answer yet, or no such place.
+    ///
+    /// From such a place on the two matchers read alike: the same threads in the same order with
+    /// the same captures, and no match found before it. So a caller that would give every byte
+    /// back and read them again from each opener in turn steps each byte once.
+    pub(crate) fn restart(&mut self) -> Option<String> {
+        if !matches!(self.answer, Some(None)) {
+            return None;
+        }
+        let place = self.restarts.pop_front()?;
+        let before = self.held.drain(..place).collect();
+        self.at -= place;
+        self.restarted -= place;
+        self.opener = self.opener.map(|opener| opener - place);
+        // A matcher still read beside this one started behind a later opener.
+        self.fresh_from = self.fresh_from.saturating_sub(place);
+        for thread in self.threads.iter_mut().chain(&mut self.fresh) {
+            thread.moved(place);
+        }
+        if let Some(found) = &mut self.found {
+            found.moved(place);
+        }
+        self.answer = if self.cap.is_some_and(|cap| self.at > cap) {
+            Some(None)
+        } else {
+            self.read()
+        };
+        Some(before)
     }
 
     /// Every byte fed so far, decided or not: what a caller gives back when there is no match, and
@@ -345,8 +459,25 @@ impl<'p> Matcher<'p> {
     /// Read `next`: the answer, if the threads that read it leave one, or `None` once they have
     /// moved past it.
     fn step(&mut self, next: char) -> Option<Option<Match>> {
+        if self.opener == Some(self.at) {
+            // Behind an opener fed again: a new matcher starts here, read beside this one.
+            self.opener = None;
+            self.fresh.clear();
+            self.fresh.push(Thread::at_start(self.at));
+            self.fresh_from = self.at;
+            self.fresh_left = BESIDE;
+        }
+        let beside = !self.fresh.is_empty();
+        if beside {
+            self.machine
+                .follow(&self.fresh, Next::Known(Some(next)), self.before, self.at);
+            std::mem::swap(&mut self.machine.leaves, &mut self.fresh);
+        }
         self.machine
             .follow(&self.threads, Next::Known(Some(next)), self.before, self.at);
+        if beside {
+            self.read_beside(next);
+        }
         let mut alive = std::mem::take(&mut self.spare);
         alive.clear();
         for thread in &self.machine.leaves {
@@ -364,12 +495,51 @@ impl<'p> Matcher<'p> {
         }
         if alive.is_empty() {
             self.spare = alive;
+            // This matcher does not read `next`: the one beside it has, and is dropped.
+            self.fresh.clear();
             return Some(self.found.take());
         }
         self.spare = std::mem::replace(&mut self.threads, alive);
         self.at += next.len_utf8();
         self.before = Some(next);
         None
+    }
+
+    /// With a new matcher read beside this one, `fresh` holding its leaves at this place: where
+    /// this matcher's leaves just followed are those, as many, in the same order, each as its
+    /// counterpart ([`Thread::stands_as`]), and no match is found yet, the two read alike from
+    /// here on, so the place the new one started at is one [`restart`](Self::restart) can move
+    /// to. Otherwise the new one reads `next` as well, until it has read [`BESIDE`] characters or
+    /// a match of either parts the two for good.
+    fn read_beside(&mut self, next: char) {
+        let machine = &self.machine;
+        let from = self.fresh_from;
+        let alike = self.found.is_none()
+            && machine.leaves.len() == self.fresh.len()
+            && machine
+                .leaves
+                .iter()
+                .zip(&self.fresh)
+                .all(|(thread, new)| thread.stands_as(new, from));
+        if alike {
+            self.restarts.push_back(from - self.restarted);
+            self.restarted = from;
+        }
+        let parted = self.found.is_some()
+            || self
+                .fresh
+                .iter()
+                .any(|thread| matches!(machine.program[thread.pc], Op::Done(_)));
+        if alike || parted || self.fresh_left == 0 {
+            self.fresh.clear();
+            return;
+        }
+        self.fresh_left -= 1;
+        self.fresh.retain_mut(|thread| {
+            let reads = machine.reads(thread, next);
+            thread.pc += 1;
+            reads
+        });
     }
 
     /// The answer at the edge of the text fed, if no next character can change it: a thread
@@ -1182,5 +1352,175 @@ mod tests {
         }
         let found = matched(found);
         assert_eq!((found.end(), found.span(Slot::Name)), (10, Some(0..6)));
+    }
+
+    /// The text a matcher of [`named`] starts after in the cases below.
+    const OPENER: &str = "<call";
+
+    /// A header that skips other attributes and captures a name
+    /// (`\b[^>]*?\bname="(?P<name>[^"]+)">`): undecided until a `>` comes.
+    fn named() -> Pattern {
+        pattern([
+            Atom::Boundary,
+            run(&none_of(">"), 0, None, false),
+            Atom::Boundary,
+            lit("name=\""),
+            captured(Slot::Name, &none_of("\""), 1, None, true),
+            lit("\">"),
+        ])
+    }
+
+    /// A matcher of `pattern` right after [`OPENER`], holding `cap` bytes.
+    fn after_opener<'p>(pattern: &'p Pattern, word: &'p Class, cap: usize) -> Matcher<'p> {
+        Matcher::new(pattern, &[], word, OPENER.chars().next_back()).hold_cap(Some(cap))
+    }
+
+    /// Feeds `pieces` to a matcher after the opener, the opener among them as one, and starts it
+    /// again whenever it fails and can. After every step it must say what a new matcher fed the
+    /// text it holds says, and no byte may be lost. Returns how often it started again.
+    fn started_again(pattern: &Pattern, pieces: &[&str], cap: usize) -> usize {
+        let word = word();
+        let said_new = |held: &str| after_opener(pattern, &word, cap).feed(held);
+        let mut matcher = after_opener(pattern, &word, cap);
+        let mut count = 0;
+        for (fed, piece) in pieces.iter().enumerate() {
+            let mut said = if *piece == OPENER {
+                matcher.feed_opener(piece)
+            } else {
+                matcher.feed(piece)
+            };
+            while said == Verdict::NoMatch {
+                let whole = matcher.held().to_string();
+                let Some(before) = matcher.restart() else {
+                    break;
+                };
+                count += 1;
+                assert!(before.ends_with(OPENER), "{pieces:?}: it starts behind one");
+                assert_eq!(
+                    before + matcher.held(),
+                    whole,
+                    "{pieces:?}: every byte stays"
+                );
+                said = matcher.feed("");
+            }
+            assert_eq!(
+                said,
+                said_new(matcher.held()),
+                "{pieces:?} with a cap of {cap}, after piece {fed}"
+            );
+            if matches!(said, Verdict::Matched(_)) {
+                break;
+            }
+        }
+        if matcher.feed("") == Verdict::Pending {
+            let mut new = after_opener(pattern, &word, cap);
+            new.feed(matcher.held());
+            assert_eq!(matcher.finish(), new.finish(), "{pieces:?}: at the end");
+        }
+        count
+    }
+
+    /// [`started_again`] over every row of up to six of `alphabet`'s pieces, under a cap the
+    /// openers pass, one a header passes and one nothing here passes. Returns how often the rows
+    /// started again.
+    fn started_again_in_rows(pattern: &Pattern, alphabet: [&str; 6]) -> usize {
+        let mut count = 0;
+        for length in 1..=6_u32 {
+            for row in 0..alphabet.len().pow(length) {
+                let pieces: Vec<&str> = (0..length)
+                    .map(|place| alphabet[row / alphabet.len().pow(place) % alphabet.len()])
+                    .collect();
+                for cap in [OPENER.len() + 1, 2 * OPENER.len() + 2, 64] {
+                    count += started_again(pattern, &pieces, cap);
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn a_matcher_started_again_is_the_one_a_new_matcher_fed_the_rest_would_be() {
+        // The opener stands after other attributes (a place to start again), inside the name and
+        // behind a header that ended (none).
+        let alphabet = [OPENER, " ", "id=\"7\" ", "name=\"", "n", "\">"];
+        // A run counts 19,063.
+        let count = started_again_in_rows(&named(), alphabet);
+        assert!(count > 10_000, "the cases start again: {count} times");
+    }
+
+    #[test]
+    fn a_header_that_begins_with_a_captured_run_starts_again_a_character_behind_its_opener() {
+        // The opener written again is name characters. Behind it a new matcher stands at the
+        // name's first character and this one inside the name; one character on both stand inside
+        // it, this one with a name that began earlier. Started again, its name begins where the
+        // new one's does.
+        let name = pattern([captured(Slot::Name, &none_of(">"), 1, None, true), lit(">")]);
+        let again = started_again(&name, &[OPENER, OPENER, OPENER, "x>"], 8);
+        assert_eq!(again, 2, "behind the second opener and behind the third");
+
+        // The same with anything skipped behind the name, in every row: a blank ends the name,
+        // and the opener comes whole or in two parts.
+        let name_led = pattern([
+            captured(Slot::Name, &none_of(" >"), 1, None, true),
+            run(&none_of(""), 0, None, false),
+            lit(">"),
+        ]);
+        // A run counts 16,298.
+        let count = started_again_in_rows(&name_led, [OPENER, "n", " ", ">", "<", "call"]);
+        assert!(count > 1_000, "the cases start again: {count} times");
+    }
+
+    #[test]
+    fn a_matcher_starts_again_behind_the_first_opener_it_stood_at_as_a_new_one() {
+        let (word, named) = (word(), named());
+        let mut matcher = after_opener(&named, &word, 12);
+        assert_eq!(matcher.restart(), None, "no answer yet: nothing moves");
+        assert_eq!(matcher.feed_opener(OPENER), Verdict::Pending);
+        assert_eq!(matcher.feed_opener(OPENER), Verdict::Pending);
+        assert_eq!(matcher.restart(), None, "still no answer");
+        assert_eq!(
+            matcher.feed_opener(OPENER),
+            Verdict::NoMatch,
+            "the thirteenth byte is past the cap"
+        );
+        // Behind the first opener: the cap is counted from there, so the two openers after it
+        // are held again, and the header that follows them is read.
+        assert_eq!(matcher.restart().as_deref(), Some(OPENER));
+        assert_eq!(matcher.held(), "<call<call");
+        assert_eq!(matcher.feed(""), Verdict::Pending);
+        assert_eq!(
+            matcher.feed_opener(OPENER),
+            Verdict::NoMatch,
+            "past the cap again"
+        );
+        assert_eq!(matcher.restart().as_deref(), Some(OPENER));
+        assert_eq!(matcher.restart(), None, "the answer is open again");
+        // The header that comes at last is past the cap behind two openers and behind one, and
+        // is read behind none: its places are those of the text that is left.
+        assert_eq!(matcher.feed(" name=\"n\">rest"), Verdict::NoMatch);
+        assert_eq!(matcher.restart().as_deref(), Some(OPENER));
+        assert_eq!(matcher.feed(""), Verdict::NoMatch);
+        assert_eq!(matcher.restart().as_deref(), Some(OPENER));
+        let found = matched(matcher.feed(""));
+        assert_eq!(matcher.held(), " name=\"n\">rest");
+        assert_eq!((found.end(), found.span(Slot::Name)), (10, Some(7..8)));
+        assert_eq!(matcher.restart(), None, "a match does not move");
+
+        // Inside the name the opener is the name's text: the matcher that fails there has no
+        // place to start again, and keeps every byte.
+        let mut matcher = after_opener(&named, &word, 12);
+        assert_eq!(matcher.feed(" name=\"a"), Verdict::Pending);
+        assert_eq!(matcher.feed_opener(OPENER), Verdict::NoMatch);
+        assert_eq!(matcher.restart(), None);
+        assert_eq!(matcher.held(), " name=\"a<call");
+
+        // A wrong byte fails the matcher started again at once, as it fails a new one.
+        let mut matcher = after_opener(&named, &word, 64);
+        assert_eq!(matcher.feed_opener(OPENER), Verdict::Pending);
+        assert_eq!(matcher.feed(">"), Verdict::NoMatch);
+        assert_eq!(matcher.restart().as_deref(), Some(OPENER));
+        assert_eq!(matcher.feed(""), Verdict::NoMatch);
+        assert_eq!(matcher.restart(), None);
+        assert_eq!(matcher.held(), ">");
     }
 }

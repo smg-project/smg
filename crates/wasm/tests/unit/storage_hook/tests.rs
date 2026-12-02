@@ -180,3 +180,139 @@ fn invalid_wasm_bytes_returns_error() {
     let err = result.err().unwrap();
     assert!(err.contains("component compilation failed"), "got: {err}");
 }
+
+/// A component that links and runs: it exports the hook's two interfaces and
+/// answers every call with nothing (`before` continues with no extra column,
+/// `after` returns none). Both functions return address 0, which stays zero:
+/// `cabi_realloc` hands out the memory behind the first kibibyte.
+const QUIET_GUEST: &[u8] = br#"
+    (component
+        (core module $guest
+            (memory (export "memory") 1)
+            (global $next (mut i32) (i32.const 1024))
+            (func (export "cabi_realloc")
+                (param i32 i32) (param $align i32) (param $size i32) (result i32)
+                (local $at i32)
+                (local.set $at
+                    (i32.and
+                        (i32.add (global.get $next) (i32.sub (local.get $align) (i32.const 1)))
+                        (i32.sub (i32.const 0) (local.get $align))))
+                (global.set $next (i32.add (local.get $at) (local.get $size)))
+                (local.get $at))
+            (func (export "before") (param i32 i32 i32 i32 i32) (result i32)
+                (i32.const 0))
+            (func (export "after") (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+                (i32.const 0)))
+        (core instance $instance (instantiate $guest))
+
+        (component $types
+            (type $context_entry (record (field "key" string) (field "value" string)))
+            (export "context-entry" (type $context_entry))
+            (type $operation (enum
+                "create-conversation" "get-conversation" "update-conversation"
+                "delete-conversation" "create-item" "link-item" "link-items" "list-items"
+                "get-item" "is-item-linked" "delete-item" "store-response" "get-response"
+                "delete-response" "get-response-chain" "list-identifier-responses"
+                "delete-identifier-responses"))
+            (export "operation" (type $operation))
+            (type $extra_column (record (field "name" string) (field "value" string)))
+            (export $extra_column_named "extra-column" (type $extra_column))
+            (type $before_result
+                (variant (case "do-continue" (list $extra_column_named)) (case "reject" string)))
+            (export "before-result" (type $before_result)))
+        (instance $types_instance (instantiate $types))
+        (export $shared "smg:storage/storage-hook-types" (instance $types_instance))
+        (alias export $shared "context-entry" (type $context_entry))
+        (alias export $shared "operation" (type $operation))
+        (alias export $shared "extra-column" (type $extra_column))
+        (alias export $shared "before-result" (type $before_result))
+
+        (type $before_type (func
+            (param "op" $operation) (param "context" (list $context_entry))
+            (param "payload" string)
+            (result $before_result)))
+        (func $before (type $before_type)
+            (canon lift (core func $instance "before")
+                (memory (core memory $instance "memory"))
+                (realloc (core func $instance "cabi_realloc"))))
+        (instance $before_instance (export "before" (func $before)))
+        (export "smg:storage/storage-hook-before" (instance $before_instance))
+
+        (type $after_type (func
+            (param "op" $operation) (param "context" (list $context_entry))
+            (param "payload" string) (param "result-json" string)
+            (param "extra" (list $extra_column))
+            (result (list $extra_column))))
+        (func $after (type $after_type)
+            (canon lift (core func $instance "after")
+                (memory (core memory $instance "memory"))
+                (realloc (core func $instance "cabi_realloc"))))
+        (instance $after_instance (export "after" (func $after)))
+        (export "smg:storage/storage-hook-after" (instance $after_instance)))
+"#;
+
+#[tokio::test]
+async fn a_hook_links_its_component_once_for_any_number_of_calls() -> TestResult {
+    let linked_at_first = LINK_PASSES.get();
+    let hook = WasmStorageHook::new(QUIET_GUEST)?;
+    let no_columns = ExtraColumns::default();
+
+    for _ in 0..3 {
+        let before = hook
+            .before(StorageOperation::StoreResponse, None, &Value::Null)
+            .await;
+        assert!(
+            matches!(before, Ok(BeforeHookResult::Continue(ref columns)) if columns.is_empty())
+        );
+        let after = hook
+            .after(
+                StorageOperation::StoreResponse,
+                None,
+                &Value::Null,
+                &Value::Null,
+                &no_columns,
+            )
+            .await;
+        assert!(matches!(after, Ok(ref columns) if columns.is_empty()));
+    }
+
+    // The one pass is that of `new`: none of the six calls linked again.
+    assert_eq!(LINK_PASSES.get() - linked_at_first, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_component_that_does_not_link_fails_every_call_with_the_reason() -> TestResult {
+    // `new` takes a component with no hook export: the epoch tests rely on it.
+    let hook = WasmStorageHook::new(EMPTY_COMPONENT)?;
+
+    // The reason, in the words of the bindings' own one-step instantiation.
+    let component = Component::new(&hook.engine, EMPTY_COMPONENT).map_err(|e| e.to_string())?;
+    let mut linker = Linker::<StorageHookWasiState>::new(&hook.engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| e.to_string())?;
+    let mut store = hook.new_store();
+    let reason = match StorageHookBindings::instantiate_async(&mut store, &component, &linker).await
+    {
+        Ok(_) => return Err("a component with no hook export linked".into()),
+        Err(e) => format!("WASM instantiation failed: {e}"),
+    };
+
+    let no_columns = ExtraColumns::default();
+    for _ in 0..2 {
+        let before = hook
+            .before(StorageOperation::GetResponse, None, &Value::Null)
+            .await;
+        assert!(matches!(before, Err(HookError::Internal(ref told)) if *told == reason));
+        let after = hook
+            .after(
+                StorageOperation::GetResponse,
+                None,
+                &Value::Null,
+                &Value::Null,
+                &no_columns,
+            )
+            .await;
+        assert!(matches!(after, Err(HookError::Internal(ref told)) if *told == reason));
+    }
+    Ok(())
+}

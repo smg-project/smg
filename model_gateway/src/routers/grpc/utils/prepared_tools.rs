@@ -73,7 +73,6 @@ const PREPARED_TOOLS_KEPT_WEIGHT: usize = 16 * 1024 * 1024;
 /// forced calls, and the weight they sum to.
 static PREPARED_TOOLS: LazyLock<RwLock<Kept>> = LazyLock::new(|| RwLock::new(Kept::default()));
 
-#[derive(Default)]
 struct Kept {
     sets: HashMap<Vec<u8>, Entry>,
     weight: usize,
@@ -81,6 +80,20 @@ struct Kept {
     /// start is no longer charged here, so its constraints keep nothing more
     /// ([`ForcedCalls::keep`]).
     generation: u64,
+}
+
+impl Default for Kept {
+    /// An empty table with room for every set it may hold, at its first use
+    /// and at every start over: a map without room grows as it fills, and
+    /// each growth hashes every kept key again under the write lock, while
+    /// every request with tools waits at its read.
+    fn default() -> Self {
+        Self {
+            sets: HashMap::with_capacity(PREPARED_TOOLS_KEPT),
+            weight: 0,
+            generation: 0,
+        }
+    }
 }
 
 impl Kept {
@@ -138,6 +151,8 @@ pub(crate) struct ForcedCallKey {
     pub(crate) vocabulary: TagVocabulary,
     /// The prompt continues the assistant's message.
     pub(crate) continues: bool,
+    /// The prompt opened the answer itself and the tag starts inside it.
+    pub(crate) answer_opened: bool,
 }
 
 impl ForcedCallKey {
@@ -150,6 +165,7 @@ impl ForcedCallKey {
             && self.start == other.start
             && self.vocabulary == other.vocabulary
             && self.continues == other.continues
+            && self.answer_opened == other.answer_opened
     }
 }
 

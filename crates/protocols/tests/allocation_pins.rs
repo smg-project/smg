@@ -1,8 +1,11 @@
 //! What the Responses id generator, the read of a rerank answer, the strict
-//! schema walk and the cleanup of a replayed history allocate, pinned at
-//! today's counts, so the next change that formats an id or a path piece by
-//! piece, or copies the keys of an answer or the call ids of a history, fails
-//! a test rather than moving a number inside a benchmark's noise.
+//! schema walk, the cleanup of a replayed history, the merge of the root
+//! messages of a chat request and the read of the text of message evidence
+//! allocate, pinned at today's counts, so the next change that formats an id
+//! or a path piece by piece, copies the keys of an answer or the call ids of a
+//! history, builds a new text for every merged message, or lets the text of
+//! the evidence grow push by push, fails a test rather than moving a number
+//! inside a benchmark's noise.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -22,9 +25,12 @@ use std::{
 };
 
 use openai_protocol::{
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     common::strict_schema_missing_additional_properties,
+    decisions::DecisionsRequest,
     rerank::RerankWorkerResponse,
     responses::{generate_id, without_outputs_of_missing_calls, ResponseInputOutputItem},
+    validated::Normalizable,
 };
 use serde_json::{json, Value};
 
@@ -240,4 +246,101 @@ fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
         calls, set_calls,
         "the set of the borrowed ids alone: no mask is built and no id is copied"
     );
+}
+
+/// The root messages of a chat request are merged into one by appending each
+/// text to the first, so what a normalize allocates grows with the doublings
+/// of two buffers (the list of the roots and the joined text) and not with
+/// the count of the roots. A join that builds a new text for every root
+/// allocates for each of them and copies the text gathered so far every time:
+/// the bytes copied then grow with the square of the count.
+#[test]
+fn merging_root_messages_allocates_by_the_doublings_not_by_the_root() {
+    let text = "r".repeat(100);
+    let request = |roots: usize| -> ChatCompletionRequest {
+        let mut messages = vec![json!({"role": "user", "content": "hi"})];
+        messages.extend((0..roots).map(|_| json!({"role": "root", "content": text})));
+        serde_json::from_value(json!({"model": "MiniMax-M3", "messages": messages}))
+            .expect("the request deserializes")
+    };
+    // Warm: what the first normalize of a thread sets up is not the pin's.
+    request(2).normalize();
+    let calls_of = |roots: usize| {
+        let mut req = request(roots);
+        let expected = vec![text.as_str(); roots].join("\n\n");
+        let ((), calls) = allocations_during(|| req.normalize());
+        assert_eq!(req.messages.len(), 2, "one root and the user message");
+        assert!(
+            matches!(
+                req.messages.first(),
+                Some(ChatMessage::Root { content: MessageContent::Text(joined), .. })
+                    if *joined == expected
+            ),
+            "the texts of {roots} roots in order, a blank line between two"
+        );
+        calls
+    };
+    let two = calls_of(2);
+    let (small, large) = (calls_of(1_000), calls_of(8_000));
+    eprintln!(
+        "allocation calls per normalize of 2, of 1,000 and of 8,000 root messages: {two}, {small} and {large}"
+    );
+    assert!(
+        small <= two + 32,
+        "1,000 roots cost the doublings of two buffers over two roots: {small} against {two}"
+    );
+    assert!(
+        large <= small + 8,
+        "eight times the roots cost three more doublings of each buffer: {large} against {small}"
+    );
+}
+
+/// The text of message evidence is every text of the messages in order, one
+/// space between two, and its length is known before a byte is copied: a read
+/// that gives a text allocates once, a buffer of the size of that text, and a
+/// read that gives none allocates nothing. A buffer that grows push by push
+/// allocates again at every doubling and copies what it gathered so far.
+#[test]
+fn reading_the_text_of_message_evidence_allocates_once() {
+    let read = |input: Value| {
+        let req: DecisionsRequest = serde_json::from_value(json!({
+            "model": "decision-model",
+            "input": input,
+            "questions": [{"type": "predicate", "instructions": "Is this positive?"}]
+        }))
+        .expect("the request deserializes");
+        allocations_during(|| req.input.text())
+    };
+    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,AA=="});
+    let empty = json!({"type": "input_text", "text": ""});
+
+    // A plain text, then parts: an image and a part with no text take no room.
+    let (joined, calls) = read(json!([
+        {"role": "user", "content": "text 0"},
+        {"role": "user", "content": [
+            {"type": "input_text", "text": "part 1"},
+            image,
+            empty,
+            {"type": "input_text", "text": "tail"}
+        ]}
+    ]));
+    assert_eq!(joined, "text 0 part 1 tail");
+    assert_eq!(
+        (calls, joined.capacity()),
+        (1, joined.len()),
+        "the text of two messages is one buffer of its size"
+    );
+
+    let (alone, calls) = read(json!([
+        {"role": "user", "content": [empty, {"type": "input_text", "text": "only"}, image]}
+    ]));
+    assert_eq!(alone, "only");
+    assert_eq!(
+        (calls, alone.capacity()),
+        (1, alone.len()),
+        "a text that stands alone is one buffer of its size"
+    );
+
+    let (none, calls) = read(json!([{"role": "user", "content": [image, empty]}]));
+    assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
 }

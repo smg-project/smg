@@ -16,7 +16,7 @@ use crate::{
     },
     store::{
         pairing::{PairingDescriptor, LAYOUT_FACTS},
-        HealthPolicy, Overload, WorkerFacts,
+        HealthPolicy, Overload, WorkerFacts, WorkerRow,
     },
 };
 
@@ -203,6 +203,28 @@ fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, Stri
         labels.insert(KV_ENGINE_ID_LABEL.to_owned(), id);
     }
     labels
+}
+
+/// The KV transfer engine id in force on `worker` where no row states it
+/// yet: a health loop read it again of the engine, so it is not the id
+/// the object was built with. The row's write is owed, and a holder's
+/// tell makes it behind the next probe that passes. `None` where the two
+/// are one, and where none is in force.
+pub(super) fn untold_engine_id(worker: &dyn Worker) -> Option<String> {
+    let in_force = worker.kv_engine_id().filter(|id| !id.is_empty())?;
+    let built_with = &worker.metadata().spec.kv_engine_id;
+    (built_with.as_ref() != Some(&in_force)).then_some(in_force)
+}
+
+/// `row`, read back off `worker`, with the labels of the row `worker` was
+/// built of: [`labels`] with the KV transfer engine id the object was
+/// built with in the place of the one in force. The two differ while an
+/// id is untold ([`untold_engine_id`]).
+pub(super) fn as_built(row: &WorkerRow, worker: &dyn Worker) -> WorkerRow {
+    let spec = &worker.metadata().spec;
+    let mut row = row.clone();
+    row.facts.labels = labels(spec, spec.kv_engine_id.clone());
+    row
 }
 
 /// The thresholds a worker's own registration states.

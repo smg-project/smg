@@ -1395,7 +1395,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     // The stock controller checks a document in a catalog whose leases
     // are on file. It takes each plan of three sides below: the manual
     // policy's rule tells its stages.
-    let served = StageRegistry::builtin().without_lifecycle();
+    let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
 
     // A pair mode of many routers: the document it said under two
@@ -1761,15 +1761,17 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         }
         mains.push((named, main, alone));
     }
-    // A selection temperature and an overlap decay are settings the
-    // build runs: the check takes each, as it takes a policy that sets
-    // none.
+    // A selection temperature, an overlap decay, an accounting time and
+    // the uncached credit are settings the build runs: the check takes
+    // each, as it takes a policy that sets none. The uncached credit
+    // beside a hash index is the one the build does not run.
     for (setting, alone) in [
         ("", false),
         ("overlap_decay", false),
         ("selection_temperature", false),
-        ("selection_accounting_ttl_ms", true),
-        ("balance_uncached_credit", true),
+        ("selection_accounting_ttl_ms", false),
+        ("balance_uncached_credit", false),
+        ("the credit beside a hash index", true),
     ] {
         let mut main = at_flag_defaults("cache_aware");
         if let PolicySettings::CacheAware {
@@ -1777,6 +1779,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             selection_temperature,
             selection_accounting_ttl_ms,
             balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut main
         {
@@ -1785,6 +1789,11 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                 "selection_temperature" => *selection_temperature = 0.05,
                 "selection_accounting_ttl_ms" => *selection_accounting_ttl_ms = 200,
                 "balance_uncached_credit" => *balance_uncached_credit = true,
+                "the credit beside a hash index" => {
+                    *balance_uncached_credit = true;
+                    *cache_index = IndexKind::Hash;
+                    *cache_boundaries = vec![512, 2048];
+                }
                 _ => {}
             }
         }

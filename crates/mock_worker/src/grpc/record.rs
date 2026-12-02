@@ -1047,6 +1047,70 @@ mod tests {
         );
     }
 
+    /// The info file keeps of a TokenSpeed server info the scheduler entries
+    /// the gateway reads as labels (the shared memory namespace and the cache
+    /// trace epochs) and the engine's constrained decoding policy, and no
+    /// scheduler entry nobody reads: the labels read as the engine's.
+    #[tokio::test]
+    async fn a_scheduler_entry_the_gateway_reads_stays_in_the_info_file() {
+        use prost_types::value::Kind;
+
+        let value = |kind: Kind| prost_types::Value { kind: Some(kind) };
+        let text = |text: &str| value(Kind::StringValue(text.to_string()));
+        let whole = ts::GetServerInfoResponse {
+            scheduler_info: Some(prost_types::Struct {
+                fields: [
+                    ("shm_namespace_id".to_string(), text("a-namespace")),
+                    (
+                        "cache_trace_epochs".to_string(),
+                        value(Kind::ListValue(prost_types::ListValue {
+                            values: vec![text("epoch-1"), text("epoch-2")],
+                        })),
+                    ),
+                    (
+                        "waiting_requests".to_string(),
+                        value(Kind::NumberValue(3.0)),
+                    ),
+                ]
+                .into(),
+            }),
+            tokenspeed_version: "4.5.6".to_string(),
+            constrained_decoding: "always".to_string(),
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        exchange(
+            dir.path(),
+            "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/GetServerInfo",
+        )
+        .answered(&Bytes::from(whole.encode_to_vec()));
+        let kept = ts::GetServerInfoResponse::decode(kept_answer(dir.path()).as_slice())
+            .expect("the kept answer reads as the wire's");
+        let mut names: Vec<&str> = kept
+            .scheduler_info
+            .iter()
+            .flat_map(|map| map.fields.keys().map(String::as_str))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["cache_trace_epochs", "shm_namespace_id"]);
+        assert_eq!(kept.constrained_decoding, "always");
+        let labels = Gateway::TokenSpeed(Box::new(kept)).to_labels();
+        assert_eq!(
+            labels.get("shm_namespace_id").map(String::as_str),
+            Some("a-namespace")
+        );
+        assert_eq!(
+            labels.get("cache_trace_epochs").map(String::as_str),
+            Some(r#"["epoch-1","epoch-2"]"#)
+        );
+        assert_eq!(
+            labels,
+            Gateway::TokenSpeed(Box::new(whole)).to_labels(),
+            "the gateway reads the kept answer as it reads the engine's"
+        );
+    }
+
     /// A frame that numbers a choice its request did not ask leaves no line
     /// (the calls of one key hold the same count of lines, on which the turn
     /// of a replay stands), and one numbered past the most a request asks
@@ -1120,6 +1184,64 @@ mod tests {
         assert_eq!(kept_answer(dir.path()), b"second", "one line, the second");
     }
 
+    /// A line states that its call had no chunk only where the call was
+    /// streamed and its completion alone carried output ids. Where no chunk
+    /// came, a call that asked no stream and a streamed call whose
+    /// completion holds no id write no cuts: a replay frames their answers
+    /// as it frames any other.
+    #[tokio::test]
+    async fn a_unary_call_and_a_completion_of_no_ids_write_no_cuts() {
+        use ts::generate_response::Response as Piece;
+        for (stream, tokens) in [(false, 3), (true, 0)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let call = exchange(
+                dir.path(),
+                "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+            );
+            let request = ts::GenerateRequest {
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids: vec![1, 2, 3],
+                    original_text: String::new(),
+                }),
+                stream,
+                ..Default::default()
+            };
+            call.asked(&Bytes::from(request.encode_to_vec()));
+            let output_ids: Vec<u32> = (7..7 + tokens).collect();
+            // A finish reason a line cannot read by leaving it out, and one
+            // token more than the ids.
+            let complete = ts::GenerateResponse {
+                response: Some(Piece::Complete(ts::GenerateComplete {
+                    output_ids: output_ids.clone(),
+                    finish_reason: "length".to_string(),
+                    completion_tokens: tokens + 1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            call.answered(&Bytes::from(complete.encode_to_vec()));
+            drop(call);
+
+            let record =
+                std::fs::read_to_string(dir.path().join("session.jsonl")).expect("the record file");
+            let line: Value = serde_json::from_str(record.trim_end()).expect("one line");
+            let answer = script::Answer::parse(&line)
+                .expect("a line the script reads")
+                .answer;
+            assert!(
+                line.get("chunks").is_none(),
+                "stream {stream}, {tokens} ids"
+            );
+            assert_eq!(answer.output_ids, output_ids);
+            assert_eq!(answer.chunk_frames(), answer.token_frames());
+            // The completion that came: one that was lost reads abort and
+            // counts no ids. Its reason is the one it states, and the count
+            // is of its ids, not of the tokens it reports.
+            assert_eq!(answer.finish_reason, "length");
+            assert_eq!(line["recorded"]["complete_ids"], json!(tokens));
+        }
+    }
+
     /// A streamed call whose chunks cut no token writes a line the script
     /// reads: the line keeps the completion's ids, and its cuts hold none of
     /// them, no cut for a completion alone and one for a chunk of no tokens
@@ -1173,6 +1295,82 @@ mod tests {
             assert_eq!(answer.output_ids, [7, 8, 9]);
             assert_eq!(answer.chunk_frames().len(), empty_chunks);
             assert_eq!(answer.completion_tokens(), 3);
+        }
+    }
+
+    /// The logprobs of a choice go into its line only where their count
+    /// equals the count of its ids: where an engine sent logprobs with one
+    /// chunk and none with the next, or with each chunk a count that does
+    /// not sum to the count of the ids, the line holds the ids alone and the
+    /// script reads it (a list shorter than the ids is one the script
+    /// refuses).
+    #[tokio::test]
+    async fn logprobs_that_do_not_cover_the_ids_stay_out_of_the_line() {
+        use ts::generate_response::Response as Piece;
+        for (head, last, kept) in [
+            (
+                vec![-0.5, -1.0],
+                Some(vec![-1.5]),
+                Some(vec![-0.5, -1.0, -1.5]),
+            ),
+            (vec![-0.5, -1.0], None, None),
+            // Each chunk gives logprobs and their counts do not sum to three.
+            (vec![-0.5], Some(vec![-1.5]), None),
+            (vec![-0.5, -1.0, -1.2], Some(vec![-1.5]), None),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let call = exchange(
+                dir.path(),
+                "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+            );
+            let request = ts::GenerateRequest {
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids: vec![1, 2, 3],
+                    original_text: String::new(),
+                }),
+                stream: true,
+                ..Default::default()
+            };
+            call.asked(&Bytes::from(request.encode_to_vec()));
+            let frame = |response| ts::GenerateResponse {
+                response: Some(response),
+                ..Default::default()
+            };
+            let first = Piece::Chunk(ts::GenerateStreamChunk {
+                token_ids: vec![7, 8],
+                output_logprobs: Some(ts::OutputLogProbs {
+                    token_logprobs: head,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            call.answered(&Bytes::from(frame(first).encode_to_vec()));
+            let second = Piece::Chunk(ts::GenerateStreamChunk {
+                token_ids: vec![9],
+                output_logprobs: last.map(|token_logprobs| ts::OutputLogProbs {
+                    token_logprobs,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            call.answered(&Bytes::from(frame(second).encode_to_vec()));
+            let complete = Piece::Complete(ts::GenerateComplete {
+                finish_reason: "stop".to_string(),
+                completion_tokens: 3,
+                ..Default::default()
+            });
+            call.answered(&Bytes::from(frame(complete).encode_to_vec()));
+            drop(call);
+
+            let record =
+                std::fs::read_to_string(dir.path().join("session.jsonl")).expect("the record file");
+            let line: Value = serde_json::from_str(record.trim_end()).expect("one line");
+            assert_eq!(line.get("logprobs").is_some(), kept.is_some(), "{line}");
+            let answer = script::Answer::parse(&line)
+                .expect("a line the script reads")
+                .answer;
+            assert_eq!(answer.output_ids, [7, 8, 9]);
+            assert_eq!(answer.logprobs, kept);
         }
     }
 
@@ -1471,7 +1669,12 @@ mod tests {
 
     /// A fetch that grows past what a gateway takes of a bundle is not kept:
     /// it holds nothing from there on and leaves no line where it ends well,
-    /// and the next fetch waits in its place.
+    /// and the next fetch waits in its place. The sum under the bound is the
+    /// bytes held, each piece behind its length, and the piece that comes in
+    /// as it is encoded: a piece that fills the bound to the byte is still
+    /// held, and one of a byte more is not. A gateway sums the data of the
+    /// pieces alone: the recorder refuses a little sooner than a gateway
+    /// does, and keeps nothing a gateway refuses.
     #[tokio::test]
     async fn a_tokenizer_fetch_past_the_bundle_bound_is_not_kept() {
         use smg_grpc_client::common_proto::GetTokenizerChunk;
@@ -1487,9 +1690,26 @@ mod tests {
         let large = exchange(dir.path(), "/vllm.grpc.engine.VllmEngine/GetTokenizer");
         let next = again(&large);
         let piece = chunk(vec![7; 1 << 20]);
-        for _ in 0..=MAX_STREAM_BUNDLE_SIZE / piece.len() {
+        for _ in 0..MAX_STREAM_BUNDLE_SIZE / piece.len() {
             large.answered(&piece);
         }
+        let held = large.tapped().fetched.len();
+        let room = MAX_STREAM_BUNDLE_SIZE - held;
+        let last = chunk(vec![7; room - (piece.len() - (1 << 20))]);
+        assert_eq!(last.len(), room, "a piece of exactly the room left");
+        large.answered(&last);
+        assert_eq!(
+            large.tapped().fetched.len(),
+            held + prost::length_delimiter_len(room) + room,
+            "held at the bound, behind its length"
+        );
+        // Back to the whole pieces: a piece of one byte more than the room
+        // crosses the bound from under it, where the bytes held alone do
+        // not tell.
+        large.tapped().fetched.truncate(held);
+        let over = chunk(vec![7; room + 1 - (piece.len() - (1 << 20))]);
+        assert_eq!(over.len(), room + 1, "a piece of one byte past the room");
+        large.answered(&over);
         assert!(large.tapped().fetched.is_empty(), "past the bound");
         next.answered(&chunk(b"the next fetch".to_vec()));
         large.answered(&piece);

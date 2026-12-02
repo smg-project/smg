@@ -46,7 +46,9 @@ owed a second time there, and the model would fill the gap with a fabricated obs
 Before a call the request owes (`tool_choice` `required`, a named function), the text cannot write
 the thought's close: the close follows the text, once or not at all, and the calls follow at once.
 Where the calls sit in a block with a way in that writes that close first, the way in gives it up
-there and the block opens from its opener alone, so the close stands once.
+there and the block opens from its opener alone, so the close stands once. Where no lead writes
+it and blocks stand back to back (several calls the request owes), the tag writes that close
+once, before the first block alone: behind a block it would close nothing.
 So no prose stands between a close the model writes and the call, and an engine that applies the
 grammar after the model's own close reads the text it read before. The Lark spelling keeps the
 close writable in the text, since its lexer ends a text at one following word.
@@ -151,6 +153,23 @@ after a long thought, by an engine that starts the grammar at the first token, m
 and newlines the schema's grammar otherwise admits without end. LFM2.5's table and MiniMax M3's
 bound them to thirty-two, which leaves four-space indentation seven levels deep; the calls'
 values are never bounded.
+
+`Format::answer_opened` says the prompt opened the answer itself: the table writes the answer in a
+region of its own and the prompt's replay ends inside it, as where a template writes the region's
+opener for a request with thinking switched off. The model then writes neither a thought nor the
+way in, so the answer's grammar is `Format::opened_answer_grammar`: the schema, then the answer's
+close and the end of the turn as `Format::answer_grammar` ends it, with no rows into the state and
+no thought, from the first token whatever the engine's start. A table whose answer is the turn's
+own state has no such region: no prompt opens it and it has no such grammar. A call the request
+owes on such a prompt takes `Format::opened_call_grammar`, since the tag of `Format::grammar_for`
+starts where the turn starts and the model stands inside the answer: the tag leads with the way
+from the answer to the calls (XTML's block of calls: its way in from the answer for one call, and
+for several the answer's close once and then the ways in that close nothing; another table whose
+calls sit in a block has no such tag; else the answer's close and the
+rows back to the turn's own state, or the turn's text where the close lands there, as a template
+writes it between two messages), with no thought and no free text. A caller that also
+asks whether the prompt leaves the model inside its thought (`Format::reasoning_open`) asks
+`Format::left_inside`, which says both from one replay of the prompt.
 
 Where the thought is a message of its own before an answer that is another (Inkling's: the
 thought's close ends every message alike, and the next message's opener says what it is), and the

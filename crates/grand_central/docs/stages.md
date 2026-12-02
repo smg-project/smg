@@ -119,7 +119,6 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 - A predicted hit must exceed `threshold`.
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
-- The validator refuses a positive `accounting_ttl_ms` and `spill.uncached_credit: true`.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
@@ -141,7 +140,33 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
 - The draw weighs every holder, as the classic policy reads each one under a temperature. Over a sampled pool, a request that at most the sample of workers hold is decided over the sample and those holders. One that more hold reads the whole pool.
 - Under a `decay`, `held` is the decayed match.
 
-The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. The gateway's settings write both flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
+Under an `accounting_ttl_ms` above zero a request the profile sent names its worker before the engine reports its blocks:
+
+- The engine's record of sent prefixes names the worker a prefix was sent to, for that many milliseconds after its last send. Each send arms the time again.
+- The engine reads the time under a `tree` index, for a model whose index of cache events holds a block, on a request hashed by token blocks.
+- Under a `hash` index, for a model with no such block, and on a request hashed by its text, the record names as with no time.
+- On a pair plan each side reads under its own profile's time.
+- A stage whose `source` is `merged` reads the time. Under another source the stage is the one with no time.
+- For a stage that reads a time, a depth the record states counts at any share of the request, as a hit of the index does. Past the index's own depth it takes no decay, and its worker sets no floor.
+- Such a stage is handed every holder. Its profile keeps its sample, and a request is named each worker the index or the record names. Under its accounting time the classic policy reads a sample of 16 beside the holders, over more than 32 workers with cache events.
+- One time names a block's whole group. A worker sent the block long before is named beside the one sent it now.
+- Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
+- The record keys every block. The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
+
+Under `spill.uncached_credit: true` a send to a worker that holds the request's head counts the prompt left to prefill:
+
+- The profile's tally of sends counts the send at its tokens less the tokens its decision says the worker holds.
+- The count is never under the mean prefill of the profile's `least-load`, or that parameter's default where the profile has none. It is never over the whole prompt.
+- A decode's send, a send that states no size and a send whose decision states no holding count whole.
+- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost`, `resident-work`, `has-room` and a registered stage.
+- Two profiles that differ in the word, or in that mean prefill, keep two tallies.
+- The decision states what the worker holds as a share of the request's blocks. The classic policy subtracts the held tokens themselves.
+- The classic policy credits a remainder to a pick among the deepest holders its gate keeps, and the whole prompt to any other pick. The engine credits by what the picked worker holds, whichever way it was picked.
+- A host that tells the engine a dispatch itself states no holding. Each send counts whole there.
+- Beside a hash index the validator refuses the word. A single request decided inside a placement map the host lends states no share, and the classic policy credits a holder of its map the boundary it holds.
+- A served controller refuses the word too. Its store keeps no pick's word of what a worker holds.
+
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`. The gateway's settings write the four flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
@@ -149,9 +174,11 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 | `decay` | 0: no decay | Finite, 0 or above. |
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
+| `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
+| `spill.uncached_credit` | `false` | `true` counts a send to a holder at the prompt left to prefill. |
 
 ### `kv-pressure`
 

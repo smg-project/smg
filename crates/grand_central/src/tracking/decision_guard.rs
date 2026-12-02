@@ -2,9 +2,9 @@
 //! the end of the request.
 //!
 //! A host asks its door for a decision ([`DecisionGuard::decide`]) or, with the
-//! `client` feature, awaits one over a link (`DecisionGuard::asked`). It keeps
-//! the handle while it commits a target, sends the request and reads its end.
-//! Each report goes through the door ([`DecisionEngine::say`]) or onto
+//! `follower` feature, awaits one over a link (`DecisionGuard::asked`). It
+//! keeps the handle while it commits a target, sends the request and reads its
+//! end. Each report goes through the door ([`DecisionEngine::say`]) or onto
 //! the link's session. The thread that says it is never held for a decision.
 //! Whoever applies a report tells the engine that issued the lease.
 //!
@@ -95,12 +95,13 @@ use crate::{
         Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass,
     },
 };
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::{
     engine::{
         demands::Demands,
         framework::{EncodeItems, EncodePlaced},
         view::Phase,
+        GivenUp,
     },
     service::{
         client::{reads_demands, wire, DecisionUnavailable, Error, Link},
@@ -136,12 +137,12 @@ enum Arm<D> {
     /// pointer, with what a decode call over it keeps: a host embeds the
     /// handle in each request's context, and a handle of its door is the
     /// size it has in a build with no link.
-    #[cfg(feature = "client")]
+    #[cfg(feature = "follower")]
     Link(Box<Linked<D>>),
 }
 
 /// A handle's link, and what a decode call over it keeps.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
     /// The engine of the host that placed the request by the link's answer
@@ -203,8 +204,10 @@ impl Owed {
     }
 }
 
-/// A span in whole microseconds, saturating.
-fn micros(span: Duration) -> u32 {
+/// A span in whole microseconds, saturating: how a dispatch states the
+/// time since its decision, under a lease and for a send a placement owes
+/// under none.
+pub(super) fn micros(span: Duration) -> u32 {
     u32::try_from(span.as_micros()).unwrap_or(u32::MAX)
 }
 
@@ -521,7 +524,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             // The engine's own call is no link's: a handle over a link is
             // refused here by name, past the names its own turn refuses
             // it by.
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             (Arm::Link(_), _) => return refused(DecodeRefused::NotChosen),
             (_, None) => return refused(DecodeRefused::NoLease),
         };
@@ -626,7 +629,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         // A side a decode call over a link took out is nobody's to ask.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         if self.out() {
             return false;
         }
@@ -682,7 +685,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// handle over a link.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
-        not(feature = "client"),
+        not(feature = "follower"),
         expect(
             clippy::unnecessary_wraps,
             reason = "a handle over a link alone has no engine"
@@ -692,7 +695,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     pub(crate) fn door(&self) -> Option<&D> {
         match &self.arm {
             Arm::Engine { door, .. } => Some(door),
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             Arm::Link(_) => None,
         }
     }
@@ -760,7 +763,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// names it.
     #[inline(always)]
     #[cfg_attr(
-        not(feature = "client"),
+        not(feature = "follower"),
         expect(unused_variables, reason = "the link's frame alone names the side")
     )]
     fn say(&self, lease: LeaseId, side: Side, said: Said, now: Instant) {
@@ -773,7 +776,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     door.say(*gateway, &held, said, now);
                 }
             }
-            #[cfg(feature = "client")]
+            #[cfg(feature = "follower")]
             Arm::Link(linked) => {
                 // With no session standing the report waits in the link's line.
                 linked.link.queue_frame(wire::frame(lease, side, said));
@@ -803,7 +806,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // word, as a chosen side's send ends its standing chosen: a
         // prefill's end behind this send is said when it comes, and a
         // second half that comes behind it finds the decode sent.
-        #[cfg(feature = "client")]
+        #[cfg(feature = "follower")]
         if self.out() {
             self.set_out(false);
             self.decode = Owed::Nothing;
@@ -982,7 +985,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// One decision of the controller behind `link` for `request`, asked at
     /// `now` and held. The one call of a handle that waits.
@@ -1259,7 +1262,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             asked.decode_of = Some(lease.0);
             DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
         };
-        let taken = self.decode_answered(answer, Instant::now(), |_| true)?;
+        let taken = self.decode_answered(answer, Instant::now(), &mut None, |_| true)?;
         Ok(taken.then_some(self.target))
     }
 
@@ -1464,6 +1467,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// released by the same name, the side stands given up, and the panic
     /// goes on to the caller.
     ///
+    /// **Why, for the host.** Where a pick is given back in the call's
+    /// turn, why is written to `gave_up`, the slot its caller lends:
+    /// [`GivenUp::PastDeadline`] past the deadline, and
+    /// [`GivenUp::NoTargetHeld`] where none of its targets is admitted.
+    /// It is written at those two give-backs and at no other place. A
+    /// call out of turn writes none, though what its answer issued is
+    /// given back, and neither does an answer kept or an answer lost.
+    ///
     /// # Errors
     ///
     /// The name the call is refused by where it is out of turn now. What
@@ -1473,6 +1484,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         &mut self,
         answer: DecodeAnswer,
         now: Instant,
+        gave_up: &mut Option<GivenUp>,
         mut sendable: impl FnMut(&Target) -> bool,
     ) -> Result<bool, DecodeRefused> {
         self.set_out(false);
@@ -1504,6 +1516,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // none. The side stands given up, and its release says why.
         if leased.due <= now {
             give_back(self, lease, ReleaseReason::Abandoned);
+            *gave_up = Some(GivenUp::PastDeadline);
             return Ok(false);
         }
         let prefill = self.target.id;
@@ -1517,6 +1530,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let taken = first.and_then(|index| Some((u8::try_from(index).ok()?, *targets.get(index)?)));
         let Some((index, target)) = taken else {
             give_back(self, lease, ReleaseReason::CommitFailed);
+            *gave_up = Some(GivenUp::NoTargetHeld);
             return match walked {
                 Ok(_) => Ok(false),
                 Err(panic) => resume_unwind(panic),
@@ -1542,7 +1556,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 
 /// A decode call's answer over a link, as the call's second half reads it
 /// ([`DecisionGuard::decode_answered`]).
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
     /// No issue stands: the frame did not leave, the controller refused
     /// the call, or its decision picked nobody and is kept here.
@@ -1554,7 +1568,7 @@ pub(crate) enum DecodeAnswer {
     Picked(DecideOutcome),
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 impl DecodeAnswer {
     /// Sends a decode call's frame `asked` over `link` and waits for its
     /// answer, `wait` at most: the decode side of `lease`, read at `now`.

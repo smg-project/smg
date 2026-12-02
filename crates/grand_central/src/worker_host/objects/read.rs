@@ -36,10 +36,13 @@
 //! and a watcher also lay it at the next event that tells the row and that
 //! the store takes.
 
+#[cfg(any(test, feature = "controller"))]
+use std::time::Instant;
+
 use parking_lot::MutexGuard;
-#[cfg(feature = "controller")]
-use smg_worker::identity::basic::Worker;
 use smg_worker::registry::Generation;
+#[cfg(any(test, feature = "controller"))]
+use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
 
 use super::{Laid, Objects};
 use crate::{
@@ -217,15 +220,30 @@ impl<G: Generation> Objects<G> {
     /// `None` where no object stands for the row. Under the entries' lock
     /// and in no turn: no row is built, and `read` must not ask the
     /// holder.
-    #[cfg(feature = "controller")]
+    ///
+    /// `read` is handed the status the object stands in at this read, with
+    /// the instant that status has stood from at this replica, where the
+    /// holder dated it ([`Self::date_status`]). It is handed none where
+    /// the object stands in another status than the one last dated. A
+    /// move is under way then, or a writer that tells the holder nothing
+    /// made it. The status is read first, then its word, so the instant is
+    /// that status's or none.
+    ///
+    /// The object can move behind this read, with no word to the holder
+    /// yet. So `read` tells the instant only beside what that status
+    /// states of the object, never beside what it reads of another.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn read_object<T>(
         &self,
         row: WorkerId,
-        read: impl FnOnce(&dyn Worker) -> T,
+        read: impl FnOnce(&dyn Worker, Option<(ObjectStatus, Instant)>) -> T,
     ) -> Option<T> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
-        Some(read(laid.object.as_ref()))
+        let object = laid.object.as_ref();
+        let status = object.status();
+        let dated = laid.since.of(status).map(|since| (status, since));
+        Some(read(object, dated))
     }
 
     /// The holder's turn for a first copy, with the statuses the journal
@@ -251,6 +269,13 @@ impl<G: Generation> Objects<G> {
     /// theirs.
     pub(super) fn row(&self, id: WorkerId) -> Option<WorkerRow> {
         self.row_of(&self.object(id)?)
+    }
+
+    /// The row before a write over the row `id`, as the holder hands it
+    /// to the store ([`Self::row_before_of`]). It takes no turn: the
+    /// holder's write asks it inside its own.
+    pub(super) fn row_before(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.row_before_of(&self.object(id)?)
     }
 
     /// The row under `key`, as [`Self::row`] reads one. Under the exact

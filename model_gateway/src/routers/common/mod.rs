@@ -237,8 +237,8 @@ pub mod bench_support {
         attempt_ledger::AttemptLedger,
         overload,
         placement::{
-            select_pair, select_single, Decider, OwnPlacer, Placed, PlacedPair, PlacementInputs,
-            RequestEnd, Stated,
+            select_pair, select_single, AskedPair, Decider, OwnPlacer, Placed, PlacedPair,
+            PlacementInputs, RequestEnd, Stated,
         },
         prefill_admission::hold_unbounded,
         sse::sse_channel,
@@ -491,6 +491,47 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] on the regular HTTP router of a gateway under a
+    /// controller's address. The route reads who decides the request, asks
+    /// the controller, waits for its answer and places the request by it:
+    /// the two halves that router takes around its wait (`Asking::ask`,
+    /// then `AskedSingle::place`). Where no controller decides, the
+    /// gateway's own placer places the request. A function of its own, so
+    /// that every other cell runs the code it ran before this one.
+    pub async fn route_asked(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+    ) -> Option<usize> {
+        let inputs = || PlacementInputs {
+            tokens,
+            headers,
+            ..Default::default()
+        };
+        let (pool, stated) = (RoutingPool::HttpRegular, Stated::nothing);
+        let placed = match OwnPlacer(policies.engine()).decider(policies) {
+            Decider::Here(own) => {
+                own.select_single(registry, policies, model, pool, None, inputs(), stated)
+            }
+            Decider::Controller(asking) => {
+                let ask = asking.ask(registry, model, pool, None, &inputs(), stated());
+                ask.await.place(registry, policies, model, inputs())
+            }
+        };
+        let worker = placed.ok()?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
     /// [`route_classic`] for a request whose route states a rule of its own
     /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's
     /// first worker and takes every other. A function of its own, so that
@@ -573,6 +614,21 @@ pub mod bench_support {
         model: &str,
         tokens: Option<&[u32]>,
     ) -> Option<usize> {
+        route_pair_by(registry, policies, model, tokens, None)
+    }
+
+    /// The body of [`route_pair`], handed the controller's answer where the
+    /// route holds one for the pair. Laid by force into each front: a pair
+    /// of [`route_pair`] hands a literal `None` and runs the code it ran
+    /// before.
+    #[inline(always)]
+    fn route_pair_by(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+        answer: Option<AskedPair<'_>>,
+    ) -> Option<usize> {
         let pairs = registry
             .get_routing_snapshot(model)
             .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
@@ -589,6 +645,7 @@ pub mod bench_support {
             None,
             inputs,
             Stated::nothing,
+            answer,
         )
         .ok()?;
         let went = placed_on(pair.prefill.worker());
@@ -609,6 +666,28 @@ pub mod bench_support {
         let decode_guard = decode.sent(decode_guard);
         drop((prefill, decode_guard));
         Some(went)
+    }
+
+    /// [`route_pair`] as the HTTP pair router places a pair. The route
+    /// first reads who decides the pair (`OwnPlacer::decider`), ahead of
+    /// its admission queue. A gateway under no controller asks nobody
+    /// there and never waits. The route's one selection then places the
+    /// pair, handed the slot of the answer. The route holds that slot
+    /// across its queue, so it is shown to an opaque reader here. No pair
+    /// cell of the bench is under a controller: under one this front
+    /// answers `None` and asks nobody.
+    pub fn route_pair_asked(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+    ) -> Option<usize> {
+        let mut asked = match OwnPlacer(policies.engine()).decider(policies) {
+            Decider::Here(_) => None,
+            Decider::Controller(_) => return None,
+        };
+        let answer = black_box(&mut asked).take();
+        route_pair_by(registry, policies, model, tokens, answer)
     }
 
     /// [`route_classic`] on a route that tells the request's end: the same
@@ -736,6 +815,7 @@ pub mod bench_support {
             None,
             inputs,
             Stated::nothing,
+            None,
         )
         .ok()?;
         let went = placed_on(pair.prefill.worker());
@@ -898,6 +978,7 @@ pub mod bench_support {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 )
                 .ok()
                 .map(|pair| (pair.prefill.into_worker(), pair.decode.into_worker()))

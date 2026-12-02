@@ -436,16 +436,16 @@ pub struct StageRegistry {
     /// Whether the host lends its hash ring to every request a ring
     /// places ([`Self::lending_rings`]).
     lends_rings: bool,
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand. The standalone controller does not: it tells a lease's
-    /// words off a file of leases, at its gateways' word. Such a file
-    /// keeps a word for each side of a pair, so a sessions rule that keeps
-    /// a request from its profile runs there. A canary needs the decision
-    /// in a host's own hand, and is in no build of that host.
-    lifecycle: bool,
+    /// Whether the host keys a request by the request's own binding
+    /// ([`Self::keying_by_binding`]).
+    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels (`Self::holding_labels`, in a build with the
+    /// `in-process` feature).
+    holds_labels: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -502,8 +502,9 @@ impl StageRegistry {
             states_tenants: false,
             states_priorities: false,
             lends_rings: false,
-            lifecycle: true,
+            keys_by_binding: false,
             names_profiles: false,
+            holds_labels: false,
             judge: None,
             own: 0,
         }
@@ -655,21 +656,44 @@ impl StageRegistry {
         self
     }
 
-    /// The catalog of a host that tells a lease's words off a file of
-    /// leases, as the standalone controller does: the validator refuses a
-    /// canary through it, by the field's name. A sessions rule that keeps
-    /// a request from its profile and a stage that needs the lifecycle's
-    /// calls are in its build, as in any host's.
-    #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn without_lifecycle(mut self) -> Self {
-        self.lifecycle = false;
+    /// The catalog of a host that keys a request by the request's own
+    /// binding. The host owes one thing for the word: the key a request
+    /// carries is read by the sources of the binding the request's facts
+    /// resolve to. A host that places through `InProcess::place` or
+    /// `InProcess::place_overriding` keeps the word there: the call reads
+    /// the key. One that asks the engine by the placing calls alone says
+    /// the word in their sum (`Self::asking_by_placing_calls`, in a build
+    /// with the `in-process` feature). A host that makes its facts itself
+    /// asks [`AppliedSpec::key_sources_of`] with the request's facts, and
+    /// not [`AppliedSpec::key_sources_for`] with its model.
+    ///
+    /// The validator takes a sessions rule in a document that matches by a
+    /// fact of the request over this catalog. Over any other it refuses
+    /// the rule as not in this build, by the rule's path. No one binding
+    /// answers there for a model whose first binding asks such a fact: a
+    /// host that reads the sources by the model states no key for that
+    /// model, and the rule would pin nothing.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: a decision there takes the key its
+    /// client's frame states, and the controller derives none. So the word
+    /// is each client's to keep. `InProcess::place_asked` keeps it: the
+    /// call reads a frame's key off the binding that takes the request. A
+    /// client that reads the sources by the model states no key for a
+    /// model whose first binding asks such a fact, and the controller pins
+    /// no request of that model.
+    ///
+    /// [`AppliedSpec::key_sources_of`]: crate::document::AppliedSpec::key_sources_of
+    /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for
+    #[must_use]
+    pub fn keying_by_binding(mut self) -> Self {
+        self.keys_by_binding = true;
         self
     }
 
-    /// Whether the host makes the lifecycle's calls by the decision in its
-    /// own hand, and not off a file of leases.
-    pub(crate) fn makes_lifecycle_calls(&self) -> bool {
-        self.lifecycle
+    /// Whether the host keys a request by the request's own binding.
+    pub(crate) fn keys_by_binding(&self) -> bool {
+        self.keys_by_binding
     }
 
     /// The catalog of a host that hands the engine the profile a request
@@ -692,6 +716,67 @@ impl StageRegistry {
     /// Whether the host hands the engine the profile a request names.
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
+    }
+
+    /// The catalog of a host that holds a labelled binding's requests to
+    /// the workers that carry its labels. The host owes one thing for the
+    /// word: it decides every request through the engine over worker
+    /// lists (`InProcess`), which holds each such request to those workers
+    /// itself. A host that hands the engine rows of its own has no door
+    /// to a binding's labels in this build, and does not say the word.
+    ///
+    /// The validator takes a binding that states `match.labels` over this
+    /// catalog. Over any other it refuses the field as not in this build:
+    /// under a host that does not hold it, such a binding's requests would
+    /// be placed on workers the binding leaves out. A build without the
+    /// `in-process` feature has no engine over worker lists, and no
+    /// catalog that says so.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over: it decides each frame through that
+    /// engine.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_labels(mut self) -> Self {
+        self.holds_labels = true;
+        self
+    }
+
+    /// Whether the host holds a labelled binding's requests to the workers
+    /// that carry its labels.
+    pub(crate) fn holds_labels(&self) -> bool {
+        self.holds_labels
+    }
+
+    /// The catalog of a host that asks the engine by its placing calls
+    /// alone: `InProcess::place`, `InProcess::place_by`,
+    /// `InProcess::place_overriding` and `InProcess::place_asked`, with
+    /// what their answers hand on. The host owes one thing for the word:
+    /// it asks the engine by no other road, and no maker of its own makes
+    /// a request (`RequestMaker`).
+    ///
+    /// The word is a sum. It says each word those calls keep with nothing
+    /// more asked of their host, and today that is one:
+    ///
+    /// - [`Self::keying_by_binding`]. Each call makes the request itself,
+    ///   and reads its key off the binding that takes it.
+    ///
+    /// A word joins the sum only where the placing calls keep it by
+    /// themselves, and a case through `InProcess::place` shows that they
+    /// do. From that landing every host that says the sum takes what the
+    /// word opens. A word of what a host states, lends, hands or holds is
+    /// that host's own to say, and the sum says none
+    /// ([`Self::stating_tenants`], [`Self::stating_priorities`],
+    /// [`Self::lending_rings`], [`Self::naming_profiles`],
+    /// [`Self::holding_labels`]). It says nothing of a request its host
+    /// places by no engine.
+    ///
+    /// A host with a maker or rows of its own does not say the sum. It
+    /// says each word it keeps, by that word's own call.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn asking_by_placing_calls(self) -> Self {
+        self.keying_by_binding()
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -983,9 +1068,10 @@ fn find<'a, T: ?Sized, B, F>(
 
 /// The names by kind, the plugins' names, what the host says of itself, and
 /// the table's number. The host says whether it states a request's tenant
-/// and its priority band, whether it lends its ring, whether it makes the
-/// lifecycle's calls and whether it hands the engine a profile's name. A
-/// factory has nothing to print.
+/// and its priority band, whether it lends its ring, whether it keys a
+/// request by its own binding, whether it hands the engine a profile's
+/// name and whether it holds a binding's labels. A factory has nothing to
+/// print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -996,8 +1082,9 @@ impl fmt::Debug for StageRegistry {
             .field("states_tenants", &self.states_tenants)
             .field("states_priorities", &self.states_priorities)
             .field("lends_rings", &self.lends_rings)
-            .field("lifecycle", &self.lifecycle)
+            .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
+            .field("holds_labels", &self.holds_labels)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

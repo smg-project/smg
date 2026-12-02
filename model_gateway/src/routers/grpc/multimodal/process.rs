@@ -361,7 +361,10 @@ pub(crate) async fn process_multimodal_plan(
 /// checkpoint ships; the placement under the engine's frame budget. A rate
 /// the request states (`request_fps`) goes ahead of the rate the engine's
 /// start states (`start_fps`), and that ahead of the config's: it is the
-/// default of the plan's clips, and a part's own rate still wins. A count of
+/// default of the plan's clips, and a part's own rate still wins. Outside
+/// the range a part's own rate is held to, the request's rate is read by
+/// [`FrameSampling::UpTo`] alone, whose loader holds a rate to no range, and
+/// is no rate under every other placement. A count of
 /// frames the request states (`request_frames`) lowers the budget in force
 /// (the engine start's `frame_budget`, else the family's own) of
 /// [`FrameSampling::UpTo`] and never raises it: a count at or above that
@@ -384,6 +387,9 @@ fn video_sampling(
         (FrameSampling::UpTo { max_frames }, Some(count)) => (1..*max_frames).contains(&count),
         _ => false,
     };
+    let request_fps = request_fps.filter(|fps| {
+        matches!(sampling, FrameSampling::UpTo { .. }) || llm_multimodal::sample_fps_in_range(*fps)
+    });
     (
         request_fps
             .or(start_fps)
@@ -404,7 +410,7 @@ async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> 
         ctx.model_config,
         ctx.components.video_frame_budget,
         ctx.components.video_start_fps,
-        plan.request_video_fps(),
+        plan.stated_video_fps(),
         plan.request_video_frames(),
     );
     // The family whose processor resizes its source media reads one selector
@@ -1053,14 +1059,14 @@ async fn preprocess_image_batch(
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
 }
 
-/// Decode a batch in parallel and borrow its frames for the vision processor.
+/// Decode a batch and borrow its frames for the vision processor.
 fn preprocess_image_frames(
     images: &[Arc<ImageFrame>],
     vision_processors: &VisionProcessors,
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
-    // Decode every frame first, in parallel on the preprocessing
-    // pool, rather than one photo after another on this thread.
+    // Decode every frame first: in parallel on the preprocessing pool,
+    // or one photo after another on this thread where its queue is long.
     ImageFrame::decode_all(images).map_err(llm_multimodal::MultiModalError::Media)?;
     let processor = vision_processors.image()?;
     // The frames' own pixels, borrowed from the cells `decode_all`

@@ -68,6 +68,7 @@ use crate::{
             PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,
             VisionPreprocessingContext,
         },
+        scratch,
         transforms::{
             resize_bicubic_torch_aa_f32, resize_bicubic_torch_aa_f32_strips, rgb_bytes,
             TransformError,
@@ -678,7 +679,7 @@ impl NemotronOmniProcessor {
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
         let (rows, cols) = (out_h / PATCH_SIZE, out_w / PATCH_SIZE);
         let patch_len = 3 * PATCH_SIZE * PATCH_SIZE;
-        let mut encoder_input = Vec::with_capacity(frames.len() * rows * cols * patch_len);
+        let mut encoder_input = scratch::take_f32_cap(frames.len() * rows * cols * patch_len);
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -778,7 +779,7 @@ impl NemotronOmniProcessor {
             .iter()
             .map(|&(columns, rows)| self.tile_count(columns, rows))
             .sum();
-        let mut pixels = Vec::with_capacity(total_tiles * 3 * side * side);
+        let mut pixels = scratch::take_f32_cap(total_tiles * 3 * side * side);
         let mut tiles_per_image = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
@@ -833,7 +834,7 @@ impl NemotronOmniProcessor {
         let shuffle = self.geometry.shuffle();
         let planned = self.plan_grids(&sizes, context.token_budget)?;
         let total_patches: usize = planned.iter().map(|&(rows, cols)| rows * cols).sum();
-        let mut pixels = Vec::with_capacity(total_patches * 3 * p * p);
+        let mut pixels = scratch::take_f32_cap(total_patches * 3 * p * p);
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
         let mut resized_sizes = Vec::with_capacity(images.len());
@@ -901,7 +902,7 @@ impl NemotronOmniProcessor {
             )));
         }
         let (out_h, out_w) = self.plan_video_size(first.width, first.height);
-        let mut pixels = Vec::with_capacity(frames.len() * 3 * out_w * out_h);
+        let mut pixels = scratch::take_f32_cap(frames.len() * 3 * out_w * out_h);
         for frame in frames {
             if (frame.width, frame.height) != (first.width, first.height) {
                 return Err(TransformError::ShapeError(format!(
@@ -983,7 +984,7 @@ impl VisionPreProcessor for NemotronOmniProcessor {
             .collect();
         let planned = self.plan_grids(&sizes, context.token_budget)?;
         let patch_len = 3 * PATCH_SIZE * PATCH_SIZE;
-        let mut encoder_input = Vec::with_capacity(
+        let mut encoder_input = scratch::take_f32_cap(
             planned
                 .iter()
                 .map(|(rows, cols)| rows * cols * patch_len)

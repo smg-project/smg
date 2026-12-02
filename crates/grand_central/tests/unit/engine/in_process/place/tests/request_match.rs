@@ -5,6 +5,8 @@
 use super::*;
 use crate::engine::framework::InTheWay;
 
+mod sessions;
+
 /// Prompts of eight tokens or more under `long`, every other request
 /// under `short`, with every decision kept as a sample.
 fn by_size() -> &'static InProcess {

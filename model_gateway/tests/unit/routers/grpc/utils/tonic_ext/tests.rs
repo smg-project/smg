@@ -198,10 +198,12 @@ fn the_http_answer_of_a_status_carries_its_reason() {
 #[tokio::test]
 async fn a_status_says_whether_the_worker_answered() {
     use smg_grpc_client::h2::{Error, Reason};
+    use smg_worker::test_support::RefusedAddress;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let closed = format!("grpc://{}", listener.local_addr().expect("its address"));
-    drop(listener);
+    // Held refused for the whole case: a port bound and let go is drawn by
+    // a neighbouring case's listener, and the dial below is then answered.
+    let nobody = RefusedAddress::reserve();
+    let closed = format!("grpc://{}", nobody.addr());
     let Err(refused) = smg_grpc_client::connect_channel(&closed).await else {
         panic!("nothing listens on {closed}");
     };

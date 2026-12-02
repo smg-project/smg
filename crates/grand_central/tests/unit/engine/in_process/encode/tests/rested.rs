@@ -115,3 +115,46 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
         }
     }
 }
+
+/// An encode request and a pair with no item, decided at rest on one
+/// thread over the same two lists, share the rows the thread keeps of
+/// them: the first decision copies each list once, and a later decision
+/// of either kind copies no row of the pair's lists again. Each names the
+/// places a thread that decides it for the first time names.
+#[test]
+fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
+    use std::{cell::Cell, thread};
+
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let hosts = [(); 2].map(|()| rested("round_robin", [3, 3, 2]));
+    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    // The places one decision names, and the records its thread wrote.
+    let named = |host: &Host, keys: &[Identity<'_>]| {
+        let mut placed = EncodePlaced::new();
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let (decision, prefill, encoders) = host.decide(said, keys, None, &mut placed);
+        let places = (prefill, decode_of(&decision), encoders);
+        (places, RECORDS_WRITTEN.with(Cell::get))
+    };
+    let turns: [&[Identity<'_>]; 6] = [&[], &keys, &[], &keys, &keys, &[]];
+    let mut written = Vec::new();
+    for (turn, keys) in turns.into_iter().enumerate() {
+        let (kept, records) = named(&hosts[0], keys);
+        let fresh = thread::scope(|scope| {
+            let decided = scope.spawn(|| named(&hosts[1], keys));
+            decided.join().expect("the thread's decision")
+        });
+        assert_eq!(kept, fresh.0, "turn {turn}");
+        written.push((records, fresh.1));
+    }
+    // The pair's two lists are copied by the thread's first decision
+    // alone: every later one writes its encoders' rows at the most, where
+    // a thread of its own copies all three lists.
+    let (first, later) = written.split_first().expect("the first turn");
+    assert_eq!(first.0, first.1, "the first decision copies each list");
+    for (turn, (kept, fresh)) in later.iter().enumerate() {
+        assert_eq!(fresh - kept, 6, "turn {}: the pair's rows stand", turn + 1);
+    }
+}

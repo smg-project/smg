@@ -102,7 +102,7 @@ fn a_start_refuses_a_file_it_cannot_run() {
 #[test]
 fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     let mut bed = bed(b"");
-    let catalog = Arc::new(StageRegistry::builtin().without_lifecycle());
+    let catalog = Arc::new(StageRegistry::builtin());
     let store = Arc::new(MemoryStore::new());
     let validate = AppliedSpec::validate_digested;
     bed.generations = Arc::new(Generations::validating(store, catalog, validate, None));

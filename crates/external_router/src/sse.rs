@@ -246,12 +246,16 @@ const DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 ///
 /// - Defers UTF-8 validation to complete frames (handles multi-byte splits)
 /// - Uses cursor tracking to avoid per-frame memmove
+/// - Searches an unfinished frame for its end once: the next search starts
+///   where the last one stopped, not at the head of the frame
 /// - `next_frame` / `flush` return `SseFrame<'static>` — callers can hold
 ///   frames across subsequent `next_frame()` / `compact()` calls without
 ///   lifetime concerns
 pub struct SseDecoder {
     buf: Vec<u8>,
     consumed: usize,
+    /// How far past `consumed` the last search found no frame boundary.
+    searched: usize,
     max_size: usize,
 }
 
@@ -310,6 +314,7 @@ impl SseDecoder {
         Self {
             buf: Vec::with_capacity(max_size.min(4096)),
             consumed: 0,
+            searched: 0,
             max_size,
         }
     }
@@ -337,7 +342,14 @@ impl SseDecoder {
     pub fn next_frame(&mut self) -> Option<Result<SseFrame<'static>, SseDecodeError>> {
         loop {
             let remaining = &self.buf[self.consumed..];
-            let (pos, delim_len) = find_frame_boundary(remaining)?;
+            let (pos, delim_len) = match find_frame_boundary_from(remaining, self.searched) {
+                Ok(found) => found,
+                Err(resume) => {
+                    self.searched = resume;
+                    return None;
+                }
+            };
+            self.searched = 0;
             let frame_bytes = &remaining[..pos];
 
             let frame_str = match std::str::from_utf8(frame_bytes) {
@@ -376,6 +388,8 @@ impl SseDecoder {
             return Some(Err(SseDecodeError::IncompleteFlush));
         }
 
+        // Every path below leaves nothing unconsumed.
+        self.searched = 0;
         let remaining = &self.buf[self.consumed..];
         if remaining.is_empty() {
             return None;
@@ -442,10 +456,23 @@ pub fn parse_block(block: &str) -> Option<SseFrame<'_>> {
 /// so performance is close to the old `memmem` approach for LF-only streams.
 #[inline]
 fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
+    find_frame_boundary_from(buf, 0).ok()
+}
+
+/// [`find_frame_boundary`] for bytes that arrive in pieces. The search starts
+/// at `from`, where a search of the same bytes, before more were appended,
+/// stopped; `Err` holds where the next one may start. An end-of-line sequence
+/// that reaches the end of `buf` is read again by the next search, since the
+/// bytes behind it decide whether it is `\r` or `\r\n` and whether a second
+/// one follows. No other byte is read twice.
+#[inline]
+fn find_frame_boundary_from(buf: &[u8], from: usize) -> Result<(usize, usize), usize> {
+    let mut i = from;
     while i < buf.len() {
         // Fast-skip to next CR or LF using memchr (avoids scanning ASCII bytes one-by-one).
-        let offset = memchr::memchr2(b'\r', b'\n', &buf[i..])?;
+        let Some(offset) = memchr::memchr2(b'\r', b'\n', &buf[i..]) else {
+            return Err(buf.len());
+        };
         i += offset;
 
         // Measure the first EOL sequence at position i.
@@ -456,13 +483,24 @@ fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
         let eol2_start = i + eol1_len;
         let eol2_len = eol_len_at(buf, eol2_start);
         if eol2_len > 0 {
-            return Some((i, eol1_len + eol2_len));
+            return Ok((i, eol1_len + eol2_len));
         }
 
         // Not a double-EOL; advance past this single EOL.
-        i += eol1_len;
+        i = eol2_start;
     }
-    None
+    // The search ran to the end of `buf`: an EOL sequence that ends it is read again.
+    Err(buf.len() - trailing_eol_len(buf))
+}
+
+/// Length of the EOL sequence that ends `buf`: 2 for `\r\n`, 1 for `\r` or `\n`, 0 if none.
+#[inline]
+fn trailing_eol_len(buf: &[u8]) -> usize {
+    match buf {
+        [.., b'\r', b'\n'] => 2,
+        [.., b'\r' | b'\n'] => 1,
+        _ => 0,
+    }
 }
 
 /// Length of the EOL sequence at `buf[pos..]`: 2 for `\r\n`, 1 for `\r` or `\n`, 0 if none.

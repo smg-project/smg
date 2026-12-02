@@ -622,6 +622,7 @@ impl McpOrchestrator {
             McpConnectionPool::with_full_config(config.pool.max_connections, config.proxy.clone());
 
         let inventory_clone = Arc::clone(&tool_inventory);
+        let metrics_clone = Arc::clone(&metrics);
         connection_pool.set_eviction_callback(move |key: &PoolKey| {
             debug!(
                 "LRU evicted dynamic server '{}' (tenant: {:?}) - clearing tools from inventory",
@@ -629,6 +630,10 @@ impl McpOrchestrator {
             );
             // Tools are registered by URL, so clear by URL
             inventory_clone.clear_server_tools(&key.url);
+            // The latency stats of those tools leave with them, behind the
+            // clear: a call ending meanwhile reads the tool gone and drops
+            // its own.
+            metrics_clone.forget_server_latencies(&key.url);
         });
 
         let connection_pool = Arc::new(connection_pool);
@@ -1247,6 +1252,13 @@ impl McpOrchestrator {
         let duration_ms = call_start_time.elapsed().as_millis() as u64;
         self.metrics
             .record_call_end(&qualified, succeeded, duration_ms);
+        // A dynamic server's stats leave with its last pooled connection: a
+        // call that ends behind that eviction keeps none.
+        if entry.category == ToolCategory::Dynamic
+            && !self.tool_inventory.holds(&entry.qualified_name)
+        {
+            self.metrics.forget_tool_latency(&qualified);
+        }
         result
     }
 

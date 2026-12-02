@@ -95,7 +95,6 @@ use crate::{
             },
             serialize_json_sized,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
-            sse::SseEncoder,
             sse_rechunk::{find_frame_end, MAX_FRAME_BYTES},
             trim_serialization_slack,
         },
@@ -1026,9 +1025,10 @@ impl PDRouter {
                     rid_key: rid_key.as_deref(),
                     // The attempt holds the key the route derived of the
                     // body's id and no copy of the id, so the id it states
-                    // is that key. A key that still ends in a turn or retry
-                    // suffix keys one level coarser than under the classic
-                    // override.
+                    // to the gateway's own engine is that key. A key that
+                    // still ends in a turn or retry suffix keys one level
+                    // coarser than under the classic override. An ask to a
+                    // controller states the body's own id, read below.
                     rid: rid_key.as_deref(),
                     cache_namespace,
                     candidate_filter,
@@ -1044,6 +1044,9 @@ impl PDRouter {
                         placement::Stated::of_limit(view.request.max_output_tokens())
                     })
                 },
+                // The body's own id, read for an ask to a controller and
+                // for nothing else: one request has one id on the link.
+                move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
             )
             .await;
         let ((prefill, decode), guards) = match selected {
@@ -2649,7 +2652,10 @@ impl PDRouter {
                 prefill_body
                     .as_ref()
                     .and_then(|body| serde_json::from_slice::<Value>(body).ok())
-                    .and_then(|json| json.pointer("/meta_info/input_token_logprobs").cloned())
+                    .and_then(|mut json| {
+                        json.pointer_mut("/meta_info/input_token_logprobs")
+                            .map(Value::take)
+                    })
             } else {
                 None
             };
@@ -2781,19 +2787,56 @@ impl PDRouter {
     /// ([`placement::Stated`]): the pair placement makes that call where
     /// the engine decides and nowhere else. The call rides with the
     /// selection while it waits, for a pair the classic policies pick too:
-    /// that is what a classic pair selection pays for it.
+    /// that is what a classic pair selection pays for it. `own_id` reads
+    /// the body's own id. It is called for an ask to a controller and for
+    /// no other pair.
     async fn select_pd_pair_with_admission(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         sticky_key: Option<&str>,
         stated: impl Fn() -> placement::Stated + Send + Sync,
+        own_id: impl FnOnce() -> Option<String> + Send,
     ) -> Result<(PdPair, PdLoadGuards), Box<PdSelectionFailure>> {
+        // Who decides the pair. A gateway under a controller asks it for
+        // the pair here, ahead of the admission, and waits for the answer:
+        // the admission selects under its lock and waits for nobody. The
+        // route keeps its controller's side here until the answer is
+        // placed.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let decider = own.decider(&self.policy_registry);
+        let ask = match &decider {
+            placement::Decider::Controller(asking) => {
+                // The frame's id is the request's own, as the regular
+                // router's ask states it. The inputs hold the key the
+                // route derived of that id, which every request of one
+                // session shares: the link takes one ask an id at a time,
+                // and reads a second ask under an id as the first sent
+                // again. The selection keys by the inputs, as before.
+                let id = own_id();
+                let asked = PlacementInputs {
+                    rid: id.as_deref(),
+                    ..inputs
+                };
+                self.ask_pd_pair(asking, model_id, asked, stated())
+            }
+            placement::Decider::Here(_) => None,
+        };
+        let mut asked = match ask {
+            Some(ask) => Some(ask.await),
+            None => None,
+        };
         let ((prefill, decode), prefill_ahead) = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _): &(Placed, Placed)| prefill,
-            |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated),
+            // The controller's answer is placed once, by the selection's
+            // first call, which takes it out of its slot: the admission
+            // makes that call as the pair arrives, so a controller's
+            // refusal is the pair's answer there, ahead of any queue. A
+            // selection asked again behind a wait for a slot finds the
+            // slot empty and is the gateway's own.
+            |capacity| self.select_pd_pair(model_id, inputs, capacity, &stated, asked.take()),
             // The prefill's worker goes on behind its load, and what its
             // answer owes its send goes with that load.
             |(prefill, decode)| {
@@ -2871,12 +2914,49 @@ impl PDRouter {
         }
     }
 
+    /// Asks the controller this gateway is under for the pair: the first
+    /// half of the pair's placement ([`placement::Asking::ask_pair`]), over
+    /// this router's registries and the pair index as it stands now, with
+    /// no wire pinned. The route reads who decides the pair first
+    /// ([`placement::OwnPlacer::decider`]): a classic gateway reads one
+    /// cell there, and an engine under no controller two. Neither reads a
+    /// pair index or states its request here. Out of line and cold: a
+    /// gateway under no controller holds none of it. `asking` is the
+    /// gateway's side of its controller, which the route keeps: the ask
+    /// borrows it.
+    #[cold]
+    #[inline(never)]
+    fn ask_pd_pair<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> Option<placement::AskPair<'k>> {
+        let pairs = self.pd_pairs(model_id);
+        asking.ask_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            None,
+            inputs,
+            stated,
+        )
+    }
+
+    /// Selects the pair over the pair index as it stands now, with no wire
+    /// pinned ([`placement::select_pair`]). `answer` is the controller's
+    /// answer where this call holds one: the admission's first selection of
+    /// a pair its controller was asked for. Every other call hands `None`,
+    /// and the gateway decides the pair by itself.
     fn select_pd_pair(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> placement::Stated,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<(Placed, Placed), Box<PairFailure>> {
         debug!("Selecting PD pair: model_id={:?}", model_id);
         let pairs = self.pd_pairs(model_id);
@@ -2889,6 +2969,7 @@ impl PDRouter {
             prefill_capacity,
             inputs,
             stated,
+            answer,
         )?;
 
         Ok((pair.prefill, pair.decode))
@@ -3056,7 +3137,7 @@ impl PDRouter {
         };
 
         // Merge logprobs from prefill and decode
-        let (Ok(prefill_json), Ok(mut decode_json)) = (
+        let (Ok(mut prefill_json), Ok(mut decode_json)) = (
             serde_json::from_slice::<Value>(&prefill_body),
             serde_json::from_slice::<Value>(&decode_body),
         ) else {
@@ -3064,7 +3145,7 @@ impl PDRouter {
             return Self::non_stream_pd_json_response(status, decode_body);
         };
 
-        Self::merge_logprobs_in_json(&prefill_json, &mut decode_json);
+        Self::merge_logprobs_in_json(&mut prefill_json, &mut decode_json);
 
         // Return merged response; the two side bodies together bound the
         // merge, and the trim drops whatever the prefill side didn't add.
@@ -3212,23 +3293,25 @@ impl PDRouter {
     }
 
     // Helper to merge logprobs from prefill and decode responses
-    // Optimized to avoid double cloning by taking ownership of decode array
-    fn merge_logprobs_in_json(prefill_json: &Value, decode_json: &mut Value) -> bool {
+    // Neither side is cloned: the caller drops the prefill tree behind this
+    // call, so its entries move into the merged array, list and all.
+    fn merge_logprobs_in_json(prefill_json: &mut Value, decode_json: &mut Value) -> bool {
         if let (Some(prefill_meta), Some(decode_meta)) = (
-            prefill_json.get("meta_info"),
+            prefill_json.get_mut("meta_info"),
             decode_json.get_mut("meta_info"),
         ) {
             if let (Some(prefill_logprobs), Some(decode_logprobs)) = (
-                prefill_meta.get("input_token_logprobs"),
+                prefill_meta.get_mut("input_token_logprobs"),
                 decode_meta.get_mut("input_token_logprobs"),
             ) {
-                if let Some(prefill_arr) = prefill_logprobs.as_array() {
+                if let Some(prefill_arr) = prefill_logprobs.as_array_mut() {
                     // Take ownership of decode array to avoid cloning it
                     let decode_arr = std::mem::take(decode_logprobs);
                     if let Value::Array(decode_vec) = decode_arr {
-                        // Pre-allocate merged array with exact capacity
-                        let mut merged = Vec::with_capacity(prefill_arr.len() + decode_vec.len());
-                        merged.extend(prefill_arr.iter().cloned());
+                        // The prefill list becomes the merged list and grows
+                        // only where it lacks the room for the decode entries
+                        let mut merged = std::mem::take(prefill_arr);
+                        merged.reserve_exact(decode_vec.len());
                         merged.extend(decode_vec);
                         decode_meta["input_token_logprobs"] = Value::Array(merged);
                         return true;
@@ -3283,13 +3366,15 @@ impl PDRouter {
         false
     }
 
-    // Simple helper to merge logprobs in streaming responses
-    // Optimized to reduce allocations in the merge path
+    /// One data frame of a streamed decode answer written again into `out`,
+    /// the prefill side's logprobs ahead of its own. `prefill_entries` is the
+    /// prefill side's array as it was serialized once, short of its closing
+    /// bracket. An error leaves `out` as it was.
     fn merge_streaming_logprobs(
-        prefill_logprobs: Option<&Value>,
+        prefill_entries: Option<&[u8]>,
         decode_chunk: &[u8],
-        encoder: &mut SseEncoder,
-    ) -> Result<Bytes, ()> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), ()> {
         // Skip non-data chunks
         let chunk_str = std::str::from_utf8(decode_chunk).map_err(|_| ())?;
         if !chunk_str.starts_with("data: ") {
@@ -3303,30 +3388,71 @@ impl PDRouter {
         if json_str == "[DONE]" {
             return Err(());
         }
-        let mut decode_json: Value = serde_json::from_str(json_str).map_err(|_| ())?;
+        let decode_json: Value = serde_json::from_str(json_str).map_err(|_| ())?;
 
-        // Merge prefill logprobs if available
-        if let Some(p_logprobs) = prefill_logprobs {
-            if let Some(meta) = decode_json.get_mut("meta_info") {
-                if let Some(d_logprobs) = meta.get_mut("input_token_logprobs") {
-                    if let Some(p_arr) = p_logprobs.as_array() {
-                        // Take ownership of decode array to avoid cloning it
-                        let decode_arr = std::mem::take(d_logprobs);
-                        if let Value::Array(d_vec) = decode_arr {
-                            // Pre-allocate merged array with exact capacity
-                            let mut merged = Vec::with_capacity(p_arr.len() + d_vec.len());
-                            merged.extend(p_arr.iter().cloned());
-                            merged.extend(d_vec);
-                            *d_logprobs = Value::Array(merged);
-                        }
-                    }
-                }
-            }
+        let start = out.len();
+        out.extend_from_slice(b"data: ");
+        let written = match prefill_entries {
+            Some(prefill_entries) => write_with_prefill_entries(
+                out,
+                &decode_json,
+                &["meta_info", "input_token_logprobs"],
+                prefill_entries,
+            ),
+            None => serde_json::to_writer(&mut *out, &decode_json),
+        };
+        if written.is_err() {
+            out.truncate(start);
+            return Err(());
         }
-
-        // Re-serialize via the shared encoder (reuses its buffer across chunks).
-        encoder.encode_data(&decode_json).map_err(|_| ())
+        out.extend_from_slice(b"\n\n");
+        Ok(())
     }
+}
+
+/// Writes `value` as `serde_json` writes it, the array under `path` excepted:
+/// that one opens with `prefill_entries` (an array as serialized, short of its
+/// closing bracket) and its own entries follow. A value under `path` that is
+/// no array is written `null`.
+fn write_with_prefill_entries(
+    out: &mut Vec<u8>,
+    value: &Value,
+    path: &[&str],
+    prefill_entries: &[u8],
+) -> serde_json::Result<()> {
+    let Some((key, rest)) = path.split_first() else {
+        let Value::Array(decode_entries) = value else {
+            out.extend_from_slice(b"null");
+            return Ok(());
+        };
+        out.extend_from_slice(prefill_entries);
+        for (at, entry) in decode_entries.iter().enumerate() {
+            if at > 0 || prefill_entries.len() > 1 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, entry)?;
+        }
+        out.push(b']');
+        return Ok(());
+    };
+    let Value::Object(object) = value else {
+        return serde_json::to_writer(out, value);
+    };
+    out.push(b'{');
+    for (at, (name, member)) in object.iter().enumerate() {
+        if at > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, name)?;
+        out.push(b':');
+        if name == key {
+            write_with_prefill_entries(out, member, rest, prefill_entries)?;
+        } else {
+            serde_json::to_writer(&mut *out, member)?;
+        }
+    }
+    out.push(b'}');
+    Ok(())
 }
 
 impl PDRouter {
@@ -3368,8 +3494,10 @@ impl PDRouter {
 /// `[DONE]` sentinel. A frame that is not one data event passes as it came,
 /// and so does a frame past the re-chunker's bound, with the rest of it.
 struct LogprobMerge {
-    prefill_logprobs: Value,
-    encoder: SseEncoder,
+    /// The prefill side's array, serialized once and short of its closing
+    /// bracket: every merged frame opens its own array with this text. `None`
+    /// when the prefill side's value is no array: nothing is merged then.
+    prefill_entries: Option<Vec<u8>>,
     /// The bytes after the last frame delimiter: a frame still arriving.
     partial: Vec<u8>,
     /// The rest of a frame past the bound is still arriving: it passes as it
@@ -3379,9 +3507,15 @@ struct LogprobMerge {
 
 impl LogprobMerge {
     fn new(prefill_logprobs: Value) -> Self {
+        let prefill_entries = prefill_logprobs.as_array().and_then(|entries| {
+            #[cfg(test)]
+            tests::PREFILL_ENTRIES_SERIALIZED.with(|count| count.set(count.get() + entries.len()));
+            let mut text = serde_json::to_vec(entries).ok()?;
+            text.pop();
+            Some(text)
+        });
         Self {
-            prefill_logprobs,
-            encoder: SseEncoder::new(),
+            prefill_entries,
             partial: Vec::new(),
             overflowed: false,
         }
@@ -3418,13 +3552,9 @@ impl ChunkHook for LogprobMerge {
                 last = true;
                 break;
             }
-            match PDRouter::merge_streaming_logprobs(
-                Some(&self.prefill_logprobs),
-                frame,
-                &mut self.encoder,
-            ) {
-                Ok(merged) => out.extend_from_slice(&merged),
-                Err(()) => out.extend_from_slice(frame),
+            let prefill_entries = self.prefill_entries.as_deref();
+            if PDRouter::merge_streaming_logprobs(prefill_entries, frame, &mut out).is_err() {
+                out.extend_from_slice(frame);
             }
         }
         if last {
@@ -3466,6 +3596,7 @@ impl RouterTrait for PDRouter {
             PlacementInputs::default(),
             None,
             placement::Stated::nothing,
+            None,
         ) {
             Ok(pair) => pair,
             // A deep probe that generates gets the same answer routing does:
@@ -4517,18 +4648,260 @@ mod tests {
         assert!(merge.finish().is_empty(), "nothing held past the bound");
     }
 
+    thread_local! {
+        /// The prefill entries `LogprobMerge` serialized on this thread, read
+        /// by the case that relays a stream of many frames.
+        pub(super) static PREFILL_ENTRIES_SERIALIZED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// The merge of the value tree, as the relay ran it for every frame: the
+    /// frame parsed, the prefill side's entries cloned ahead of its own, the
+    /// tree written again. The cases below hold the merged frames to it.
+    fn tree_merged(prefill: &Value, frame: &str) -> String {
+        let mut event: Value = serde_json::from_str(frame).unwrap();
+        if let (Some(prefill), Some(own)) = (
+            prefill.as_array(),
+            event
+                .get_mut("meta_info")
+                .and_then(|meta| meta.get_mut("input_token_logprobs")),
+        ) {
+            *own = match own.take() {
+                Value::Array(own) => Value::Array(prefill.iter().cloned().chain(own).collect()),
+                _ => Value::Null,
+            };
+        }
+        format!("data: {event}\n\n")
+    }
+
+    /// A merged frame reads to the byte as the merge of the value tree wrote
+    /// it: wherever the array stands in the frame, whichever side is empty,
+    /// and where the frame or the prefill side holds no array to merge.
+    #[test]
+    fn a_merged_frame_reads_as_the_tree_merge_wrote_it() {
+        let prefills = [
+            json!([[-0.1, 1, "a"], [-1.5e-7, 2, null]]),
+            json!([]),
+            json!(null),
+            json!({"not": "an array"}),
+        ];
+        let frames = [
+            // The array first, in the middle and last in `meta_info`.
+            r#"{"text":"a","meta_info":{"input_token_logprobs":[[-0.5,3,"b"]],"id":"x","n":1}}"#,
+            r#"{"meta_info":{"id":"x","input_token_logprobs":[[-0.5,3,"b"],[-2.0,4,"c"]],"n":1}}"#,
+            r#"{"a":1,"meta_info":{"id":"x","input_token_logprobs":[]},"z":[1,2]}"#,
+            // Spaces, escapes and number forms that a second writing changes.
+            "{ \"text\" : \"\\u00e9\\/\\\"\" , \"meta_info\" : { \"t\" : 1.0 , \
+             \"input_token_logprobs\" : [ [ -5e-1 , 3 , null ] ] } }",
+            // A member name that needs an escape, at each of the two levels above
+            // the array.
+            r#"{"q\"\u00e9\n":1,"meta_info":{"b\\s":2,"input_token_logprobs":[[-0.5,3,"b"]]}}"#,
+            // No array of the frame to merge into.
+            r#"{"meta_info":{"input_token_logprobs":null}}"#,
+            r#"{"meta_info":{"input_token_logprobs":"text"}}"#,
+            r#"{"meta_info":{"id":"x"}}"#,
+            r#"{"meta_info":[{"input_token_logprobs":[1]}]}"#,
+            r#"{"input_token_logprobs":[1],"meta_info":{"inner":{"input_token_logprobs":[2]}}}"#,
+            r#"{"text":"no meta"}"#,
+            r#"[{"meta_info":{"input_token_logprobs":[1]}}]"#,
+            "{}",
+        ];
+        for prefill in &prefills {
+            for frame in frames {
+                let mut merge = LogprobMerge::new(prefill.clone());
+                let step = merge.step(Bytes::from(format!("data: {frame}\n\n")));
+                assert_eq!(
+                    std::str::from_utf8(&step.bytes).unwrap(),
+                    tree_merged(prefill, frame),
+                    "prefill {prefill}, frame {frame}"
+                );
+                assert!(!step.last);
+            }
+        }
+    }
+
+    /// A streamed pair answer serializes the prefill side's logprobs once,
+    /// however many frames carry them, and each frame of the decode side
+    /// reaches the client of the generate route with those entries ahead of
+    /// its own, to the byte as the merge of the value tree wrote it.
+    #[tokio::test]
+    async fn a_streamed_pair_serializes_the_prefill_logprobs_once() {
+        const ENTRIES: usize = 50;
+        const FRAMES: usize = 20;
+        let prefill_logprobs: Value = (0..ENTRIES).map(|at| json!([-0.25, at, "p"])).collect();
+        let frames: Vec<String> = (0..FRAMES)
+            .map(|at| {
+                let meta = json!({"id": "x", "input_token_logprobs": [[-0.5, at, "d"]]});
+                json!({"text": "t", "meta_info": meta}).to_string()
+            })
+            .collect();
+        let sent: String = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .chain(["data: [DONE]\n\n".to_string()])
+            .collect();
+        let expected: String = frames
+            .iter()
+            .map(|frame| tree_merged(&prefill_logprobs, frame))
+            .chain(["data: [DONE]\n\n".to_string()])
+            .collect();
+        let prefill_body = json!({"meta_info": {"input_token_logprobs": prefill_logprobs}});
+        let prefill = axum::Router::new().fallback(axum::routing::any(move || {
+            let body = prefill_body.clone();
+            async move { axum::Json(body) }
+        }));
+        let decode = axum::Router::new().fallback(axum::routing::any(move || {
+            let sent = sent.clone();
+            async move { ([(CONTENT_TYPE, "text/event-stream")], sent) }
+        }));
+        let router = create_test_pd_router();
+        register_pd_pair(&router, spawn_stub(prefill).await, spawn_stub(decode).await);
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request: GenerateRequest =
+            serde_json::from_value(json!({"text": "hi", "return_logprob": true, "stream": true}))
+                .expect("valid generate request");
+
+        PREFILL_ENTRIES_SERIALIZED.with(|count| count.set(0));
+        let response = tokio::time::timeout(
+            ROUND_TRIP_GUARD,
+            router.route_generate(None, &tenant, request, UNKNOWN_MODEL_ID),
+        )
+        .await
+        .expect("the client stream starts once the prefill answered");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = tokio::time::timeout(
+            ROUND_TRIP_GUARD,
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("the stream ends at the sentinel")
+        .expect("response body");
+
+        assert_eq!(std::str::from_utf8(&body).unwrap(), expected);
+        let serialized = PREFILL_ENTRIES_SERIALIZED.with(std::cell::Cell::get);
+        assert_eq!(
+            serialized, ENTRIES,
+            "{serialized} prefill entries serialized for {ENTRIES} entries in {FRAMES} frames"
+        );
+    }
+
+    /// The merge of the value tree for an answer that is not streamed, as it
+    /// stood while it cloned the prefill side's entries: the reading the
+    /// moving merge is held to, shape by shape.
+    fn cloned_merge(prefill_json: &Value, decode_json: &mut Value) -> bool {
+        let (Some(prefill_meta), Some(decode_meta)) = (
+            prefill_json.get("meta_info"),
+            decode_json.get_mut("meta_info"),
+        ) else {
+            return false;
+        };
+        let (Some(prefill_logprobs), Some(decode_logprobs)) = (
+            prefill_meta.get("input_token_logprobs"),
+            decode_meta.get_mut("input_token_logprobs"),
+        ) else {
+            return false;
+        };
+        let Some(prefill_arr) = prefill_logprobs.as_array() else {
+            return false;
+        };
+        let Value::Array(decode_vec) = std::mem::take(decode_logprobs) else {
+            return false;
+        };
+        let merged = prefill_arr.iter().cloned().chain(decode_vec).collect();
+        decode_meta["input_token_logprobs"] = Value::Array(merged);
+        true
+    }
+
+    /// An unstreamed merge moves the prefill side's entries into the merged
+    /// list: each keeps the heap address of its text, which a clone made
+    /// while the original lives cannot.
+    #[test]
+    fn an_unstreamed_merge_moves_the_prefill_entries() {
+        const ENTRIES: usize = 50;
+        let entries: Value = (0..ENTRIES)
+            .map(|at| json!([-0.25, at, format!("p{at}")]))
+            .collect();
+        let mut prefill = json!({"meta_info": {"input_token_logprobs": entries}});
+        let mut decode =
+            json!({"text": "t", "meta_info": {"input_token_logprobs": [[-0.5, 0, "d"]]}});
+        let text_address = |entry: &Value| entry[2].as_str().map(str::as_ptr);
+        let addresses: Vec<_> = prefill["meta_info"]["input_token_logprobs"]
+            .as_array()
+            .expect("the prefill list")
+            .iter()
+            .map(text_address)
+            .collect();
+
+        assert!(PDRouter::merge_logprobs_in_json(&mut prefill, &mut decode));
+
+        let merged = decode["meta_info"]["input_token_logprobs"]
+            .as_array()
+            .expect("the merged list");
+        assert_eq!(merged.len(), ENTRIES + 1);
+        assert_eq!(merged[ENTRIES], json!([-0.5, 0, "d"]));
+        let moved = merged
+            .iter()
+            .zip(&addresses)
+            .filter(|(entry, address)| text_address(entry) == **address)
+            .count();
+        assert_eq!(
+            moved, ENTRIES,
+            "{moved} of {ENTRIES} prefill entries moved, the others cloned"
+        );
+    }
+
+    /// Whatever the two answers hold at the merged key, the moving merge
+    /// answers what the cloning merge answered and leaves the decode tree
+    /// that merge left, to the byte.
+    #[test]
+    fn an_unstreamed_merge_reads_every_shape_as_the_cloning_merge() {
+        let sides = [
+            json!("s"),
+            json!([{"meta_info": {"input_token_logprobs": [1]}}]),
+            json!({"text": "t"}),
+            json!({"meta_info": null}),
+            json!({"meta_info": "m"}),
+            json!({"meta_info": [1]}),
+            json!({"meta_info": {"id": "x"}}),
+            json!({"meta_info": {"input_token_logprobs": null}}),
+            json!({"meta_info": {"input_token_logprobs": "s"}}),
+            json!({"meta_info": {"input_token_logprobs": {"a": 1}}}),
+            json!({"meta_info": {"input_token_logprobs": []}}),
+            json!({"meta_info": {"id": "x", "input_token_logprobs": [[-0.5, 7, "d"]], "n": 1}}),
+            json!({"meta_info": {"input_token_logprobs": [[-0.25, 1, "p"], [-0.5, 2, null], 3]}}),
+        ];
+        let mut merges = 0;
+        for prefill in &sides {
+            for decode in &sides {
+                let mut expected = decode.clone();
+                let expected_answer = cloned_merge(prefill, &mut expected);
+                let (mut taken, mut merged) = (prefill.clone(), decode.clone());
+                let answer = PDRouter::merge_logprobs_in_json(&mut taken, &mut merged);
+                assert_eq!(
+                    answer, expected_answer,
+                    "prefill {prefill}, decode {decode}"
+                );
+                assert_eq!(
+                    merged.to_string(),
+                    expected.to_string(),
+                    "prefill {prefill}, decode {decode}"
+                );
+                merges += usize::from(answer);
+            }
+        }
+        assert_eq!(merges, 9, "three sides hold a list: 9 pairs merge");
+    }
+
     #[test]
     fn test_merge_streaming_logprobs_sentinel_exact_match() {
-        let mut encoder = SseEncoder::new();
+        let mut out = Vec::new();
         // The exact sentinel is skipped (caller forwards it verbatim)
-        assert!(
-            PDRouter::merge_streaming_logprobs(None, b"data: [DONE]\n\n", &mut encoder).is_err()
-        );
+        assert!(PDRouter::merge_streaming_logprobs(None, b"data: [DONE]\n\n", &mut out).is_err());
         // A payload containing "[DONE]" as text is still processed
         assert!(PDRouter::merge_streaming_logprobs(
             None,
             b"data: {\"text\":\"[DONE]\",\"meta_info\":{}}\n\n",
-            &mut encoder
+            &mut out
         )
         .is_ok());
     }
@@ -4855,6 +5228,7 @@ mod tests {
             PlacementInputs::default(),
             None,
             placement::Stated::nothing,
+            None,
         );
 
         assert!(result.is_ok());
@@ -4885,6 +5259,7 @@ mod tests {
                 PlacementInputs::default(),
                 None,
                 placement::Stated::nothing,
+                None,
             )
             .expect("alias should select a PD pair");
         assert_eq!(prefill.url(), "http://prefill");
@@ -4896,6 +5271,7 @@ mod tests {
                 PlacementInputs::default(),
                 None,
                 placement::Stated::nothing,
+                None,
             )
             .is_err());
     }
@@ -4909,6 +5285,7 @@ mod tests {
             PlacementInputs::default(),
             None,
             placement::Stated::nothing,
+            None,
         );
 
         assert!(result.is_err());
@@ -8547,6 +8924,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -8576,6 +8954,7 @@ mod tests {
                     PlacementInputs::default(),
                     None,
                     placement::Stated::nothing,
+                    || None,
                 );
                 tokio::pin!(next);
                 tokio::select! {
@@ -8641,6 +9020,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -8728,6 +9108,7 @@ mod tests {
                         PlacementInputs::default(),
                         None,
                         placement::Stated::nothing,
+                        || None,
                     )
                     .await
                     .unwrap();
@@ -12569,3 +12950,9 @@ mod tests {
 
     mod grand_central;
 }
+
+// A gateway under a controller. Its cases stand on the two targets that
+// build the controller's client.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/under_controller.rs"]
+mod under_controller;

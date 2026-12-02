@@ -728,6 +728,9 @@ impl Standby {
     /// frame of the leader it follows next, and so is one whose lease
     /// names another leader, or the same one under another term: the sync
     /// is with one leader's term ([`LagWriter::forget`]).
+    ///
+    /// A lease that names nobody under a stream's own term ends no stream
+    /// that stands: its leader does ([`Self::turned`]).
     pub(crate) async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut steps = self.shared.steps();
         let mut streak = Streak::default();
@@ -789,6 +792,19 @@ impl Standby {
     /// lease's sake: with [`Next::Turn`] once the lease names another
     /// holder, another term of the same one or this replica, with
     /// [`Next::Lease`] once the election is gone.
+    ///
+    /// A lease that names nobody under the stream's own term ends no
+    /// stream: the end is its leader's to say. That leader released the
+    /// lease, or its record is gone, or this replica's look failed or
+    /// read a lower term. A leader that left for a named successor says
+    /// the name at that end, behind its release's write
+    /// ([`Self::stream`]), and a step of this replica's election can read
+    /// the release first.
+    ///
+    /// The frames of a stream kept so are a leader's: it sends none once
+    /// its fence closed, and it ends the stream at its next look. One
+    /// that says nothing is left at the quiet bound. The election's steps
+    /// wait for no stream.
     async fn turned(
         &self,
         steps: &mut watch::Receiver<ElectionObservation>,
@@ -799,6 +815,10 @@ impl Standby {
                 return Next::Lease;
             }
             let named = self.shared.leader(Instant::now());
+            // Nobody under the stream's own term: its leader ends it.
+            if named.controller_id.is_empty() && named.term == leader.term {
+                continue;
+            }
             if named.controller_id != leader.controller_id
                 || named.address != leader.address
                 || named.term != leader.term
@@ -969,8 +989,9 @@ impl Standby {
                 }
                 Ok(Err(status)) => {
                     // A leader that left for a named successor says the
-                    // name here, and nowhere else.
-                    self.shared.stream_ended(&status);
+                    // name here, and nowhere else. The term is the one
+                    // this stream's leader was dialed under.
+                    self.shared.stream_ended(&status, leader.term);
                     return Ended::refused(&status, landed);
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),

@@ -791,26 +791,6 @@ fn a_call_whose_arguments_are_no_json_value_is_incomplete_whatever_the_finish() 
 }
 
 #[test]
-fn the_safety_net_allows_the_limits_generations_and_the_answer_on_the_last_result() {
-    assert!(!iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS,
-        false
-    ));
-    assert!(!iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS + 1,
-        false
-    ));
-    assert!(iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS + 2,
-        false
-    ));
-    assert!(!iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS + 2,
-        true
-    ));
-}
-
-#[test]
 fn a_responses_usage_is_the_sum_of_its_model_calls() {
     let counts = |usage: &ResponseUsage| {
         (

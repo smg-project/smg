@@ -9,9 +9,9 @@
 //! this module.
 //!
 //! The table of stages is made here too (`RouterConfig::hosted_stages`),
-//! with the gateway's word that it lends its ring to the engine. The
-//! settings are asked over that table, and the document is validated over
-//! it.
+//! with the gateway's two words: that it lends its ring to the engine, and
+//! that it asks the engine by its placing calls alone. The settings are
+//! asked over that table, and the document is validated over it.
 //!
 //! The routing settings are described twice: by this crate's configuration
 //! types, which the flags, the configuration file and the bindings fill, and
@@ -151,24 +151,28 @@ impl RouterConfig {
     /// `plans.pd-pair.pairing`: the engine pairs within the classes the
     /// gateway derives and derives none itself, so the document's word is
     /// the mode they are derived under. Everywhere else it is the
-    /// configuration's own mode, which the document the routing settings
-    /// mean states too.
+    /// configuration's own mode. The document the routing settings mean
+    /// states that mode too where its bindings plan a pair. A regular
+    /// gateway of one router plans none, and its document says the plan's
+    /// default.
     pub(crate) fn pd_pairing_in_force(&self) -> PdPairingMode {
         match &self.policy_spec {
-            Some(document) if self.engine_decides() => Self::pd_pairing_of(document),
+            Some(document) if self.engine_decides() => {
+                Self::pd_pairing_of(document.plans.pd_pair.pairing)
+            }
             _ => self.pd_pairing_mode,
         }
     }
 
-    /// How strictly `document` pairs a prefill with a decode, in this
-    /// gateway's form: its `plans.pd-pair.pairing`, which a document with
-    /// no pair plan says by the plan's default. No setting of a
-    /// configuration is read. A start reads its supplied document's word
-    /// here ([`Self::pd_pairing_in_force`]), and a gateway under a
-    /// controller the word of each document that controller pushes, where
-    /// the document takes force.
-    pub(crate) fn pd_pairing_of(document: &PolicySpec) -> PdPairingMode {
-        match document.plans.pd_pair.pairing {
+    /// A document's pairing word in this gateway's form: `pairing` is its
+    /// `plans.pd-pair.pairing`, which a document with no pair plan says by
+    /// the plan's default. No setting of a configuration is read. A start
+    /// reads its supplied document's word here
+    /// ([`Self::pd_pairing_in_force`]). A gateway under a controller reads
+    /// here the word its engine answers of the spec in force
+    /// (`InProcess::pairing`), which each pushed document turns.
+    pub(crate) fn pd_pairing_of(pairing: Pairing) -> PdPairingMode {
+        match pairing {
             Pairing::Off => PdPairingMode::Off,
             Pairing::Lenient => PdPairingMode::Lenient,
             Pairing::Strict => PdPairingMode::Strict,
@@ -176,9 +180,10 @@ impl RouterConfig {
     }
 
     /// The shed word `document`'s `overload` blocks say to this gateway's
-    /// routes, which read one word for the process. A binding with no
-    /// block says the block's default, and so does a document with no
-    /// binding. No setting of a configuration is read.
+    /// routes, which read one word for the process: the document's own
+    /// answer (`PolicySpec::shed_word`). A binding with no block says the
+    /// block's default, and so does a document with no binding. No setting
+    /// of a configuration is read.
     ///
     /// A document whose bindings differ on the word says no one word. It
     /// is answered in the words a start refuses it with
@@ -191,23 +196,14 @@ impl RouterConfig {
     /// supplied document's word beside the switch, in one pass.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
-        let stock = OverloadSpec::default().shed_when_all_vetoed;
-        let mut words = document.bindings.iter().map(|binding| {
-            binding
-                .overload
-                .as_ref()
-                .map_or(stock, |block| block.shed_when_all_vetoed)
-        });
-        let first = words.next().unwrap_or(stock);
-        match (1..).zip(words).find(|(_, word)| *word != first) {
-            Some((at, word)) => Err(overload_word_differs(
-                at,
+        document.shed_word().map_err(|differs| {
+            overload_word_differs(
+                differs.at,
                 "shed_when_all_vetoed",
-                word,
+                differs.word,
                 ONE_SHED_WORD,
-            )),
-            None => Ok(first),
-        }
+            )
+        })
     }
 
     /// The overload veto's two words in force: whether this gateway's
@@ -242,6 +238,10 @@ impl RouterConfig {
     /// switch nothing on. The Grand Central crate's comparison lets the two
     /// thresholds stand beside a document whatever they are, so the rule
     /// is this host's.
+    ///
+    /// The pass walks the bindings once for both words, and names a
+    /// binding that differs on both by its switch. A pushed document's shed
+    /// word alone is asked of the document (`Self::shed_word_of`).
     pub(crate) fn supplied_overload_words(&self) -> Result<Option<OverloadWords>, String> {
         let document = match &self.policy_spec {
             Some(document) if self.grand_central => document,
@@ -285,10 +285,12 @@ impl RouterConfig {
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's word that it lends its ring
-    /// ([`StageRegistry::lending_rings`]).
+    /// one, with the gateway's two words: that it lends its ring
+    /// ([`StageRegistry::lending_rings`]), and that it asks the engine by
+    /// its placing calls alone
+    /// ([`StageRegistry::asking_by_placing_calls`]).
     ///
-    /// The word is the gateway's to say. It hands the engine the model's
+    /// The first word is the gateway's to say. It hands the engine the model's
     /// hash ring with every request whose decision places by a ring (the
     /// placement's `ModelRing`): a single request's, a pair's and three
     /// sides', a later attempt's too. A prefix ring of its document then
@@ -297,14 +299,24 @@ impl RouterConfig {
     /// block size, in a profile the lent ring places
     /// ([`StageRegistry::lending_rings`]).
     ///
+    /// The second word is the gateway's to say too. A request it asks the
+    /// engine for goes through the engine's own placing calls, in its own
+    /// process and where it asks a controller, and no maker of the
+    /// gateway's makes one. The crate sums the words those calls keep by
+    /// themselves, so this table gains no call for such a word. The sum
+    /// opens a sessions rule in a document that matches on a fact of the
+    /// request: the call reads a request's key off its own binding.
+    ///
     /// Every table this process checks a document over is made here: the
     /// start's, the one the maker of later specs keeps and the one the
     /// launcher's print reads. The routing settings are asked over the
-    /// same table, so the planner and the check read one word. The test
-    /// harness makes the table a test lends here too, as the start makes
-    /// a host's.
+    /// same table, so the planner and the check read the same words. The
+    /// test harness makes the table a test lends here too, as the start
+    /// makes a host's.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
-        own.unwrap_or_else(StageRegistry::builtin).lending_rings()
+        own.unwrap_or_else(StageRegistry::builtin)
+            .lending_rings()
+            .asking_by_placing_calls()
     }
 
     /// The stock table as [`Self::hosted_stages`] makes it, built once for
@@ -1037,6 +1049,76 @@ mod tests {
         );
     }
 
+    /// The walk this gateway made of a pushed document's shed word before
+    /// the document answered the question itself: the reference of the
+    /// case below.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn walked(document: &PolicySpec) -> Result<bool, String> {
+        let stock = OverloadSpec::default().shed_when_all_vetoed;
+        let mut words = document.bindings.iter().map(|binding| {
+            binding
+                .overload
+                .as_ref()
+                .map_or(stock, |block| block.shed_when_all_vetoed)
+        });
+        let first = words.next().unwrap_or(stock);
+        match (1..).zip(words).find(|(_, word)| *word != first) {
+            Some((at, word)) => Err(overload_word_differs(
+                at,
+                "shed_when_all_vetoed",
+                word,
+                ONE_SHED_WORD,
+            )),
+            None => Ok(first),
+        }
+    }
+
+    /// A pushed document's shed word is the document's own answer
+    /// (`PolicySpec::shed_word`), said in this gateway's words where the
+    /// bindings differ. It is the answer this gateway's own walk gave: over
+    /// the documents of the two cases above, bindings that differ on the
+    /// shed word alone, and a document with no binding.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_pushed_documents_shed_word_is_the_one_the_gateways_walk_gave() {
+        let mut bare = preset("round_robin");
+        bare.bindings.clear();
+        let documents = [
+            bound(&[None]),
+            bound(&[Some(block(false, false))]),
+            bound(&[Some(block(true, true))]),
+            bound(&[Some(block(false, true)), Some(block(false, true))]),
+            bound(&[None, Some(block(true, false)), None]),
+            bound(&[None, Some(block(true, true)), Some(block(false, true))]),
+            bound(&[Some(block(false, false)), Some(block(false, false)), None]),
+            bound(&[Some(block(true, true)), None]),
+            bound(&[None, Some(block(false, true))]),
+            bound(&[Some(block(false, false)), None]),
+            bound(&[Some(block(true, true)), Some(block(true, true)), None]),
+            bare,
+        ];
+        let answers: Vec<_> = documents.iter().map(walked).collect();
+        for (document, answer) in documents.iter().zip(&answers) {
+            let blocks: Vec<_> = document
+                .bindings
+                .iter()
+                .map(|binding| &binding.overload)
+                .collect();
+            assert_eq!(&RouterConfig::shed_word_of(document), answer, "{blocks:?}");
+        }
+        // Every answer is among them: each word, and a refusal by its path.
+        assert!(answers.contains(&Ok(false)) && answers.contains(&Ok(true)));
+        let refused: Vec<_> = answers
+            .iter()
+            .filter_map(|answer| answer.clone().err())
+            .collect();
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert_eq!(
+            refused.last().map(String::as_str),
+            Some("bindings[2].overload.shed_when_all_vetoed = false is not the true bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word")
+        );
+    }
+
     /// Both thresholds at none leave a gateway no default threshold to veto
     /// by, and a worker's own thresholds veto either way. They stand
     /// beside a supplied document as every threshold does, so the comparison
@@ -1647,14 +1729,15 @@ mod tests {
 
     /// A gateway of many routers in the encode mode starts under a main
     /// policy its check refuses: a cache-aware setting the build does not
-    /// run. The validator takes the configuration, and the document the
-    /// gateway hosts is the mode's three sides alone, as it was before the
-    /// mode bound a single request. A main policy the check takes binds one.
-    /// So does a main prefix ring of any depth and over any boundary, which
-    /// the stock check holds to the view's blocks: the gateway lends its
-    /// ring, and its own table of stages says so
-    /// (`RouterConfig::hosted_stages`). The document is checked as the start
-    /// checks it, over that table.
+    /// run, which is the uncached credit beside a hash index. The validator
+    /// takes the configuration, and the document the gateway hosts is the
+    /// mode's three sides alone, as it was before the mode bound a single
+    /// request. A main policy the check takes binds one: the uncached credit
+    /// under the tree index is such a policy. So does a main prefix ring of
+    /// any depth and over any boundary, which the stock check holds to the
+    /// view's blocks: the gateway lends its ring, and its own table of
+    /// stages says so (`RouterConfig::hosted_stages`). The document is
+    /// checked as the start checks it, over that table.
     #[test]
     fn an_encode_gateway_of_many_routers_starts_under_a_main_policy_the_check_refuses() {
         use crate::config::validation::ConfigValidator;
@@ -1671,6 +1754,8 @@ mod tests {
                 selection_temperature,
                 selection_accounting_ttl_ms,
                 balance_uncached_credit,
+                cache_index,
+                cache_boundaries,
                 ..
             } = &mut policy
             {
@@ -1679,6 +1764,11 @@ mod tests {
                     "selection_temperature" => *selection_temperature = 0.05,
                     "selection_accounting_ttl_ms" => *selection_accounting_ttl_ms = 200,
                     "balance_uncached_credit" => *balance_uncached_credit = true,
+                    "the credit beside a hash index" => {
+                        *balance_uncached_credit = true;
+                        *cache_index = CacheIndexKind::Hash;
+                        *cache_boundaries = vec![512, 2048];
+                    }
                     _ => {}
                 }
             }
@@ -1709,9 +1799,14 @@ mod tests {
             (
                 "an accounting time",
                 cached("selection_accounting_ttl_ms"),
+                2,
+            ),
+            ("the uncached credit", cached("balance_uncached_credit"), 2),
+            (
+                "the uncached credit beside a hash index",
+                cached("the credit beside a hash index"),
                 1,
             ),
-            ("the uncached credit", cached("balance_uncached_credit"), 1),
             ("a cache-aware main policy that sets none", cached(""), 2),
         ] {
             let round_robin = Some(PolicyConfig::RoundRobin);

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, LazyLock,
@@ -9,17 +10,19 @@ use std::{
 
 use prost::{encoding::message, Message as _};
 use smg_worker::{
+    health::port::{HealthSink, ProbeAnswer},
     identity::basic::Worker,
     kv_events::port::BatchOutcome,
     load::state::LoadSnapshot,
-    worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus as ObjectStatus},
 };
 use tokio::task::JoinSet;
 use tonic::Code;
 
 use super::{
-    asked, gateway_name, in_turn, lease_row, served, taken, Held, Readers, Rows, SnapshotQuery,
-    WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS, SLICES, SNAPSHOTS_WAITING,
+    asked, gateway_name, health_row, in_turn, lease_row, records, served, stands, taken, Held,
+    Readers, Rows, SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS,
+    SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -43,8 +46,8 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{
-        memory::SideOnFile, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
+        memory::SideOnFile, DecodeSide, GatewayId, HealthPolicy, LeaseRecord, LeaseState,
+        MemoryStore, PickRecord, Registrant, Signals, StoreCheckpoint, WorkerFacts, WorkerRow,
     },
     tracking::lease::{Dispatch, Lease, LeaseId, ReleaseReason, Side},
     worker_host::{tests::stored_chain, KvTables, Members, Objects},
@@ -1059,10 +1062,15 @@ fn named(answer: &proto::Snapshot) -> [Vec<u64>; 3] {
 }
 
 /// The health slice tells what a decision reads of each worker object at
-/// the take, in the contract's bits, and the gateways whose veto stands on
-/// the worker at the take: a veto past its instant is not counted. The
-/// rows come in the worker rows' order. `probe_failures`, `reporting_ok`
-/// and `since_ms` read zero. The slices that are not asked stay empty.
+/// the take, in the contract's bits. It tells the gateways whose veto
+/// stands on the worker at the take: a veto past its instant is not
+/// counted. The rows come in the worker rows' order. The slices that are
+/// not asked stay empty.
+///
+/// No probe of these workers failed, so `probe_failures` reads zero.
+/// `reporting_ok` reads zero: it is not told. Each status was dated ahead
+/// of the take, so each `since_ms` reads the two seconds the take stands
+/// behind `now`, and no less.
 #[test]
 fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -1111,12 +1119,322 @@ fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
         ]
     );
     for row in &answer.health {
-        assert_eq!(
-            (row.probe_failures, row.reporting_ok, row.since_ms),
-            (0, 0, 0)
-        );
+        assert_eq!((row.probe_failures, row.reporting_ok), (0, 0));
+        assert!((2_000..62_000).contains(&row.since_ms), "{row:?}");
     }
     assert!(answer.workers.is_empty() && answer.loads.is_empty() && !answer.truncated);
+}
+
+/// A health row's `since_ms` is how long the worker's status has stood at
+/// this replica, at least: the time since the holder dated that status,
+/// behind its move. A longer time than the field holds reads its largest
+/// value. A status that moved and is not dated yet reads zero, never the
+/// time of the status it left. The tell behind the move starts the time
+/// anew.
+#[test]
+fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    let connects = Instant::now();
+    objects.connect_row(&store, row, 1);
+    let connected = Instant::now();
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    // The row's bits and its time, at a take at `now`.
+    let told = |now: Instant| {
+        let answer = taken(
+            &asked,
+            3,
+            "controller-0",
+            || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+            &held(&objects, &store, &loads),
+            &generations,
+            now,
+        )
+        .expect("the health");
+        let [health] = answer.health.as_slice() else {
+            panic!("one health row: {:?}", answer.health);
+        };
+        (health.health, health.since_ms)
+    };
+    // What the write between two instants adds to a time read behind the
+    // second, at most.
+    let within = |from: Instant, to: Instant| {
+        let took = to.saturating_duration_since(from).as_millis();
+        u32::try_from(took).expect("a brief write") + 1
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+
+    // Dated behind the connect signal's move: no later than `connected`.
+    let (bits, stood) = told(connected + Duration::from_secs(5));
+    assert_eq!(bits, healthy);
+    let most = 5_000 + within(connects, connected);
+    assert!((5_000..=most).contains(&stood), "{stood} of {most}");
+    let (_, stood) = told(connected + Duration::from_secs(60 * 24 * 3_600));
+    assert_eq!(stood, u32::MAX, "sixty days");
+
+    // A probe's verdict moves the object, and nothing is dated yet.
+    let revision = object.revision();
+    let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
+    let ProbeAnswer::Moved { old, new } = verdict else {
+        panic!("one failed probe of one moves a ready worker: {verdict:?}");
+    };
+    assert_eq!(told(Instant::now() + Duration::from_secs(5)), (0, 0));
+
+    // The tell behind it dates the status the object stands in.
+    let tells = Instant::now();
+    let told_store = objects.tell_status(&store, &id, revision, (old, new), &|| true);
+    assert!(told_store.stands().is_some(), "the store took the status");
+    let dated = Instant::now();
+    let (bits, stood) = told(dated + Duration::from_secs(1));
+    assert_eq!(bits, 0);
+    let most = 1_000 + within(tells, dated);
+    assert!((1_000..=most).contains(&stood), "{stood} of {most}");
+}
+
+/// A health row never tells one status's bits with the time another
+/// stood. The holder reads the status the time is of, and the row's bits
+/// are read behind it, as a decision reads them. A move of the object
+/// between the two reads leaves the row its bits and no time. The moves
+/// are a probe's verdict either way, a verdict between two statuses that
+/// state the same bits, and a drain.
+#[test]
+fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let revision = registry.get(&id).expect("it stands").revision();
+    // One probe, judged with no word to the holder yet: the object's move,
+    // the status it left and the one it took, where the probe moved it.
+    let probe = |passed: bool| {
+        let launched = registry.get(&id).expect("it stands").status();
+        match HealthSink::probe_outcome(registry, &id, passed, revision, launched) {
+            ProbeAnswer::Moved { old, new } => Some((old, new)),
+            ProbeAnswer::Stood(_) => None,
+            stale @ ProbeAnswer::Stale => panic!("the registry judges the probe: {stale:?}"),
+        }
+    };
+    // The tell behind a verdict dates the status the object stands in.
+    let tell = |moved: Option<(ObjectStatus, ObjectStatus)>| {
+        let moved = moved.expect("the probe moved the object");
+        let told = objects.tell_status(&store, &id, revision, moved, &|| true);
+        assert!(told.stands().is_some(), "the store took the status");
+    };
+    // The bits and the time of the row a take a minute on tells, where
+    // `moves` moves the object between the holder's read of its status and
+    // the read of the bits.
+    let torn = |moves: &dyn Fn()| {
+        let read = objects.read_object(row, |object, dated| {
+            moves();
+            let minute = Duration::from_secs(60);
+            let stood = dated.map(|(status, since)| (status, since.elapsed() + minute));
+            let told = health_row(row, object, 0, stood);
+            (told.health, told.since_ms)
+        });
+        read.expect("the row's object")
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+    let draining = proto::HealthFlag::Draining as u32;
+    let moved = Cell::new(None);
+
+    // Ready at the holder's read, and not ready at the read of the bits.
+    let fails = || moved.set(probe(false));
+    assert_eq!(torn(&fails), (0, 0), "a ready worker's minute");
+    tell(moved.take());
+    // Not ready at the holder's read, and ready at the read of the bits.
+    let passes = || moved.set(probe(true));
+    assert_eq!(torn(&passes), (healthy, 0), "a minute out of rotation");
+    tell(moved.take());
+    // Not ready at the holder's read, and failed at the read of the bits.
+    // The two statuses state the same bits: the status read again behind
+    // the bits tells the move.
+    tell(probe(false));
+    let stood = (probe(false), probe(false));
+    assert_eq!(
+        stood,
+        (None, None),
+        "two failed probes of the three that fail it"
+    );
+    assert_eq!(torn(&fails), (0, 0), "a not ready worker's minute");
+    let failed = Some((ObjectStatus::NotReady, ObjectStatus::Failed));
+    assert_eq!(moved.get(), failed, "the third failed probe");
+    tell(moved.take());
+    // Failed at the holder's read, and drained at the read of the bits.
+    let drains = || {
+        let drained = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Draining));
+        let written = registry.apply_if_revision(&id, revision, drained);
+        assert!(written.is_some(), "the object drains");
+    };
+    assert_eq!(torn(&drains), (draining, 0), "a minute before the drain");
+}
+
+/// The time a status has stood is told beside the bits that status states
+/// alone. Bits read inside a move that went there and back are another
+/// status's. The status read again behind them is the dated one, and the
+/// bits still tell no time with it: by the ready bit, and by the draining
+/// bit.
+#[test]
+fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 1,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    let revision = object.revision();
+    // The bits a decision reads of the object now.
+    let bits = || records::object_stated(object.as_ref()).0;
+    // Whether the time of `status` is told beside `health`.
+    let told = |status: ObjectStatus, health| stands(object.as_ref(), status, health);
+    assert!(told(ObjectStatus::Ready, bits()), "a ready worker at rest");
+
+    // A probe's verdict moves the ready object, its bits are read, and a
+    // tell under a term that ended takes the move back.
+    let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
+    let ProbeAnswer::Moved { old, new } = verdict else {
+        panic!("one failed probe of one moves a ready worker: {verdict:?}");
+    };
+    let moved = bits();
+    let refused = objects.tell_status(&store, &id, revision, (old, new), &|| false);
+    assert!(refused.stands().is_none(), "the store took no word");
+    assert_eq!(
+        object.status(),
+        ObjectStatus::Ready,
+        "the move is taken back"
+    );
+    assert!(
+        !told(ObjectStatus::Ready, moved),
+        "the bits of a not ready worker"
+    );
+    assert!(told(ObjectStatus::Ready, bits()), "at rest again");
+
+    // Another writer drains a not ready object and puts it back: the two
+    // statuses differ in the draining bit alone.
+    let write = |status: ObjectStatus| {
+        let lays = |_: &Arc<dyn Worker>| ((), Some(status));
+        let written = registry.apply_if_revision(&id, revision, lays);
+        assert!(written.is_some(), "the registry's own write");
+    };
+    write(ObjectStatus::NotReady);
+    let stood = bits();
+    write(ObjectStatus::Draining);
+    let drained = bits();
+    write(ObjectStatus::NotReady);
+    assert!(
+        told(ObjectStatus::NotReady, stood),
+        "a not ready worker at rest"
+    );
+    assert!(
+        !told(ObjectStatus::NotReady, drained),
+        "the bits of a drain"
+    );
+}
+
+/// A health row's `probe_failures` is the count the worker's next health
+/// verdict stands on. It is the failed probes in a row its object counts,
+/// as the registry's state machine steps them for the health adapter. A
+/// verdict the count brought sets it to zero, and so does a passed probe.
+#[test]
+fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let facts = WorkerFacts {
+        health: HealthPolicy {
+            failure_threshold: 3,
+            success_threshold: 1,
+            ..HealthPolicy::default()
+        },
+        ..stated(&url(1), "model-a")
+    };
+    let written = objects.upsert(&store, facts, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    objects.connect_row(&store, row, 1);
+    let id = objects.object(row).expect("the row's object");
+    let registry = objects.registry().as_ref();
+    let object = registry.get(&id).expect("it stands");
+    // One probe, judged by the registry's own state machine as the health
+    // adapter hands it on.
+    let probe = |passed: bool| {
+        HealthSink::probe_outcome(registry, &id, passed, object.revision(), object.status())
+    };
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let loads = no_report();
+    let asked = SnapshotQuery {
+        workers: false,
+        health: true,
+        ..ROWS
+    };
+    // The row's bits and its count, at a take.
+    let told = || {
+        let answer = taken(
+            &asked,
+            3,
+            "controller-0",
+            || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+            &held(&objects, &store, &loads),
+            &generations,
+            Instant::now(),
+        )
+        .expect("the health");
+        let [health] = answer.health.as_slice() else {
+            panic!("one health row: {:?}", answer.health);
+        };
+        (health.health, health.probe_failures)
+    };
+    let healthy = proto::HealthFlag::Healthy as u32;
+    assert_eq!(told(), (healthy, 0), "no probe failed yet");
+    for failed in 1..=2 {
+        assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
+        assert_eq!(told(), (healthy, failed), "under the threshold of three");
+    }
+    // The third failed probe brings the verdict, and the count starts
+    // again toward the next one.
+    assert!(matches!(probe(false), ProbeAnswer::Moved { .. }));
+    assert_eq!(told(), (0, 0), "the verdict the count brought");
+    assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
+    assert_eq!(told(), (0, 1), "toward the verdict that fails the worker");
+    assert!(matches!(probe(true), ProbeAnswer::Moved { .. }));
+    assert_eq!(told(), (healthy, 0), "a passed probe");
 }
 
 /// The loads slice tells each worker's report as a decision's record
@@ -1822,12 +2140,17 @@ fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
     );
 }
 
-/// The leases slice alone takes the turn of a file of leases. A take of
-/// every other served slice takes none, and a take of the leases takes
-/// each file's once.
+/// The leases and the gateways slices alone take the turn of a file of
+/// leases. A take of every other served slice takes none. A take of the
+/// leases takes each file's once, and so does a take of the gateways, for
+/// its counts: a take of both takes it twice. Where the table holds no
+/// gateway, the gateways take none.
 #[test]
-fn the_leases_slice_alone_takes_a_files_turn() {
+fn the_leases_and_the_gateways_slices_alone_take_a_files_turn() {
     let (_elector, store, gateways, t0) = leading(GRACE);
+    let _seat = gateways
+        .welcome(GatewayId(11), "gateway-a", 1, t0)
+        .expect("the table takes the Hello");
     let objects = holder();
     let (worker, _) = ready(&objects, &store, &url(1), "model-a");
     store
@@ -1838,12 +2161,12 @@ fn the_leases_slice_alone_takes_a_files_turn() {
     generations
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let take = |asked: &SnapshotQuery| {
+    let take = |asked: &SnapshotQuery, gateways: &Gateways| {
         let held = Held {
             objects: &objects,
             store: &store,
             loads: &loads,
-            gateways: &gateways,
+            gateways,
             streams: &NO_STREAM,
         };
         let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
@@ -1856,7 +2179,7 @@ fn the_leases_slice_alone_takes_a_files_turn() {
         ..three(usize::MAX)
     };
     let before = store.turn_takes();
-    let answer = take(&others);
+    let answer = take(&others, &gateways);
     assert_eq!(
         (
             answer.workers.len(),
@@ -1866,11 +2189,35 @@ fn the_leases_slice_alone_takes_a_files_turn() {
         (1, 1, 1)
     );
     assert!(answer.spec.is_some() && answer.leases.is_empty());
-    assert_eq!(store.turn_takes(), before, "no lease asked, no turn taken");
+    assert_eq!(
+        store.turn_takes(),
+        before,
+        "no lease and no gateway asked, no turn taken"
+    );
 
-    let answer = take(&leases(&["model-a"], usize::MAX));
+    let answer = take(&leases(&["model-a"], usize::MAX), &gateways);
     assert_eq!(lease_ids(&answer), [1]);
     assert_eq!(store.turn_takes(), before + 1, "the one file's turn, once");
+
+    let every = gateways_alone(&[], usize::MAX);
+    let answer = take(&every, &gateways);
+    assert_eq!(answer.gateways[0].leases, 1);
+    assert_eq!(store.turn_takes(), before + 2, "the one file's turn, once");
+
+    // A table that holds no gateway: no count to read.
+    assert!(take(&every, &NO_GATEWAY).gateways.is_empty());
+    assert_eq!(store.turn_takes(), before + 2, "no gateway, no turn taken");
+
+    let both = SnapshotQuery {
+        leases: true,
+        ..every
+    };
+    let answer = take(&both, &gateways);
+    assert_eq!(
+        (lease_ids(&answer), answer.gateways[0].leases),
+        (vec![1], 1)
+    );
+    assert_eq!(store.turn_takes(), before + 4, "a pass a slice asked");
 }
 
 /// The gateways slice alone: `limit` rows at most, with `models` named.
@@ -1925,7 +2272,7 @@ fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
 ///
 /// A gateway whose session ended tells its idle time since that end and no
 /// stream, until its grace period is over. A zone over 256 bytes reads
-/// empty, and `leases` reads 0 on every row.
+/// empty, and `leases` reads 0: neither gateway holds a lease.
 #[test]
 fn the_gateways_slice_tells_each_gateway_the_table_holds() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -2019,6 +2366,101 @@ fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
         (by_name.to_vec(), false),
         "a model names no gateway"
     );
+}
+
+/// A pair's decode side on `worker`, issued.
+fn decode_on(worker: WorkerId) -> DecodeSide {
+    DecodeSide {
+        target: worker,
+        picked: PickRecord::default(),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    }
+}
+
+/// A gateway row's `leases` counts the gateway's leases on file with a
+/// side in flight. A single counts one, and so does a pair, which the
+/// leases slice tells as two rows of one id. A lease that ended is not
+/// counted, and a gateway with none reads 0. A lease of a gateway with no
+/// row in the table is counted nowhere. Models name no gateway: the count
+/// is of every worker's leases.
+#[test]
+fn a_gateway_row_counts_its_leases_in_flight_and_a_pair_once() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let (busy, idle, absent) = (GatewayId(0xa), GatewayId(0xb), GatewayId(0xc));
+    let seats = [(busy, "gateway-a"), (idle, "gateway-b")]
+        .map(|(key, name)| gateways.welcome(key, name, 1, t0));
+    assert!(
+        seats.iter().all(Result::is_ok),
+        "the table takes each Hello"
+    );
+    // A single, a single that ended, and a pair.
+    let filed = store.issue(lease_on(busy, 1, WorkerId(7), t0));
+    filed.expect("filed");
+    let filed = store.issue(lease_on(busy, 2, WorkerId(7), t0));
+    filed.expect("filed");
+    assert!(store.released(busy, LeaseId(2), None, ReleaseReason::ClientGone));
+    let mut prefill = lease_on(busy, 3, WorkerId(8), t0);
+    prefill.lease.side = Side::Prefill;
+    let filed = store.issue_pair(prefill, decode_on(WorkerId(9)));
+    filed.expect("filed");
+    let filed = store.issue(lease_on(absent, 4, WorkerId(7), t0));
+    filed.expect("filed");
+    let streams = Streams::new(MAX_STREAMS);
+    let take =
+        |asked: &SnapshotQuery| gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+    let counts = |answer: &proto::Snapshot| {
+        let rows = answer.gateways.iter();
+        let counts = rows.map(|row| (row.gateway_id.clone(), row.leases));
+        counts.collect::<Vec<_>>()
+    };
+    let told = [("gateway-a".to_owned(), 2), ("gateway-b".to_owned(), 0)];
+    let alone = take(&gateways_alone(&[], usize::MAX));
+    assert_eq!((counts(&alone), alone.truncated), (told.to_vec(), false));
+    let of_a_model = take(&gateways_alone(&["model-a"], usize::MAX));
+    assert_eq!(counts(&of_a_model), told, "a model names no gateway");
+    // Both slices of one answer: the pair is two rows of one id there.
+    let both = SnapshotQuery {
+        leases: true,
+        ..gateways_alone(&[], usize::MAX)
+    };
+    let answer = take(&both);
+    assert_eq!(lease_ids(&answer), [1, 3, 3, 4]);
+    assert_eq!(counts(&answer), told);
+}
+
+/// A gateway's count is whole past the bound of one pass, and cuts
+/// nothing: the file keeps it, and no lease is read for it. One lease more
+/// than a pass reads is counted, and the answer says no `truncated`. With
+/// the leases asked too, the answer says `truncated` for them, and the
+/// count is whole all the same.
+#[test]
+fn a_gateways_count_is_whole_past_the_bound_of_a_pass_and_cuts_nothing() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let gateway = GatewayId(11);
+    let _seat = gateways
+        .welcome(gateway, "gateway-a", 1, t0)
+        .expect("the table takes the Hello");
+    let streams = Streams::new(MAX_STREAMS);
+    let take = |asked: &SnapshotQuery| {
+        let answer = gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+        (answer.gateways[0].leases, answer.truncated)
+    };
+    for id in 1..=4_097 {
+        let filed = store.issue(lease_on(gateway, id, WorkerId(7), t0));
+        filed.expect("filed");
+    }
+    let alone = gateways_alone(&[], usize::MAX);
+    assert_eq!(take(&alone), (4_097, false), "counted whole, nothing cut");
+    let both = SnapshotQuery {
+        leases: true,
+        ..gateways_alone(&[], usize::MAX)
+    };
+    assert_eq!(take(&both), (4_097, true), "the leases alone are cut");
 }
 
 /// Gateway rows at their largest stop short of the slice's bytes, and the

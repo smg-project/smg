@@ -14,8 +14,11 @@
 //! cell for its own value of the list, once a decision. A pair's first
 //! decision writes one record for each worker of the prefill list and of
 //! the decode list, each in its list's order, as the workers stand at that
-//! call ([`PoolRecords::write`](crate::engine::records::PoolRecords::write));
-//! a pair each side of which is asked by its draw writes the records of
+//! call ([`PoolRecords::write_kept`](crate::engine::records::PoolRecords::write_kept)).
+//! The records stand in the thread's buffers for its next decision over
+//! the same list: one that reads its workers writes over them, and one
+//! whose records rest behind another that rested copies none again.
+//! A pair each side of which is asked by its draw writes the records of
 //! the workers its draws ask about alone.
 //! The decode decided again writes the decodes' records and, of the
 //! prefills', the held prefill's alone where its list names its place
@@ -138,7 +141,7 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{vetoes, with_shadow::Lends, HeldCells, Live, PoolRecords},
+        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Phase, PoolFacts, RequestFacts, Role, Session,
@@ -252,8 +255,8 @@ impl GatesRead {
 /// them beside each list too, by place ([`Self::prefill_stalled`],
 /// [`Self::prefill_held`], [`Self::decode_stalled`],
 /// [`Self::decode_held`]): a place of one list says nothing of the other.
-/// A side whose profile shows its rows to a plugin reads them in the rows
-/// written for the decision.
+/// A side whose profile shows its rows to a plugin, or whose shadow
+/// profile does, reads them in the rows written for the decision.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct PairLists<'a> {
@@ -390,10 +393,11 @@ impl<'a> Beside<'a> {
 
     /// The side as its decision of `phase` reads it over `rows`, the
     /// side's records written for that decision. Where the side's profile
-    /// shows its rows to a plugin, the mask is written into them and the
-    /// side states none ([`vetoes::written`]): a plugin is shown a record's
-    /// own fields, and the engine declines such a profile over a mask
-    /// beside its rows. A side under no veto pays one test.
+    /// or its shadow's shows its rows to a plugin, the mask is written
+    /// into them and the side states none ([`vetoes::written`]): a plugin
+    /// is shown a record's own fields, and the engine declines such a
+    /// profile over a mask beside its rows. A side under no veto pays one
+    /// test.
     fn written(self, engine: &Engine, model: &str, phase: Phase, rows: &mut [Candidate]) -> Self {
         if self.stalled.is_empty() {
             return self;
@@ -545,6 +549,7 @@ impl<'a> PairLists<'a> {
     ) -> Decision {
         let counted = SessionCountedUnder::default;
         // No maker names an entry in a tree here: no tree is asked for.
+        // The caller is handed the decision and may read its trace.
         self.decide_sides::<false>(
             engine,
             sides,
@@ -557,6 +562,7 @@ impl<'a> PairLists<'a> {
             |_| true,
             counted,
             None,
+            false,
         )
     }
 
@@ -587,11 +593,21 @@ impl<'a> PairLists<'a> {
     /// holds the prompt at the prefill phase. The decode decided again
     /// states nothing.
     ///
+    /// `unread` says that nobody reads the best rows of the decision's
+    /// trace: it is kept behind a placement, which hands out no trace,
+    /// under a document that keeps no sample and none of whose stages
+    /// takes the issue
+    /// ([`InForce::reads_best_rows`](super::document::InForce::reads_best_rows)).
+    /// The word is stated to the engine's scratch as a single request's
+    /// is ([`Live::unread`]), for the prefill side's run: a pair's trace
+    /// is that side's. The decode side's pick is joined under it and
+    /// names no best row of its own under any document.
+    ///
     /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, and its shadows' room"
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room and its trace's word"
     )]
     fn decide_sides<'p, 'h, const TREES: bool>(
         &self,
@@ -606,6 +622,7 @@ impl<'a> PairLists<'a> {
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
+        unread: bool,
     ) -> Decision {
         let (spec, clock) = (&engine.document.spec, &engine.clock);
         // The engine as a shadowed decision takes it, and what it keeps
@@ -628,7 +645,7 @@ impl<'a> PairLists<'a> {
         };
         // One value for both lists' records: this call's instant on the
         // clock and the host's snapshot, as the host holds it.
-        let live = Live::at(spec.engine(), clock, now, loads, prefill_key);
+        let live = Live::at(spec.engine(), clock, now, loads, prefill_key).unread(unread);
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
@@ -666,6 +683,10 @@ impl<'a> PairLists<'a> {
             },
         ];
         let decide = |buffers: &mut Buffers| {
+            // Whether nobody reads the best rows of this decision's trace.
+            // The thread's scratch keeps the word of its last decision, so
+            // every decision states its own.
+            buffers.scratch.unread(live.is_unread());
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -775,7 +796,7 @@ impl<'a> PairLists<'a> {
                         ),
                     ],
                     &mut admits,
-                    [&mut *prefills, &mut *decodes],
+                    [prefills.taken(), decodes.taken()],
                     &mut buffers.scratch,
                 );
                 if let Some(decision) = drawn {
@@ -809,20 +830,28 @@ impl<'a> PairLists<'a> {
             // ([`Live::stands_still`]).
             //
             // The decode asked again reads one prefill, the held one.
+            //
+            // Each list is written into the buffer the thread keeps for
+            // it: rows that stand there from the decision before are not
+            // copied again ([`PoolRecords::write_kept`]). The held
+            // prefill's one row and a decode's rows that are written over
+            // below stand for no later decision.
             let (prefills, prefill_facts) = match held {
-                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills),
-                None => prefill_records.write(workers, &live, prefills),
+                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills.taken()),
+                None => prefill_records.write_kept(workers, &live, prefills),
             };
-            let (decodes, decode_facts) =
-                decode_records.write(decode_workers, &decode_live, decodes);
+            let counted = held
+                .filter(|_| cx.counted_on_decode)
+                .and_then(|held| held.pair);
+            let (decodes, decode_facts) = match counted {
+                Some(_) => decode_records.write(decode_workers, &decode_live, decodes.taken()),
+                None => decode_records.write_kept(decode_workers, &decode_live, decodes),
+            };
             // A host that counts the request on its first decode
             // ([`Constraints::counted_on_decode`]) is answered over that
             // decode's record without the request. The decode is read at
             // its first place, and looked for where the list moved.
-            if let Some(first) = held
-                .filter(|_| cx.counted_on_decode)
-                .and_then(|held| held.pair)
-            {
+            if let Some(first) = counted {
                 let is_first = |row: &Candidate| row.id == first.decode_id;
                 let place = Some(first.decode_position as usize)
                     .filter(|&place| decodes.get(place).is_some_and(is_first))
@@ -867,8 +896,9 @@ impl<'a> PairLists<'a> {
             } else {
                 (cx, prefill_side, decode_side)
             };
-            // A side whose profile shows its rows is handed its mask in
-            // them. The decode asked again reads no mask of the prefills.
+            // A side whose profile shows its rows, or whose shadow's does,
+            // is handed its mask in them. The decode asked again reads no
+            // mask of the prefills.
             let decode_side = decode_side.written(engine, facts.model, Phase::Decode, decodes);
             let prefill_side = match held {
                 None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),
@@ -1080,7 +1110,11 @@ fn held_prefill<'a, 'f>(
 }
 
 /// What one thread keeps for its pair decisions: each list's records, the
-/// prefills' first, and the engine's scratch. An encode request's decision
+/// prefills' first, and the engine's scratch. The records of a list stand
+/// for the thread's next decision over that list, a pair's or an encode
+/// request's, with the word of which rows they are ([`KeptRows`]): a
+/// writer that is handed the rows themselves takes the word back. An
+/// encode request's decision
 /// keeps its encoders' records here too ([`super::encode`]): a pair's
 /// leaves them as they were. A request that states a hard demand keeps
 /// here the places that meet it of each side it judges, the prefills'
@@ -1093,7 +1127,7 @@ fn held_prefill<'a, 'f>(
 /// host's admission answered of every place here for that decision.
 #[derive(Debug, Default)]
 pub(super) struct Buffers {
-    pub(super) rows: [Vec<Candidate>; 2],
+    pub(super) rows: [KeptRows; 2],
     pub(super) encoders: Vec<Candidate>,
     pub(super) scratch: Scratch,
     pub(super) gates: GatesRead,
@@ -1567,10 +1601,11 @@ pub(super) fn decide<'p>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
 ) -> Decision {
-    // A host's own maker hashes its request itself.
+    // A host's own maker hashes its request itself, and its caller is
+    // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
     decide_with(
-        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, None,
+        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, None, false,
     )
 }
 
@@ -1578,11 +1613,12 @@ pub(super) fn decide<'p>(
 /// ([`SidesSaid`]): a first decision lent one leaves there what each
 /// side's shadow said beside it, and a decode decided again what its
 /// decode side's said, for the caller to count. A request declined for
-/// its wires has no shadow: no profile decided it.
+/// its wires has no shadow: no profile decided it. `unread` is the word
+/// of the decision's trace ([`PairLists::decide_sides`]).
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its entries ask it, and its shadows' room"
+    reason = "a pair's decision as its entries ask it, its shadows' room and its trace's word"
 )]
 fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -1596,6 +1632,7 @@ fn decide_with<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
+    unread: bool,
 ) -> Decision {
     // The engine's own value of each list, asked of the list's cell once.
     let sides = (own.members_of(lists.prefill), own.members_of(lists.decode));
@@ -1613,13 +1650,14 @@ fn decide_with<'p, 'h>(
     if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         return lists.decide_sides::<true>(
             own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
+            unread,
         );
     }
     // The other road reads the list in the request's facts: a request made
     // with none comes here never, since a list's word never goes down.
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
-        own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said,
+        own, sides, loads, now, request, target, token_key, hashed, sends_to, counted, said, unread,
     )
 }
 
@@ -1723,9 +1761,13 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// counted in either order. The decision and the issue are the ones of a
 /// document that names no shadow, which pays the test of that word here,
 /// the hand-on of `lends` and one test of the room in the decision.
+///
+/// `unread` says that nobody reads the best rows of the decision's trace
+/// ([`PairLists::decide_sides`]): the engine's own call says it of a first
+/// decision it keeps behind a placement, and the decode entry says no.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its host takes it, and its maker's three words"
+    reason = "a pair's decision as its host takes it, its maker's three words and its trace's word"
 )]
 pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -1739,13 +1781,14 @@ pub(super) fn decided<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
+    unread: bool,
 ) -> DecideOutcome {
     let target = held.map(|held| held.target);
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
     let decision = decide_with(
-        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, room,
+        own, lists, request, target, loads, now, token_key, hashed, sends_to, counted, room, unread,
     );
     if shadowed {
         count_sides(own, said, held.is_some());

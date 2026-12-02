@@ -323,7 +323,13 @@ async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
     let classic = create_test_pd_router();
     rows(&classic);
     let (_pair, guards) = classic
-        .select_pd_pair_with_admission(UNKNOWN_MODEL_ID, inputs, None, placement::Stated::nothing)
+        .select_pd_pair_with_admission(
+            UNKNOWN_MODEL_ID,
+            inputs,
+            None,
+            placement::Stated::nothing,
+            || None,
+        )
         .await
         .expect("the classic policies pick the pair");
     assert!(!asks_decode_again(&KvConnectorMode::Nixl, &guards.decode));
@@ -332,7 +338,13 @@ async fn an_attempt_asks_again_the_decode_the_engine_placed_and_no_other() {
     let (by_engine, _monitor) = pair_router_under(&stages, DecodePick::AfterPrefill);
     rows(&by_engine);
     let (_pair, guards) = by_engine
-        .select_pd_pair_with_admission(UNKNOWN_MODEL_ID, inputs, None, placement::Stated::nothing)
+        .select_pd_pair_with_admission(
+            UNKNOWN_MODEL_ID,
+            inputs,
+            None,
+            placement::Stated::nothing,
+            || None,
+        )
         .await
         .expect("the engine places the pair");
     assert!(asks_decode_again(&KvConnectorMode::Nixl, &guards.decode));

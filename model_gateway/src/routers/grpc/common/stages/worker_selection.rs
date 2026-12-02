@@ -2685,6 +2685,7 @@ impl WorkerSelectionStage {
                     None => restated(),
                     budget => placement::Stated::of_limit(budget),
                 },
+                None,
             )
         })?;
         Ok((pair.prefill, pair.decode, pair.runtime))
@@ -3072,38 +3073,44 @@ impl WorkerSelectionStage {
             },
         };
         // One ask of the engine for the pair and the items' encoders, with
-        // `rule` in the request's filter's place.
-        let ask = |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
-            let mut encoders = Vec::new();
-            let asked = PlacementInputs {
-                candidate_filter: Some(rule),
-                ..inputs
-            };
-            let pair = placement::pair_and_encoders_by_engine(
-                engine,
-                &self.worker_registry,
-                &self.policy_registry,
-                model_id,
-                &pairs,
-                demand.wire,
-                prefill_capacity,
-                asked,
-                || stated.stated,
-                Some(encode),
-                |placement| encoders.extend_from_slice(placement.encoders.workers()),
-            )?;
-            let counted_under = self.policy_registry.side_policy_name(Side::Encode);
-            let assigned = |(item_index, worker)| {
-                Metrics::record_worker_selection(
-                    metrics_labels::WORKER_ENCODE,
-                    metrics_labels::CONNECTION_GRPC,
+        // `rule` in the request's filter's place. It is laid into the arm at
+        // its first call, so a request the engine places pays for no call of
+        // it. The one lent to the classic lines stays a call.
+        let ask = {
+            #[inline(always)]
+            |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
+                let mut encoders = Vec::new();
+                let asked = PlacementInputs {
+                    candidate_filter: Some(rule),
+                    ..inputs
+                };
+                let pair = placement::pair_and_encoders_by_engine(
+                    engine,
+                    &self.worker_registry,
+                    &self.policy_registry,
                     model_id,
-                    counted_under,
-                );
-                EncodeWorkerAssignment { item_index, worker }
-            };
-            let assignments = encoders.into_iter().enumerate().map(assigned).collect();
-            Ok((assignments, pair.prefill, pair.decode, pair.runtime))
+                    &pairs,
+                    demand.wire,
+                    prefill_capacity,
+                    asked,
+                    || stated.stated,
+                    Some(encode),
+                    |placement| encoders.extend_from_slice(placement.encoders.workers()),
+                    None,
+                )?;
+                let counted_under = self.policy_registry.side_policy_name(Side::Encode);
+                let assigned = |(item_index, worker)| {
+                    Metrics::record_worker_selection(
+                        metrics_labels::WORKER_ENCODE,
+                        metrics_labels::CONNECTION_GRPC,
+                        model_id,
+                        counted_under,
+                    );
+                    EncodeWorkerAssignment { item_index, worker }
+                };
+                let assignments = encoders.into_iter().enumerate().map(assigned).collect();
+                Ok((assignments, pair.prefill, pair.decode, pair.runtime))
+            }
         };
         match ask(&ruled) {
             Ok(placed) => Ok(placed),
@@ -3419,6 +3426,7 @@ impl WorkerSelectionStage {
             // request that carries no item, and of one the engine placed
             // nobody for.
             || stated().stated,
+            None,
         )
         .map_err(EpdSelectionFailure::Placement)?;
         if again.is_some() {
@@ -7958,9 +7966,10 @@ mod tests {
     ///
     /// Where the engine places nobody for two items, the request reads
     /// what one item reads there, and no refusal of its own. The encoder
-    /// is put over its overload thresholds, with no shed option. The
-    /// classic lines use such an encoder, and the engine steers no item to
-    /// it: either request reads the 503 `no_available_workers`. The
+    /// is put over its overload thresholds, with no shed option, beside a
+    /// healthy encoder of another runtime that serves no pair. The classic
+    /// lines use the first, and the engine steers no item past an open
+    /// encoder: either request reads the 503 `no_available_workers`. The
     /// stage's classic lines asked the engine for the pair alone and let
     /// that pair go, which the engine hears as a release of both sides,
     /// and no classic policy is made or asked. A request with no item is
@@ -8024,10 +8033,26 @@ mod tests {
             placed(arm, two);
         }
 
-        // The encoder goes over its thresholds. The classic lines use it
-        // still. The engine places nobody, and the pair it placed alone is
-        // let go.
+        // The encoder goes over its thresholds, beside a healthy encoder of
+        // another runtime that serves no pair of the model. The classic
+        // lines use the first still. The engine lifts the overload veto
+        // only where it left no encoder open: it places nobody, and the
+        // pair it placed alone is let go.
         registry.set_worker_overloaded(&listed[0], true);
+        let serves_no_pair: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8979")
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .label("supports_vision", "true")
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_producer")
+                .label("ec_connector", "ECCPUConnector")
+                .build(),
+        );
+        registry.register(serves_no_pair).unwrap();
         for items in [one, two] {
             placed(&classic, items);
             heard.lock().expect("the stage heard").clear();
@@ -8042,7 +8067,7 @@ mod tests {
                 )
                 .await
                 .err()
-                .expect("the engine steers no item to the encoder");
+                .expect("the engine steers no item past an open encoder");
             assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(
                 error::extract_error_code_from_response(&refusal),
@@ -8502,11 +8527,12 @@ mod tests {
 
     /// With no shed option the classic lines may use an encoder over its
     /// overload thresholds, where no encoder under them serves a pair they
-    /// can place. Under the document a gateway's settings mean, whose
-    /// encode profile lists the overload filter, Grand Central steers no
-    /// item to such an encoder. The healthy encoder is on one connector,
-    /// the encoder over its thresholds on another, and the one ready
-    /// prefill consumes the second.
+    /// can place. Under the document a gateway's settings mean, Grand
+    /// Central's encode pass lifts the overload veto only where it left no
+    /// encoder open. Here the healthy encoder is open, so it steers no item
+    /// to the other. The healthy encoder is on one connector, the encoder
+    /// over its thresholds on another, and the one ready prefill consumes
+    /// the second.
     ///
     /// - The classic lines place the request on that prefill, with the
     ///   encoder over its thresholds. The engine's is refused: 503
@@ -10161,13 +10187,13 @@ mod tests {
     /// Every encoder of the model over its overload thresholds, for a request
     /// that carries an item. Under `--worker-overload-shed` a client reads
     /// one answer whichever places the request, by its status, its code and
-    /// its retry hint: the 503 of a shed. Without it the classic lines send
-    /// the item to one of those encoders. Grand Central steers no item to
-    /// an encoder over its thresholds: it places nobody, and the stage's
-    /// classic lines answer the 503 of no available worker, with a retry
-    /// hint. They ask no classic policy behind the engine's miss.
+    /// its retry hint: the 503 of a shed. Without it both send the item to
+    /// one of those encoders, and each item to the same one: the classic
+    /// lines by their fallback, and Grand Central at its first ask, where
+    /// its encode pass lifts the overload veto that left no encoder open.
+    /// Under the engine no classic policy is asked either way.
     #[tokio::test]
-    async fn encoders_all_over_their_thresholds_are_shed_alike_and_taken_by_classic_alone() {
+    async fn encoders_all_over_their_thresholds_are_shed_alike_and_take_an_item_under_both() {
         let model = "epd-saturated";
         let demand = EpdDemands {
             wire: None,
@@ -10180,6 +10206,9 @@ mod tests {
             partition: CachePartitionDemand::default(),
         };
         let mut shed_answers = Vec::new();
+        // The encoder each of eight items is sent to where nothing sheds:
+        // the classic lines' first, then the engine's.
+        let mut taken = [Vec::new(), Vec::new()];
         for (shed, engine) in [(true, false), (true, true), (false, false), (false, true)] {
             let registry = ec_registry(
                 model,
@@ -10203,53 +10232,58 @@ mod tests {
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
-            let admitted = stage
-                .admit_encode_prefill_decode_workers(
-                    model,
-                    PlacementInputs::default(),
-                    None,
-                    &[vec![1]],
-                    demand,
-                    || pictured(1),
-                )
-                .await;
-            // Behind the engine's miss the classic lines name the answer
-            // and place nobody: no classic policy is asked.
-            if engine {
-                assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
-            }
-            let refusal = match admitted {
-                Ok(((encoders, prefill, decode, _), _ahead)) => {
-                    assert!(!shed && !engine, "placed: shed={shed}, engine={engine}");
-                    assert_eq!(encoders.len(), 1, "one of the two over their thresholds");
-                    assert_eq!(
-                        (prefill.url(), decode.url()),
-                        ("grpc://127.0.0.1:8962", "grpc://127.0.0.1:8963")
-                    );
-                    continue;
+            for item in 0u8..8 {
+                let admitted = stage
+                    .admit_encode_prefill_decode_workers(
+                        model,
+                        PlacementInputs::default(),
+                        None,
+                        &[vec![item]],
+                        demand,
+                        || pictured(1),
+                    )
+                    .await;
+                // The engine places the request itself, or the classic
+                // lines name its shed and place nobody: no classic policy
+                // is asked.
+                if engine {
+                    assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
                 }
-                Err(refusal) => refusal,
-            };
-            assert!(shed || engine, "classic places it where nothing sheds");
-            let answer = (
-                refusal.status(),
-                error::extract_error_code_from_response(&refusal).to_string(),
-                retry_after(&refusal).map(str::to_owned),
-            );
-            let code = if shed {
-                "worker_overload_protection_shed"
-            } else {
-                "no_available_workers"
-            };
-            assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE, "shed={shed}");
-            assert_eq!(answer.1, code, "shed={shed}, engine={engine}");
-            assert!(answer.2.is_some(), "a retry hint under shed={shed}");
-            if shed {
-                shed_answers.push(answer);
+                let refusal = match admitted {
+                    Ok(((encoders, prefill, decode, _), _ahead)) => {
+                        assert!(!shed, "placed: shed={shed}, engine={engine}");
+                        assert_eq!(encoders.len(), 1, "one of the two over their thresholds");
+                        assert_eq!(
+                            (prefill.url(), decode.url()),
+                            ("grpc://127.0.0.1:8962", "grpc://127.0.0.1:8963")
+                        );
+                        taken[usize::from(engine)].push(encoders[0].worker.url().to_owned());
+                        continue;
+                    }
+                    Err(refusal) => refusal,
+                };
+                assert!(shed, "both place it where nothing sheds: engine={engine}");
+                let answer = (
+                    refusal.status(),
+                    error::extract_error_code_from_response(&refusal).to_string(),
+                    retry_after(&refusal).map(str::to_owned),
+                );
+                assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE, "engine={engine}");
+                assert_eq!(
+                    answer.1, "worker_overload_protection_shed",
+                    "engine={engine}"
+                );
+                assert!(answer.2.is_some(), "a retry hint under the shed");
+                if item == 0 {
+                    shed_answers.push(answer);
+                }
             }
         }
         assert_eq!(shed_answers.len(), 2);
         assert_eq!(shed_answers[0], shed_answers[1], "one answer under shed");
+        let [classic, engine] = taken;
+        assert_eq!(classic.len(), 8, "the classic lines place each item");
+        assert_eq!(classic, engine, "each item on one encoder under both");
     }
 
     /// A side of the pair with nobody, for a request that carries an item:
@@ -16540,6 +16574,7 @@ mod tests {
             None,
             inputs,
             Stated::nothing,
+            None,
         );
         let Ok(pair) = pair else {
             panic!("the engine places the pair");

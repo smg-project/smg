@@ -30,7 +30,7 @@
 //!
 //! [`InForce::named`]: crate::engine::in_process::document::InForce::named
 
-use super::{declined, placed_under, PlaceRequest, Unplaced};
+use super::{declined, placed_under, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
         decision::PROFILE_OVERRIDE,
@@ -71,6 +71,15 @@ impl InProcess {
     ///   own profile where both of its sides hold one. The binding's
     ///   canary draws its share of these, as of any request
     ///   [`Self::place`] places.
+    /// - Under a document a binding of which matches by a fact of the
+    ///   request, the binding whose word counts is the one that takes the
+    ///   request: the first in the document's order that names its model
+    ///   and its phase and whose every field holds for it. Where no one
+    ///   binding answers for the request's model, the call finds that
+    ///   binding ahead of the decision, by what a match reads of the
+    ///   request: no request is made for it. It looks only under a
+    ///   document a binding of which says the word: under any other the
+    ///   name is ignored.
     ///
     /// The call reads the document in force once. The name is looked up in
     /// that document, and the request is decided under it. A document put
@@ -128,7 +137,17 @@ impl InProcess {
         }
         let document = self.in_force();
         let engine = document.spec.engine();
-        let binding = engine.binding_position(request.model, request.phase());
+        let binding = match engine.binding_position(request.model, request.phase()) {
+            // No one binding answers for a model whose first binding asks a
+            // fact of the request: the request's own is found by the request.
+            // It is looked up under a document a binding of which says the
+            // word. Under any other the name is ignored, whichever binding
+            // takes the request.
+            None if engine.names_any() && engine.matches_requests() => {
+                self.taker_of(&document, request)?
+            }
+            found => found,
+        };
         let named = match binding.map(|binding| document.named(binding, profile)) {
             Some(Ok(named)) => named,
             Some(Err(_)) => return Err(declined(PROFILE_OVERRIDE)),
@@ -182,5 +201,35 @@ impl InProcess {
             }
             Ok(())
         })
+    }
+
+    /// The place of the binding that takes `request` under `document`, by
+    /// what a binding's match reads of the request
+    /// ([`Engine::binding_position_of`]): the lookup of a request whose
+    /// model's first binding asks a fact of it. Those facts are stated as
+    /// the request's making states them (`Made::matched`), under the
+    /// engine's catch: the view's headers are read off the request here.
+    /// No request is made for the lookup.
+    ///
+    /// The request's decision finds its binding again, under the document
+    /// held for the name. The two findings agree: the two documents differ
+    /// in that one binding's profile alone, and a binding's match reads the
+    /// prompt's size, the tenant, the band and a header of the view, none
+    /// of which a profile makes.
+    ///
+    /// [`Engine::binding_position_of`]: crate::engine::framework::Engine::binding_position_of
+    #[cold]
+    #[inline(never)]
+    fn taker_of(
+        &'static self,
+        document: &InForce,
+        request: &PlaceRequest<'_>,
+    ) -> Result<Option<u32>, Unplaced> {
+        let maker = Made::new(self, request, &[]);
+        let found = self.caught(|| {
+            let (engine, phase) = (document.spec.engine(), request.phase());
+            Ok(engine.binding_position_of(&maker.matched(&document.spec), phase))
+        });
+        found.map_err(Unplaced::Refused)
     }
 }

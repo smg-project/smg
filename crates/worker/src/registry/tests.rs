@@ -1565,8 +1565,8 @@ fn the_model_index_keeps_a_fixed_shard_count() {
     );
 }
 
-/// The per-model retry overrides are scanned on a request path, as the model
-/// index is listed on one, so their map keeps the same fixed shard count.
+/// The per-model retry overrides hold one entry a model, as the model index
+/// does, so their map keeps the same fixed shard count.
 #[test]
 fn the_retry_override_map_keeps_a_fixed_shard_count() {
     use dashmap::Map as _;
@@ -3195,6 +3195,242 @@ fn remove_if_removes_the_worker_only_while_its_condition_holds() {
     );
 }
 
+/// A worker at `url` with no health check.
+fn worker_at(url: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    )
+}
+
+/// Runs `calls` beside a removal of `id`, in the order they take where they
+/// meet: the removal stands under the lock of the id with its worker in
+/// place (`remove_if` reads its condition there), each call reads the id its
+/// URL is bound to and reaches that lock, and the removal goes on with
+/// `take` as the answer of its condition. Returns what the calls returned,
+/// in their order.
+fn calls_beside_a_removal<'a, T: Send + 'a>(
+    registry: &'a WorkerRegistry,
+    id: &WorkerId,
+    take: bool,
+    calls: Vec<Box<dyn FnOnce() -> T + Send + 'a>>,
+) -> Vec<T> {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let lock = Arc::clone(
+        registry
+            .worker_mutation_locks
+            .get(id)
+            .expect("a registered id holds its lock")
+            .value(),
+    );
+    let (reached, parked) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(move || {
+            registry.remove_if(id, |_| {
+                reached.send(()).expect("the case listens");
+                resumed
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the case lets the removal go on");
+                take
+            })
+        });
+        parked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the removal reads its condition");
+        // A registration clones the lock behind its read of the id: one
+        // more reference a call says those reads are done.
+        let held = Arc::strong_count(&lock) + calls.len();
+        let calls: Vec<_> = calls.into_iter().map(|call| scope.spawn(call)).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&lock) < held {
+            assert!(Instant::now() < deadline, "the calls reach the lock");
+            std::thread::yield_now();
+        }
+        resume.send(()).expect("the removal waits");
+        assert_eq!(
+            removal.join().expect("the removal ends").is_some(),
+            take,
+            "the removal takes the worker where its condition holds"
+        );
+        calls
+            .into_iter()
+            .map(|call| call.join().expect("the call ends"))
+            .collect()
+    })
+}
+
+/// [`calls_beside_a_removal`] for one registration of `worker`.
+fn register_beside_a_removal(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    worker: Arc<dyn Worker>,
+    take: bool,
+) -> Option<WorkerId> {
+    calls_beside_a_removal(
+        registry,
+        id,
+        take,
+        vec![Box::new(move || registry.register(worker))
+            as Box<dyn FnOnce() -> Option<WorkerId> + Send + '_>],
+    )
+    .pop()
+    .expect("one call returns one answer")
+}
+
+/// A registration reads the id its URL is bound to before it holds the lock
+/// of that id. Where a removal of the URL ends in between, the registration
+/// binds the URL again, as one that arrives behind the removal does: its
+/// worker stands under a new id and the URL reaches it.
+#[test]
+fn a_registration_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
+    let url = "http://w1:8080";
+    let registry = WorkerRegistry::new();
+    let first = registry
+        .register(worker_at(url))
+        .expect("the first worker registers");
+    let second = worker_at(url);
+
+    let id = register_beside_a_removal(&registry, &first, Arc::clone(&second), true)
+        .expect("the registration lays its worker");
+
+    let reached = registry
+        .get_by_url(url)
+        .expect("the URL reaches the worker");
+    assert!(
+        Arc::ptr_eq(&reached, &second),
+        "the worker the URL reaches is the one registered"
+    );
+    assert_ne!(id, first, "the removed id is not taken again");
+    assert!(
+        registry.register(worker_at(url)).is_none(),
+        "the URL holds a worker: one more registration is refused"
+    );
+    let removed = registry
+        .remove_by_url(url)
+        .expect("a removal by the URL finds the worker");
+    assert!(
+        Arc::ptr_eq(&removed, &second),
+        "the worker removed is the one registered"
+    );
+    assert!(registry.get_all().is_empty(), "no worker is left");
+}
+
+/// The other side: the removal the registration waits behind leaves its
+/// worker (its condition reads false), so the URL is still bound to the id
+/// the registration read. It goes on under that id and is refused, as any
+/// registration of a URL that holds a worker.
+#[test]
+fn a_registration_that_meets_a_removal_that_leaves_its_worker_is_refused() {
+    let url = "http://w1:8080";
+    let registry = WorkerRegistry::new();
+    let standing = worker_at(url);
+    let first = registry
+        .register(Arc::clone(&standing))
+        .expect("the first worker registers");
+
+    assert!(
+        register_beside_a_removal(&registry, &first, worker_at(url), false).is_none(),
+        "the URL holds its worker: the registration is refused"
+    );
+
+    assert_eq!(
+        registry.resolve_url_to_id(url),
+        Some(first),
+        "the URL keeps its id"
+    );
+    let reached = registry
+        .get_by_url(url)
+        .expect("the URL reaches the worker");
+    assert!(
+        Arc::ptr_eq(&reached, &standing),
+        "the worker that stood is the one the URL reaches"
+    );
+    assert_eq!(registry.get_all().len(), 1, "one worker stands");
+}
+
+/// The same meeting through `register_or_replace_clearing_drain`, the upsert
+/// a registration of the URL makes: the worker it hands stands under a new
+/// id and the URL reaches it.
+#[test]
+fn an_upsert_that_meets_a_removal_of_its_url_is_reached_by_that_url() {
+    let url = "http://w1:8080";
+    let registry = WorkerRegistry::new();
+    let first = registry
+        .register(worker_at(url))
+        .expect("the first worker registers");
+    let second = worker_at(url);
+    let handed = Arc::clone(&second);
+
+    let ids = calls_beside_a_removal(
+        &registry,
+        &first,
+        true,
+        vec![
+            Box::new(|| registry.register_or_replace_clearing_drain(handed))
+                as Box<dyn FnOnce() -> WorkerId + Send + '_>,
+        ],
+    );
+
+    let reached = registry
+        .get_by_url(url)
+        .expect("the URL reaches the worker");
+    assert!(
+        Arc::ptr_eq(&reached, &second),
+        "the worker the URL reaches is the one handed"
+    );
+    assert_ne!(ids[0], first, "the removed id is not taken again");
+    assert_eq!(registry.get_all().len(), 1, "one worker stands");
+}
+
+/// Two registrations wait behind one removal of their URL. The first to go
+/// on binds the URL to a new id; the other then finds the URL bound to an id
+/// it did not read and starts over as well, so one of them is accepted and
+/// its worker is the one the URL reaches. The second reads the new binding
+/// only where it wakes behind the first: the usual order, not a certain
+/// one, so the case runs it 20 times.
+#[test]
+fn of_two_registrations_that_meet_a_removal_of_their_url_one_is_accepted() {
+    let url = "http://w1:8080";
+    for round in 0..20 {
+        let registry = WorkerRegistry::new();
+        let first = registry
+            .register(worker_at(url))
+            .expect("the first worker registers");
+        let (one, other) = (worker_at(url), worker_at(url));
+
+        let ids = calls_beside_a_removal(
+            &registry,
+            &first,
+            true,
+            vec![
+                Box::new(|| registry.register(one))
+                    as Box<dyn FnOnce() -> Option<WorkerId> + Send + '_>,
+                Box::new(|| registry.register(other)),
+            ],
+        );
+
+        assert_eq!(
+            ids.iter().flatten().count(),
+            1,
+            "round {round}: one registration is accepted"
+        );
+        let standing = registry.get_all();
+        assert_eq!(standing.len(), 1, "round {round}: one worker stands");
+        let reached = registry.get_by_url(url).expect("the URL reaches a worker");
+        assert!(
+            Arc::ptr_eq(&reached, &standing[0]),
+            "round {round}: the worker that stands is the one the URL reaches"
+        );
+    }
+}
+
 /// A call that names a worker already removed keeps no lock for it: only the
 /// removal that found the worker drops its entry, so a later one would stay.
 #[test]
@@ -3883,9 +4119,107 @@ fn a_hosts_own_retry_config_stands_until_an_override_enters() {
     );
 }
 
+/// The answer whether any retry override still allows a retry is read from a
+/// count the writes of the overrides keep. Behind every kind of write (a
+/// host's own on an empty and on a held entry, the last worker of a model
+/// that leaves, a settled override that enters, is replaced and leaves) the
+/// count is the number of entries a walk of the map finds that allow one,
+/// and the answer follows it on both sides.
+#[test]
+fn the_retry_allowance_count_follows_every_write_of_the_overrides() {
+    use std::sync::atomic::Ordering;
+
+    let registry = WorkerRegistry::new();
+    let answers = |step: &str, expected: bool| {
+        let walked = registry
+            .model_retry_configs
+            .iter()
+            .filter(|entry| entry.value().config.max_retries > 1)
+            .count();
+        assert_eq!(
+            registry.retry_overrides_allowing.load(Ordering::Relaxed),
+            walked,
+            "the count against the walk, {step}"
+        );
+        assert_eq!(walked > 0, expected, "the walk of the map, {step}");
+        assert_eq!(
+            registry.any_model_retry_override_enables_retries(),
+            expected,
+            "the answer, {step}"
+        );
+    };
+    let host_write = |max_retries: u32, enabled: bool| {
+        registry.set_model_retry_config(
+            "held",
+            RetryConfig {
+                max_retries,
+                ..RetryConfig::default()
+            },
+            enabled,
+        );
+    };
+    answers("no override stored", false);
+
+    // A host's own write: on an empty entry, then over the entry it holds.
+    host_write(3, true);
+    answers("a host's write that allows retries", true);
+    host_write(3, false);
+    answers("a host's write that turns them off", false);
+    host_write(4, true);
+    answers("a host's write that allows them again", true);
+
+    // The write goes with the last worker of its model.
+    let last = registry
+        .register(worker_without_override("http://a:8080", "held"))
+        .unwrap();
+    answers("a worker without an override under the host's write", true);
+    assert!(registry.remove(&last).is_some());
+    answers("the last worker of the model left", false);
+
+    // A settled override: it enters, a newer one that turns retries off
+    // replaces it, and it stands again when the newer worker leaves.
+    let overriding = registry
+        .register(worker_overriding_retries("http://b:8080", "settled", 8))
+        .unwrap();
+    answers("a worker with an override enters", true);
+    let newer = registry
+        .register(worker_overriding(
+            "http://c:8080",
+            "settled",
+            crate::worker::ResilienceUpdate {
+                disable_retry: Some(true),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    answers("a newer override turns retries off", false);
+    assert!(registry.remove(&newer).is_some());
+    answers("the older override stands again", true);
+
+    // It leaves with its worker while the model keeps a worker without one.
+    registry
+        .register(worker_without_override("http://d:8080", "settled"))
+        .unwrap();
+    assert!(registry.remove(&overriding).is_some());
+    answers("the override left, its model stays", false);
+
+    // Two models allow retries: the answer holds until the second is gone.
+    host_write(3, true);
+    let second = registry
+        .register(worker_overriding_retries("http://e:8080", "settled", 8))
+        .unwrap();
+    answers("two models allow retries", true);
+    assert!(registry.remove(&second).is_some());
+    answers("one of two models still allows retries", true);
+    host_write(3, false);
+    answers("no model allows retries", false);
+}
+
 /// Registrations, replacements and removals of one model's workers from
 /// several threads, beside a worker that keeps entering and leaving, end on
 /// the override of the newest worker that stands, however they interleave.
+/// The count of overrides that allow a retry ends on that one entry, and at
+/// zero once those workers left.
 #[test]
 fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3941,6 +4275,17 @@ fn side_by_side_changes_of_a_models_workers_end_on_the_newest_override() {
         .find_map(|member| member.metadata().spec.resilience.max_retries);
     assert!(newest.is_some());
     assert_eq!(retries_of(&registry, "model"), newest);
+
+    // The count followed every one of those writes: the one model holds the
+    // one override that allows a retry, and none is left behind its workers.
+    assert_eq!(registry.retry_overrides_allowing.load(Ordering::Relaxed), 1);
+    assert!(registry.any_model_retry_override_enables_retries());
+    for (id, _) in registry.get_all_with_ids() {
+        assert!(registry.remove(&id).is_some());
+    }
+    assert!(registry.model_retry_configs.is_empty());
+    assert_eq!(registry.retry_overrides_allowing.load(Ordering::Relaxed), 0);
+    assert!(!registry.any_model_retry_override_enables_retries());
 }
 
 /// The state a peer publishes for its worker of `model` at `url` whose spec
@@ -4045,4 +4390,441 @@ fn a_carried_rebuild_of_an_import_gives_its_model_no_settings() {
     let id = registry.register_or_replace(worker_overriding_retries(url, "model", 3));
     assert_eq!(registry.origin_of(&id), Some(WorkerOrigin::Local));
     assert_eq!(retries_of(&registry, "model"), Some(3));
+}
+
+/// A worker at `url` with no health check.
+fn plain_worker(url: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    )
+}
+
+/// Upserts `worker` over `first`, the worker of its URL, in the order where
+/// the upsert finds that URL taken and then free: its registration is
+/// refused, a removal of `first` ends, the URL reads free, and `meanwhile`
+/// runs before the upsert goes on. Returns the id the upsert returned.
+fn upsert_over_a_removal(
+    registry: &WorkerRegistry,
+    first: &WorkerId,
+    worker: Arc<dyn Worker>,
+    meanwhile: impl FnOnce(),
+) -> WorkerId {
+    upsert_over_a_removal_by(
+        registry,
+        first,
+        || registry.register_or_replace(worker),
+        meanwhile,
+    )
+}
+
+/// [`upsert_over_a_removal`] for either form of the upsert: `upsert` is the
+/// call that hands the worker in.
+fn upsert_over_a_removal_by(
+    registry: &WorkerRegistry,
+    first: &WorkerId,
+    upsert: impl FnOnce() -> WorkerId + Send,
+    meanwhile: impl FnOnce(),
+) -> WorkerId {
+    use std::{sync::mpsc, time::Duration};
+
+    let pause = || {
+        let (reached, at_pause) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        registry
+            .transition_test_hooks
+            .lock()
+            .upsert_pauses
+            .push_back((reached, resumed));
+        (at_pause, resume)
+    };
+    let (refused, url_free) = (pause(), pause());
+    std::thread::scope(|scope| {
+        let upsert = scope.spawn(upsert);
+        refused
+            .0
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the registration is refused");
+        registry
+            .remove(first)
+            .expect("the removal takes the first worker");
+        refused.1.send(()).expect("the upsert waits");
+        url_free
+            .0
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the upsert reads its URL free");
+        meanwhile();
+        url_free.1.send(()).expect("the upsert waits");
+        upsert.join().expect("the upsert ends")
+    })
+}
+
+#[test]
+fn an_upsert_whose_url_was_freed_keeps_a_registration_made_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+
+    let id = upsert_over_a_removal(&registry, &first, Arc::clone(&upserted), || {
+        registry
+            .register(plain_worker(url))
+            .expect("the URL is free for a registration");
+    });
+
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+    let reached = registry.get_by_url(url).expect("the URL reaches a worker");
+    assert!(
+        Arc::ptr_eq(&reached, &upserted),
+        "the upsert replaced the worker registered meanwhile"
+    );
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    registry
+        .remove_by_url(url)
+        .expect("the URL leads to its worker");
+    assert!(
+        registry.is_empty(),
+        "a removal of the URL leaves no worker behind"
+    );
+}
+
+#[test]
+fn an_upsert_whose_url_was_freed_keeps_a_reservation_made_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+
+    let mut reserved = None;
+    let id = upsert_over_a_removal(&registry, &first, plain_worker(url), || {
+        reserved = Some(registry.reserve_id_for_url(url));
+    });
+
+    assert_eq!(
+        reserved.as_ref(),
+        Some(&id),
+        "the worker stands under the id reserved for its URL"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+#[test]
+fn an_upsert_whose_url_was_freed_registers_where_nothing_took_the_url_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+
+    let id = upsert_over_a_removal(&registry, &first, Arc::clone(&upserted), || {});
+
+    assert_ne!(id, first, "the removed id is not taken again");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// The status of a worker upserted over a removal of its URL where,
+/// meanwhile, another worker registered there and was marked `Draining`.
+/// The upsert that starts over keeps its form, so the replacement it ends
+/// in clears that mark for `register_or_replace_clearing_drain` alone.
+fn status_of_an_upsert_over_a_drain_marked_meanwhile(clearing_drain: bool) -> WorkerStatus {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    upsert_over_a_removal_by(
+        &registry,
+        &first,
+        || {
+            if clearing_drain {
+                registry.register_or_replace_clearing_drain(handed)
+            } else {
+                registry.register_or_replace(handed)
+            }
+        },
+        || {
+            let second = registry
+                .register(plain_worker(url))
+                .expect("the URL is free for a registration");
+            registry
+                .transition_status(&second, WorkerStatus::Draining)
+                .expect("the worker registered meanwhile is marked");
+        },
+    );
+
+    let reached = registry.get_by_url(url).expect("the URL reaches a worker");
+    assert!(
+        Arc::ptr_eq(&reached, &upserted),
+        "the upsert replaced the worker registered meanwhile"
+    );
+    reached.status()
+}
+
+#[test]
+fn a_clearing_upsert_whose_url_was_freed_clears_a_drain_marked_meanwhile() {
+    assert_eq!(
+        status_of_an_upsert_over_a_drain_marked_meanwhile(true),
+        WorkerStatus::Pending
+    );
+}
+
+#[test]
+fn a_plain_upsert_whose_url_was_freed_keeps_a_drain_marked_meanwhile() {
+    assert_eq!(
+        status_of_an_upsert_over_a_drain_marked_meanwhile(false),
+        WorkerStatus::Draining
+    );
+}
+
+/// Runs `upsert` with one pause laid for each of `steps`: at the n-th pause
+/// the upsert reaches, the n-th step runs before the upsert goes on.
+fn upsert_through_pauses<'a>(
+    registry: &WorkerRegistry,
+    upsert: impl FnOnce() -> WorkerId + Send,
+    steps: Vec<Box<dyn FnOnce() + 'a>>,
+) -> WorkerId {
+    use std::{sync::mpsc, time::Duration};
+
+    let pauses: Vec<_> = steps
+        .iter()
+        .map(|_| {
+            let (reached, at_pause) = mpsc::channel();
+            let (resume, resumed) = mpsc::channel();
+            registry
+                .transition_test_hooks
+                .lock()
+                .upsert_pauses
+                .push_back((reached, resumed));
+            (at_pause, resume)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let upsert = scope.spawn(upsert);
+        for ((at_pause, resume), step) in pauses.into_iter().zip(steps) {
+            at_pause
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the upsert reaches its pause");
+            step();
+            resume.send(()).expect("the upsert waits");
+        }
+        upsert.join().expect("the upsert ends")
+    })
+}
+
+/// The removal of the worker ends behind the upsert's read of the binding:
+/// the replacement finds no worker under the id it read.
+#[test]
+fn an_upsert_behind_a_failed_replacement_registers_where_its_worker_was_removed() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![
+            Box::new(|| {}) as Box<dyn FnOnce() + '_>,
+            Box::new(|| {
+                registry
+                    .remove(&first)
+                    .expect("the removal takes the first worker");
+            }),
+        ],
+    );
+
+    assert_ne!(id, first, "the removed id is not returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// Behind the refused registration the worker is removed and its URL is
+/// reserved: the upsert reads the reserved id, under which no worker stands.
+#[test]
+fn an_upsert_behind_a_failed_replacement_takes_a_reservation_made_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let mut reserved = None;
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![Box::new(|| {
+            registry
+                .remove(&first)
+                .expect("the removal takes the first worker");
+            reserved = Some(registry.reserve_id_for_url(url));
+        }) as Box<dyn FnOnce() + '_>],
+    );
+
+    assert_eq!(reserved.as_ref(), Some(&id), "the reserved id is returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// A replacement refused with a worker standing under the id (its URL is
+/// another one) would be refused again: the upsert returns that id and ends.
+#[test]
+fn an_upsert_behind_a_failed_replacement_keeps_the_id_where_a_worker_stands() {
+    let registry = WorkerRegistry::new();
+    let standing = plain_worker("http://other:8080");
+    let id = registry
+        .register(Arc::clone(&standing))
+        .expect("the standing worker registers");
+    let url = "http://worker:8080";
+    registry.url_to_id.insert(url.to_string(), id.clone());
+
+    let returned = registry.register_or_replace(plain_worker(url));
+
+    assert_eq!(returned, id, "the id the URL is bound to is returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &standing)),
+        "the standing worker is not replaced"
+    );
+    assert_eq!(registry.len(), 1, "no worker is added");
+}
+
+/// Behind the refused replacement a worker of the same URL enters under the
+/// id the upsert read (the owner of the reservation registers): the upsert
+/// starts over and replaces it, so the worker handed in is not dropped.
+#[test]
+fn an_upsert_behind_a_failed_replacement_replaces_a_worker_that_entered_meanwhile() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let mut reserved = None;
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![
+            // Behind the refused registration: the worker leaves and its URL
+            // is reserved.
+            Box::new(|| {
+                registry
+                    .remove(&first)
+                    .expect("the removal takes the first worker");
+                reserved = Some(registry.reserve_id_for_url(url));
+            }) as Box<dyn FnOnce() + '_>,
+            // Before the replacement under the reserved id.
+            Box::new(|| {}),
+            // Behind the refused replacement: the owner of the reservation
+            // registers its worker under the reserved id.
+            Box::new(|| {
+                registry
+                    .register(plain_worker(url))
+                    .expect("the owner of the reservation registers");
+            }),
+        ],
+    );
+
+    assert_eq!(reserved.as_ref(), Some(&id), "the reserved id is returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+/// Each start over takes one more removal by another caller: a second worker
+/// that entered at the URL leaves before the second replacement, and the
+/// upsert registers in its third round.
+#[test]
+fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let first = registry
+        .register(plain_worker(url))
+        .expect("the first worker registers");
+    let upserted = plain_worker(url);
+    let handed = Arc::clone(&upserted);
+
+    let second = std::cell::OnceCell::new();
+    let id = upsert_through_pauses(
+        &registry,
+        || registry.register_or_replace(handed),
+        vec![
+            // Round one, behind the refused registration.
+            Box::new(|| {}) as Box<dyn FnOnce() + '_>,
+            // Round one, before the replacement: the first worker leaves and
+            // a second one enters at the URL.
+            Box::new(|| {
+                registry
+                    .remove(&first)
+                    .expect("the removal takes the first worker");
+                let entered = registry
+                    .register(plain_worker(url))
+                    .expect("the second worker registers");
+                assert!(second.set(entered).is_ok(), "the second worker enters once");
+            }),
+            // Round one, behind the refused replacement.
+            Box::new(|| {}),
+            // Round two, behind the refused registration.
+            Box::new(|| {}),
+            // Round two, before the replacement: the second worker leaves.
+            Box::new(|| {
+                let entered = second.get().expect("the second worker entered");
+                registry
+                    .remove(entered)
+                    .expect("the removal takes the second worker");
+            }),
+        ],
+    );
+
+    let second = second.into_inner().expect("the second worker entered");
+    assert_ne!(id, first, "the first removed id is not returned");
+    assert_ne!(id, second, "the second removed id is not returned");
+    assert!(
+        registry
+            .get(&id)
+            .is_some_and(|worker| Arc::ptr_eq(&worker, &upserted)),
+        "the returned id names the upserted worker"
+    );
+    assert_eq!(registry.len(), 1, "one worker stands at the URL");
 }

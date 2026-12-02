@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -29,8 +29,8 @@ use crate::{
             lists::PublishedList,
             membership::tests::{handed, id, registry, remove},
             single::tests::{
-                decided, hearing_spec_at, hearing_stages, keyed_by_block, keyed_cache_aware, pool,
-                request, Asks, Heard, MODEL,
+                decided, hearing_spec_at, hearing_stages, keyed_by_block, keyed_cache_aware,
+                lending, pool, request, Asks, Heard, MODEL,
             },
             task::tests::stock,
             InProcess, LendsLists, WorkerLists,
@@ -39,7 +39,7 @@ use crate::{
         view::{Candidate, RequestFacts, WorkerId},
     },
     policies::random::Random,
-    stages::{registry::StageRegistry, Lifecycle},
+    stages::{registry::StageRegistry, Lifecycle, DEFAULT_MEAN_PREFILL_TOKENS},
     store::{GatewayId, StaleGeneration},
     tracking::{
         lease::{EventKind, EventSet, Membership},
@@ -301,6 +301,87 @@ fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     }
 }
 
+/// The `cache_aware` preset under the generation `number`, with its tree
+/// index. Where `credits`, its `prefix-affinity` writes the uncached
+/// credit: beside a hash index that word is not in this build.
+fn cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = number;
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = credits.then_some(true);
+        }
+    }
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The tokens the document in force counts as sent to the worker `to`
+/// names.
+fn tokens_sent_to(engine: &InProcess, to: &Target) -> u64 {
+    let row = Candidate {
+        id: to.id,
+        dp_rank: to.dp_rank,
+        ..Candidate::default()
+    };
+    let credit = &engine.standing_spec().engine().sent_credits[0];
+    credit.read(&RequestFacts::default(), &row).tokens
+}
+
+/// A later document that writes the uncached credit counts a send to a
+/// holder at what is left to prefill, from the call on. The standing
+/// document's one count counts every send whole, and its engine tells it
+/// a dispatch in line. The later document's count credits a send's
+/// remainder, so its engine asks what the pick's worker holds of the
+/// prompt, by the decision's own statement. A prompt sent again to the
+/// worker that holds all of it then counts the mean prefill of the
+/// profile's `least-load`, where it counted the whole prompt. The host
+/// lends its token tree, and each request names its entry there: the
+/// tree's match names the holder, and the pick states the match.
+#[test]
+fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_worker_holds() {
+    const PROMPT: u32 = 4_096;
+    let (engine, _tree) = lending(cache_aware_under(1, false));
+    engine.set_registry(handed(&registry(2)));
+    let members = PublishedList::new(pool(2));
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let send = |seed: u64| {
+        let mut asked = request();
+        asked.facts.seed = seed;
+        asked.facts.prompt_tokens = PROMPT;
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks {
+            key: Some(&tokens),
+            ..Asks::of(asked, Some(&members))
+        };
+        let now = Instant::now();
+        let decided = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now);
+        let mut guard = decided.expect("a decision");
+        let sent_to = guard.take(0).expect("the first target");
+        guard.dispatched(now);
+        sent_to
+    };
+    // The prompt's first send is a miss and its second names the holder:
+    // both count whole under the standing document.
+    let holder = send(0);
+    assert_eq!(tokens_sent_to(&engine, &holder), u64::from(PROMPT));
+    assert_eq!(send(1).id, holder.id, "the prompt goes back to its worker");
+    assert_eq!(tokens_sent_to(&engine, &holder), 2 * u64::from(PROMPT));
+
+    let applied = engine.apply(cache_aware_under(2, true));
+    applied.expect("a number above the standing one");
+    let stood = tokens_sent_to(&engine, &holder);
+    assert_eq!(send(2).id, holder.id, "the prompt goes back to its worker");
+    assert_eq!(
+        tokens_sent_to(&engine, &holder) - stood,
+        u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
+        "the holder of the whole prompt is sent the mean prefill"
+    );
+}
+
 /// The stock document `least_load` under the generation `number`, with a
 /// second profile `late` of the same stages bound to a model no case asks
 /// for. `limits` are the milliseconds a send counts for under the stock
@@ -400,6 +481,43 @@ fn a_handle_shows_the_document_it_was_asked_under() {
     applied.expect("a number above the standing one");
     assert_eq!((first.generation(), copy.generation()), (1, 1));
     assert_eq!(engine.spec().generation(), 2);
+}
+
+/// The `random` preset under the generation `number`, pairing by
+/// `pairing` and keeping every `sample`th decision.
+fn worded(number: u64, pairing: Pairing, sample: u32) -> AppliedSpec {
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    document.generation = number;
+    document.plans.pd_pair.pairing = pairing;
+    document.explain.sample = sample;
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The two words of the document in force that a host reads by one load:
+/// the engine's doors answer the document it was made with, then each
+/// document an apply puts in force, as that document's own handle says
+/// them. A refused apply turns neither word.
+#[test]
+fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force() {
+    let said = |engine: &InProcess| (engine.pairing(), engine.keeps_sample());
+    let engine = InProcess::new(worded(1, Pairing::Strict, 0));
+    assert_eq!(said(&engine), (Pairing::Strict, false), "as it was made");
+    let turns = [
+        (2, Pairing::Off, 1),
+        (3, Pairing::Lenient, 0),
+        (4, Pairing::Strict, 7),
+    ];
+    for (number, pairing, sample) in turns {
+        let applied = engine.apply(worded(number, pairing, sample));
+        applied.expect("a number above the standing one");
+        assert_eq!(said(&engine), (pairing, sample != 0), "document {number}");
+        let standing = engine.spec();
+        let handle = (standing.pairing(), standing.engine().explain_sample() != 0);
+        assert_eq!(said(&engine), handle, "as the document's handle says them");
+    }
+    let refused = engine.apply(worded(4, Pairing::Off, 0));
+    assert!(refused.is_err(), "a number not above the standing one");
+    assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
 }
 
 /// A word of a lease issued under a document that was replaced since is

@@ -49,6 +49,7 @@ mod affinity;
 mod demand;
 mod lifecycle;
 mod no_key;
+mod no_key_ruled;
 mod no_ring_key;
 mod retry;
 mod selection;
@@ -1462,7 +1463,12 @@ pub(crate) fn hashed_document(kv: Option<(f32, f32)>) -> PolicySpec {
 /// The engine of `document` over a host that lends its placement map, and
 /// the host's map.
 pub(crate) fn lending_under(document: &PolicySpec) -> (InProcess, Arc<PlacementMap>) {
-    let spec = AppliedSpec::validate(document).expect("the document validates");
+    lending_map_of(AppliedSpec::validate(document).expect("the document validates"))
+}
+
+/// [`lending_under`] for a case that validated its document over stages of
+/// its own.
+pub(crate) fn lending_map_of(spec: AppliedSpec) -> (InProcess, Arc<PlacementMap>) {
     let engine = InProcess::new(spec);
     let map = Arc::new(PlacementMap::default());
     engine

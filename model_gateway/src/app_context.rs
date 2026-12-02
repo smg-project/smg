@@ -14,10 +14,7 @@ use smg_data_connector::{
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::service::{
-    client::{apply_pushes, Link},
-    worker_follower::LinkKeeper,
-};
+use smg_grand_central::service::worker_follower::LinkKeeper;
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
@@ -39,13 +36,9 @@ use smg_worker::{
     workflow::WorkflowHost,
 };
 use tokio::sync::broadcast::error::RecvError;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use tokio::{sync::oneshot, task::JoinHandle};
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, info};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::policies::UnderController;
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, ParserChoice, RouterConfig},
@@ -117,49 +110,29 @@ impl std::error::Error for AppContextBuildError {}
 
 /// A gateway's side of its controller, where the gateway is under one: the
 /// Grand Central crate's keeper of the gateway's one link, whose task
-/// follows the controller's worker list on that link's channel, and the
-/// reader of the policy specs the controller pushes over it
-/// ([`AppContextBuilder::read_pushed_specs`]). The crate's client builds on
-/// Linux and macOS (the manifest says why). On any other target no such
-/// thing exists, and the validator refuses a controller's address there.
+/// follows the controller's worker list on that link's channel, and which
+/// keeps the reader of the policy specs the controller pushes over it
+/// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
+/// without a wait. The crate's client builds on Linux and macOS (the
+/// manifest says why). On any other target no such thing exists, and the
+/// validator refuses a controller's address there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct ListFollower(parking_lot::Mutex<Option<Following>>);
-
-/// What a [`ListFollower`] holds until it is stopped. Dropped unstopped,
-/// with the follower, each part ends without a wait.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct Following {
-    /// The one session this gateway holds with its controller, kept
-    /// dialed, with the watch of the worker list on its channel. The
-    /// keeper's task ends where it is dropped.
-    keeper: LinkKeeper,
-    /// Ends the reader of the pushed specs where it is dropped.
-    reader: oneshot::Sender<()>,
-    /// Ends once the reader's thread has ended.
-    read: JoinHandle<()>,
-}
+pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ListFollower {
-    /// Ends the gateway's side of its controller and waits for it: the
-    /// reader of the pushed specs first, on its blocking thread, then the
-    /// keeper's task. The link's last clone goes with them, so the session
-    /// ends here, and the controller reads its end. The start's exit calls
-    /// this behind the drain: the worker list is followed while the
-    /// requests in flight end. A second call finds nothing to stop.
+    /// Ends the gateway's side of its controller and waits for it
+    /// ([`LinkKeeper::stop`]): the cell the gateway's requests ask through
+    /// is emptied first, then the reader of the pushed specs ends, on its
+    /// blocking thread, then the keeper's task. The link's last clone goes
+    /// with them, so the session ends here, and the controller reads its
+    /// end. The start's exit calls this behind the drain: the worker list
+    /// is followed while the requests in flight end. A second call finds
+    /// nothing to stop.
     pub(crate) async fn stop(&self) {
-        let Some(following) = self.0.lock().take() else {
+        let Some(keeper) = self.0.lock().take() else {
             return;
         };
-        let Following {
-            keeper,
-            reader,
-            read,
-        } = following;
-        drop(reader);
-        if let Err(error) = read.await {
-            tracing::warn!(%error, "Grand Central: the reader of the controller's policy specs did not end clean");
-        }
         keeper.stop().await;
     }
 
@@ -168,10 +141,8 @@ impl ListFollower {
     /// readiness waits for. A follower that left its controller answers no,
     /// as one that went with its context does: the gateway is stopping.
     pub(crate) fn has_first_snapshot(&self) -> bool {
-        let following = self.0.lock();
-        following
-            .as_ref()
-            .is_some_and(|following| following.keeper.has_first_snapshot())
+        let keeper = self.0.lock();
+        keeper.as_ref().is_some_and(LinkKeeper::has_first_snapshot)
     }
 }
 
@@ -1446,10 +1417,24 @@ impl AppContextBuilder {
     /// writes the controller's worker list into this process's own
     /// registry, through the crate's holder of worker objects over that
     /// registry. Each object is handed this context's connector, as a
-    /// worker this gateway registers is. The engine decides over that list
-    /// as over one this gateway registered, and under the spec the
-    /// controller pushes over the link ([`Self::read_pushed_specs`], with
-    /// `stages`, the table the start was handed, or the stock one).
+    /// worker this gateway registers is, and its card the gateway's model
+    /// aliases. The engine decides over that list as over one this gateway
+    /// registered, and under the spec the controller pushes over the link.
+    ///
+    /// An object that dials over HTTP takes its client from a cache made
+    /// here of this gateway's settings, as a worker this gateway registers
+    /// takes one of the gateway's own cache. That cache holds no client
+    /// certificate ([`RouterConfig::followed_worker_http_client_settings`]),
+    /// and no object is handed the gateway's key for its workers.
+    ///
+    /// The keeper reads those pushes too ([`LinkKeeper::read_pushes`]),
+    /// over `stages`, the table the start was handed, or the stock one, and
+    /// the header names this gateway denies a spec's view. A spec its pass
+    /// takes is put in force on the gateway's own engine, under that
+    /// engine's next number ([`PolicyRegistry::put_pushed`]), and the
+    /// controller is answered. A refused one is answered in the pass's
+    /// words, and the spec in force stays. Until the first push the gateway
+    /// decides under the spec its own flags mean.
     ///
     /// The keeper dials for the life of the context, and waits and dials
     /// again while the controller is away: the start waits for no list. The
@@ -1490,8 +1475,16 @@ impl AppContextBuilder {
                 .policy_registry
                 .as_ref()
                 .ok_or_else(|| unset("policy_registry"))?;
+            // The gateway's own names for models reach each followed worker's
+            // card, as its registration settings reach a registered one's.
+            // A followed worker that dials over HTTP takes its client from a
+            // cache of this gateway's settings, less its client certificate.
             let objects = Objects::new(Arc::clone(registry))
-                .with_connector(Arc::clone(&self.engine_connector));
+                .with_connector(Arc::clone(&self.engine_connector))
+                .with_model_aliases(config.model_aliases.clone())
+                .with_http_clients(Arc::new(WorkerHttpClientCache::new(
+                    config.followed_worker_http_client_settings(),
+                )));
             let objects = Arc::new(objects);
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             info!(
@@ -1499,99 +1492,26 @@ impl AppContextBuilder {
             );
             let settings = WorkerFollowerSettings::of(address.clone(), None, name);
             let store = Arc::new(MemoryStore::new());
-            let keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
+            let engine = policies.engine().ok_or(
+                "Grand Central must be started before the reader of its controller's specs",
+            )?;
+            let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
             // A pushed spec is checked over a table the gateway's maker
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
             let denied = config.denied_view_headers().map(str::to_owned);
-            let link = keeper.link().clone();
-            // The registry's cell: a request's ask of the controller goes
-            // through the link, and names each worker by the holder's record.
-            policies.set_controller(UnderController {
-                link: link.clone(),
-                objects,
+            // The registry's cell is the keeper's: a request's ask of the
+            // controller goes through the link, and names each worker by
+            // the holder's record. The keeper empties it where it stops.
+            policies.set_controller(keeper.under_controller(objects));
+            let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
+            keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
+                policies.put_pushed(engine, &workers, document, spec)
             });
-            let (reader, read) = Self::read_pushed_specs(link, policies, registry, stages, denied)?;
-            let following = Following {
-                keeper,
-                reader,
-                read,
-            };
-            let follower = ListFollower(parking_lot::Mutex::new(Some(following)));
+            let follower = ListFollower(parking_lot::Mutex::new(Some(keeper)));
             self.worker_follower = Some(Arc::new(follower));
         }
         Ok(self)
-    }
-
-    /// Starts the reader of the policy specs this gateway's controller
-    /// pushes over `link`, and answers what ends it and what waits for its
-    /// end: the reader runs until that sender is dropped, or the runtime
-    /// ends, and the task that is answered ends once the reader's thread
-    /// has.
-    ///
-    /// Each push takes the Grand Central crate's own pass (`apply_pushes`)
-    /// over `stages`, the table the start checked its own spec over, and
-    /// `denied`, the header names this gateway denies a spec's view. A spec
-    /// the pass takes is put in force on the gateway's own engine, under
-    /// that engine's next number ([`PolicyRegistry::put_pushed`]), and the
-    /// controller is answered. A refused one is answered in the pass's
-    /// words, and the spec in force stays. Until the first push the gateway
-    /// decides under the spec its own flags mean.
-    ///
-    /// A pass validates for tens of milliseconds, so the reader is polled on
-    /// a blocking thread of the runtime and no request thread waits for it.
-    /// A blocking thread cannot be aborted, and a runtime's end waits for
-    /// each one. So the reader is raced there against a signal that fires
-    /// where the answered sender is dropped, and where the runtime drops
-    /// the task that holds the signal's other end. A reader that ends by
-    /// itself says so in one error line and is not started again: the spec
-    /// in force then stays for the life of the context.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn read_pushed_specs(
-        link: Link,
-        policies: &Arc<PolicyRegistry>,
-        workers: &Arc<WorkerRegistry>,
-        stages: StageRegistry,
-        denied: [String; 1],
-    ) -> Result<(oneshot::Sender<()>, JoinHandle<()>), String> {
-        let engine = policies
-            .engine()
-            .ok_or("Grand Central must be started before the reader of its controller's specs")?;
-        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
-            format!(
-                "Grand Central: the reader of a controller's specs needs a Tokio runtime: {error}"
-            )
-        })?;
-        let (policies, workers) = (Arc::clone(policies), Arc::clone(workers));
-        let (stop, stopped) = oneshot::channel::<()>();
-        let (alive, gone) = oneshot::channel::<()>();
-        let polling = runtime.clone();
-        let mut reader = runtime.spawn_blocking(move || {
-            let denied = denied.each_ref().map(String::as_str);
-            let put = |document, spec| policies.put_pushed(engine, &workers, document, spec);
-            let pushes = apply_pushes(&link, engine, &stages, &denied, put);
-            polling.block_on(async {
-                tokio::select! {
-                    () = pushes => {}
-                    _ = gone => {}
-                }
-            });
-        });
-        let read = runtime.spawn(async move {
-            tokio::select! {
-                // The owner's word, or its drop: the reader's thread is
-                // told, and this task ends once that thread has.
-                _ = stopped => {
-                    drop(alive);
-                    let _ = reader.await;
-                }
-                end = &mut reader => tracing::error!(
-                    ?end,
-                    "Grand Central: the reader of the controller's policy specs ended; the spec in force stays"
-                ),
-            }
-        });
-        Ok((stop, read))
     }
 
     /// Grand Central's start for a context a test builds by hand, field
@@ -2242,27 +2162,47 @@ mod tests {
     }
 
     /// Under Grand Central a `cache_aware` policy with a selection
-    /// temperature, or with an overlap decay, starts its engine and places
-    /// its requests. The settings write each on the stage that reads a
-    /// prompt's holders. That stage draws among them, and decays each by
-    /// its backlog: a conversation's next turns go back to the one worker
-    /// its first turn was sent to, which is drawn among nobody and stands
-    /// at its own floor.
+    /// temperature, with an overlap decay, or with an accounting time
+    /// starts its engine and places its requests. The settings write each
+    /// on the stage that reads a prompt's holders. That stage draws among
+    /// them, and decays each by its backlog: a conversation's next turns
+    /// go back to the one worker its first turn was sent to, which is
+    /// drawn among nobody and stands at its own floor. No worker of the
+    /// case reports a cache event, so the accounting time reads nothing.
     ///
     /// The classic policy draws among the holders of a prefix the same way
     /// (`model_gateway/src/policies/cost/default.rs`, `AffinityGroupPicker`)
     /// and decays them so (`model_gateway/src/policies/cache_aware.rs`,
-    /// `apply_overlap_decay`).
+    /// `apply_overlap_decay`). It books a dispatch for its accounting time
+    /// beside its index of cache events alone (`resolve_selection`).
     #[tokio::test]
-    async fn the_start_under_a_temperature_or_a_decay_runs_its_engine_and_places_requests() {
-        for decay in [false, true] {
-            a_start_places_a_conversation(decay).await;
+    async fn the_start_under_a_temperature_a_decay_or_an_accounting_time_places_requests() {
+        for setting in [
+            "selection_temperature",
+            "overlap_decay",
+            "selection_accounting_ttl_ms",
+        ] {
+            a_start_places_a_conversation(setting).await;
         }
     }
 
-    /// One start of the case above: under an overlap decay where `decay`,
-    /// else under a selection temperature.
-    async fn a_start_places_a_conversation(decay: bool) {
+    /// Under Grand Central a `cache_aware` policy with the uncached credit
+    /// starts its engine and places its requests. The settings write it on
+    /// the stage that reads a prompt's holders: a send to a worker that
+    /// holds the request's head then counts the prompt left to prefill. A
+    /// conversation's next turns go back to the worker its first turn was
+    /// sent to.
+    ///
+    /// The classic policy books that remainder for the holder it picks
+    /// (`model_gateway/src/policies/cache_aware.rs`,
+    /// `select_final_from_affinity`).
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_places_requests() {
+        a_start_places_a_conversation("balance_uncached_credit").await;
+    }
+
+    /// One start of the two cases above, under the setting named.
+    async fn a_start_places_a_conversation(setting: &str) {
         use openai_protocol::worker::RuntimeType;
 
         use crate::routers::common::{
@@ -2274,13 +2214,16 @@ mod tests {
         if let PolicyConfig::CacheAware {
             selection_temperature,
             overlap_decay,
+            selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut policy
         {
-            if decay {
-                *overlap_decay = 0.5;
-            } else {
-                *selection_temperature = 0.05;
+            match setting {
+                "selection_temperature" => *selection_temperature = 0.05,
+                "overlap_decay" => *overlap_decay = 0.5,
+                "balance_uncached_credit" => *balance_uncached_credit = true,
+                _ => *selection_accounting_ttl_ms = 200,
             }
         }
         let mut config = config_with_policy(policy);
@@ -2828,14 +2771,15 @@ mod tests {
         assert!(matches!(step(&supplied), Ok(Some(_))));
         assert!(!logs.contain(LINE), "a step of the start said it");
         // A setting the check refuses: the settings translate, and the start
-        // ends by the refusal alone.
+        // ends by the refusal alone. The uncached credit beside a hash index
+        // is not in this build.
         let mut refused = hashed.clone();
         if let PolicyConfig::CacheAware {
-            selection_accounting_ttl_ms,
+            balance_uncached_credit,
             ..
         } = &mut refused.policy
         {
-            *selection_accounting_ttl_ms = 200;
+            *balance_uncached_credit = true;
         }
         assert!(
             refused.policy_document_in_force().is_ok(),
@@ -2843,7 +2787,7 @@ mod tests {
         );
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses an accounting time"
+            "the check refuses the uncached credit beside a hash index"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 
@@ -3471,22 +3415,14 @@ pub(crate) mod testing {
             store::MemoryStore,
             worker_host::Objects,
         };
-        use tokio::sync::oneshot;
 
-        use crate::{
-            app_context::{Following, ListFollower},
-            routers::common::snapshot::ModelWorkerSnapshot,
-        };
+        use crate::{app_context::ListFollower, routers::common::snapshot::ModelWorkerSnapshot};
 
         impl ListFollower {
             /// A follower that keeps the link and reads no pushed spec,
             /// started as the crate's worker follower is: for a case that
             /// follows a controller's list over a bare registry, where no
             /// engine stands to put a spec in force on.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the stand-in for the reader's task ends at once"
-            )]
             pub(crate) fn start(
                 settings: WorkerFollowerSettings,
                 store: Arc<MemoryStore>,
@@ -3494,14 +3430,7 @@ pub(crate) mod testing {
                 after_event: impl Fn() + Send + Sync + 'static,
             ) -> Self {
                 let keeper = LinkKeeper::start(settings, store, objects, after_event);
-                let (reader, _) = oneshot::channel();
-                let read = tokio::spawn(async {});
-                let following = Following {
-                    keeper,
-                    reader,
-                    read,
-                };
-                Self(parking_lot::Mutex::new(Some(following)))
+                Self(parking_lot::Mutex::new(Some(keeper)))
             }
         }
     }

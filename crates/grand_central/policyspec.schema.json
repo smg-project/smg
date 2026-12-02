@@ -756,7 +756,7 @@
           ]
         },
         "accounting_ttl_ms": {
-          "description": "How long an optimistic dispatch booking lives before the engine\nreports it, in milliseconds (default 0, off).",
+          "description": "How long a request the profile sent names its worker as a holder\nof the request's prefix before the engine reports the blocks, in\nmilliseconds (default 0, off). Read under `source: merged` and a\ntree index, for a model whose index of cache events holds a block.",
           "type": [
             "integer",
             "null"
@@ -830,7 +830,7 @@
           "minimum": 0
         },
         "uncached_credit": {
-          "description": "Credit a hit with its uncached remainder only (default false).",
+          "description": "Count a send to a worker that holds the request's head at the\nprompt it has left to prefill (default false). The profile's tally\nof sends counts the send's tokens less the tokens its decision says\nthe worker holds, never under the mean prefill of the profile's\n`least-load` and never over the whole prompt. A decode's send, a\nsend that states no size and a send whose decision states no\nholding count whole.",
           "type": [
             "boolean",
             "null"

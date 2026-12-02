@@ -650,3 +650,105 @@ fn test_find_frame_boundary_earliest_wins() {
 fn test_find_frame_boundary_empty() {
     assert_eq!(find_frame_boundary(b""), None);
 }
+
+/// The search written the plain way, from the head of the bytes every time.
+fn boundary_from_the_head(buf: &[u8]) -> Option<(usize, usize)> {
+    let eol = |at: usize| match buf.get(at) {
+        Some(b'\r') if buf.get(at + 1) == Some(&b'\n') => 2,
+        Some(b'\r' | b'\n') => 1,
+        _ => 0,
+    };
+    let mut at = 0;
+    while at < buf.len() {
+        let first = eol(at);
+        if first == 0 {
+            at += 1;
+            continue;
+        }
+        let second = eol(at + first);
+        if second > 0 {
+            return Some((at, first + second));
+        }
+        at += first;
+    }
+    None
+}
+
+/// Every string of up to seven bytes over a letter, CR and LF, cut into chunks
+/// in every possible way: at each chunk a search resumed where the last one
+/// stopped answers as a search from the head of the same bytes.
+#[test]
+fn a_resumed_search_answers_as_a_search_from_the_head() {
+    let mut layouts: Vec<Vec<u8>> = vec![Vec::new()];
+    for _ in 0..7 {
+        layouts = layouts
+            .iter()
+            .flat_map(|head| {
+                (*b"a\r\n").map(|byte| {
+                    let mut next = head.clone();
+                    next.push(byte);
+                    next
+                })
+            })
+            .collect();
+        for bytes in &layouts {
+            // Bit `k` of `cuts` set: a chunk ends behind byte `k`.
+            for cuts in 0..1u32 << (bytes.len() - 1) {
+                let mut from = 0;
+                for end in 1..=bytes.len() {
+                    if end < bytes.len() && (cuts >> (end - 1)) & 1 == 0 {
+                        continue;
+                    }
+                    let fed = &bytes[..end];
+                    let expected = boundary_from_the_head(fed);
+                    assert_eq!(find_frame_boundary(fed), expected, "{fed:?} from the head");
+                    let resumed = find_frame_boundary_from(fed, from);
+                    assert_eq!(resumed.ok(), expected, "{fed:?} cut {cuts:b} from {from}");
+                    match resumed {
+                        // The decoder consumes the frame; its next search starts at zero.
+                        Ok(_) => break,
+                        Err(resume) => from = resume,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A frame that arrives in many chunks is searched once. Behind an unfinished
+/// frame the next search starts at its end, or at an end-of-line sequence that
+/// reaches its end; a consumed frame and `compact` keep that place right.
+#[test]
+fn an_unfinished_frame_is_not_searched_from_its_head_again() {
+    let mut dec = SseDecoder::new();
+    dec.push(b"data: one\n\ndata: {\"partial\":\"").unwrap();
+    assert_eq!(dec.next_frame().unwrap().unwrap().data, "one");
+    assert!(dec.next_frame().is_none());
+    assert_eq!(dec.searched, dec.buffered_len());
+    dec.compact();
+    assert_eq!(dec.searched, dec.buffered_len());
+
+    for _ in 0..100 {
+        dec.push(&[b'a'; 64]).unwrap();
+        assert!(dec.next_frame().is_none());
+        assert_eq!(dec.searched, dec.buffered_len());
+    }
+
+    // A trailing CR may still become CRLF, and a second end of line may follow.
+    dec.push(b"\"}\r").unwrap();
+    assert!(dec.next_frame().is_none());
+    assert_eq!(dec.searched, dec.buffered_len() - 1);
+    dec.push(b"\n").unwrap();
+    assert!(dec.next_frame().is_none());
+    assert_eq!(dec.searched, dec.buffered_len() - 2);
+
+    dec.push(b"\r\ndata: two\n").unwrap();
+    let frame = dec.next_frame().unwrap().unwrap();
+    assert_eq!(frame.data.len(), "{\"partial\":\"\"}".len() + 100 * 64);
+    assert!(dec.next_frame().is_none());
+    assert_eq!(dec.searched, dec.buffered_len() - 1);
+    dec.push(b"\n").unwrap();
+    assert_eq!(dec.next_frame().unwrap().unwrap().data, "two");
+    assert_eq!(dec.searched, 0);
+    assert!(dec.flush().is_none());
+}

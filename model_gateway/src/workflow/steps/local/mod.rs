@@ -1,5 +1,4 @@
 mod check_local_worker;
-mod ensure_harmony_encoding;
 mod find_worker_to_update;
 mod forget_cache_events;
 mod rediscover_labels;
@@ -17,7 +16,6 @@ mod zmq_labels;
 use std::{sync::Arc, time::Duration};
 
 pub(crate) use check_local_worker::{CheckLocalWorkerStep, CHECK_LOCAL_WORKER_STEP};
-pub use ensure_harmony_encoding::EnsureHarmonyEncodingStep;
 pub use find_worker_to_update::FindWorkerToUpdateStep;
 use openai_protocol::worker::WorkerUpdateRequest;
 pub use rediscover_labels::RediscoverLabelsStep;

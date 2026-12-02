@@ -632,7 +632,9 @@ impl fmt::Debug for EventSet {
     }
 }
 
-#[cfg(feature = "controller")]
+// The lifecycle's words as the protocol spells them: the gateway's client
+// writes them, and so does the plugin host's view of a controller.
+#[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) mod wire;
 
 #[cfg(test)]
