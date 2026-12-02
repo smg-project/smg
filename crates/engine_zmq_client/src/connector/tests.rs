@@ -570,6 +570,30 @@ async fn a_load_signal_hears_of_a_submit_before_its_admission() {
     );
 }
 
+/// An engine lost with a request in flight is told to a load reader at
+/// once, though nobody reads the failed request's stream: the silence count
+/// and the prefill backlog end with the registry.
+#[tokio::test]
+async fn a_load_signal_hears_of_a_lost_engine_with_its_stream_unread() {
+    let (client, mut engine, _ns) = connect().await;
+    let signal = LoadSignal::default();
+    client.signal_loads(signal.clone());
+    let _unread = client.submit(request_for("req-lost", 0)).await.unwrap();
+    assert!(matches!(
+        engine.recv().await.unwrap(),
+        EngineInbound::Add(_)
+    ));
+    assert!(client.output_silence().is_some());
+    assert!(client.prefill_pending_tokens() > 0);
+    let seen = signal.version();
+    drop(engine);
+    tokio::time::timeout(TIMEOUT, signal.changed(seen))
+        .await
+        .expect("the loss is told");
+    assert_eq!(client.output_silence(), None, "nothing is in flight now");
+    assert_eq!(client.prefill_pending_tokens(), 0);
+}
+
 #[tokio::test]
 async fn unpinned_requests_prefer_the_least_loaded_engine() {
     let (client, mut engines, _ns) = connect_ranks(2, false).await;

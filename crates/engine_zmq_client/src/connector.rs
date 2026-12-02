@@ -811,6 +811,17 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
+    /// The engine is gone: fail every in-flight request and pending utility
+    /// call with `error`, closing the registry, forget the ranks' in-flight
+    /// sets, and tell the load signal (the silence count and the prefill
+    /// backlog went with them), whether or not anyone reads the failed
+    /// streams.
+    fn fail_in_flight(&self, error: Arc<Error>) {
+        self.registry.lock().fail_all(error);
+        self.routing.lock().inflight.clear();
+        self.loads_moved();
+    }
+
     /// Retire in-flight request ids from a rank. Idempotent: an id already
     /// retired by a racing path is simply absent.
     ///
@@ -1473,8 +1484,7 @@ impl<P: EngineProtocol> Client<P> {
                             ?engine_id,
                             "an engine of this link disconnected while the handshake admitted it"
                         );
-                        writer_inner.registry.lock().fail_all(Arc::new(Error::EngineCoreDead));
-                        writer_inner.routing.lock().inflight.clear();
+                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
                     while let Some(event) = input_events.next().await {
@@ -1495,8 +1505,7 @@ impl<P: EngineProtocol> Client<P> {
                             continue;
                         }
                         warn!(?peer, "engine input transport disconnected after queue admission");
-                        writer_inner.registry.lock().fail_all(Arc::new(Error::EngineCoreDead));
-                        writer_inner.routing.lock().inflight.clear();
+                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
                     // Monitor closure alone does not prove engine death.
@@ -2283,6 +2292,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
              {window:?}); treating engine as dead"
         );
         registry.fail_all(Arc::new(Error::EngineCoreDead));
+        drop(registry);
+        self.inner.loads_moved();
         Verdict::Dead
     }
 
@@ -2294,11 +2305,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
         });
     }
 
-    /// Fail every in-flight request and pending utility call with `error`,
-    /// closing the registry, and forget the ranks' in-flight sets.
+    /// Fail every in-flight request and pending utility call with `error`
+    /// ([`ClientInner::fail_in_flight`]).
     fn fail_all(&self, error: Error) {
-        self.inner.registry.lock().fail_all(Arc::new(error));
-        self.inner.routing.lock().inflight.clear();
+        self.inner.fail_in_flight(Arc::new(error));
     }
 }
 
@@ -2406,11 +2416,7 @@ async fn run_input_writer<P: EngineProtocol>(
                     "local zeromq admission stalled for the whole death window; \
                      treating engine as dead"
                 );
-                inner
-                    .registry
-                    .lock()
-                    .fail_all(Arc::new(Error::EngineCoreDead));
-                inner.routing.lock().inflight.clear();
+                inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                 if let Some(done) = frame.done {
                     let _ = done.send(Err(Error::EngineCoreDead));
                 }
@@ -2443,8 +2449,7 @@ async fn run_input_writer<P: EngineProtocol>(
                         // The socket to the engine is gone, and with it the way
                         // to stop the requests it holds: fail what is in flight,
                         // as the output side does on a transport failure.
-                        inner.registry.lock().fail_all(Arc::new(error));
-                        inner.routing.lock().inflight.clear();
+                        inner.fail_in_flight(Arc::new(error));
                         return;
                     }
                 }
