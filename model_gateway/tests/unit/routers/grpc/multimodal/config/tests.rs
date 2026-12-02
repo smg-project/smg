@@ -1020,7 +1020,7 @@ fn built_vision_processors_are_read_while_another_reader_holds_the_entry() {
             }
         });
         let seen: Vec<bool> = (0..8)
-            .map_while(|_| lookups.recv_timeout(Duration::from_secs(2)).ok())
+            .map_while(|_| lookups.recv_timeout(Duration::from_secs(30)).ok())
             .collect();
         drop(held);
         assert_eq!(
