@@ -4790,7 +4790,7 @@ fn all_declared_tools(
 /// declarations for each reference, and the one read compares its last
 /// references the same way: a few names are cheaper to compare than to look
 /// up in a set.
-const SEARCHED_ALLOWED_REFERENCES: usize = 16;
+pub(crate) const SEARCHED_ALLOWED_REFERENCES: usize = 16;
 
 /// The first function reference of `allowed` that none of `declared` names.
 /// One walk reads each declared name once, against the references still
@@ -4798,7 +4798,7 @@ const SEARCHED_ALLOWED_REFERENCES: usize = 16;
 /// are left, one by one for the last of them, as a search for each reference
 /// would compare them. The walk ends with the last reference found, so a
 /// list with no function reference reads no declared name.
-fn first_undeclared_function<'a>(
+pub(crate) fn first_undeclared_function<'a>(
     allowed: &'a [ToolReference],
     mut declared: impl Iterator<Item = &'a str>,
 ) -> Option<&'a str> {

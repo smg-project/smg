@@ -1042,8 +1042,33 @@ fn validate_tool_choice(
     if !has_tools {
         return Ok(());
     }
-    let declared = |name: &str| {
-        effective_tools().any(|tool| tool.tool_type == "function" && tool.function.name == name)
+    // The names of the function tools the model will see, in their order.
+    let function_names = || {
+        effective_tools()
+            .filter(|tool| tool.tool_type == "function")
+            .map(|tool| {
+                #[cfg(test)]
+                count_declared_name_read();
+                tool.function.name.as_str()
+            })
+    };
+    let declared = |name: &str| function_names().any(|declared| declared == name);
+    let not_declared = |name: &str| {
+        invalid_at(
+            "tool_choice.tools",
+            "tool_choice_tool_not_found",
+            format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
+        )
+    };
+    let no_function = |tool_ref: &ToolReference| {
+        invalid_at(
+            "tool_choice.tools",
+            "tool_choice_invalid_tool_type",
+            format!(
+                "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
+                tool_ref.identifier()
+            ),
+        )
     };
     match tool_choice {
         ToolChoice::Function { function, .. } if !declared(&function.name) => Err(invalid_at(
@@ -1064,24 +1089,48 @@ fn validate_tool_choice(
             ))
         }
         // The Chat Completions API takes function tools only in an allowed-tools choice.
+        // A long list reads the declared names once for all its entries. Its entries
+        // are refused in the order a search for each refuses them: only the entries
+        // ahead of the first that is no function tool can be refused as undeclared.
+        ToolChoice::AllowedTools { tools, .. } if tools.len() > crate::responses::SEARCHED_ALLOWED_REFERENCES => {
+            let ahead = tools
+                .iter()
+                .take_while(|tool_ref| matches!(tool_ref, ToolReference::Function { .. }))
+                .count();
+            let (functions, rest) = tools.split_at(ahead);
+            match (crate::responses::first_undeclared_function(functions, function_names()), rest.first()) {
+                (Some(name), _) => Err(not_declared(name)),
+                (None, Some(tool_ref)) => Err(no_function(tool_ref)),
+                (None, None) => Ok(()),
+            }
+        }
         ToolChoice::AllowedTools { tools, .. } => tools.iter().try_for_each(|tool_ref| match tool_ref {
-            ToolReference::Function { name } if !declared(name) => Err(invalid_at(
-                "tool_choice.tools",
-                "tool_choice_tool_not_found",
-                format!("Invalid value for 'tool_choice.allowed_tools.tools': tool '{name}' not found in 'tools'."),
-            )),
+            ToolReference::Function { name } if !declared(name) => Err(not_declared(name)),
             ToolReference::Function { .. } => Ok(()),
-            _ => Err(invalid_at(
-                "tool_choice.tools",
-                "tool_choice_invalid_tool_type",
-                format!(
-                    "Invalid value for 'tool_choice.allowed_tools.tools': Chat Completion API only supports function tools, got '{}'.",
-                    tool_ref.identifier()
-                ),
-            )),
+            _ => Err(no_function(tool_ref)),
         }),
         ToolChoice::Function { .. } | ToolChoice::Value(_) => Ok(()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The declared tool names this thread read to answer a tool choice: the
+    /// work a unit test counts, with the harness running each test on a
+    /// thread of its own.
+    static DECLARED_NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one declared tool name read on this thread.
+#[cfg(test)]
+fn count_declared_name_read() {
+    DECLARED_NAMES_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The declared tool names this thread read to answer a tool choice so far.
+#[cfg(test)]
+fn declared_names_read() -> u64 {
+    DECLARED_NAMES_READ.with(std::cell::Cell::get)
 }
 
 impl ChatCompletionRequest {
@@ -3040,6 +3089,106 @@ mod tool_choice_tests {
                 "{tool_choice}"
             );
         }
+    }
+
+    fn functions(count: usize) -> Value {
+        (0..count)
+            .map(|at| json!({"type": "function", "function": {"name": format!("f{at}"), "parameters": {"type": "object"}}}))
+            .collect()
+    }
+
+    /// The code an allowed list of 20 entries over 20 declared functions is
+    /// refused with: its entry at `missing` names no declared function and its
+    /// entry at `other` is no function tool (20 leaves either out).
+    fn long_list_verdict(missing: usize, other: usize) -> Option<String> {
+        let tools: Vec<Value> = (0..20)
+            .map(|at| match at {
+                _ if at == other => json!({"type": "mcp", "server_label": "docs"}),
+                _ if at == missing => json!({"type": "function", "name": "absent"}),
+                _ => json!({"type": "function", "name": format!("f{at}")}),
+            })
+            .collect();
+        verdict(
+            functions(20),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
+        )
+    }
+
+    /// The declared names one check reads for an allowed list of `entries`
+    /// entries over as many declared functions.
+    fn names_read_for_a_list_of(entries: usize) -> u64 {
+        let listed: Vec<Value> = (0..entries)
+            .map(|at| json!({"type": "function", "name": format!("f{at}")}))
+            .collect();
+        let req = request(
+            functions(entries),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": listed}),
+        );
+        let choice = req.tool_choice.as_ref().expect("a tool choice");
+        let before = super::declared_names_read();
+        assert!(validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice).is_ok());
+        super::declared_names_read() - before
+    }
+
+    #[test]
+    fn a_long_allowed_list_reads_each_declared_tool_once() {
+        let read = names_read_for_a_list_of(64);
+        assert_eq!(
+            read, 64,
+            "{read} declared tools read for a list of 64 entries over 64 tools"
+        );
+    }
+
+    #[test]
+    fn a_list_of_sixteen_entries_is_searched_and_one_of_seventeen_is_walked() {
+        // A search reads the declared names up to the one it looks for: 1 to 16.
+        assert_eq!(names_read_for_a_list_of(16), 136);
+        let read = names_read_for_a_list_of(17);
+        assert_eq!(
+            read, 17,
+            "{read} declared tools read for a list of 17 entries over 17 tools"
+        );
+    }
+
+    #[test]
+    fn a_long_allowed_list_names_its_first_entry_of_another_type() {
+        let tools: Vec<Value> = (0..20)
+            .map(|at| match at {
+                5 => json!({"type": "mcp", "server_label": "docs"}),
+                12 => json!({"type": "mcp", "server_label": "wiki"}),
+                _ => json!({"type": "function", "name": format!("f{at}")}),
+            })
+            .collect();
+        let req = request(
+            functions(20),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools}),
+        );
+        let choice = req.tool_choice.as_ref().expect("a tool choice");
+        let refused = validate_tool_choice(&req, ProviderProfile::for_model(&req.model), choice)
+            .expect_err("an entry that is no function tool");
+        let message = refused.message.as_deref().unwrap_or_default();
+        assert!(message.contains("got 'mcp:docs'"), "{message}");
+    }
+
+    #[test]
+    fn a_long_allowed_list_refuses_the_entry_a_search_refuses_first() {
+        assert_eq!(long_list_verdict(20, 20), None);
+        assert_eq!(
+            long_list_verdict(7, 20).as_deref(),
+            Some("tool_choice_tool_not_found")
+        );
+        assert_eq!(
+            long_list_verdict(3, 10).as_deref(),
+            Some("tool_choice_tool_not_found")
+        );
+        assert_eq!(
+            long_list_verdict(10, 3).as_deref(),
+            Some("tool_choice_invalid_tool_type")
+        );
+        assert_eq!(
+            long_list_verdict(20, 19).as_deref(),
+            Some("tool_choice_invalid_tool_type")
+        );
     }
 }
 
