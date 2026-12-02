@@ -77,17 +77,34 @@ pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     }
 }
 
-/// Try HTTP health check (2xx response required).
+/// Try HTTP health check (2xx response required). It sends no API key: a
+/// registration that holds the worker's key sends it on its own probes.
 pub async fn try_http_reachable(
     url: &str,
     timeout_secs: u64,
     client: &Client,
 ) -> Result<(), String> {
-    let health_url = http_health_url(url)?;
+    http_reachable_with(url, timeout_secs, client, None).await
+}
 
-    client
-        .get(&health_url)
-        .timeout(Duration::from_secs(timeout_secs))
+/// [`try_http_reachable`] with the worker's API key, where its registration
+/// states one. The key is sent as a bearer token, as on every later request
+/// to the worker, so an engine whose health route asks for the key answers
+/// the check. The error names the status and no part of the request.
+pub(super) async fn http_reachable_with(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let health_url = http_health_url(url)?;
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut request = client.get(&health_url).timeout(timeout);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
