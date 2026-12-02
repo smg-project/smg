@@ -128,6 +128,11 @@
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
 //! `0`, the default, sends no key.
 //!
+//! `--override true` turns the sticky routing-key override on, so a request
+//! with a key is placed by the override's rule under every policy that does
+//! not read the key itself. `false`, the default, builds each path as
+//! before.
+//!
 //! `--prompts N` gives each request one of `N` prompts in turn, each of
 //! 1,024 tokens: the first 32 are the same in every prompt, as a chat
 //! template's head is, and the rest are the prompt's own. `1`, the default,
@@ -337,6 +342,8 @@ struct Cell {
     ruled: bool,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
+    /// The sticky routing-key override is on.
+    sticky: bool,
     /// The prompts the requests carry in turn.
     prompts: usize,
     /// The requests hold their prompt as text and no token ids.
@@ -386,6 +393,7 @@ fn cell() -> Cell {
         doubted: false,
         ruled: false,
         keys: 0,
+        sticky: false,
         prompts: 1,
         text: false,
         publish_ms: 0,
@@ -431,6 +439,7 @@ fn cell() -> Cell {
             "--doubted" => cell.doubted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
+            "--override" => cell.sticky = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
             "--publish-ms" => cell.publish_ms = value.parse().unwrap(),
@@ -1080,6 +1089,7 @@ fn build(cell: &Cell) -> Built {
         policy: policy_config(&cell.policy, cell),
         ..RouterConfig::default()
     };
+    config.routing_key_override.enabled = cell.sticky;
     assert!(
         !cell.encode_side || (cell.pair && cell.path == "engine"),
         "an encode side is planned for a pair cell on the engine's path"
@@ -1124,7 +1134,13 @@ fn build(cell: &Cell) -> Built {
     }
     let policies = match cell.path.as_str() {
         "classic" => {
-            let policies = PolicyRegistry::new(policy_config(&cell.policy, cell));
+            let policies = if cell.sticky {
+                // The registry a gateway builds with the override on.
+                let sticky = config.routing_key_override.clone();
+                PolicyRegistry::with_override(policy_config(&cell.policy, cell), sticky)
+            } else {
+                PolicyRegistry::new(policy_config(&cell.policy, cell))
+            };
             if cell.pair || cell.encode {
                 set_pair_sides(&policies, &config);
             }
@@ -1546,6 +1562,10 @@ fn main() {
         let untimed = ahead + warm + CALLER_WARM * cell.models.max(1) as u64 * cell.callers as u64;
         let by_controller = controller_placed(&recorder.render());
         println!("controller_placed={by_controller} of={}", untimed + total);
+    }
+    if cell.sticky {
+        // The override where the cell turns it on, on a line of its own too.
+        println!("override=true");
     }
     println!(
         "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",

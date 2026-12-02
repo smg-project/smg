@@ -235,6 +235,7 @@ fn placed(
         worker,
         decode,
         |_| Default::default(),
+        |_| (),
     )
     .expect("a placement")
     .kept()

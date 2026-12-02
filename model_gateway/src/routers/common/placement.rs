@@ -31,7 +31,7 @@ use smg_grand_central::{
         BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
-    tracking::{Placement, PlacementSide},
+    tracking::{KeyRead, Placement, PlacementSide},
 };
 use smg_worker::{
     health::overload::{
@@ -713,6 +713,37 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     }
 }
 
+/// Counts the source of a routing key as the gateway's own sticky override
+/// counts it (`smg_routing_key_source_total`): once for a side whose
+/// placement states one ([`Placement::key_read`]). That override counts a
+/// key where it enters its selection over a policy that does not place by
+/// the key itself. The engine's answer states the same of a side: its
+/// sessions rule read the key as an override of the side's own picker. A
+/// side that states none counts nothing, and neither does a request the
+/// engine refused: no answer states its key. Nor does a request a
+/// controller placed: its answer carries no word of a rule's read.
+///
+/// The test stands in line, one compare a side. The writer stands out of
+/// line ([`count_key_source`]): a request with no key holds none of it.
+#[inline]
+fn count_key_read(read: KeyRead) {
+    if read != KeyRead::NONE {
+        count_key_source(read);
+    }
+}
+
+/// [`count_key_read`] of a side that states a source, under the series' two
+/// values: `header`, and `rid` for the request's own id.
+#[inline(never)]
+fn count_key_source(read: KeyRead) {
+    let source = match read {
+        KeyRead::HEADER => "header",
+        KeyRead::REQUEST_ID => "rid",
+        _ => return,
+    };
+    Metrics::record_routing_key_source(source);
+}
+
 /// Grand Central's answer for a single request over `lent`, the
 /// request's list with its cell: what `inputs` state of the request
 /// is handed as the engine reads it ([`place_request`]), with `ring`, the
@@ -886,6 +917,9 @@ fn placed_of<const COUNTED: bool>(
     if stated.of != 0 && stated.source != OverlapSource::Map {
         observe_match_ratio(stated.blocks, stated.of);
     }
+    // The sticky override's count of the key's source, by what the answer
+    // states of the request's one side. A controller's states none.
+    count_key_read(placement.key_read()[0]);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
     // A placement is moved whole only where the engine is owed the request's
@@ -3212,16 +3246,20 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 // prefill: the placement's own word, read ahead of the
                 // split.
                 let again = placement.decode_chosen();
+                // What the answer states of each side's routing key, read
+                // ahead of the split as well.
+                let keys = placement.key_read();
                 (
                     labels,
                     share,
                     again,
+                    keys,
                     PlacedPair::by_engine(placement, stated),
                 )
             })
         },
     );
-    let (labels, (blocks, of), again, pair) = match placed {
+    let (labels, (blocks, of), again, keys, pair) = match placed {
         Ok(placed) => placed,
         Err(Unplaced::PrefillsFull) => {
             return Err(fail(
@@ -3302,6 +3340,12 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         decode = %pair.decode.redacted_url(),
         "Grand Central placed a PD pair"
     );
+    // The sticky override's count of the key's source, by what the engine's
+    // answer states of each side of the pair it placed, once a side. A
+    // decode decided again behind its prefill ([`decode_again`]) counts
+    // nothing more.
+    count_key_read(keys[0]);
+    count_key_read(keys[1]);
     Ok(pair)
 }
 
@@ -4039,6 +4083,10 @@ pub(crate) fn retain_decodes_with_a_room(
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/vetoed_sides.rs"]
 mod vetoed_sides;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/key_source.rs"]
+mod key_source;
 
 #[cfg(test)]
 pub(crate) mod tests {

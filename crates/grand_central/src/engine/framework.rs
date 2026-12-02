@@ -5997,6 +5997,10 @@ pub struct Engine {
     /// Per profile, what its stages ask of a decision beyond the profile's
     /// own run ([`Marks`]).
     marks: Vec<Marks>,
+    /// Whether a sessions rule of some binding can stand over a picker that
+    /// picks by itself ([`Self::a_rule_overrides`]): said once at the build.
+    #[cfg(feature = "in-process")]
+    rule_overrides: bool,
     /// Per profile, how its scorers place a request by its heads on a lent
     /// ring ([`HeadPlaces`]).
     head_places: Vec<HeadPlaces>,
@@ -7816,6 +7820,13 @@ impl Engine {
         let mut some_stand = [false; 2];
         #[cfg(feature = "in-process")]
         let mut every_pair = true;
+        // A sessions rule is an override where it stands over a picker that
+        // picks by itself. One word for the document: some binding states a
+        // rule, and some profile's picker does not leave its placement to
+        // one, whichever binding or canary runs that profile.
+        #[cfg(feature = "in-process")]
+        let rule_overrides = bindings.iter().any(|binding| binding.sessions.is_some())
+            && marks.iter().any(|marks| !marks.by_assignment());
         let bindings = bindings
             .into_iter()
             .map(|binding| {
@@ -7967,6 +7978,8 @@ impl Engine {
             sessions,
             assignment: AssignmentStages::default(),
             marks,
+            #[cfg(feature = "in-process")]
+            rule_overrides,
             head_places,
             profile_needs,
             named_by,
@@ -9183,6 +9196,28 @@ impl Engine {
     /// the request is decided.
     pub fn binding(&self, model: &str, phase: Phase) -> Option<&Binding> {
         self.entry(model, phase).map(|entry| &entry.binding)
+    }
+
+    /// Whether the picker of the profile at `position` leaves the placement
+    /// to its binding's sessions rule ([`Picker::by_assignment`]): the mark
+    /// the engine kept of the profile where it was built, read at no
+    /// decision. `false` where the engine holds no profile there.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn placed_by_rule(&self, position: u16) -> bool {
+        let marks = self.marks.get(usize::from(position));
+        marks.is_some_and(|marks| marks.by_assignment())
+    }
+
+    /// Whether a sessions rule of this engine can stand over a picker that
+    /// picks by itself, as an override of it: some binding states a rule,
+    /// and some profile's picker does not leave its placement to one
+    /// ([`Self::placed_by_rule`]). One word of the build for the whole
+    /// document, whichever binding or canary runs such a profile. `false`
+    /// says that no decision of this engine is a rule's override of a
+    /// picker.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn a_rule_overrides(&self) -> bool {
+        self.rule_overrides
     }
 
     /// The first binding that matches, beside what the build derived from

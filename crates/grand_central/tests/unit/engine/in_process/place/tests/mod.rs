@@ -9,6 +9,7 @@ mod drawn;
 mod encode;
 mod first_ask;
 mod kept_names;
+mod key_read;
 mod lent_ring;
 mod lent_ring_shadows;
 mod no_hash_cell;

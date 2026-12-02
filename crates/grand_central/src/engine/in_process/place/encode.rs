@@ -65,7 +65,7 @@ use std::{
 
 use super::{
     pair::{self, decode_label, sides},
-    raise, ready, walk, Call, Made, PlaceRequest, Unplaced,
+    raise, ready, states_key_read, walk, Call, Made, PlaceRequest, Unplaced,
 };
 use crate::{
     engine::{
@@ -166,6 +166,12 @@ fn asked<'a, const RULE: bool>(
         // An encode decision is whole: no place answers it.
         raise(engine.object, panic, decided.ok(), Ok((None, dated.get())));
     }
+    // The word on the request's key is stated where the walk makes the
+    // placement's guard, off the maker's own cell ([`states_key_read`]).
+    // The cell is borrowed here, ahead of the call's list of misses: the
+    // maker borrows that list.
+    let from = &made.key_from;
+    let states = |guard: &mut _| states_key_read(engine, request, guard, from);
     let (decided, later) = decided.map_err(Unplaced::Refused)?;
     let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
     // What the decision was answered on the encoders it asked of.
@@ -201,16 +207,25 @@ fn asked<'a, const RULE: bool>(
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
-    let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
-        let (_, down) = read.get_or_init(&encoders);
-        let sides = sides::<RULE>(request, &lists.pair, target, &kept)?;
-        if down.is_empty() {
-            Ok(sides)
-        } else {
-            past_encoder.set(true);
-            Err([None; 2])
-        }
-    });
+    let mut taken = walk(
+        engine,
+        &decided,
+        later,
+        now,
+        missed,
+        no_send,
+        states,
+        |target| {
+            let (_, down) = read.get_or_init(&encoders);
+            let sides = sides::<RULE>(request, &lists.pair, target, &kept)?;
+            if down.is_empty() {
+                Ok(sides)
+            } else {
+                past_encoder.set(true);
+                Err([None; 2])
+            }
+        },
+    );
     call.past_encoder = past_encoder.get();
     let Ok(walked) = &mut taken else {
         return taken;

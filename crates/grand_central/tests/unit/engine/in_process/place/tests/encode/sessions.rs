@@ -2,6 +2,7 @@
 //! side of the pair it covers (`sessions.sides`).
 
 use super::*;
+use crate::tracking::KeyRead;
 
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
@@ -10,10 +11,14 @@ const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 /// the pair its `sides` names, as under the pair plan. The side it names
 /// keeps its key's worker from request to request. The side it leaves out
 /// is its profile's: here a rotation, which moves on between the key's
-/// requests. The rule places no item.
+/// requests. The rule places no item. The placement states the key's
+/// source for the side the rule names, and none for the other
+/// ([`Placement::key_read`]).
 #[test]
 fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
     for (named, left) in [("decode", 0), ("prefill", 1)] {
+        let mut stated = [KeyRead::HEADER; 2];
+        stated[left] = KeyRead::NONE;
         let presets = PolicySpec::epd_presets("power_of_two", "round_robin", "round_robin");
         let mut document = presets.expect("presets");
         document.generation = 1;
@@ -37,6 +42,7 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
                 ..asking(three.lists((&[PLAIN; 2], &[1; 3])), items)
             };
             let mut placement = engine.place(&request).expect("a placement");
+            assert_eq!(placement.key_read(), stated, "{named}: the side it names");
             placement.sent(Side::Prefill);
             placement.sent(Side::Decode);
             let (prefill, decode, encoders) = three.places(&placement);
@@ -62,7 +68,8 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
 /// rotation moves on between the requests of one key, as the gateway's
 /// encode policy is asked with no key of the request's
 /// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`,
-/// `assign_encode_workers`).
+/// `assign_encode_workers`). The placement states the key's source for
+/// both sides of the pair ([`Placement::key_read`]).
 #[test]
 fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
     use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
@@ -93,6 +100,7 @@ fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
             ..asking(three.lists((&[PLAIN; 2], &[1; 3])), items)
         };
         let mut placement = engine.place(&request).expect("a placement");
+        assert_eq!(placement.key_read(), [KeyRead::HEADER; 2], "{key}");
         placement.sent(Side::Prefill);
         placement.sent(Side::Decode);
         let (prefill, decode, encoders) = three.places(&placement);

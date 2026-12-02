@@ -12,6 +12,7 @@ use tokio_stream::StreamExt as _;
 
 use super::*;
 use crate::{
+    document::PolicySettings,
     engine::{
         decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
         in_process::lists::WALKED,
@@ -29,7 +30,7 @@ use crate::{
         },
     },
     store::{EncodeHandoff, MemoryStore, Reachability, Registrant, WorkerFacts},
-    tracking::{lease::TransportClass, Placed, PlacedPair, PlacementSide, Stated},
+    tracking::{lease::TransportClass, KeyRead, Placed, PlacedPair, PlacementSide, Stated},
     worker_host::{Members, Objects},
 };
 
@@ -1687,6 +1688,32 @@ async fn a_controllers_placement_names_its_requests_routing_value() {
         ("controller", Some(ID))
     );
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+}
+
+/// A controller's placement states no source of its request's key
+/// ([`Placement::key_read`]), under a host's document whose sessions rule
+/// reads that key as an override: the answer carries no word of a rule's
+/// read. The placement names the key all the same. The host's own engine
+/// states the source for the same request.
+#[tokio::test(start_paused = true)]
+async fn a_controllers_placement_states_no_source_of_its_requests_key() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let overriding = key_read::overriding(PolicySettings::RoundRobin, Assignment::MinLoad);
+    let host = Host::of(overriding, 2, &peer);
+    let told = pick_of(&[host.rows[1]]);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert_eq!(
+        (
+            placement.profile,
+            placement.routing_key,
+            placement.key_read()
+        ),
+        ("controller", Some(ID), key_read::NO_KEY)
+    );
+    let own = host.engine.place(&host.request()).expect("a placement");
+    assert_eq!(own.key_read(), [KeyRead::REQUEST_ID, KeyRead::NONE]);
 }
 
 /// A frame states the key of the binding that takes its request: the
