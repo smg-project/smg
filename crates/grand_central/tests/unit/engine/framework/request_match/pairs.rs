@@ -614,7 +614,6 @@ fn a_pairs_sessions_rule_beside_a_match_is_refused_by_its_path() {
 fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     const RING: &str = "a hash ring in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
-    const SECOND: &str = "a second profile that reads who holds a prompt in a document that matches by a fact of the request";
     const RULE: &str = "a sessions rule in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     // What the document lacks with its first binding stated twice, ahead
@@ -641,13 +640,13 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             let spec = PolicySpec::pair_presets(prefill, decode).expect("two presets");
             let document = serde_json::to_value(&spec).expect("the spec serializes");
             // The check walks the profiles by their names, the decode
-            // side's first, and then the bindings.
+            // side's first, and then the bindings, each by its sides in
+            // the same order: two sides that read who holds a prompt are
+            // refused by the decode side.
             let expected = if ring(decode) {
                 Some(("profiles.decode", RING))
             } else if ring(prefill) {
                 Some(("profiles.prefill", RING))
-            } else if holds(prefill) && holds(decode) {
-                Some(("profiles.prefill", SECOND))
             } else if holds(decode) {
                 Some(("bindings[0].profiles.decode", HELD))
             } else if holds(prefill) {

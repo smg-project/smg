@@ -107,9 +107,8 @@ fn each_binding_takes_a_name_for_the_requests_it_takes() {
 
 /// A name the binding that takes the request cannot take declines it under
 /// the engine's own name, and nothing is decided. Here that is a name no
-/// profile of the spec bears. The two rules on profiles beside a match, on
-/// a hash ring and on a second profile that reads who holds a prompt, hold
-/// a profile bound or not: they refuse the spec itself, and no name's
+/// profile of the spec bears. The rule on a hash ring beside a match holds
+/// a profile bound or not: it refuses the spec itself, and no name's
 /// alone. A request the locked binding takes is placed, whatever it names.
 #[test]
 fn a_name_the_taking_binding_cannot_take_declines_the_request() {
@@ -120,6 +119,62 @@ fn a_name_the_taking_binding_cannot_take_declines_the_request() {
     assert!(engine.explained(b"long").is_none(), "nothing was decided");
     let placed = asked(engine, &members, 7, Some("nobody"), "short");
     assert_eq!(placed, Ok(("shade", Some(1))));
+}
+
+/// The rule on a second profile that reads who holds a prompt is asked of
+/// each name's spec: the spec in force with the taking binding's profile
+/// written as the name. Here a long prompt's binding names the
+/// `cache_aware` preset's profile and lets a request name its own. A
+/// short prompt's binding names `alike`: that profile less its last
+/// scorer, which is named the same rows. `apart` holds a naming to one
+/// filter alone and no binding names it, so it counts for no model and
+/// the spec stands. A long prompt that names `alike` or `turns` is
+/// decided by that profile. One that names `apart` is declined, and
+/// nothing is decided: under that name one model's requests would read
+/// who holds a prompt by rows of two kinds. Where the short prompt's
+/// binding reads no holder, `apart` would be the model's one such
+/// profile, and the name is taken.
+#[test]
+fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() {
+    // The preset's spec matched by size: long prompts under the preset's
+    // own profile, whose binding says the word, and the rest under `short`.
+    let matched = |short: &str| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+        document.generation = 1;
+        let own = document.bindings[0].profile.clone();
+        let own = own.expect("the preset's profile");
+        let held = document.profiles[&own].clone();
+        let mut alike = held.clone();
+        assert!(alike.score.pop().is_some());
+        let mut apart = held;
+        assert!(apart.filter.len() > 1);
+        apart.filter.truncate(1);
+        let long = format!(r#""profile": "{own}", "override": "allowed""#);
+        let sized = by_size(&long, &format!(r#""profile": "{short}""#));
+        document.explain = sized.explain;
+        document.profiles.extend(sized.profiles);
+        document.profiles.insert("alike".to_owned(), alike);
+        document.profiles.insert("apart".to_owned(), apart);
+        document.bindings = sized.bindings;
+        (hosted(naming(&document)), own)
+    };
+
+    let (engine, own) = matched("alike");
+    let members = PublishedList::new(pool(4));
+    let long = |name, id: &str| asked(engine, &members, 8, name, id);
+    assert_eq!(long(None, "own"), Ok((own.as_str(), Some(0))));
+    assert_eq!(long(Some("alike"), "alike"), Ok(("alike", Some(0))));
+    assert_eq!(long(Some("turns"), "turns"), Ok(("turns", Some(0))));
+    assert_eq!(long(Some("apart"), "apart").err(), Some(DECLINED));
+    assert!(engine.explained(b"apart").is_none(), "nothing was decided");
+    // The locked binding ignores the name.
+    let short = asked(engine, &members, 7, Some("apart"), "short");
+    assert_eq!(short, Ok(("alike", Some(1))));
+
+    let (engine, _) = matched("turns");
+    let members = PublishedList::new(pool(4));
+    let taken = asked(engine, &members, 8, Some("apart"), "apart");
+    assert_eq!(taken, Ok(("apart", Some(0))));
 }
 
 /// A binding beside a match may name a canary and say the word. Its canary

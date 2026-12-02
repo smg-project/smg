@@ -221,6 +221,133 @@ fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     assert_eq!(place(&long), (profile, holder, all));
 }
 
+/// Two bindings that one model's requests can take may each name a
+/// profile that reads who holds a prompt, where the two are named alike:
+/// the model's list keeps one table, and a request of either profile is
+/// named its holders there and recorded there. Here the cache-aware
+/// policy takes prompts of 128 tokens or more, and the same policy less
+/// its last scorer takes the rest. A short prompt goes to the worker that
+/// was sent a long prompt it begins, and a long prompt to the worker that
+/// was sent a short prompt it begins with.
+///
+/// A canary of the first binding that is named alike decides over the
+/// same table: a prompt it decides is written there, and a request of the
+/// second binding's profile reads its holder.
+///
+/// Bindings of two models that share none hold a profile each, named
+/// alike or not: each model's requests are named their holders in that
+/// model's own list.
+#[test]
+fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
+    use crate::engine::{decision::OverlapSource, in_process::single::tests::keyed_by_block};
+
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut document = keyed_by_block(document);
+    let rest = document.bindings[0].clone();
+    let held = rest.profile.clone().expect("the preset's profile");
+    let mut alike = document.profiles[&held].clone();
+    assert!(alike.score.pop().is_some());
+    document.profiles.insert("alike".to_owned(), alike);
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("alike".to_owned());
+    let two_models = document.clone();
+    let with_canary = document.clone();
+    let engine = hosted(engine_of(&document));
+
+    // What decided a prompt of `tokens` for `model` over `members`: the
+    // profile's label, the worker it went to and what that worker held.
+    let place =
+        |engine: &'static InProcess, members: &PublishedList, model: &str, tokens: &[u32]| {
+            let prompt = Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            };
+            let request = PlaceRequest {
+                prompt,
+                ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+            };
+            let placed = engine.place(&request).expect("a placement");
+            (placed.profile, placed.id(), placed.overlap)
+        };
+    let members = PublishedList::new(pool(4));
+
+    // A long prompt, under the first binding: a miss, and its worker holds
+    // it. The prompt it begins with is the second binding's, and is named
+    // that holder.
+    let long: Vec<u32> = (0..256).collect();
+    let (profile, holder, first) = place(engine, &members, MODEL, &long);
+    assert_eq!(profile, held);
+    assert_eq!(first.blocks, 0);
+    let (profile, id, overlap) = place(engine, &members, MODEL, &long[..120]);
+    assert_eq!(profile, "alike");
+    assert_eq!(id, holder);
+    assert_ne!(overlap.blocks, 0);
+    assert_eq!(overlap.source, OverlapSource::Predictor);
+
+    // The other way: a short prompt under the second binding is recorded
+    // too, and a long prompt that begins with it reads its holder.
+    let short: Vec<u32> = (1_000..1_120).collect();
+    let (profile, kept, overlap) = place(engine, &members, MODEL, &short);
+    assert_eq!(profile, "alike");
+    assert_eq!(overlap.blocks, 0);
+    let grown: Vec<u32> = (1_000..1_136).collect();
+    let (profile, id, overlap) = place(engine, &members, MODEL, &grown);
+    assert_eq!(profile, held);
+    assert_eq!(id, kept);
+    assert_ne!(overlap.blocks, 0);
+    assert_eq!(overlap.source, OverlapSource::Predictor);
+
+    // A canary of the first binding that is named alike decides over the
+    // same table. Here it takes every long prompt: the prompt it decides
+    // is written there, and the second binding's profile reads its holder.
+    let mut document = with_canary;
+    let second = document.profiles[&held].clone();
+    document.profiles.insert("second".to_owned(), second);
+    let canary = r#"{"profile":"second","percent":100}"#;
+    document.bindings[0].canary = serde_json::from_str(canary).ok();
+    assert!(document.bindings[0].canary.is_some());
+    let engine = hosted(engine_of(&document));
+    let members = PublishedList::new(pool(4));
+    let (profile, holder, first) = place(engine, &members, MODEL, &long);
+    assert_eq!(profile, "second");
+    assert_eq!(first.blocks, 0);
+    let (profile, id, overlap) = place(engine, &members, MODEL, &long[..120]);
+    assert_eq!(profile, "alike");
+    assert_eq!(id, holder);
+    assert_ne!(overlap.blocks, 0);
+    assert_eq!(overlap.source, OverlapSource::Predictor);
+
+    // Two models that share none, under two profiles that are not named
+    // alike: the second holds a naming to one filter alone. The document
+    // is taken, and each model's requests are named their holders. A
+    // list keeps its record under the model its workers list, so each
+    // model's workers list that model here.
+    let mut document = two_models;
+    let other = "another-model";
+    let mut apart = document.profiles[&held].clone();
+    assert!(apart.filter.len() > 1);
+    apart.filter.truncate(1);
+    document.profiles.insert("apart".to_owned(), apart);
+    document.bindings[0].matcher.model = MODEL.to_owned();
+    document.bindings[1].matcher.model = other.to_owned();
+    document.bindings[1].profile = Some("apart".to_owned());
+    let engine = hosted(engine_of(&document));
+    for (model, decides) in [(MODEL, held.as_str()), (other, "apart")] {
+        let serving = |at: usize| ready_worker(&format!("http://{model}-{at}:8000"), model);
+        let list: Arc<[Arc<dyn Worker>]> = (0..4).map(serving).collect();
+        let members = PublishedList::new(list);
+        let (profile, holder, first) = place(engine, &members, model, &long);
+        assert_eq!(profile, decides, "{model}");
+        assert_eq!(first.blocks, 0, "{model}");
+        let (_, id, overlap) = place(engine, &members, model, &long);
+        assert_eq!(id, holder, "{model}");
+        assert_eq!(overlap.blocks, overlap.of, "{model}");
+    }
+}
+
 /// A canary stands beside a binding that matches by the request, and
 /// decides a share of that binding's requests. Here prompts of eight
 /// tokens or more are the first binding's, whose canary takes half of

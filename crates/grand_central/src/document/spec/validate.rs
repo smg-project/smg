@@ -24,7 +24,8 @@ use crate::{
     engine::{
         decision::KEPT,
         framework::{
-            BesideAPair, Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant,
+            BesideAPair, Binding, CanaryBy, Engine, HeaderAsked, HoldersNamed, Plan, RequestMatch,
+            Tenant,
         },
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
@@ -560,10 +561,10 @@ struct BindingContext<'a> {
     /// Whether the host finds a pair's binding by the request it decides
     /// ([`StageRegistry::finds_pairs_by_request`]).
     pairs_by_request: bool,
-    /// The profiles that read who holds a prompt, by name, in a document
-    /// a binding of which matches by a fact of the request. Empty in every
-    /// other document.
-    holders: &'a [&'a str],
+    /// What a host names the rows of each profile that reads who holds a
+    /// prompt by, by the profile's place, in a document a binding of which
+    /// matches by a fact of the request. No word in every other document.
+    holders: &'a [Option<HoldersNamed>],
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`StageRegistry::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -766,7 +767,7 @@ const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
 const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a second profile that reads who holds a prompt in a document that matches by a fact of the request";
+    "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
 const EPD_BESIDE_A_REQUEST_MATCH: &str =
     "the epd plan in a document that matches by a fact of the request";
 const TENANT_MATCH_UNDER_A_PAIR: &str = "a tenant match on a binding of the pd-pair plan";
@@ -884,7 +885,9 @@ fn note_beside_request_match(
         deferred.note(matcher.field("priority"), PRIORITY_MATCH_UNDER_A_PAIR);
     }
     for (side, profile) in &b.profiles {
-        if cx.holders.contains(&profile.as_str()) {
+        let place = cx.profiles.get(profile.as_str()).copied();
+        let named = place.and_then(|place| cx.holders.get(usize::from(place)));
+        if named.is_some_and(Option::is_some) {
             let path = at.sub("profiles").field(side);
             deferred.note(path, HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH);
         }
@@ -902,6 +905,37 @@ fn note_beside_request_match(
     }
 }
 
+/// Holds the bindings one request can be taken by to name one profile that
+/// reads who holds a prompt, or profiles that are named alike
+/// ([`BesideAPair::second_holders`]). A host keeps one table of a list's
+/// holders, read by one profile's cap, record, ruling and test of a row.
+/// Where two read rows of their own, the later binding is refused by the
+/// field the document names its profile in. `specs` are the document's
+/// bindings, place for place with the built ones `beside` asks, and
+/// `holders` the words of each such profile by its place.
+///
+/// The validator asks it ahead of what a model's pair bindings are held
+/// to ([`check_pairs_alike`]): a document that states both faults is
+/// refused as not in this build.
+fn check_holders_alike(
+    specs: &[BindingSpec],
+    beside: &BesideAPair<'_>,
+    holders: &[Option<HoldersNamed>],
+) -> Result<(), SpecError> {
+    let Some(at) = beside.second_holders(holders) else {
+        return Ok(());
+    };
+    let named = specs.get(at).and_then(|binding| binding.profile.as_ref());
+    let field = match named {
+        Some(_) => "profile",
+        None => "profiles.single",
+    };
+    Err(SpecError::NotInBuild {
+        path: format!("bindings[{at}].{field}"),
+        what: SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH,
+    })
+}
+
 /// Holds the bindings one request can be taken by to state alike what a
 /// host asks of a pair ahead of a request's facts, where a pair's plan
 /// stands among them ([`BesideAPair`]): one plan, and under the
@@ -910,19 +944,14 @@ fn note_beside_request_match(
 /// alone, and the first of them answers for each such question.
 ///
 /// A field that differs is refused by its path on the later binding, with
-/// the place of the earlier one. `specs` and `bindings` are the document's
-/// bindings and the built ones, place for place, and `asked` what each
-/// asks of a request.
+/// the place of the earlier one. `specs` are the document's bindings,
+/// place for place with the built ones `beside` asks.
 ///
 /// Each binding's three words get one number, so one compare tells two
 /// bindings that state them alike. Two that differ are asked whether one
 /// request can be taken by both, and no list of them is kept. So a
 /// document of many bindings that ask is checked in little time.
-fn check_pairs_alike(
-    specs: &[BindingSpec],
-    bindings: &[Binding],
-    asked: &[RequestMatch],
-) -> Result<(), SpecError> {
+fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<(), SpecError> {
     let overload = |b: &BindingSpec| b.overload.clone().unwrap_or_default();
     let mut stated = Vec::new();
     let mut numbers = Vec::with_capacity(specs.len());
@@ -938,7 +967,6 @@ fn check_pairs_alike(
             stated.len() - 1
         }));
     }
-    let beside = BesideAPair::of(bindings, asked);
     for (first, earlier) in specs.iter().enumerate() {
         if !beside.asks(first) {
             continue;
@@ -1818,31 +1846,31 @@ impl PolicySpec {
             signals: &signal_columns,
             plugins: &plugins,
         };
-        // The profiles that read who holds a prompt, by name, kept where a
-        // binding matches by a fact of the request.
+        // What a host names the rows of each profile that reads who holds
+        // a prompt by, by the profile's place, kept where a binding matches
+        // by a fact of the request.
         let mut holders = Vec::new();
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) =
                 check_profile(name, profile, &self.view, from, &mut depth, |settings| {
                     build.sent_under(settings)
                 })?;
+            let within = accounting_of(profile);
             // A host states a request's place on a lent ring by what it
             // asks of the request's model alone: beside a binding that
             // matches by a fact of the request, no profile that reads a
-            // ring is in this build. A host keeps one table of a list's
-            // holders, read by one profile's cap, record and ruling: such
-            // a document holds one profile that reads who holds a
-            // prompt, bound or not, and the second in the names' order
-            // is refused.
+            // ring is in this build. A profile that reads who holds a
+            // prompt is kept there with the words the engine names its
+            // rows by, the two it is told behind its build among them: a
+            // pair's side names none, and the bindings one request can be
+            // taken by name one, or several that are named alike.
             let reads = built.needs();
             if matches_requests && reads.ring {
                 deferred.note(format!("profiles.{name}"), RING_BESIDE_A_REQUEST_MATCH);
-            } else if matches_requests && reads.affinity {
-                holders.push(name.as_str());
-                if holders.len() > 1 {
-                    let path = format!("profiles.{name}");
-                    deferred.note(path, SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH);
-                }
+            }
+            if matches_requests {
+                let named = || HoldersNamed::of(&built, within, by_key);
+                holders.push(reads.affinity.then(named));
             }
             if built.picker.by_assignment() {
                 by_assignment.push(name.as_str());
@@ -1850,7 +1878,6 @@ impl PolicySpec {
             if by_key {
                 keyed.push(build.len());
             }
-            let within = accounting_of(profile);
             if within != 0 {
                 accounted.push((build.len(), within));
             }
@@ -1942,10 +1969,14 @@ impl PolicySpec {
             self.bindings.len(),
             "every binding is built once the deferred check has passed"
         );
-        // Each built binding stands at its place in the document, so the
+        // Each built binding stands at its place in the document, so each
         // rule reads a binding's fields off the document by that place.
+        // Both ask which two bindings one request can be taken by, the
+        // profiles that read who holds a prompt first.
         if matches_requests {
-            check_pairs_alike(&self.bindings, &bindings, &asked)?;
+            let beside = BesideAPair::of(&bindings, &asked);
+            check_holders_alike(&self.bindings, &beside, &holders)?;
+            check_pairs_alike(&self.bindings, &beside)?;
         }
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
