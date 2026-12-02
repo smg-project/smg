@@ -4,19 +4,13 @@
 //! as the prompt tokens. Run against the mock engine on each wire that serves
 //! `Embed`.
 
-use std::time::Duration;
-
-use common::grpc_harness::{
-    build_grpc_router, grpc_router_config, grpc_workers, serve_mock_worker_with,
-};
-use mock_worker::config::{Config, SchedulerWire};
+use mock_worker::config::SchedulerWire;
 use openai_protocol::embedding::{Embedding, EmbeddingResponse};
 use serde_json::json;
 use smg::{middleware::TenantRequestMeta, tenant::TenantKey};
-use smg_worker::identity::basic::{RuntimeType, WorkerType};
+use smg_worker::identity::basic::RuntimeType;
 
-use super::read;
-use crate::common;
+use super::{read, router_over_mock_worker};
 
 const MODEL: &str = "embeddings-grpc-test-model";
 
@@ -46,24 +40,7 @@ async fn an_embeddings_answer_has_the_vector_of_the_mock_engine_on_each_wire() {
         (SchedulerWire::Vllm, RuntimeType::Vllm),
         (SchedulerWire::Sglang, RuntimeType::Sglang),
     ] {
-        let port = serve_mock_worker_with(|port| Config {
-            http_count: 0,
-            grpc_base_port: port,
-            grpc_count: 1,
-            grpc_wire: wire,
-            model_id: MODEL.to_string(),
-            tokenizer_path: MODEL.to_string(),
-            gen_delay: Duration::ZERO,
-            realistic: false,
-            ..Config::default()
-        })
-        .await;
-        let config = grpc_router_config()
-            .regular_mode(vec![])
-            .round_robin_policy()
-            .build_unchecked();
-        let workers = grpc_workers(&[(port, WorkerType::Regular)], runtime, MODEL);
-        let router = build_grpc_router(config, MODEL, workers).await;
+        let router = router_over_mock_worker(wire, runtime, MODEL).await;
         let request = serde_json::from_value(json!({"model": MODEL, "input": INPUT})).unwrap();
         let answer = read(router.route_embeddings(None, &tenant, request, MODEL)).await;
         let case = format!("{wire:?}: {answer}");
