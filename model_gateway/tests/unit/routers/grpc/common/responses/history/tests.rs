@@ -1070,6 +1070,106 @@ async fn item_reference_to_an_unknown_id_is_404() {
 
     assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
 }
+
+fn message_with_id(id: &str, text: &str) -> ResponseInputOutputItem {
+    ResponseInputOutputItem::Message {
+        id: id.to_string(),
+        role: "assistant".to_string(),
+        content: vec![ResponseContentPart::OutputText {
+            text: text.to_string(),
+            annotations: vec![],
+            logprobs: None,
+        }],
+        status: Some("completed".to_string()),
+        phase: None,
+    }
+}
+
+/// The references of one request walk the rows resolved so far a fixed number
+/// of times over: the rows they read grow with the rows, not with the rows
+/// times the references.
+#[tokio::test]
+async fn the_rows_references_walk_grow_with_the_rows_resolved() {
+    let storage = MemoryResponseStorage::new();
+    let mut walked = Vec::new();
+    for rows in [512_usize, 4_096, 32_768] {
+        let last = format!("msg_{}", rows - 1);
+        let mut items: Vec<ResponseInputOutputItem> = (0..rows)
+            .map(|n| message_with_id(&format!("msg_{n}"), "a"))
+            .collect();
+        items.extend((0..rows).map(|_| reference(&last)));
+        REFERENCE_ROWS_WALKED.set(0);
+        let resolved = resolve_item_references(&storage, items, None)
+            .await
+            .expect("every reference names a row of the list");
+        walked.push(REFERENCE_ROWS_WALKED.get());
+        assert_eq!(resolved.len(), 2 * rows);
+        assert!(
+            resolved[rows..]
+                .iter()
+                .all(|row| input_item_id(row) == Some(last.as_str())),
+            "every reference reads the row it names"
+        );
+    }
+    assert_eq!(
+        walked,
+        [2_560, 20_480, 163_840],
+        "rows walked by 512, 4096 and 32768 references to the last of as many rows"
+    );
+}
+
+/// A reference reads the first row of its id on both sides of the index of
+/// the ids: a later row of the same id does not take its place, a row pushed
+/// behind the index is found, and an id no row has is still looked up in
+/// the store.
+#[tokio::test]
+async fn a_reference_reads_the_first_row_of_its_id_once_the_ids_are_indexed() {
+    let storage = MemoryResponseStorage::new();
+    let mut items = vec![
+        message_with_id("msg_twice", "the first"),
+        message_with_id("msg_twice", "the second"),
+    ];
+    items.extend((0..32).map(|n| message_with_id(&format!("msg_{n}"), "plain")));
+    // Each of these walks all 34 rows; the sixth one reads the index.
+    items.extend((0..8).map(|_| reference("msg_31")));
+    let behind_the_walks = items.len();
+    items.extend([
+        reference("msg_twice"),
+        message_with_id("msg_late", "pushed behind the index"),
+        message_with_id("msg_twice", "the third"),
+        reference("msg_late"),
+        reference("msg_twice"),
+    ]);
+    let mut with_an_unknown_id = items.clone();
+    with_an_unknown_id.push(reference("msg_missing"));
+
+    REFERENCE_ROWS_WALKED.set(0);
+    let resolved = resolve_item_references(&storage, items, None)
+        .await
+        .expect("every reference names a row of the list");
+    let walked = REFERENCE_ROWS_WALKED.get();
+
+    assert_eq!(
+        texts(&resolved[behind_the_walks..]),
+        [
+            "the first",
+            "pushed behind the index",
+            "the third",
+            "pushed behind the index",
+            "the first"
+        ]
+    );
+    let refused = resolve_item_references(&storage, with_an_unknown_id, None)
+        .await
+        .expect_err("an id no row has is refused");
+    assert_eq!(refused.status(), http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        walked,
+        5 * 34,
+        "five walks of 34 rows, then the index serves"
+    );
+}
+
 /// Reasoning step `k` of a turn, as the conversations API stores one.
 fn reasoning_row(k: usize) -> NewConversationItem {
     NewConversationItem {
