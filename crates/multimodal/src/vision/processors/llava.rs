@@ -100,6 +100,9 @@ struct LlavaTransforms {
     mean: [f64; 3],
     filter: FilterType,
     target_size: Option<(u32, u32)>,
+    /// The (height, width) of a `size` written as a height and a width: the
+    /// resize gives exactly that pair.
+    exact_size: Option<(u32, u32)>,
     crop_size: Option<(u32, u32)>,
     do_resize: bool,
     do_center_crop: bool,
@@ -116,6 +119,7 @@ impl LlavaTransforms {
             // omits `resample`; the crate-wide fallback is bilinear.
             filter: pil_to_filter(config.resampling.or(Some(3))),
             target_size: config.get_target_size(),
+            exact_size: config.get_exact_size(),
             crop_size: config.get_crop_size(),
             do_resize: config.do_resize.unwrap_or(true),
             do_center_crop: config.do_center_crop.unwrap_or(true),
@@ -253,25 +257,36 @@ impl LlavaProcessor {
             .map_or(self.image_size, |(h, _w)| h)
     }
 
+    /// The width and height the resize gives an image that keeping its
+    /// aspect would make `kept`: the exact pair of a `size` written as a
+    /// height and a width (the reference does not keep the aspect then),
+    /// else `kept`.
+    fn resized_size(&self, kept: (u32, u32)) -> (u32, u32) {
+        self.transforms
+            .exact_size
+            .map_or(kept, |(height, width)| (width, height))
+    }
+
     /// The width and height of the tensor `process_one_image` makes of an
     /// image of `width` x `height`, by its own branches: the square of
     /// the pad mode, else the shortest edge resize and the center crop, which
-    /// cuts a longer side and leaves a shorter one as it is.
+    /// cuts a longer side and leaves a shorter one as it is; a `size` of a
+    /// height and a width is what either resize gives.
     fn emitted_size(&self, width: u32, height: u32) -> (u32, u32) {
         let transforms = &self.transforms;
         let target = self.target_side();
         match self.aspect_ratio {
             ImageAspectRatio::Pad => {
-                let side = if transforms.do_resize {
-                    target
+                if transforms.do_resize {
+                    self.resized_size((target, target))
                 } else {
-                    width.max(height)
-                };
-                (side, side)
+                    let side = width.max(height);
+                    (side, side)
+                }
             }
             ImageAspectRatio::Square | ImageAspectRatio::Anyres => {
                 let (width, height) = if transforms.do_resize {
-                    shortest_edge_size((width, height), target)
+                    self.resized_size(shortest_edge_size((width, height), target))
                 } else {
                     (width, height)
                 };
@@ -310,14 +325,14 @@ impl LlavaProcessor {
             ImageAspectRatio::Pad => {
                 // Pad mode: expand to square with mean color padding, then resize
                 let (w, h) = image.dimensions();
-                // On x86-64 the square of an RGB image is resized without
-                // the square: the same bytes.
+                let (new_w, new_h) = self.resized_size((target_size, target_size));
+                // On x86-64 the square of an RGB image is resized to a square
+                // without the square: the same bytes.
                 if let (DynamicImage::ImageRgb8(rgb), true, FilterType::CatmullRom) =
-                    (image, transforms.do_resize, filter)
+                    (image, transforms.do_resize && new_w == new_h, filter)
                 {
                     let color = mean_to_rgb(&transforms.mean);
-                    if let Some(resized) = resize_bicubic_torch_aa_squared(rgb, color, target_size)
-                    {
+                    if let Some(resized) = resize_bicubic_torch_aa_squared(rgb, color, new_w) {
                         let resized = DynamicImage::ImageRgb8(resized);
                         return to_tensor_by_table(&resized, &transforms.table);
                     }
@@ -329,12 +344,9 @@ impl LlavaProcessor {
                     Cow::Owned(expand_to_square(image, mean_color))
                 };
 
-                // Resize to target size (maintaining square)
+                // Resize to the target: its square, or the exact pair
                 if transforms.do_resize {
-                    Cow::Owned(
-                        resize_as_reference(&squared, target_size, target_size, filter)
-                            .into_owned(),
-                    )
+                    Cow::Owned(resize_as_reference(&squared, new_w, new_h, filter).into_owned())
                 } else {
                     squared
                 }
@@ -344,7 +356,9 @@ impl LlavaProcessor {
                 // 1. Resize so shortest edge = target_size (preserving aspect ratio)
                 // 2. Center crop to crop_size x crop_size
                 let resized = if transforms.do_resize {
-                    let (new_w, new_h) = shortest_edge_size(image.dimensions(), target_size);
+                    // The exact pair where `size` writes a height and a width
+                    let (new_w, new_h) =
+                        self.resized_size(shortest_edge_size(image.dimensions(), target_size));
                     if transforms.do_center_crop
                         && filter == FilterType::CatmullRom
                         && (new_w > crop_size || new_h > crop_size)
@@ -1451,6 +1465,156 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(LlavaTransforms::new(&bilinear).filter, FilterType::Triangle);
+    }
+
+    /// A `size` written as a height and a width (a map of both, or a list of
+    /// two) is the size the resize gives the image, the aspect not kept, as
+    /// the reference's: 448 x 448 and 1,024 image tokens with the center crop
+    /// off, where the height served as a shortest edge (448 x 640 and 1,440
+    /// tokens for a 1000x700 image). The center crop then cuts that image,
+    /// and the pad mode resizes its square to the pair. Each digest is the
+    /// SHA-256 of the reference processor's f32 tensor on the same bytes
+    /// (bicubic, which a config without `resample` gets); a row with fewer
+    /// digests than images and the bilinear row hold the shape and the
+    /// counts there. A shortest edge, a pair beside a shortest edge, a height
+    /// alone, a pair with a side of zero and a pair with the resize off read
+    /// as before.
+    #[test]
+    fn a_size_of_a_height_and_a_width_is_the_size_of_the_resized_image() {
+        use sha2::{Digest, Sha256};
+
+        // (width, height, seed)
+        let images = [
+            (47, 22, 17),
+            (22, 47, 19),
+            (1000, 700, 31),
+            (700, 1000, 37),
+            (500, 300, 41),
+            (60, 60, 43),
+        ];
+        let mut wrong = Vec::new();
+        // `keys` are the keys of the config a row moves; `shape` is the
+        // height and the width of the tensor.
+        let mut read = |pad, keys: &str, images: &[_], shape, digests: &[&str]| {
+            let [rows, columns]: [usize; 2] = shape;
+            let tokens = (rows / 14) * (columns / 14);
+            let model = serde_json::json!({
+                "image_aspect_ratio": if pad { "pad" } else { "square" },
+                "vision_config": {"patch_size": 14, "image_size": 336}
+            });
+            let config = PreProcessorConfig::from_json(&format!(
+                r#"{{{keys}, "do_convert_rgb": true, "do_normalize": true,
+                    "do_rescale": true, "rescale_factor": 0.00392156862745098,
+                    "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                    "image_std": [0.26862954, 0.26130258, 0.27577711]}}"#
+            ))
+            .unwrap();
+            let processor = LlavaProcessor::from_configs(&model, &config);
+            for (index, &(width, height, seed)) in images.iter().enumerate() {
+                let image = lcg_rgb_image(width, height, seed);
+                let result = processor.preprocess(&[&image]).unwrap();
+                let made = (
+                    result.encoder_input.shape().to_vec(),
+                    result.feature_token_counts.clone(),
+                    processor.calculate_num_tokens(width, height).unwrap(),
+                );
+                let bytes = result.encoder_input.write_as(EncoderDtype::Float32);
+                let digest = hex(&Sha256::digest(&bytes));
+                let pinned = digests.get(index).copied().unwrap_or(digest.as_str());
+                if made != (vec![1, 3, rows, columns], vec![tokens], tokens) || pinned != digest {
+                    wrong.push(format!(
+                        "pad {pad} {keys} {width}x{height}: {made:?} {digest}"
+                    ));
+                }
+            }
+        };
+
+        let pair = r#""size": {"height": 448, "width": 448}, "do_center_crop": false"#;
+        let square = [
+            "77064a6a10ce1fa1e4d8b056ebb0c7bd45c3e0cdf79b8baaa30eaa85ceaeaff5",
+            "f5a7b72b7b90c536eac5f7f640cba53906b4d58f60ef8ffd5c138ba90e6d78ce",
+            "a3d855e5676916a563d3e3c4d859fcf00655c9df46be23307aab5292c6d60d9d",
+            "93cee85e8c437c918b6e4bdbcab9d341a2594bb87e937157679753d8b507e4ee",
+            "606e96f81a49a0a8dab0070f2fee8d20997ab02f0acaa5e02021356e2cd298b6",
+            "634b53138a81768369b63553258d5492a2622f7cf88f8b3e3aa7ada45392feef",
+        ];
+        read(false, pair, &images, [448, 448], &square);
+        let list = r#""size": [448, 448], "do_center_crop": false"#;
+        read(false, list, &images, [448, 448], &square);
+        read(
+            false,
+            r#""size": {"height": 448, "width": 448}, "crop_size": {"height": 336, "width": 336}"#,
+            &images,
+            [336, 336],
+            &[
+                "8e3b15ae4e23d8526f5ec37f898cdc6dc8146c69d90b257141777f873d1056f7",
+                "c512f963c4ba6b6596ab972f1112c6fefeae61cfdea000fefc19b81cf8ee3904",
+                "048b512eed30156fdb1a68600cdfcbdb0b48442b9448460ba417da662c149901",
+                "a6860c30357b04bb23d5421eb58b0fb1e9b06b06572c77692ae08dcb64efc87b",
+                "039b2355a63df55ad137b838b52f3862c6b0d3de0a998acaa6b5ce0ed32b3383",
+                "e882cceda4a469970a4b914f9a1924d16848a088d6a54d4b5e2fdee478612911",
+            ],
+        );
+        let wide = r#""size": {"height": 336, "width": 448}, "do_center_crop": false"#;
+        read(
+            false,
+            wide,
+            &images,
+            [336, 448],
+            &[
+                "b2097e66bbdc04970230fa53614df6bd911955893f3c3275a45bd88d4737d849",
+                "5eb7034f32fadf8ab4140ebc22cc735fece02fbeafda102b3cbe669849fd7c1b",
+                "a85e154924368f90d237c4e51ab66b26eb5d3464b4de73366a4cc63dd5235f20",
+                "071472a42421c8e872e95adb07e9266667dfd970440ed48296887ef14f9de67e",
+                "4a51150dc99fd9f79b7e62fa9f20b1a84d05ebb8ac2efad86b7e8f1572f4dbcc",
+                "ebcb67eef83277f5c60fdf44c7abb0e2954d59f8fe2eecd941c3facd30356f57",
+            ],
+        );
+        read(
+            false,
+            r#""size": {"height": 336, "width": 448}, "crop_size": {"height": 224, "width": 224}"#,
+            &images,
+            [224, 224],
+            &[
+                "eea0d7966ef40457702cc1bf2578baf8f01d4415d6d166a764503a40d1463396",
+                "5f463d8dcf568e388fcea286b36e597558136503a451cf61798dfe0279321b03",
+                "40987ec75c61ec5cafc9897bbc1d0998eeb79ab70c9a928f90e53c3ecf6c5190",
+            ],
+        );
+        read(
+            true,
+            wide,
+            &images,
+            [336, 448],
+            &[
+                "94c0df244d2d317d6c944819c1b529f68d64f6c2f8a29d48defe5289f1b1677f",
+                "cac8de204083a5043c16d5171116a8060b28074b00c61a76d7fe067e40f1bc33",
+                "6ad4494662c5cebacd786aeee5e94048d13e28514c99b015942697cca80ff7bf",
+            ],
+        );
+        let bilinear = format!(r#"{pair}, "resample": 2"#);
+        read(false, &bilinear, &images, [448, 448], &[]);
+
+        // Read as before: the tensor of the 1000x700 image.
+        for (size, shape) in [
+            (r#"{"shortest_edge": 448}"#, [448, 640]),
+            ("448", [448, 640]),
+            ("[448]", [448, 640]),
+            (
+                r#"{"height": 448, "width": 448, "shortest_edge": 336}"#,
+                [448, 640],
+            ),
+            (r#"{"height": 448}"#, [448, 640]),
+            (r#"{"height": 448, "width": 0}"#, [448, 640]),
+            (
+                r#"{"height": 448, "width": 448}, "do_resize": false"#,
+                [700, 1000],
+            ),
+        ] {
+            let keys = format!(r#""size": {size}, "do_center_crop": false"#);
+            read(false, &keys, &images[2..3], shape, &[]);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The anyres token count truncates the unpadded side as the reference's
