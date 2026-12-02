@@ -279,8 +279,11 @@ pub(super) fn place<'a>(
 /// other (`EncodeItems::lays_a_pass`, the pass's own test). Where the hold
 /// kept places of a list, every ask of the call is lent the three lists
 /// with those places beside that list of the pair, and the encoders' list
-/// as it stands: the pass is laid within the rule's places. Out of line: a
-/// request with no rule runs none of it.
+/// as it stands: the pass is laid within the rule's places. Where the rule
+/// takes a worker of each of the pair's lists, the call is marked held to
+/// them, and an ask's shed or wait answers it, as a pair's does
+/// ([`pair::again`]). Out of line: a request with no rule runs none of
+/// it.
 #[inline(never)]
 fn held_first<'a>(
     engine: Loaded<'static, '_>,
@@ -290,6 +293,9 @@ fn held_first<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     let ahead = pair::Ahead::of(engine, request, &lists.pair);
+    if ahead.takes_of_both {
+        call.named = super::Named::ByRule;
+    }
     let Some(pair) = ahead.held(&lists.pair) else {
         return asks::<true>(engine, request, lists, items, &request.lists, call);
     };

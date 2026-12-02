@@ -575,8 +575,12 @@ pub struct PlaceRequest<'a> {
     /// worker and takes another is decided among the workers it takes, at
     /// every decision of the call: the request's turn of that list goes
     /// among them. A list of which it refuses no worker takes the turn a
-    /// request with no rule takes. Behind a first decision that places
-    /// no pair the rule is asked a second time, of the workers it took.
+    /// request with no rule takes. Where it takes a worker of each list,
+    /// a first decision that sheds the request or says its wait answers
+    /// the call: it judged the rule's workers alone, and the rule is
+    /// asked no second time. Behind a first decision none of whose picks
+    /// can be sent to, the rule is asked a second time, of the workers it
+    /// took.
     /// Where it takes no worker of a list, or no prefill that pairs with
     /// a decode, nothing is held and no request is shed ahead: the first
     /// decision is made over the lists whole, and the rule is asked of
@@ -2769,14 +2773,15 @@ fn taken_by_none(
 /// it names ([`Call::alone`]).
 const ASKS: usize = 3;
 
-/// The workers of its pair a call is held to, at the places its request's
-/// number reached ([`target::pair`], and an encode request's pair by
-/// [`target::encode`]).
+/// The workers of its pair a call is held to ahead of its first ask: at
+/// the places its request's number reached ([`target::pair`], and an
+/// encode request's pair by [`target::encode`]), or the workers its
+/// route's rule takes of both lists ([`pair::Ahead`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Named {
-    /// Neither worker: the call of a request that names no worker, of a
-    /// single request, and of a pair that names its decode alone
-    /// ([`Call::named_decode`]).
+    /// Neither worker: the call of a request that names no worker and is
+    /// held to none by its rule, of a single request, and of a pair that
+    /// names its decode alone ([`Call::named_decode`]).
     #[default]
     Neither,
     /// Its prefill alone: the decode is each decision's pick. The pair is
@@ -2793,6 +2798,15 @@ enum Named {
     /// behind an encoder alone ([`Call::past_encoder`]), held to the same
     /// two workers.
     Both,
+    /// The workers its route's rule takes of both lists: the call of a
+    /// pair or of an encode request that names no worker, under a pair
+    /// binding either of whose pickers takes turns, whose rule was asked
+    /// of each list ahead of its first ask and takes a worker of each
+    /// ([`pair::Ahead`]). Every decision of such a call judges the rule's
+    /// workers alone. So an ask's shed or wait answers the call: the
+    /// routine behind an ask returns a shed as it is, and asks the rule
+    /// of no list again ([`pair::again`]).
+    ByRule,
 }
 
 /// What one ask of a call hands on to the next.
@@ -2878,10 +2892,13 @@ pub(super) struct Call {
     /// names outranks its routing value, so that value keeps no worker
     /// over a veto.
     unkeyed: bool,
-    /// The workers of its pair the call is held to, at the places its
-    /// request's number reached ([`Named`]): one word of three, written
-    /// once where such a pair's call is made ([`target`]). A decode named
-    /// alone is [`Self::named_decode`]'s to say.
+    /// The workers of its pair the call is held to ([`Named`]): one word
+    /// of four, written once. A pair that names its worker is held at the
+    /// places its request's number reached, where its call is made
+    /// ([`target`]). One that names none is held to the workers its
+    /// route's rule takes of both lists, by the hold ahead of its first
+    /// ask ([`pair::Ahead`]). A decode named alone is
+    /// [`Self::named_decode`]'s to say.
     named: Named,
     /// Whether the call's last ask was given up for an encoder alone: a
     /// target's two sides could be sent to, and an item's encoder could

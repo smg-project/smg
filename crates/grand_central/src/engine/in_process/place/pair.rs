@@ -317,6 +317,15 @@ pub(super) fn place<'a>(
 /// part. Where the hold kept none, the first ask is lent the request's own
 /// lists.
 ///
+/// Where the rule takes a worker of each list ([`Ahead::takes_of_both`]),
+/// the call's first decision judges the rule's workers alone, whether the
+/// hold kept places or the rule refused no worker. The call is marked
+/// held to them ([`Named::ByRule`](super::Named)), and an ask's shed or
+/// wait then answers it: the routine behind an ask would ask the rule of
+/// the same workers a second time and make one decision more among them,
+/// which would answer the same ([`again`]). Behind an ask none of whose
+/// targets holds, that routine goes on as before.
+///
 /// The hold is none of the call's asks ([`Call::again`]). The rule is
 /// asked of a target's two workers all the same, and its answer there
 /// decides. Out of line: a pair with no rule runs none of it.
@@ -328,6 +337,9 @@ fn held_first<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     let ahead = Ahead::of(engine, request, lists);
+    if ahead.takes_of_both {
+        call.named = super::Named::ByRule;
+    }
     let Some(held) = ahead.held(lists) else {
         return asks::<true>(engine, request, lists, &request.lists, call);
     };
@@ -373,6 +385,14 @@ fn held_first<'a>(
 /// turn of each whole list where that decision picks. That selection asks
 /// no policy for it.
 ///
+/// A list its host holds to no place, by an empty list of places beside
+/// it, holds no worker for the rule to refuse and none for it to take.
+/// What the rule takes of the other list is kept as for any pair, and the
+/// first decision is made among those places. The call is not marked held
+/// to the rule's workers ([`Self::takes_of_both`]): that decision places
+/// no pair, and the routine behind it finds no worker of the list
+/// ([`again`]). That selection states no places.
+///
 /// Nothing is asked here over lists none of whose prefills pairs with a
 /// decode ([`nothing_pairs`]): no decision can pair there, whatever a rule
 /// takes, and the call's first decision refuses the request with no rule
@@ -385,6 +405,14 @@ pub(super) struct Ahead {
     prefills: Option<Vec<u32>>,
     /// The places of the decodes the rule takes, where it refuses one.
     decodes: Option<Vec<u32>>,
+    /// Whether the rule was asked of both lists here and takes a worker
+    /// of each: the call's first decision is then made among the rule's
+    /// workers, the kept places of a list it narrows and every worker of
+    /// a list it does not, and the hold marks the call held to them
+    /// ([`Named::ByRule`](super::Named)). `false` wherever nothing was
+    /// asked or nothing could be held, and where the host holds a list to
+    /// no place: the rule takes no worker of such a list.
+    pub(super) takes_of_both: bool,
 }
 
 impl Ahead {
@@ -411,7 +439,16 @@ impl Ahead {
         if decodes.as_deref().is_some_and(<[u32]>::is_empty) {
             return Self::default();
         }
-        Self { prefills, decodes }
+        // A list its host holds to no place: the rule refuses no worker of
+        // it and takes none. What is kept of the other list stands, and
+        // the call is not marked.
+        let no_place = |stated: Option<&[u32]>| stated.is_some_and(<[u32]>::is_empty);
+        let held_to_none = no_place(lists.prefill_places) || no_place(lists.decode_places);
+        Self {
+            prefills,
+            decodes,
+            takes_of_both: !held_to_none,
+        }
     }
 
     /// `lists` with the places kept here beside each list the rule
@@ -446,6 +483,8 @@ impl Ahead {
 /// asked so too, over its lists with the rule's places beside them
 /// ([`held_first`]): the routine behind an ask then asks the rule of those
 /// places alone, and acts on no word of a list that decision counted.
+/// Where the rule takes a worker of each list, an ask's shed or wait
+/// answers such a call as it is ([`again`]).
 ///
 /// `RULE` is each ask's ([`ask`]): a request that may state a rule is
 /// asked by the instance that asks it.
@@ -471,6 +510,11 @@ pub(super) fn asks<'a, const RULE: bool>(
 /// goes to the call's routine behind an ask ([`again`]), which asks the
 /// rule the request states: the one test for a pair's asks and for an
 /// encode request's, over the pair's two lists (`lists`).
+///
+/// For a call held ahead to the workers its rule takes of both lists
+/// ([`Named::ByRule`](super::Named)), the routine returns a shed as it
+/// is, and the wait goes there for no such call: what is said below of a
+/// next decision is every other call's.
 ///
 /// A shed as saturated goes there, behind whichever ask: the decision
 /// judged the overload over the lists it was lent, which a rule may
@@ -510,7 +554,9 @@ pub(super) fn asks<'a, const RULE: bool>(
 /// and reads the prefills' limit behind that (`eligible` and the limit's
 /// test in `pair_pass`).
 ///
-/// Two calls keep that wait, with no rule asked behind it. A call held
+/// Three calls keep that wait, with no rule asked behind it. A call held
+/// ahead to the workers its rule takes of both lists waits for a prefill
+/// the rule took ahead of its first decision ([`held_first`]). A call held
 /// to a worker its request names ([`super::Named`]) had the rule asked of
 /// each available worker of both lists where its pair was counted, ahead
 /// of its first decision ([`target::pair`](super::target::pair)): the
@@ -703,6 +749,15 @@ fn stands(lists: &PairLists<'_>, taken: &[u32], word: ShedOver) -> Option<PairSi
 /// side that is not ready is not asked of it, so a decision none of whose
 /// sides is ready learns nothing of the rule.
 ///
+/// A call held ahead of its first ask to the workers its rule takes of
+/// both lists ([`Named::ByRule`](super::Named), written by the hold,
+/// [`held_first`]) keeps an ask's shed: the routine returns it at once.
+/// The rule was asked of both lists ahead of that call's first decision,
+/// which judged the workers it takes and no other. Asked again it would
+/// take the same workers, and a decision among them would answer the
+/// same. Behind an ask of such a call none of whose targets holds, the
+/// routine goes on as for any call.
+///
 /// The asks behind that one are lent the request's own lists with each
 /// side's places set to the workers the rule takes
 /// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): the
@@ -880,8 +935,17 @@ pub(super) fn again<'a>(
             ..pair
         }
     }
-    if call.named == super::Named::Both {
-        return Err(shed.unwrap_or(Unplaced::NoWorkers));
+    match call.named {
+        super::Named::Both => return Err(shed.unwrap_or(Unplaced::NoWorkers)),
+        // A call held ahead to the workers its rule takes of both lists:
+        // the decision that shed it judged those workers alone, and its
+        // answer stands with no rule asked.
+        super::Named::ByRule => {
+            if let Some(shed) = shed {
+                return Err(shed);
+            }
+        }
+        super::Named::Neither | super::Named::Prefill => {}
     }
     let (mut prefills, mut decodes) = (None, None);
     // What the call answers where one decision more, held to the rule's

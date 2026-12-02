@@ -47,7 +47,8 @@
 //! takes every `--refused`. Under `limit` each request is answered the
 //! wait for a prefill's room, and a turn counts that wait: where the run
 //! states a rule, the rule is asked of both lists before the call waits,
-//! and one decision more says the wait. `--entry place_ruled` and
+//! and one decision more says the wait under pickers that keep no order.
+//! `--entry place_ruled` and
 //! `--entry place_held` state a route's rule with it (the bench's `ruled`
 //! file). `--entry place_named` asks the one call with a pair that names
 //! its worker ([`NAMED`]). `--entry place_handed` asks it as a host that
