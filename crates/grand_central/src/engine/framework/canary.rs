@@ -38,6 +38,14 @@
 //! ([`Engine::decide_keeping_by_request`]): the binding's shadow reads the
 //! same find.
 //!
+//! A pair's canary decides for its own binding alone too, at the pair's
+//! first decision. A decode decided again follows its pair for the
+//! canary's word, and reads the canary of the binding its own request
+//! finds. The document's check holds a model's pair bindings to one
+//! decode profile for such a pair, and a binding that names no canary to
+//! its own. The engine's two entries that hold no pair ask the canary of
+//! the binding their call's request finds.
+//!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
 //! profile is handed ([`Engine::decides_a_share`]). And a canary of a
@@ -487,13 +495,19 @@ impl Engine {
         canary.filter(|canary| canary.decode.is_none())
     }
 
-    /// The profile, by position, that runs the decode side of a pair the
-    /// canary of the pair binding of `model` decides: `None` where that
-    /// binding names no canary. A host labels the decode side of such a
-    /// pair by it ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The profile, by position, that runs the decode side of a pair a
+    /// canary of the pair bindings of `model` decides: the canary's decode
+    /// profile of the first binding the model's requests can take
+    /// ([`Self::pair_first_taker`]), and `None` where that binding names no
+    /// canary. A label names a model and no request, so it finds no binding
+    /// of its own. A document's check holds those bindings to one decode
+    /// profile for such a pair, and a binding that names no canary to its
+    /// own: the first of them answers for a pair any of them took. A host
+    /// labels the decode side of such a pair by it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
     #[cfg(feature = "in-process")]
     pub(crate) fn canary_decode(&self, model: &str) -> Option<u16> {
-        Some(self.pair_entry(model)?.canary.as_ref()?.sides()[1])
+        Some(self.pair_first_taker(model)?.canary.as_ref()?.sides()[1])
     }
 
     /// `needs` with the needs of the profile of `canary`, a binding's: a

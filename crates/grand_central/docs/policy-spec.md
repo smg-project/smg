@@ -635,7 +635,7 @@ Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `l
 - Each of a pair's decisions is made under the first binding that takes its request: the first one, and a decode picked after its prefill.
 - So is the decision of a request with encode items under `epd`. That binding's `profiles.encode` places each item, and its pair is picked under it.
 - The bindings that can take one model's requests state the same plan. Under `pd-pair` and `epd` they also name the same `profiles.decode`, state the same `overload` block and list the same `match.labels`. Under `epd` they name the same `profiles.encode` too.
-- So such bindings differ in what `match` asks of a request, in `profiles.prefill` and in `sessions` alone. No fact of a request chooses its decode profile, its encode profile or its labels yet.
+- So such bindings differ in what `match` asks of a request, in `profiles.prefill`, in `sessions` and in their canaries alone. No fact of a request chooses its decode profile, its encode profile or its labels yet.
 - A decode picked after its prefill runs that one decode profile, whatever size its call states. Where no binding takes the request its call states, the first binding that names the model decides it.
 - An SMG gateway states an encode request's prompt size, its headers and its caller. So a binding under `epd` matches on any of the four fields there.
 
@@ -647,15 +647,16 @@ In this build such a spec is refused where it holds one of these:
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A `pd-pair` or `epd` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
-| A `pd-pair` or `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
+| An `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
 | A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
 | Two such `epd` bindings with two encode profiles. | `bindings[N].profiles.encode`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 | Two such bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
+| Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |
 
-The last five refusals also name the earlier binding, the one the field differs from.
+The last six refusals also name the earlier binding, the one the field differs from. A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
 
 ### The workers' labels
 
@@ -1145,9 +1146,14 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - A session whose requests differ in the header falls on both sides. Under a `sessions` rule a pinned key keeps its worker, whichever profile decides. So the header moves a session's request only where no pin holds.
 - Beside a `shadow`, the shadow sees the requests of the other tenants, or the requests without the header. That is not a random share.
 
-**Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings of one profile:
+**Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on a `single` binding and on a `pd-pair` binding:
 
-- A `pd-pair` or an `epd` binding of such a spec names no canary yet. The validator refuses it at `canary`: a later decode whose request no binding takes would follow the canary of another binding.
+- A `pd-pair` binding of such a spec names a canary where its host takes a pair's canary: see "On a pair" below. Each binding's canary takes its own pairs at their first decision.
+- A pair's later decode follows its pair, and its own request may find another binding. A pair a canary took is decided there by that binding's canary, and by its own decode profile where it names none.
+- So the `pd-pair` bindings that can take one model's requests name one decode profile for such a pair. A canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
+- A canary names another decode profile only where each of those bindings names a canary with it. One that differs is refused at `canary.profiles.decode`, with the binding it differs from.
+- The canaries differ freely in their prefill profile and in what they take.
+- An `epd` binding of such a spec names no canary yet. The validator refuses it at `canary`.
 - The first binding whose match holds takes the request. Then that binding's canary takes the request or leaves it. A canary decides for its own binding alone.
 - A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request. The key comes of that binding's `routing_key`, or of its `sessions` rule's own headers. So a session stays on one side.
 - A request that carries no key is drawn by its decision's seed.
@@ -1190,6 +1196,8 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - So a later call that states another key, tenant or header moves no pair to the other side.
 - The spec in force names the profile. A pair its canary took is decided by the canary's decode profile as that spec names it, and by the binding's own where it names no canary now. A pair the canary left stays the binding's own.
 - The engine's own two entries hold no pair, and ask the canary again. `Engine::decide_decode` asks by its call's request, and a pair with no key under `percent` is the binding's own there. `Engine::decide_decode_held` asks by the first decision's seed.
+- In a spec that matches on a fact of the request, those two entries ask the canary of the binding the later call's facts find. A host that states other facts at the later call may meet another binding's canary.
+- A road that holds the pair asks no canary there. Its pair reads the one decode profile those bindings name for a canary's pair, whatever its later call states.
 - Each side's canary profile is held to the rules of what a canary profile reads, against the binding's profile of that side.
 - It can hold a plugin stage. A plugin that the canary's profiles alone name is asked for the pairs the canary takes and for no other. It is asked a side at a time: it is shown the prefills on the prefill side, and the decodes on the decode side.
 - A decode decided again asks the decode side's plugin where the canary decides that decode. The prefill side's plugin is not asked then.
@@ -1206,7 +1214,8 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A canary profile for the encode side of `epd`. |
-| `canary` | A canary on a `pd-pair` or an `epd` binding in a spec that matches on a fact of the request. |
+| `canary` | A canary on an `epd` binding in a spec that matches on a fact of the request. |
+| `canary.profiles.decode` | A pair's canary whose decode profile differs from that of another `pd-pair` binding the model's requests can take, in a spec that matches on a fact of the request. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
 | `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
 
