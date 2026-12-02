@@ -2395,6 +2395,11 @@ impl BlockPool {
 struct SchedulerState {
     running: Vec<RunningReq>,
     waiting: VecDeque<WaitingReq>,
+    /// How many entries, running or queued, stand under each request id (the
+    /// `n` choices of one request share it), by the hash of the id: an abort
+    /// of an id this engine holds nothing of reads neither list. Two ids of
+    /// one hash share a count, which costs an abort a longer walk alone.
+    held_ids: HashMap<u64, usize>,
     pool: BlockPool,
     kv_seq: u64,
     kv_event_id: u64,
@@ -2454,11 +2459,19 @@ fn blocks_for(tokens: u32, block_size: u32) -> u64 {
     u64::from(tokens.div_ceil(block_size.max(1)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The entries `abort` read on this thread to compare their id. A test
+    /// reads it to pin where an abort stops reading.
+    static ABORT_ENTRIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SchedulerState {
     fn new() -> Self {
         Self {
             running: Vec::new(),
             waiting: VecDeque::new(),
+            held_ids: HashMap::new(),
             pool: BlockPool::default(),
             kv_seq: 0,
             kv_event_id: 0,
@@ -2510,6 +2523,16 @@ impl SchedulerState {
         self.running.len() + self.waiting.len()
     }
 
+    /// One entry of `request_id` left: it finished or its client went away.
+    fn forget(held_ids: &mut HashMap<u64, usize>, request_id: &str) {
+        if let Entry::Occupied(mut held) = held_ids.entry(fnv_hash_str(request_id)) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+
     /// Remove every running or queued entry carrying `request_id` (the `n`
     /// choices of one request share it), releasing the blocks of the running
     /// ones, and return each entry's event sink with its `abort` completion;
@@ -2519,9 +2542,17 @@ impl SchedulerState {
         request_id: &str,
         p: &EngineParams,
     ) -> Vec<(mpsc::UnboundedSender<GenEvent>, GenEvent)> {
-        let mut gone = Vec::new();
+        // An id under whose hash nothing is counted ends here: neither list
+        // is read.
+        let key = fnv_hash_str(request_id);
+        let Some(held) = self.held_ids.remove(&key) else {
+            return Vec::new();
+        };
+        let mut gone = Vec::with_capacity(held);
         let mut index = 0;
-        while index < self.running.len() {
+        while gone.len() < held && index < self.running.len() {
+            #[cfg(test)]
+            ABORT_ENTRIES_READ.set(ABORT_ENTRIES_READ.get() + 1);
             if self.running[index].request_id != request_id {
                 index += 1;
                 continue;
@@ -2530,17 +2561,35 @@ impl SchedulerState {
             self.release(&r, p);
             gone.push((r.events, r.prompt_tokens, r.generated, r.cached_tokens));
         }
-        let mut index = 0;
-        while index < self.waiting.len() {
-            if self.waiting[index].req.request_id != request_id {
-                index += 1;
-                continue;
+        // Each queued entry is read once; choices that stand side by side
+        // leave by one shift of the queue.
+        let (mut start, mut at) = (0, 0);
+        while gone.len() < held && start < self.waiting.len() {
+            let hit = self.waiting.get(at).is_some_and(|w| {
+                #[cfg(test)]
+                ABORT_ENTRIES_READ.set(ABORT_ENTRIES_READ.get() + 1);
+                w.req.request_id == request_id
+            });
+            if hit {
+                at += 1;
+                if gone.len() + (at - start) < held {
+                    continue;
+                }
             }
-            let Some(w) = self.waiting.remove(index) else {
-                break;
-            };
-            let (generated, cached) = w.resume.map_or((0, 0), |r| (r.generated, r.cached_tokens));
-            gone.push((w.req.events, w.prompt_tokens, generated, cached));
+            if at > start {
+                for w in self.waiting.drain(start..at) {
+                    let (generated, cached) =
+                        w.resume.map_or((0, 0), |r| (r.generated, r.cached_tokens));
+                    gone.push((w.req.events, w.prompt_tokens, generated, cached));
+                }
+            }
+            // What stands behind a run was read already: it is not of the id.
+            start += 1;
+            at = start;
+        }
+        // Entries of another id of the same hash stay counted.
+        if gone.len() < held {
+            self.held_ids.insert(key, held - gone.len());
         }
         gone.into_iter()
             .map(
@@ -2586,6 +2635,10 @@ impl SchedulerState {
         // What the shared tier would restore is loaded, not computed.
         let restored_blocks = restorable_blocks(&keys, cached_blocks, prompt_tokens, p);
         let cached = ((cached_blocks + restored_blocks) as u32 * p.block_size).min(prompt_tokens);
+        *self
+            .held_ids
+            .entry(fnv_hash_str(&req.request_id))
+            .or_default() += 1;
         self.waiting.push_back(WaitingReq {
             req,
             key_ids,
@@ -2751,7 +2804,14 @@ impl SchedulerState {
         // prefill: its output would go nowhere, and this pass's load report
         // must not count it. A request preempted above whose client left
         // while it ran goes the same way.
-        self.waiting.retain(|w| !w.req.events.is_closed());
+        let held_ids = &mut self.held_ids;
+        self.waiting.retain(|w| {
+            let stays = !w.req.events.is_closed();
+            if !stays {
+                Self::forget(held_ids, &w.req.request_id);
+            }
+            stays
+        });
         while budget > 0 && self.running.len() < p.max_running {
             let Some(front) = self.waiting.front() else {
                 break;
@@ -2953,11 +3013,17 @@ impl SchedulerState {
                     ));
                 }
                 self.release(&r, p);
+                Self::forget(&mut self.held_ids, &r.request_id);
             } else {
                 still.push(r);
             }
         }
         self.running = still;
+        debug_assert_eq!(
+            self.held_ids.values().sum::<usize>(),
+            self.in_flight(),
+            "every running or queued entry is counted under its id"
+        );
 
         // ---- 5. Timing + bookkeeping ----
         // A slower or faster engine's scale stretches both parts, so the
@@ -4424,6 +4490,134 @@ mod tests {
         assert_eq!(st.abort("other", &p).len(), 1);
         assert!(st.is_idle());
         assert_eq!(st.pool.allocated, st.pool.free_lru.len() as u64);
+    }
+
+    /// An abort of an id the engine holds nothing of reads no entry, and the
+    /// abort of a queued request reads none behind it, however long the queue.
+    #[test]
+    fn an_abort_reads_no_entry_it_does_not_need() {
+        let p = EngineParams::default();
+        let mut unknown = Vec::new();
+        let mut oldest = Vec::new();
+        for queued in [100_usize, 800, 6_400] {
+            let mut st = SchedulerState::new();
+            let mut receivers = Vec::new();
+            for i in 0..queued {
+                let (r, rx) = req(&format!("queued-{i}"), vec![7; 4], 1);
+                st.enqueue(r, &p);
+                receivers.push(rx);
+            }
+            ABORT_ENTRIES_READ.set(0);
+            assert!(st.abort("never-queued", &p).is_empty());
+            unknown.push(ABORT_ENTRIES_READ.get());
+            ABORT_ENTRIES_READ.set(0);
+            assert_eq!(st.abort("queued-0", &p).len(), 1);
+            oldest.push(ABORT_ENTRIES_READ.get());
+            assert_eq!(st.in_flight(), queued - 1, "the others stay queued");
+        }
+        assert_eq!(
+            (unknown, oldest),
+            (vec![0, 0, 0], vec![1, 1, 1]),
+            "entries read by an abort of an unknown id and of the oldest queued one at 100, 800 and 6400 queued"
+        );
+    }
+
+    /// The entries counted by request id are the entries in flight, through
+    /// every way an entry comes and goes, and none is left at idle.
+    #[test]
+    fn the_entries_counted_by_id_are_the_entries_in_flight() {
+        let p = EngineParams {
+            block_size: 4,
+            max_batched_tokens: 4,
+            kv_capacity_tokens: 32,
+            ..EngineParams::default()
+        };
+        let counted = |st: &SchedulerState| st.held_ids.values().sum::<usize>();
+        let mut st = SchedulerState::new();
+        let mut receivers = Vec::new();
+        for (id, choices) in [("pair", 2), ("leaver", 1), ("runner", 1)] {
+            for choice in 0..choices {
+                let (mut r, rx) = req(id, vec![7; 4], 2);
+                r.choice = choice;
+                st.enqueue(r, &p);
+                receivers.push((id, rx));
+            }
+        }
+        assert_eq!((counted(&st), st.held_ids[&fnv_hash_str("pair")]), (4, 2));
+        // Admission moves an entry between the lists and a reset moves what
+        // runs back into the queue: the count stays.
+        st.step(&p);
+        st.reset();
+        st.step(&p);
+        assert_eq!(counted(&st), st.in_flight());
+        // A request whose client left goes with the next pass.
+        receivers.retain(|(id, _)| *id != "leaver");
+        st.step(&p);
+        assert!(!st.held_ids.contains_key(&fnv_hash_str("leaver")));
+        assert_eq!(counted(&st), st.in_flight());
+        // An abort takes the entries of its id alone.
+        let aborted = st.abort("pair", &p);
+        assert_eq!(
+            aborted.len(),
+            1,
+            "the one choice of the pair still in flight"
+        );
+        assert!(!st.held_ids.contains_key(&fnv_hash_str("pair")));
+        assert_eq!(counted(&st), st.in_flight());
+        // What is left runs to its end.
+        for _ in 0..64 {
+            st.step(&p);
+            assert_eq!(counted(&st), st.in_flight());
+        }
+        assert!(st.is_idle());
+        assert!(st.held_ids.is_empty(), "nothing is counted at idle");
+    }
+
+    /// Two ids of one hash share a count: the abort of one of them takes its
+    /// own entries and leaves the other counted.
+    #[test]
+    fn an_abort_leaves_another_id_of_its_hash_counted() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("held", vec![7; 4], 1);
+        st.enqueue(r, &p);
+        // As if a second id of the same hash were queued beside it.
+        let key = fnv_hash_str("held");
+        st.held_ids.insert(key, 2);
+        assert_eq!(st.abort("held", &p).len(), 1);
+        assert_eq!(
+            st.held_ids.get(&key),
+            Some(&1),
+            "the other id stays counted"
+        );
+    }
+
+    /// The choices of one id leave the queue wherever they stand: each entry
+    /// is read once, none behind the last of the id, and the others keep
+    /// their order.
+    #[test]
+    fn an_abort_reads_each_queued_entry_once_up_to_the_last_of_its_id() {
+        let p = EngineParams::default();
+        let mut st = SchedulerState::new();
+        let mut receivers = Vec::new();
+        for id in ["a", "a", "b", "a", "c"] {
+            let (r, rx) = req(id, vec![7; 4], 1);
+            st.enqueue(r, &p);
+            receivers.push(rx);
+        }
+        ABORT_ENTRIES_READ.set(0);
+        assert_eq!(st.abort("a", &p).len(), 3);
+        assert_eq!(
+            ABORT_ENTRIES_READ.get(),
+            4,
+            "a, a, b and a: the tail is not read"
+        );
+        let left: Vec<&str> = st
+            .waiting
+            .iter()
+            .map(|w| w.req.request_id.as_str())
+            .collect();
+        assert_eq!(left, ["b", "c"], "the others keep their order");
     }
 
     /// Every output starts with the configured prefix; the synthetic ids
