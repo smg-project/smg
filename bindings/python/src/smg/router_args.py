@@ -468,6 +468,9 @@ class RouterArgs:
     # The gateway listener (HOST:PORT) of the Grand Central controller this
     # gateway is under; it then follows the controller's worker list
     grand_central_address: str | None = None
+    # The PEM file of the root that proves that controller's certificate;
+    # with it the gateway dials its controller under TLS
+    grand_central_ca_cert_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -1063,6 +1066,18 @@ class RouterArgs:
                 " controller, no answer in time or no target it can send to."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-ca-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_ca_cert_path,
+            help=(
+                "Dial that controller under TLS: the PEM file of the root that proves the"
+                " controller's certificate. The gateway trusts that root alone for the dial,"
+                " holds the certificate to the address's host, and presents no certificate of"
+                " its own. With no file the dial is plain. A file that cannot be read, or"
+                f" holds no certificate, refuses the start. Needs --{prefix}grand-central-address."
             ),
         )
         routing_group.add_argument(

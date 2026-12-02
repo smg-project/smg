@@ -5104,8 +5104,12 @@ path. The gateway opens no cache-event stream to such a worker: a registration's
 and the list does not. Under `cache_aware` the engine then reads only the prefixes this gateway
 sent it.
 
-Of the list itself one thing is not built. The dial is plain. Under TLS the contract holds
-the name to the certificate's subject, and the change that brings TLS settles the name there.
+The dial is plain by default. Under a root file (`--grand-central-ca-cert-path`) it is TLS and
+never plain: the gateway trusts that root alone and holds the controller's certificate to the
+address's host. A file it cannot read, or one that holds no certificate, refuses its start. Of
+the list itself one thing is not built: the gateway presents no certificate of its own. Under
+mutual TLS the contract holds the name to the certificate's subject, and the change that brings
+the gateway's certificate settles the name there.
 
 A followed worker's breaker takes the gateway's own settings, as the breaker of a worker the
 gateway registers does: the four breaker options, their defaults where none is stated, and the
@@ -5664,7 +5668,9 @@ A new option needs the maintainer's yes. The integration of section 9 brings thr
 controller (section 11) brings `--grand-central-address` and three TLS options.
 
 **Recommendation:** the first three with section 9's change, the others with section 11's. As
-it went: the address came first and alone, with a plain dial. The TLS options are not built.
+it went: the address came first and alone, with a plain dial. The root came next
+(`--grand-central-ca-cert-path`), and the dial is TLS under it. A client certificate and its key
+are not built.
 
 ### Decision 10: what the controller needs in the worker crate
 
