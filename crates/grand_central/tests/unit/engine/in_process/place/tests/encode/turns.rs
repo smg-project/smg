@@ -4,7 +4,7 @@
 //! with the item it carries or with none.
 
 use super::{
-    super::pair::rows::{partners, stated},
+    super::pair::rows::{partners, stated, Answer, SATURATED},
     *,
 };
 
@@ -130,10 +130,21 @@ fn laid_over(
 /// laid for no such request, and it is its pair's alone.
 fn asked_over(
     engine: &'static InProcess,
-    (prefills, decodes): (&str, &str),
+    lists: (&str, &str),
     gates: &dyn PairAdmission,
     item: bool,
 ) -> Result<[usize; 2], Unplaced> {
+    counted_over(engine, lists, gates, item).0
+}
+
+/// [`asked_over`] beside the times the request's rule was asked of a
+/// worker.
+fn counted_over(
+    engine: &'static InProcess,
+    (prefills, decodes): (&str, &str),
+    gates: &dyn PairAdmission,
+    item: bool,
+) -> (Result<[usize; 2], Unplaced>, usize) {
     let (prefills, decodes) = (stated(prefills), stated(decodes));
     let mut three = Three::of([prefills.len(), decodes.len(), 1], |_, _| false);
     three.partners = partners(&prefills, &decodes);
@@ -146,7 +157,11 @@ fn asked_over(
             }
         }
     }
-    let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
+    let asked = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        taken.contains(&worker_id(worker))
+    };
     let classes = vec![1; prefills.len()];
     let whole = three.lists((&[PLAIN], &classes));
     let lists = EncodeLists {
@@ -172,7 +187,7 @@ fn asked_over(
         [prefill, decode]
     });
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
-    answer
+    (answer, asked.get())
 }
 
 /// A request the encode pass is laid for is held ahead as any other, and
@@ -227,5 +242,45 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
             let held = shed(asked_over(engine, limit, &gates, item));
             assert_eq!(held, unready);
         }
+    }
+}
+
+/// An encode request held ahead to the workers its rule takes of both
+/// lists keeps its first decision's shed and its wait, as a pair does
+/// ([`pair::again`]): the rule is asked of each list once, ahead of that
+/// decision, and no more. With one item the encode pass is laid, and the
+/// request's own hold marks the call. With none the request is its
+/// pair's alone.
+///
+/// Its shed. Every prefill stands over its thresholds, under bindings
+/// that shed such a list. A rule that takes the one prefill and the one
+/// decode is asked of the two. One that takes a prefill of two and the
+/// decode is asked of the three. One that takes no prefill holds
+/// nothing: it is asked of the two prefills ahead, and of the two again
+/// behind the shed, as under a picker that keeps no order.
+///
+/// Its wait. The one prefill stands at its caller's admission limit
+/// beside an open decode, and the rule takes both. It is asked of the
+/// two ahead, and the first decision's wait answers the call.
+#[test]
+fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
+    let engine = shedding("round_robin");
+    let said = |(answer, asks): (Result<[usize; 2], Unplaced>, usize)| -> (Answer, usize) {
+        match answer {
+            Err(Unplaced::Shed {
+                reason, emptied_by, ..
+            }) => ((reason, emptied_by), asks),
+            other => panic!("a shed, and not {other:?}"),
+        }
+    };
+    // Every prefill is at its limit.
+    let full = Capacity(|_| false);
+    for item in [true, false] {
+        let shed = |lists| said(counted_over(engine, lists, &Open, item));
+        assert_eq!(shed(("v+", "v+")), (SATURATED, 2), "item: {item}");
+        assert_eq!(shed(("v+ v-", "o+")), (SATURATED, 3), "item: {item}");
+        assert_eq!(shed(("v- v-", "o+")), (SATURATED, 2 + 2), "item: {item}");
+        let waits = counted_over(engine, ("o+", "o+"), &full, item);
+        assert_eq!(waits, (Err(Unplaced::PrefillsFull), 2), "item: {item}");
     }
 }

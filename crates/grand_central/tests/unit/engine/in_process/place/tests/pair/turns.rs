@@ -19,7 +19,7 @@ use super::*;
 
 /// A fresh engine under the stock pair document of round robin on both
 /// sides.
-fn turning() -> &'static InProcess {
+pub(super) fn turning() -> &'static InProcess {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
     hosted(engine_of(&document))

@@ -3060,6 +3060,11 @@ number is not read. The next decision says the wait again where the rule's prefi
 limit. An encode request's first decision has the rule asked in each of those cases too, where it
 answers for its pair, with an item and with none.
 
+A pair or an encode request that was held ahead of its first decision to the workers its rule
+takes of both lists (a picker that takes turns, section 5.6) keeps that decision's shed and its
+wait. The decision judged the rule's workers alone, so the rule is asked no second time and no
+decision more is made.
+
 Workers that stand in the whole lists and that the rule refuses keep the pair's default from the
 workers the rule takes. Among those alone the default crosses a liveness doubt.
 
@@ -3586,7 +3591,9 @@ own word.
 A pair and an encode request are held so too, over both of the pair's lists, under a binding
 either of whose pickers takes turns. No such request is shed ahead of a decision. Where its
 rule takes no worker of a list, or no prefill that pairs with a decode, its first decision is
-made over the lists whole, and the rule is asked of both again behind it.
+made over the lists whole, and the rule is asked of both again behind it. Where it takes a worker
+of each list, the first decision is made among the rule's workers, and its shed or its wait
+answers the call.
 
 A rule that is the same for every request of a route belongs to the list itself. And a plain
 request touches neither the load snapshot nor the
@@ -5096,11 +5103,11 @@ classic code gave. A *recorder* is an ignored test beside classic's own code tha
 writes the sheet. The sheets are in `crates/grand_central/tests/classic/sheets/`. A crate
 test replays each line through the crate and compares.
 
-On main: 24 sheets, 617 lines.
+On main: 24 sheets, 634 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 23 | 612 |
+| replayed and passing | 23 | 629 |
 | recorded, replayed by nothing (`constraint_decider`) | 1 | 5 |
 | replayed through the engine (`InProcess`) | **10**, and 31 lines of `prefix_hash` | **227** |
 | replayed lines held to an answer of the crate's own, not classic's | | 6 |
@@ -5108,7 +5115,7 @@ On main: 24 sheets, 617 lines.
 A replay of all twenty decision sheets through `InProcess` over worker objects is in work and not on main yet. On main ten sheets and 31 lines of `prefix_hash` replay through it. The ten are the three hard-demand sheets (`retry_wire`, `media_refs`, `context_window`; 28 lines), `sticky_rank` (8 lines), `encode_pair` (75 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines), `ruled_turns` (8 lines) and `ruled_pair_turns` (15 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that
-recorded a decision then. They are 397 of the 543 lines that point 1 below counts today, and the 11
+recorded a decision then. They are 397 of the 560 lines that point 1 below counts today, and the 11
 of a rank sheet that has left with its rule. The engine answers 286 as classic recorded and 28
 differently, and 94 cannot be asked yet.
 
@@ -5123,7 +5130,7 @@ Five things follow, and they are the first work of section 16.
    call the decision function over hand-built candidates.
 
    Twenty sheets
-   (543 lines) record a decision, and each has to replay through `InProcess` over worker
+   (560 lines) record a decision, and each has to replay through `InProcess` over worker
    objects. The other four (74 lines: `overload` 25, `pair_index` 23, `minimum_tokens` 18,
    `sticky_rank` 8) record an answer of the host.
 
@@ -5926,7 +5933,7 @@ The crate first (rule 7). Each stage ends with a test, and the next does not sta
 | 4 | **The controller on the one engine** (section 10.2); the old engine is deleted. | The controller's own tests pass on `InProcess`; the store-backed engine is gone; each line of the four host sheets (section 13.1) is answered. The end in full follows the table. |
 | 5 | **A gateway under a controller** (section 11). | A cluster run: gateways under a controller beside classic, with the controller stopped and started under load. |
 
-**Stage 1's end.** Every line of the 20 sheets that record a decision (543 of section 13.1's 617)
+**Stage 1's end.** Every line of the 20 sheets that record a decision (560 of section 13.1's 634)
 replays through the kept engine over worker objects. Each difference from classic is fixed or
 accepted as a named difference. Under decision 3 (a) the 16 `prefix_hash` lines that measure a
 key's tokens or a spread of prompts replay there with no ring lent. Their proof for a gateway
