@@ -107,9 +107,9 @@ fn only_side_effect_free_tools_are_replayed() {
 }
 
 /// A string argument whose schema says integer or number is sent as the
-/// number it spells: an integer text as that integer, whatever its size,
-/// any other text as a float where it is finite. A text that spells no
-/// finite number stays the string it was.
+/// number it spells: an integer text within 64 bits as that integer, any
+/// other text as a float where it is finite. A text that spells no finite
+/// number stays the string it was.
 #[test]
 fn a_string_argument_becomes_the_number_it_spells() {
     let schema = serde_json::json!({

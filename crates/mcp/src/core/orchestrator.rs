@@ -1673,9 +1673,9 @@ impl McpOrchestrator {
         }
     }
 
-    /// The JSON number a string argument spells. An integer text keeps its
-    /// exact value; any other text is a float only where it is finite.
-    /// `None` leaves the argument the string it was.
+    /// The JSON number a string argument spells. An integer text within 64
+    /// bits keeps its exact value; any other text is a float only where it
+    /// is finite. `None` leaves the argument the string it was.
     fn number_from_text(text: &str) -> Option<serde_json::Number> {
         if let Ok(integer) = text.parse::<i64>() {
             return Some(integer.into());
