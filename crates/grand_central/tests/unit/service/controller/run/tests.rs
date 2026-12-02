@@ -88,6 +88,20 @@ fn the_discovery_flags_reach_the_configuration() {
         configured,
         config(&disaggregated).expect("another set of roles")
     );
+    // The gateway's three startup timing flags: each one stated makes
+    // another configuration, and a gateway's default stated makes the same.
+    for (flag, default) in [
+        ("--worker-startup-timeout-secs", "1800"),
+        ("--worker-startup-delay", "0"),
+        ("--worker-startup-check-interval", "30"),
+    ] {
+        let timed = [&args[..], &[flag, "7"]].concat();
+        let other = config(&timed).expect("a stated startup timing");
+        assert_ne!(configured, other, "{flag}");
+        let stock = [&args[..], &[flag, default]].concat();
+        let same = config(&stock).expect("the default, stated");
+        assert_eq!(configured, same, "{flag}");
+    }
     assert!(config(&[]).expect("the defaults").discovery.is_none());
     assert!(matches!(
         config(&["--discovery-provider", "file"]),

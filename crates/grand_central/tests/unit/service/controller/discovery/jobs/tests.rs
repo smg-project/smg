@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use smg_service_discovery::{DiscoveryConfig, FileDiscoveryConfig};
 use smg_worker::{
     health::overload::OverloadThresholds,
     identity::builder::rank_url,
@@ -14,22 +15,28 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerUpdateRequest},
+    workflow::{startup_attempts, DETECT_CONNECTION_MODE_STEP},
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tonic::Status;
+use wfaas::{BackoffStrategy, StepId};
 
 use super::{
-    super::tests::grpc_engine, ClientTls, Jobs, Registration, WorkerKind, WorkflowId,
-    ENDED_RUN_KEPT, WORKER_REGISTRATION_WORKFLOW,
+    super::{tests::grpc_engine, Discovery, DiscoverySettings},
+    ClientTls, Jobs, Members, MembershipWriter, Objects, Registration, RegistrationSettings,
+    StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT, WORKER_REGISTRATION_WORKFLOW,
 };
 use crate::{
-    service::controller::{
-        decision_slots::tests::holder,
-        election::LeasePlace,
-        membership::{MembershipCalls, ReplicaMembershipWriter},
-        principal::Principal,
-        replication::tests::journaled_from,
-        Config,
+    service::{
+        controller::{
+            decision_slots::tests::holder,
+            election::LeasePlace,
+            membership::{MembershipCalls, ReplicaMembershipWriter},
+            principal::Principal,
+            replication::tests::journaled_from,
+            Config,
+        },
+        elector::{ElectionSettings, Elector},
     },
     store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
 };
@@ -49,17 +56,36 @@ fn queue(leads: bool) -> (Arc<MemoryStore>, Arc<Jobs>, Arc<JobQueue<Jobs>>) {
 /// stands in [`TERM`]. The door leads that term where `leads`, and refuses
 /// as a replica that does not lead otherwise. An ended run's state stands
 /// for `kept` ahead of its sweep. Its registrations run under the default
-/// overload thresholds of a start that sets no others.
+/// overload thresholds and the startup timing of a start that sets no
+/// others.
 fn host(leads: bool, kept: Duration) -> (Arc<MemoryStore>, Arc<Jobs>) {
-    host_stating(leads, kept, Config::DEFAULT_WORKER_OVERLOAD)
+    let stated = (Config::DEFAULT_WORKER_OVERLOAD, StartTiming::default());
+    host_stating(leads, kept, stated)
 }
 
-/// [`host`] of a start that states `overload`.
+/// [`host`] of a start that states `overload` and `timing`.
 fn host_stating(
     leads: bool,
     kept: Duration,
-    overload: OverloadThresholds,
+    (overload, timing): (OverloadThresholds, StartTiming),
 ) -> (Arc<MemoryStore>, Arc<Jobs>) {
+    let (store, objects, door) = door(leads);
+    let dial = ClientTls::default();
+    let jobs = Jobs::swept(&objects, door, overload, timing, &dial, kept);
+    let jobs = jobs.expect("the two definitions");
+    (store, jobs)
+}
+
+/// A store that stands in [`TERM`], the holder of its worker objects and
+/// the replica's own door over both. The door leads that term where
+/// `leads`, and refuses as a replica that does not lead otherwise.
+fn door(
+    leads: bool,
+) -> (
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<dyn MembershipWriter>,
+) {
     let (store, feed) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
     let objects = holder(&store);
@@ -73,10 +99,17 @@ fn host_stating(
     };
     let door =
         ReplicaMembershipWriter::new(Arc::new(calls), Principal::replica("controller-a"), leading);
-    let dial = ClientTls::default();
-    let jobs = Jobs::swept(&objects, Arc::new(door), overload, &dial, kept);
-    let jobs = jobs.expect("the two definitions");
-    (store, jobs)
+    (store, objects, Arc::new(door))
+}
+
+/// The three numbers of a registration's startup timing, in seconds: its
+/// timeout, its delay and its check interval.
+fn timing_of(settings: &RegistrationSettings) -> (u64, u64, u64) {
+    (
+        settings.startup_timeout_secs,
+        settings.startup_delay_secs,
+        settings.startup_check_interval_secs,
+    )
 }
 
 /// The registration a discovery pass asks for the worker at `url`.
@@ -307,29 +340,133 @@ async fn an_update_and_a_labels_refresh_are_refused() {
     assert_eq!(store.epoch(), written);
 }
 
-/// The reference names what a controller fixes for a registration: a starting
-/// worker is polled every 30 seconds for 1800 seconds from the job's start,
-/// over HTTP/1.1, and its row states the worker crate's default checks. The
-/// default overload thresholds are not fixed: a registration's settings
-/// state the ones its host is built with, which are the start's.
+/// A registration's settings state two things of the controller's start:
+/// its default overload thresholds, and how long a worker that is still
+/// starting is waited for. A start that states no timing waits as a gateway
+/// that states none: no delay, a probe every 30 seconds, for 1800 seconds.
+/// The rest is fixed: HTTP/1.1, and the worker crate's default checks on
+/// the row.
+///
+/// A job waits its worker's whole start: the delay and the timeout, and 30
+/// seconds behind them. A sum past the most a wait holds stops there.
 #[tokio::test]
-async fn a_registrations_settings_are_the_ones_the_reference_names() {
+async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
     let started = OverloadThresholds {
         waiting_requests: Some(4),
         token_usage: None,
     };
-    let (_, jobs) = host_stating(true, ENDED_RUN_KEPT, started);
+    let stock = StartTiming::default();
+    let (_, jobs) = host_stating(true, ENDED_RUN_KEPT, (started, stock));
     assert_eq!(jobs.settings.overload_defaults, started);
-    let fixed = super::settings(started);
+    assert_eq!(timing_of(&jobs.settings), (1800, 0, 30));
+    assert_eq!(jobs.registration_wait(), Duration::from_secs(1830));
+    let fixed = super::settings(started, stock);
     assert_eq!(fixed.overload_defaults, started);
-    let timing = (
-        fixed.startup_timeout_secs,
-        fixed.startup_delay_secs,
-        fixed.startup_check_interval_secs,
-    );
-    assert_eq!(timing, (1800, 0, 30));
+    assert_eq!(timing_of(&fixed), (1800, 0, 30));
     assert!(!fixed.upstream_http2);
     assert_eq!(fixed.health, HealthCheckConfig::default());
+
+    let stated = StartTiming {
+        timeout_secs: 600,
+        delay_secs: 20,
+        check_interval_secs: 5,
+    };
+    let (_, jobs) = host_stating(true, ENDED_RUN_KEPT, (started, stated));
+    assert_eq!(timing_of(&jobs.settings), (600, 20, 5));
+    assert_eq!(jobs.registration_wait(), Duration::from_secs(650));
+    let other = super::settings(started, stated);
+    assert!(!other.upstream_http2);
+    assert_eq!(other.health, fixed.health);
+    assert_eq!(other.overload_defaults, started);
+
+    let most = StartTiming {
+        timeout_secs: u64::MAX,
+        delay_secs: 1,
+        ..stock
+    };
+    let (_, jobs) = host_stating(true, ENDED_RUN_KEPT, (started, most));
+    assert_eq!(jobs.registration_wait(), Duration::MAX);
+}
+
+/// The timing a discovery's settings state is the one its registrations
+/// run under: the discovery builds the host of its queue with it
+/// ([`Discovery::registering`]). Settings that state none hand a gateway's
+/// defaults.
+#[tokio::test]
+async fn a_discoverys_registrations_run_under_the_timing_its_settings_state() {
+    let registering = |settings: &DiscoverySettings| {
+        let (store, objects, door) = door(true);
+        let lease = ElectionSettings {
+            duration: Duration::from_secs(60),
+            renew_deadline: Duration::from_secs(30),
+            ..ElectionSettings::default()
+        };
+        let elector = Elector::alone("controller", lease).expect("an elector");
+        let (_entries, entered) = watch::channel(0);
+        let overload = Config::DEFAULT_WORKER_OVERLOAD;
+        let entering = (&store, entered);
+        let discovery = Discovery::registering(
+            settings,
+            &objects,
+            door,
+            elector.fence(),
+            overload,
+            entering,
+        );
+        let discovery = discovery.expect("a discovery that registers");
+        let jobs = discovery._jobs.as_ref().expect("the host of its queue");
+        timing_of(&jobs.settings)
+    };
+    let manifest = DiscoveryConfig::File(FileDiscoveryConfig {
+        path: "/run/workers.json".into(),
+        check_interval_secs: 1,
+    });
+    let stock = DiscoverySettings::new(manifest, None, None).expect("the file provider's settings");
+    assert_eq!(registering(&stock), (1800, 0, 30));
+    let stated = StartTiming {
+        timeout_secs: 600,
+        delay_secs: 20,
+        check_interval_secs: 5,
+    };
+    assert_eq!(registering(&stock.starting_by(stated)), (600, 20, 5));
+}
+
+/// The registration a host runs waits for a found worker as the start's
+/// timing says. The line's first step is the dial that reads how the worker
+/// speaks, and no step stands ahead of it. It is left for the delay, it runs
+/// under the timeout, and a try that failed comes again behind the check
+/// interval. A start that states no timing states no delay. How many tries
+/// the timeout and the interval make is the worker crate's rule, as at a
+/// gateway.
+#[tokio::test]
+async fn a_found_worker_is_waited_for_as_the_starts_timing_says() {
+    let secs = Duration::from_secs;
+    let first_dial = |timing: StartTiming| {
+        let stated = (Config::DEFAULT_WORKER_OVERLOAD, timing);
+        let (_store, jobs) = host_stating(true, ENDED_RUN_KEPT, stated);
+        let (_other, objects, door) = door(true);
+        let line = Jobs::registration_line(&jobs.settings, door, &objects);
+        let first = line.steps.first().expect("the line's first step");
+        assert_eq!(first.id, StepId::new(DETECT_CONNECTION_MODE_STEP));
+        assert!(first.depends_on.is_empty(), "a step ahead of the dial");
+        let tries = first.retry_policy.as_ref().expect("the dial's tries");
+        assert_eq!(tries.max_attempts, startup_attempts(&jobs.settings));
+        let pause = if let BackoffStrategy::Fixed(pause) = tries.backoff {
+            Some(pause)
+        } else {
+            None
+        };
+        (first.delay, first.timeout, pause)
+    };
+
+    let stock = first_dial(StartTiming::default());
+    assert_eq!(stock, (None, Some(secs(1800)), Some(secs(30))));
+    let stated = first_dial(StartTiming {
+        timeout_secs: 600,
+        delay_secs: 20,
+        check_interval_secs: 5,
+    });
+    assert_eq!(stated, (Some(secs(20)), Some(secs(600)), Some(secs(5))));
 }
 
 /// A job's wait can end ahead of its run, and nobody then takes the run's

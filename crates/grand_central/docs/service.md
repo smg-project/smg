@@ -157,11 +157,14 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--discovery-provider` | unset | One of `kubernetes`, `file`, `slurm` and `consul`. With neither this nor `--service-discovery`, the controller runs no provider. |
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
 | `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. The second pass over the found rows' cache-event word runs after it too. |
+| `--worker-startup-timeout-secs` | 1800 | Seconds a found worker that is still starting is polled before its registration fails, positive. |
+| `--worker-startup-delay` | 0 | Seconds a found worker is left alone before its first startup check. |
+| `--worker-startup-check-interval` | 30 | Seconds between two startup checks of a found worker, positive. |
 | `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
 | `--client-cert-path`, `--client-key-path`, `--ca-cert-paths` | none | A client certificate, its key and CA certificates, as PEM files, for the dial of discovered workers: see [the client identity](#the-client-identity). |
 | `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
 
-- The check interval is refused with no provider. So is a key flag, and so is a flag of the client identity.
+- The check interval is refused with no provider. So is a key flag, so is a flag of the client identity, and so is each of the three startup flags.
 - The file and Consul providers refuse a record outside the selected roles. Slurm refuses job names that do not fit them.
 
 ### Kubernetes
@@ -246,7 +249,8 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - That write leaves the row ready, as a gateway's registration leaves its worker: the job dialed the worker and read its models. The probes judge the row from there. [Probes](worker-rows.md#probes) says which rows the write readies.
 - A removal marks the row draining, waits the worker's drain window and takes the row out.
 - A replica that does not lead runs no pass. A write is refused where the replica does not lead when it is made, and what its job wrote before stays: a drain, or a registration's earlier ranks.
-- No flag sets a registration's timing yet. A registration takes a gateway's defaults: a pause of 30 seconds between two probes of a starting worker, and a startup timeout of 1800 seconds.
+- A registration waits for a worker that is still starting as a gateway's does, under the gateway's three flags: `--worker-startup-timeout-secs`, `--worker-startup-delay` and `--worker-startup-check-interval`. With none of them it takes a gateway's defaults: no delay, 30 seconds between two probes, and a timeout of 1800 seconds.
+- A timeout or a check interval of 0 is refused at the start, under its flag. A delay of 0 probes a found worker at once.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role.
 - Behind a spec applied later, the leader's discovery states that word again for the rows it made. A row whose word moved is written once in place, with its id. Each replica then starts the worker's stream again: with its cache events, or with its load records alone.
