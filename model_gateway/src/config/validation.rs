@@ -2073,9 +2073,10 @@ impl ConfigValidator {
     /// health, load and overload settings act on none of them, nor do its
     /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
     /// listed: the stages of a prefill and decode pair read it at each
-    /// request. A followed worker's breaker runs on the worker crate's own
-    /// settings. It is dialed with no client certificate of this gateway
-    /// and is sent no key of it. The certificate is listed, and the warning
+    /// request. The breaker's settings are not listed either: a followed
+    /// worker's breaker takes them, the off switch among them. A followed
+    /// worker is dialed with no client certificate of this gateway and is
+    /// sent no key of it. The certificate is listed, and the warning
     /// says that it reaches no followed worker, never that it does nothing.
     /// The key (`api_key`) is not listed: it guards this gateway's own
     /// routes too, so a gateway that keeps its routes behind a key would be
@@ -2101,18 +2102,15 @@ impl ConfigValidator {
             load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
             engine_metrics worker_stall_secs worker_stale_secs
             worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
-            worker_overload_shed circuit_breaker.failure_threshold circuit_breaker.success_threshold
-            circuit_breaker.timeout_duration_secs circuit_breaker.window_duration_secs
-            disable_circuit_breaker client_identity
+            worker_overload_shed client_identity
         );
         let stated: Vec<&str> = stated.into_iter().flatten().collect();
         (!stated.is_empty()).then(|| {
             format!(
                 "under grand_central_address (--grand-central-address) these settings reach no \
-                 followed worker: {}. The controller probes and polls its workers; a followed \
-                 worker's breaker keeps its built-in settings. It is dialed with no client \
-                 certificate (--client-cert-path) and no key (--api-key) of this gateway; the key \
-                 still guards the gateway's own routes",
+                 followed worker: {}. The controller probes and polls its workers. A followed \
+                 worker is dialed with no client certificate (--client-cert-path) and no key \
+                 (--api-key) of this gateway; the key still guards the gateway's own routes",
                 stated.join(", ")
             )
         })

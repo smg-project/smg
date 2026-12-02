@@ -1466,9 +1466,12 @@ impl AppContextBuilder {
             // card, as its registration settings reach a registered one's.
             // A followed worker that dials over HTTP takes its client from a
             // cache of this gateway's settings, less its client certificate.
+            // Its breaker takes the settings a registered worker's takes: the
+            // registration settings' own, the off switch inside them.
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
                 .with_model_aliases(config.model_aliases.clone())
+                .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::new(WorkerHttpClientCache::new(
                     config.followed_worker_http_client_settings(),
                 )));
