@@ -8,10 +8,12 @@
 //! and by the gateway's own engine where the controller is gone or hangs: a
 //! request that names its model, one that names none, one the router
 //! streams through, and a multipart transcription. A request whose named
-//! worker cannot take it is refused under a controller as in process. And
-//! the name the gateway states to its controller. A followed HTTP worker is
-//! dialed with the gateway's client settings, less its client certificate,
-//! and a followed worker's breaker takes the gateway's settings.
+//! worker cannot take it is refused under a controller as in process. A
+//! session keeps its worker under a sessions rule beside a match on the
+//! request. And the name the gateway states to its controller. A followed
+//! HTTP worker is dialed with the gateway's client settings, less its
+//! client certificate, and a followed worker's breaker takes the gateway's
+//! settings.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1666,8 +1668,14 @@ async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
         }),
         placement::Decider::Controller(asking) => {
             let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated);
-            let asked = ask.await;
-            let place = || asked.place(workers, policies, MODEL, inputs);
+            let answer = Some(ask.await);
+            let snapshot = workers.get_routing_snapshot(MODEL);
+            let stated = move || stated;
+            let place = || {
+                own.select_single_of(
+                    workers, policies, MODEL, &snapshot, pool, None, inputs, stated, answer,
+                )
+            };
             metrics::with_local_recorder(&recorder, place)
         }
     };
@@ -2217,6 +2225,215 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
         let refusal = (StatusCode::SERVICE_UNAVAILABLE, Some(shed.to_owned()));
         assert_eq!(in_process, refusal);
         assert_eq!(by_controller, in_process);
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A spec that states a sessions rule beside a match on a fact of the
+/// request, the prompt's size. A long prompt's rule reads `x-talk`, and
+/// every other request's reads `x-chat`. Neither rule has a cap, and the
+/// one profile takes turns.
+const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: {sticky_header: x-talk, inflight_cap: 65535}\n- profile: default\n  sessions: {sticky_header: x-chat, inflight_cap: 65535}\n";
+
+/// The regular HTTP router of a gateway under a controller, beside the two
+/// workers its controller was told and the selection series as the case's
+/// thread records it: what a case reads of each request it sends.
+struct Watched<'a> {
+    router: &'a Router,
+    sent: [&'a AtomicUsize; 2],
+    series: metrics_exporter_prometheus::PrometheusHandle,
+}
+
+impl Watched<'_> {
+    /// How many requests the controller's answers placed so far. The
+    /// selection series counts each under the policy value `controller`
+    /// ([`Placing`]).
+    fn by_controller(&self) -> u64 {
+        let counted = self.series.render();
+        let rows = counted.lines().filter(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains("policy=\"controller\"")
+        });
+        rows.filter_map(|row| row.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    }
+
+    /// Sends one `/generate` request of [`MODEL`] with `text` under
+    /// `headers` through the router. It answers which of the two workers
+    /// took the request, and whether the controller's answer placed it.
+    async fn one(&self, text: &str, headers: &HeaderMap) -> (usize, bool) {
+        let counts = || self.sent.map(|sent| sent.load(Ordering::SeqCst));
+        let (before, placed) = (counts(), self.by_controller());
+        let request: GenerateRequest =
+            serde_json::from_value(serde_json::json!({ "text": text, "model": MODEL }))
+                .expect("a generate request");
+        let route =
+            self.router
+                .route_typed_request(Some(headers), None, request, "/generate", MODEL);
+        assert_eq!(route.await.status(), StatusCode::OK);
+        let after = counts();
+        let took = usize::from(after[1] > before[1]);
+        assert_eq!(after[took], before[took] + 1, "one worker took it");
+        assert_eq!(after[1 - took], before[1 - took], "and the other none");
+        (took, self.by_controller() > placed)
+    }
+
+    /// Sends such requests until the controller's answers placed `wanted`
+    /// of them, [`WITHIN`] at most, and answers the workers those went to.
+    /// A request whose answer came behind the wait is decided here, by the
+    /// gateway's own pin: it is sent, and nothing is read of it.
+    async fn placed_by_the_controller(
+        &self,
+        wanted: usize,
+        text: &str,
+        headers: &HeaderMap,
+    ) -> Vec<usize> {
+        let mut took = Vec::new();
+        let asked = async {
+            while took.len() < wanted {
+                if let (worker, true) = self.one(text, headers).await {
+                    took.push(worker);
+                }
+            }
+        };
+        tokio::time::timeout(WITHIN, asked)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("timed out waiting for {wanted} placements of the controller's")
+            });
+        took
+    }
+}
+
+/// The headers `stated` names, each with its value.
+fn headers_of(stated: &[(&'static str, &'static str)]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in stated {
+        headers.insert(*name, HeaderValue::from_static(value));
+    }
+    headers
+}
+
+/// A session keeps its worker through a gateway under a controller, under
+/// a sessions rule beside a match on a fact of the request. The controller
+/// takes such a spec and pushes it, and the gateway's check takes the push.
+/// The controller is told two workers, and its one profile takes turns
+/// over them.
+///
+/// Each ask states the key of the binding that takes its request, and the
+/// controller pins by that key. So every long prompt of one session that
+/// the controller's answer placed went to one worker. A short prompt's
+/// binding reads another header. With the two headers' values swapped it
+/// states the same key, and goes to that worker too. A short prompt that
+/// carries the long binding's header alone states no key: the controller's
+/// turns send such a request to the other worker, and the session's pin
+/// stands behind it.
+///
+/// The selection series tells which requests the controller's answers
+/// placed. A request whose answer came behind the wait is decided here, by
+/// the gateway's own pin, and the case reads nothing of it. Neither rule
+/// has a cap: a lease whose answer came late counts for its key until the
+/// controller hears its release.
+///
+/// Once the controller is gone the gateway's own engine decides under the
+/// pushed spec, by its own pin: the session's long and short prompts all
+/// reach one worker.
+#[tokio::test]
+async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), KEYS_BY_BINDING).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes a rule beside a match");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // The number of the spec this gateway's own flags mean: the pushed
+        // spec runs under the next, where the gateway's check took it.
+        let flags = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let alone = AppContext::from_config(flags, 60, None, None)
+            .await
+            .expect("a gateway of its own flags starts");
+        let own_number = in_force(&alone).0;
+
+        let (one_url, one) = counting_worker().await;
+        tell(&store, &holder, &one_url, Role::Single, MODEL);
+        let app = gateway_following(address, &one_url).await;
+        let (two_url, two) = counting_worker().await;
+        tell(&store, &holder, &two_url, Role::Single, MODEL);
+        until("the second worker the controller told", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
+        })
+        .await;
+        until("the controller's spec in force", || {
+            in_force(&app).0 == own_number + 1
+        })
+        .await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let watched = Watched {
+            router: &router,
+            sent: [&one, &two],
+            series: recorder.handle(),
+        };
+
+        let session = headers_of(&[("x-talk", "s-1"), ("x-chat", "s-2")]);
+        let swapped = headers_of(&[("x-talk", "s-2"), ("x-chat", "s-1")]);
+        let no_key = headers_of(&[("x-talk", "s-1")]);
+        // A prompt of text alone is sized by its bytes over four.
+        let (long, short) = ("a prompt of some length ".repeat(8), "hello");
+
+        let of_long = watched.placed_by_the_controller(6, &long, &session).await;
+        let pinned = of_long[0];
+        assert_eq!(of_long, [pinned; 6], "the session's long prompts");
+        let of_short = watched.placed_by_the_controller(4, short, &swapped).await;
+        assert_eq!(of_short, [pinned; 4], "keyed by their own binding's header");
+
+        // With no key the controller's turns place the request: one of
+        // them goes to the other worker.
+        let elsewhere = async { while watched.one(short, &no_key).await != (1 - pinned, true) {} };
+        tokio::time::timeout(WITHIN, elsewhere)
+            .await
+            .unwrap_or_else(|_| panic!("no request with no key left the session's worker"));
+        let behind = watched.placed_by_the_controller(1, &long, &session).await;
+        assert_eq!(behind, [pinned], "the pin stands behind them");
+
+        // The controller stops: the session ends, and the gateway's own
+        // engine decides under the pushed spec, by its own pin.
+        stop.send(()).expect("the controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+        let placed = watched.by_controller();
+        let mut here = Vec::new();
+        for (text, headers) in [(long.as_str(), &session), (short, &swapped)] {
+            for _ in 0..4 {
+                here.push(watched.one(text, headers).await.0);
+            }
+        }
+        assert_eq!(here, [here[0]; 8], "the gateway's own pin");
+        assert_eq!(watched.by_controller(), placed, "nobody was asked");
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");

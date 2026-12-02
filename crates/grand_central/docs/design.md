@@ -3828,7 +3828,7 @@ Every classic route ends in one of four functions:
 | Function | Used by |
 |---|---|
 | `placement::select_single` | HTTP typed requests, behind the read of who decides them under an engine (`placement::OwnPlacer::decider`, section 11); the token-count route; under an engine a realtime session's set-up, by the sibling that writes no row of the selection metric (`placement::OwnPlacer::select_single_uncounted`) |
-| `placement::OwnPlacer::select_single_of` | the gRPC regular stage and transcription, each behind the same read of who decides its request |
+| `placement::OwnPlacer::select_single_of` | the gRPC regular stage and transcription, each behind the same read of who decides its request; a single HTTP request of a gateway under a controller, handed the controller's answer (section 11) |
 | `placement::select_pair` | the HTTP and gRPC prefill-decode routes |
 | the encode stage's own selection | the gRPC encode-prefill-decode stage |
 
@@ -4941,7 +4941,8 @@ session stands, where no answer comes in time, or where none of the targets hold
 own engine decides the request over the followed list, under the document in force on that
 engine (the last one its controller pushed, else its start's). Decided so under a session that
 stands, the request tells the controller its end as above, and no dispatch. With no session it
-tells nothing. Every answer is placed over the model's list as it stands behind the wait. A
+tells nothing. Every answer is placed by the route's own selection, handed the answer
+(`placement::OwnPlacer::select_single_of`), over the model's list as it stands behind the wait. A
 transcription's route reads that list itself, and judges its refusal from the same read.
 
 The gRPC routes ask for a single request's worker too, in their worker selection stage, at a
@@ -5120,13 +5121,15 @@ encode request states the number a request names its worker by: the gateway's ow
 such a request. The gateway reads why no answer came, ahead of the second half
 (`Asked::unavailable`): the link's own record of the cause. No series counts by it yet. Why an
 answer that picked was given up is said beside the second half's answer, to a host that asks
-(`Asked::place_saying`): its deadline passed, or no target of it held. The gateway calls the
-second half without the word. A decode call's second half says the same two words for a pick
+(`Asked::place_saying`): its deadline passed, or no target of it held. A decode call's second
+half says the same two words for a pick
 it gave up (`Placement::decode_placed_saying`, and the same on a pair's decode side), and none
 for a call it refuses by name. One call of the engine takes a request with the answer its host
 holds, or with none (`InProcess::place_by`): it places by the answer as the second half does, and
 by the engine itself where there is none. Every build of the engine in process declares it, so a
-host writes its placing path once. A request
+host writes its placing path once. The gateway's single placement is that one call, and it drops
+the word: no line and no series tell it. The gateway's pair is placed by the second half without
+the word. A request
 the gateway's own engine decides behind the call tells the controller each side's end, as above.
 That is a completion and no dispatch. It waits for nothing, and a controller records it as above.
 
