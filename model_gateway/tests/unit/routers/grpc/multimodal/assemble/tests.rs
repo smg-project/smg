@@ -1375,18 +1375,152 @@ fn qwen_audio_batched_layout_slices_items_not_mel_bins() {
         ]),
     );
 
-    let second = encoder_input_for_item(&preprocessed, &layouts.encoder_input, 1).unwrap();
+    let second = encoder_input_for_item(
+        &preprocessed,
+        &layouts.encoder_input,
+        1,
+        &mut FlatItemSpans::default(),
+    )
+    .unwrap();
     assert_eq!(second.shape(), &[1, 3, 4]);
     assert_eq!(
         second.to_owned().flat_f32().into_owned(),
         (12..24).map(|v| v as f32).collect::<Vec<_>>()
     );
 
-    let extras =
-        serialize_model_specific_for_item(&preprocessed.model_specific, &layouts.model_specific, 1)
-            .unwrap();
+    let extras = serialize_model_specific_for_item(
+        &preprocessed.model_specific,
+        &layouts.model_specific,
+        1,
+        &mut FlatItemSpans::default(),
+    )
+    .unwrap();
     assert_eq!(extras["feature_attention_mask"].shape, vec![1, 4]);
     assert_eq!(extras["audio_feature_lengths"].shape, vec![1]);
+}
+
+fn flat_sizes(sizes: Vec<i64>) -> HashMap<String, ModelSpecificValue> {
+    HashMap::from([("sizes".to_string(), ModelSpecificValue::int_1d(sizes))])
+}
+
+/// The item loop walks the items in prompt order, so a span is found by the
+/// item index alone, whatever was asked before it.
+#[test]
+fn flat_spans_do_not_depend_on_the_order_of_the_asks() {
+    let model_specific = flat_sizes(vec![3, 0, 5, 2]);
+    let mut flat_spans = FlatItemSpans::default();
+    let mut span = |item_index| flat_spans.span(&model_specific, "sizes", item_index);
+
+    assert_eq!(span(2).unwrap(), (3, 5));
+    assert_eq!(span(0).unwrap(), (0, 3));
+    assert_eq!(span(3).unwrap(), (8, 2));
+    assert_eq!(span(1).unwrap(), (3, 0));
+    assert_eq!(
+        span(4).unwrap_err().to_string(),
+        "missing flat size for item 4"
+    );
+}
+
+/// A size list that is missing or malformed is refused at every ask, as it
+/// was when each item read the list for itself.
+#[test]
+fn flat_spans_refuse_a_bad_size_list_at_every_ask() {
+    let missing = HashMap::new();
+    let mut flat_spans = FlatItemSpans::default();
+    for item_index in 0..2 {
+        assert_eq!(
+            flat_spans
+                .span(&missing, "sizes", item_index)
+                .unwrap_err()
+                .to_string(),
+            "missing flat sizes tensor sizes"
+        );
+    }
+
+    let negative = flat_sizes(vec![2, -1]);
+    assert_eq!(
+        FlatItemSpans::default()
+            .span(&negative, "sizes", 0)
+            .unwrap_err()
+            .to_string(),
+        "invalid flat sizes tensor sizes"
+    );
+}
+
+/// Only the rows ahead of an item decide whether its span overflows: the item
+/// whose own rows pass `usize::MAX` still gets its span, the next one does not.
+#[test]
+fn flat_row_totals_refuse_only_the_items_behind_an_overflow() {
+    let totals = FlatRowTotals::new(vec![usize::MAX - 1, 1, 7, 1]);
+
+    assert_eq!(totals.span(0).unwrap(), (0, usize::MAX - 1));
+    assert_eq!(totals.span(1).unwrap(), (usize::MAX - 1, 1));
+    assert_eq!(totals.span(2).unwrap(), (usize::MAX, 7));
+    assert_eq!(
+        totals.span(3).unwrap_err().to_string(),
+        "flat size offset overflow"
+    );
+    assert_eq!(
+        totals.span(4).unwrap_err().to_string(),
+        "missing flat size for item 4"
+    );
+}
+
+/// A flat layout reads its size list once a batch: eight times the items cost
+/// about eight times the bytes, where a list read again for every item costs
+/// their square.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn flat_items_read_their_size_list_once_a_batch() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let bytes_for = |items: usize| {
+        let model_specific = HashMap::from([
+            (
+                "sizes".to_string(),
+                ModelSpecificValue::int_1d(vec![4; items]),
+            ),
+            (
+                "flat".to_string(),
+                ModelSpecificValue::IntTensor {
+                    data: vec![7; items * 8],
+                    shape: vec![items * 4, 2],
+                },
+            ),
+        ]);
+        let layouts = HashMap::from([
+            ("sizes".to_string(), FieldLayout::Batched),
+            (
+                "flat".to_string(),
+                FieldLayout::Flat {
+                    sizes_key: "sizes".to_string(),
+                },
+            ),
+        ]);
+        bytes_allocated_during(|| {
+            let mut flat_spans = FlatItemSpans::default();
+            for item_index in 0..items {
+                let item = serialize_model_specific_for_item(
+                    &model_specific,
+                    &layouts,
+                    item_index,
+                    &mut flat_spans,
+                )
+                .unwrap();
+                assert_eq!(item["flat"].shape, vec![4, 2]);
+            }
+        })
+    };
+
+    let (small, medium, large) = (bytes_for(16), bytes_for(128), bytes_for(1024));
+    assert!(
+        medium <= small * 9 && large <= medium * 9,
+        "16, 128 and 1,024 items allocated {small}, {medium} and {large} bytes"
+    );
 }
 
 #[test]
