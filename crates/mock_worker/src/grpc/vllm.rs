@@ -283,6 +283,8 @@ impl VllmEngine for MockScheduler {
                 logprobs: params.logprobs.map(|top| usize::try_from(top).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: params.logprobs.map(i64::from),
+                named_score_ids: Vec::new(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
@@ -979,7 +981,8 @@ mod tests {
     /// A call on this wire that takes a scripted answer leaves what it asked
     /// under its worker ([`script::asked`]): the choices as the request names
     /// them (`n`), its token limit (`max_tokens`), the stream flag and the
-    /// top logprobs (`logprobs`); this proto has no ids to score.
+    /// top logprobs as it names them (`logprobs`: -1 here, every
+    /// alternative); this proto has no ids to score.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
@@ -996,7 +999,7 @@ mod tests {
         req.sampling_params = Some(vllm::SamplingParams {
             n: 2,
             max_tokens: Some(4),
-            logprobs: Some(3),
+            logprobs: Some(-1),
             ..Default::default()
         });
         let frames = read_frames(&service, req).await;
@@ -1010,10 +1013,41 @@ mod tests {
                 "n": 2,
                 "max_new_tokens": 4,
                 "stream": true,
-                "logprobs": 3,
+                "logprobs": -1,
                 "score_ids": [],
             })])
         );
+    }
+
+    /// A call is kept as it takes its answer, beside the hit: one whose
+    /// scripted text cannot go on the wire (no tokenizer is loaded here) is
+    /// refused, and what it asked stands under its worker all the same.
+    #[tokio::test]
+    async fn a_scripted_call_refused_at_the_encoding_is_kept() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_476);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_text": "no ids"})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let refused = match service
+            .generate(Request::new(request("vw-refused", &[7, 8], false)))
+            .await
+        {
+            Ok(stream) => stream
+                .into_inner()
+                .next()
+                .await
+                .expect("an item")
+                .expect_err("refused"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+        let status = script::status(&service.name).expect("a registered worker");
+        assert_eq!(status["hits"], 1, "{status}");
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["request_id"], "vw-refused");
     }
 
     /// The canned ids come as they do on every wire; a text prompt is the

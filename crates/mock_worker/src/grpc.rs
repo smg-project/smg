@@ -547,6 +547,11 @@ pub(crate) struct GenerateInput {
     pub(crate) stream: bool,
     pub(crate) logprobs: Option<usize>,
     pub(crate) score_ids: Vec<u32>,
+    /// The top logprobs and the ids to score as the request names them,
+    /// where `logprobs` and `score_ids` are what the worker serves of them:
+    /// what [`script::asked`] reads.
+    pub(crate) named_logprobs: Option<i64>,
+    pub(crate) named_score_ids: Vec<u32>,
     pub(crate) pin: Option<i32>,
     pub(crate) rendezvous: Rendezvous,
     pub(crate) media: Box<dyn FnOnce() -> Vec<MediaSpan> + Send>,
@@ -1132,29 +1137,27 @@ impl MockScheduler {
         // beside the ids serves the answers filed under a text (read without
         // a tokenizer).
         let ask = input.asked.as_ref().map(script::ask_fold);
-        let scripted = script::take_ids_per_choice(
+        // What this call asked stays with its worker ([`script::asked`]):
+        // kept where it takes its answers, under the lock of the take.
+        let scripted = script::take_ids_kept(
             &self.cfg,
             &self.name,
             &input.prompt_ids,
             &input.rendered,
             input.choices,
             ask,
+            Some(&|| script::Asked {
+                request_id: input.request_id.clone(),
+                prompt_ids: input.prompt_ids.clone(),
+                choices: input.choices,
+                max_new: input.max_new,
+                stream: input.stream,
+                logprobs: input.named_logprobs,
+                score_ids: input.named_score_ids.clone(),
+            }),
         )
         .map_err(Status::failed_precondition)?;
         if let Some(answers) = scripted {
-            // What this call asked stays with its worker ([`script::asked`]).
-            script::note_asked(
-                &self.name,
-                script::Asked {
-                    request_id: input.request_id.clone(),
-                    prompt_ids: input.prompt_ids.clone(),
-                    choices: input.choices,
-                    max_new: input.max_new,
-                    stream: input.stream,
-                    logprobs: input.logprobs,
-                    score_ids: input.score_ids.clone(),
-                },
-            );
             // The request's limit ends each answer as it would an engine's,
             // and a count recorded on another wire reads as this wire's.
             let answers: Vec<Answer> = answers
@@ -4906,6 +4909,8 @@ mod tests {
                         stream: true,
                         logprobs: None,
                         score_ids: Vec::new(),
+                        named_logprobs: None,
+                        named_score_ids: Vec::new(),
                         pin: None,
                         rendezvous: Rendezvous::None,
                         media: Box::new(Vec::new),
@@ -4959,6 +4964,8 @@ mod tests {
                     stream: true,
                     logprobs: None,
                     score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
                     pin: None,
                     rendezvous: Rendezvous::None,
                     media: Box::new(Vec::new),

@@ -194,6 +194,8 @@ impl TokenSpeedScheduler for MockScheduler {
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
@@ -929,8 +931,10 @@ mod tests {
 
     /// A call on this wire that takes a scripted answer leaves what it asked
     /// under its worker ([`script::asked`]): a request that names no `n`
-    /// reads 0 there, and the top logprobs come from `return_logprob` with
-    /// `top_logprobs_num`; this proto has no ids to score.
+    /// reads 0 there, the top logprobs come from `return_logprob` with
+    /// `top_logprobs_num` as the request names it (-1 here, where the worker
+    /// serves no alternative), and the ids to score are kept though an
+    /// answer of this wire has no scores row.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = service(65_475);
@@ -944,7 +948,8 @@ mod tests {
         .expect("a registered worker");
         let mut req = request("ts-asked", &[3, 4, 5]);
         req.return_logprob = true;
-        req.top_logprobs_num = 2;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
         let mut stream = service
             .generate(Request::new(req))
             .await
@@ -962,8 +967,8 @@ mod tests {
                 "n": 0,
                 "max_new_tokens": 2,
                 "stream": true,
-                "logprobs": 2,
-                "score_ids": [],
+                "logprobs": -1,
+                "score_ids": [42, 5],
             })])
         );
     }
