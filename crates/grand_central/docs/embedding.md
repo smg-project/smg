@@ -433,6 +433,7 @@ These calls belong to a host's own code, not to a spec.
 - The placing calls keep that word by themselves. A host that asks the engine by them alone says `StageRegistry::asking_by_placing_calls`, the sum of such words, and no single one. [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the sum's rule.
 - A host in process does both inside `InProcess`: through `InProcess::place`, or with its own `engine::RequestMaker` through `InProcess::decide_under` or `DecisionGuard::decide_under`. That maker lends the host's lists by `engine::LendsLists`.
 - `InProcess` hands `RequestMaker::make` the applied spec of the world the decision is made under. So the key's sources and the rule that pins the key are of one generation, whatever is applied meanwhile.
+- A pair's later decode can read another key than its first decision read, and `Placement::decode_again_keyed` names it. The host puts its load guard under that key, raised before the old key's count is lowered, where the decode stands and where it moved.
 - A host derives the client's key with `KeySources::derive_client` and states it as `RequestFacts::client_key`.
 - The wire's request facts carry it to a standalone controller as `client_key`. So a controller at an address places a request with no session key on the plain ring by its client's key, as the host's own process does.
 - A gRPC plugin's frame carries zero in that field under every exposure. A WebAssembly guest's request record has no such field.

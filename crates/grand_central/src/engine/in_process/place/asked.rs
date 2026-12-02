@@ -1087,12 +1087,17 @@ impl<G: Generation> DecodeAsked<'_, G> {
     /// `gave_up` is handed on to the guard's read of the answer
     /// ([`DecisionGuard::decode_answered`]), which writes why it gave a
     /// pick back in the call's turn. Nothing is written to it here.
-    pub(crate) fn placed(
+    ///
+    /// Beside the decode stands the routing key the host's own engine read
+    /// where it took the decode and the pair's first decision read
+    /// another ([`Placement::decode_again_keyed`]). A controller's answer
+    /// names none: its leases count the request.
+    pub(crate) fn placed<'k>(
         mut self,
         placement: &mut Placement<'_>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'k>,
         gave_up: &mut Option<GivenUp>,
-    ) -> Result<Arc<dyn Worker>, Unplaced> {
+    ) -> Result<(Arc<dyn Worker>, Option<&'k str>), Unplaced> {
         let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
         let Some(answer) = self.answer.take() else {
             return match self.refused {
@@ -1102,9 +1107,10 @@ impl<G: Generation> DecodeAsked<'_, G> {
                     // that tells its controller each side's end tells this
                     // decode's under the row of the very object taken: the
                     // row is read for such a placement and for no other.
-                    let decode = Arc::clone(placement.decode_taken(request)?);
+                    let (decode, key) = placement.decode_taken(request)?;
+                    let decode = Arc::clone(decode);
                     placement.tells_decode(|| self.objects.row_standing(&decode));
-                    Ok(decode)
+                    Ok((decode, key))
                 }
             };
         };
@@ -1135,7 +1141,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             taken.is_some()
         });
         match (placed.map_err(refused)?, taken) {
-            (true, Some(taken)) => Ok(Arc::clone(decode.insert(taken))),
+            (true, Some(taken)) => Ok((Arc::clone(decode.insert(taken)), None)),
             _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
         }
     }

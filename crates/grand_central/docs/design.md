@@ -3681,6 +3681,11 @@ impl Placement<'_> {
     pub fn decode_chosen(&self) -> bool;
     // a pair's decode decided again behind its prefill's answer, the request stated again
     pub fn decode_again(&mut self, request: &PlaceRequest<'_>) -> Result<(), Unplaced>;
+    // the same call, answering the key it read where the first call read another or none
+    pub fn decode_again_keyed<'k>(
+        &mut self,
+        request: &PlaceRequest<'k>,
+    ) -> Result<Option<&'k str>, Unplaced>;
     // dropped with a side not ended: the engine hears a release before the side went out,
     // and an end of class cancelled after it
 }
@@ -3724,6 +3729,10 @@ makes one itself.
    it writes every prefill's.
 4. The placement takes the first decode the engine names that can be sent to. Its routing key
    and its two profile labels stay as the first call wrote them.
+5. A call that reads another key than the first call read takes the request off no count of
+   that key: the caller counted it under the first. `decode_again_keyed` answers the key, and
+   the caller counts the decode under it from then on, where it stands and where it moved.
+   An answer a host keeps (`Placed::decode_again`) moves its load guard there by itself.
 
 The order is part of the contract. The caller asks the decode again, or says the send of the
 first decision's decode, before it says the prefill's end: a decode still chosen at that end

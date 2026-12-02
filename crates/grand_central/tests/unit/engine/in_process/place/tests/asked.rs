@@ -904,6 +904,63 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
     assert!(silent(&mut peer), "its sides");
 }
 
+/// A decode the host's own engine takes by the two halves under another
+/// routing key than the pair's first decision read is counted under that
+/// key, as behind the engine's own call: the answer a host keeps hands its
+/// guard back under it, where the decode stands and where it moves. Here
+/// the first decision is made under a document that states no sessions
+/// rule, and one that states a rule by a header comes in force behind the
+/// prefill's send.
+#[tokio::test(start_paused = true)]
+async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halves() {
+    const KEY: &str = "talk-9";
+    let talks = [("x-talk", KEY)];
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let request = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    let _prefill = answers.prefill.guard(None);
+    let ahead = answers.decode.ahead(None);
+    let keyed = || -> usize {
+        let count = |at| pair.workers(at).1.routing_key_inflight(KEY);
+        (0..2).map(count).sum()
+    };
+    assert_eq!(keyed(), 0, "the first decision read no key");
+
+    let mut ruled = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    ruled.generation = 2;
+    ruled.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    ruled.view.headers = vec!["x-talk".to_owned()];
+    for binding in &mut ruled.bindings {
+        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#);
+        binding.sessions = Some(rule.expect("a sessions rule"));
+    }
+    let ruled = AppliedSpec::validate(&ruled).expect("the document validates");
+    let applied = host.engine.apply(ruled);
+    applied.expect("a number above the standing one");
+
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT));
+    let ask = ask.expect("a call is owed");
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let (moved, guard) = answers.decode.decode_placed(ahead, |side, _, _| {
+        side.decode_placed(unasked, &request).ok()
+    });
+    let taken = moved.as_ref().unwrap_or(&answers.decode).worker();
+    assert!(guard.counts(taken), "the guard is on the decode taken");
+    let counted = (taken.routing_key_inflight(KEY), keyed());
+    assert_eq!(counted, (1, 1), "under the key the engine read");
+}
+
 /// A controller's shed is the request's answer, under its reason and its
 /// retry hint, and its queue too: the host's engine decides neither.
 #[tokio::test(start_paused = true)]

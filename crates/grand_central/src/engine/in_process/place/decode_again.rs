@@ -33,7 +33,10 @@ impl InProcess {
     /// holds the pair's first decision: one decode decision of the engine
     /// for `request`, made again, and the first of the decodes it names
     /// that can be sent to, as the caller's decode list holds it at this
-    /// call. The guard is then on that decode.
+    /// call. The guard is then on that decode. Beside the decode stands
+    /// the routing value this call's making named in the clear, as a first
+    /// call's placement names its own: the key the decision read, under
+    /// the binding that takes the request as this call states it.
     ///
     /// `named` is the number of the profile the pair named, where a named
     /// profile decided it ([`Self::place_overriding`]): the decision is
@@ -47,11 +50,11 @@ impl InProcess {
     /// the side it issued is given up by name. After each of them the
     /// guard stands as it stood before the call. A call out of turn is
     /// refused by the guard's word, with no decision made.
-    pub(crate) fn decode_placed(
+    pub(crate) fn decode_placed<'a>(
         held: &mut DecisionGuard<&'static Self>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'a>,
         named: Option<NonZeroU16>,
-    ) -> Result<Arc<dyn Worker>, Unplaced> {
+    ) -> Result<(Arc<dyn Worker>, Option<&'a str>), Unplaced> {
         // The engine's own call places no decode of a guard over a link:
         // that decode is asked again over the link.
         let Some(&engine) = held.door() else {
@@ -103,7 +106,9 @@ impl InProcess {
             resume_unwind(panic);
         }
         match placed.map_err(Unplaced::Refused)? {
-            None => taken.ok_or(Unplaced::NoWorkers),
+            None => taken
+                .map(|decode| (decode, made.key()))
+                .ok_or(Unplaced::NoWorkers),
             // A pick none of whose decodes holds names workers and no
             // reason.
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),

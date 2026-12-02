@@ -704,6 +704,7 @@ A binding with no block says the defaults.
 - At the cap the rule tries a fresh placement. A pin moves only to another worker below the cap.
 - The cap reads the key's counts. A host that decides over its own rows feeds them.
 - In a gateway's own process the cap reads no count for a key from a header that `view.headers` does not list. Such a key meets no cap there.
+- A pair's decode picked after its prefill is read without the request itself, where its host counts it there under the key the pick reads. A pick that reads another key reads that key's count whole, and the host's count moves to that key.
 - The standalone controller holds them from its leases, on each worker's object.
 
 **Recovery.** A key keeps two pins at most. `recovery` says where a worker newly pinned for the key goes.

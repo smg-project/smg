@@ -13034,7 +13034,7 @@ pub(crate) mod tests {
         document.bindings.insert(0, long);
         let policies = supplied_with(&document, true);
         let settings = RouterConfig::default();
-        let spec = settings.hosted_policy(&document, RouterConfig::stock_stages());
+        let spec = settings.hosted_policy(&document, &settings.stage_table(None));
         engine_on(
             &policies,
             spec.expect("the gateway's check takes the rule on a pair's binding"),

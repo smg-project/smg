@@ -144,6 +144,13 @@ struct Pair {
     /// The prefill side's last word, where it is held back for the decode
     /// side's: its end, or the release of a prefill that never went out.
     held_end: Option<End>,
+    /// The routing key the decode call's decision read, where the pair's
+    /// first decision read another key or none
+    /// ([`Placement::decode_again_keyed`]): kept from that call until the
+    /// holder of the decode's load guard takes it
+    /// ([`PlacementSide::decode_key`]). The call's request is gone by
+    /// then, so the key is copied here, for such a call alone.
+    decode_key: Option<Box<str>>,
 }
 
 /// A side's end, as it is said: the outcome a handle reported and the
@@ -255,11 +262,23 @@ impl Of {
             return Err(Unplaced::Refused(refused));
         };
         let mut pair = pair.lock();
-        let decode = Arc::clone(pair.placement.decode_taken(request)?);
+        let (decode, key) = pair.placement.decode_taken(request)?;
+        let decode = Arc::clone(decode);
+        // The key the call read where the first decision read another: the
+        // decode's load guard counts the request under it from here.
+        pair.decode_key = key.map(Box::from);
         // The decode no longer stands chosen: a prefill's end that waited
         // for this side's word is said behind the decode the call took.
         pair.end_held_prefill();
         Ok(decode)
+    }
+
+    /// [`PlacementSide::decode_key`].
+    fn decode_key(&self) -> Option<Box<str>> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Shared(pair) => pair.lock().decode_key.take(),
+        }
     }
 
     /// Whether the placement still owes an event.
@@ -382,6 +401,7 @@ impl Placement<'static> {
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
+            decode_key: None,
         }));
         let shared = Arc::clone(&pair);
         if !told {
@@ -518,6 +538,20 @@ impl PlacementSide {
             Kept::Told(told) => told.lock().of.decode_again(self.side, request),
         }
     }
+
+    /// The routing key the side's decode call read
+    /// ([`Self::decode_again`]), where the pair's first decision read
+    /// another key or none ([`Placement::decode_again_keyed`]): taken once,
+    /// by the answer that holds the decode's load guard
+    /// ([`Placed::decode_again`](super::Placed::decode_again)), which
+    /// counts the request under it from that call on. `None` behind any
+    /// other call, and for a side that shares no pair's placement.
+    pub(crate) fn decode_key(&self) -> Option<Box<str>> {
+        match &self.kept {
+            Kept::Own(of) => of.decode_key(),
+            Kept::Told(told) => told.lock().of.decode_key(),
+        }
+    }
 }
 
 #[cfg(feature = "follower")]
@@ -618,7 +652,11 @@ impl PlacementSide {
                 return Err(Unplaced::Refused(refused));
             };
             let mut pair = pair.lock();
-            let decode = asked.placed(&mut pair.placement, request, gave_up)?;
+            let (decode, key) = asked.placed(&mut pair.placement, request, gave_up)?;
+            // The key the host's own engine read where the first decision
+            // read another, kept for the decode's load guard as the
+            // engine's own call keeps it.
+            pair.decode_key = key.map(Box::from);
             pair.end_held_prefill();
             Ok(decode)
         };

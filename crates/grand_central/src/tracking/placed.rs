@@ -845,19 +845,42 @@ impl ByEngine {
             return (None, ahead);
         }
         let asked = ask(side, self.stated, &ahead);
-        self.moved(held, asked, ahead)
+        let (ahead, key) = Self::keyed(side, asked.as_ref(), ahead);
+        self.moved(held, asked, ahead, key)
+    }
+
+    /// `ahead` behind a decode call of `side` that took `taken`, counted
+    /// under the routing key that call read where the pair's first
+    /// decision read another ([`PlacementSide::decode_key`]), and that
+    /// key. The request is one of that key's from here, where its decode
+    /// stands and where it moves: the guard counts it under that key
+    /// before the count of the key it held is lowered. A call that took no
+    /// decode, or read the first decision's key, leaves `ahead` as it came.
+    fn keyed(
+        side: &PlacementSide,
+        taken: Option<&Arc<dyn Worker>>,
+        ahead: WorkerLoadGuard,
+    ) -> (WorkerLoadGuard, Option<Box<str>>) {
+        match taken.and_then(|_| side.decode_key()) {
+            Some(key) => (ahead.under_key(&key), Some(key)),
+            None => (ahead, None),
+        }
     }
 
     /// Where a decode call took `taken`: the answer the request moves to,
     /// which takes this answer's side, and `ahead` moved onto that worker.
     /// The first decode stands, with `ahead` as it came, where the call
-    /// took no worker and where it took the one `ahead` counts.
+    /// took no worker and where it took the one `ahead` counts. `key` is
+    /// the routing key the call read where the pair's first decision read
+    /// another, which `ahead` counts under by now: the answer the request
+    /// moves to names it, in the place of this answer's.
     #[inline(always)]
     fn moved(
         &self,
         mut held: MutexGuard<'_, Option<Box<PlacementSide>>>,
         taken: Option<Arc<dyn Worker>>,
         ahead: WorkerLoadGuard,
+        key: Option<Box<str>>,
     ) -> (Option<Placed>, WorkerLoadGuard) {
         let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
@@ -871,7 +894,7 @@ impl ByEngine {
         // engine decides a pair's decode again once. Its answer keeps what
         // the request stated all the same, for a retry that states it
         // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = self.routing_key.as_deref();
+        let routing_key = key.as_deref().or(self.routing_key.as_deref());
         let moved = Placed::by_side(worker, side, routing_key, self.stated);
         (Some(moved), guard)
     }
@@ -905,7 +928,8 @@ impl ByEngine {
             return (None, ahead);
         };
         let taken = place(side, self.stated, &ahead);
-        self.moved(held, taken, ahead)
+        let (ahead, key) = Self::keyed(side, taken.as_ref(), ahead);
+        self.moved(held, taken, ahead, key)
     }
 }
 
@@ -921,6 +945,16 @@ impl Placed {
     /// that worker. Where the first decode stands, the answer is none and
     /// `ahead` as it came: an answer of the host's own pick pays the test
     /// of its one empty word.
+    ///
+    /// A call that took a decode under another routing key than the pair's
+    /// first decision read hands the guard back counted under that key,
+    /// where the decode stands and where it moved: its request takes
+    /// another binding, or a spec came in force between the two calls
+    /// ([`Placement::decode_again_keyed`]). The key's count is raised
+    /// before the count of the key the guard held is lowered
+    /// ([`WorkerLoadGuard::under_key`]), and the answer the request moved
+    /// to names that key. A call that names no key in the clear leaves the
+    /// guard under the key it holds.
     ///
     /// The answer's side stays locked while `ask` runs: `ask` must not call
     /// back into this answer.
@@ -977,7 +1011,10 @@ impl Placed {
     /// Answers as [`Self::decode_again`] does: the decode the request
     /// moved to, with `ahead` moved onto that worker; or none and `ahead`
     /// as it came where the first decode stands, which is where the half
-    /// took no worker and where it took the one `ahead` counts. Whether
+    /// took no worker and where it took the one `ahead` counts. Where the
+    /// host's own engine took the decode under another routing key than
+    /// the pair's first decision read, the guard counts under that key, as
+    /// behind that call. A controller's answer names no key. Whether
     /// the decode stands chosen is not asked here: behind a first half it
     /// stands chosen for nobody, and the side's own second half reads the
     /// call's turn.

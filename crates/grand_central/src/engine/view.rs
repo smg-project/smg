@@ -1557,7 +1557,12 @@ pub struct Constraints<'a> {
     /// with one request less in flight: the record of that id in the list
     /// handed at the call. Where a stage reads the count of the key's
     /// requests on a worker, that record carries one of the key's requests
-    /// less too: the host's guard counts the request under its key. Its
+    /// less too: the host's guard counts the request under its key. That
+    /// key is the one the pair's first decision read. A call that holds
+    /// that decision, a guard's or a placement's, and reads another key
+    /// takes the request off no count of the key it reads. A call handed
+    /// a bare target reads the word as stated: its host says it where its
+    /// guard counts the request under the key of this call. Its
     /// count of session keys is read as the worker states it. A first
     /// decision does not read it, and no frame carries it: a controller's
     /// requests are counted by the leases it holds on file.

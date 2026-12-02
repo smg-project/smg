@@ -987,6 +987,18 @@ impl Placement<'_> {
     /// the key is read by its sources. Where none of the model's pair
     /// bindings takes them, the first of those bindings decides.
     ///
+    /// **The key.** A call that reads another key than the first call
+    /// read, since its request takes another binding or a spec came in
+    /// force between the two, places the decode as one of that key's
+    /// requests. The request was counted under the first call's key until
+    /// now, so the call takes it off no count of the key it reads
+    /// ([`PlaceRequest::counted_on_decode`]). A host that counts its
+    /// requests by key counts the decode under the call's key from here on,
+    /// where the decode stands and where it moved:
+    /// [`Self::decode_again_keyed`] answers that key, and an answer a host
+    /// keeps moves its guard by itself
+    /// ([`Placed::decode_again`](super::Placed::decode_again)).
+    ///
     /// **A named pair.** A pair that named its profile
     /// ([`InProcess::place_overriding`]) is decided again by the profile of
     /// that name, as the spec in force at this call decides with both
@@ -1054,20 +1066,42 @@ impl Placement<'_> {
         self.decode_taken(request).map(|_| ())
     }
 
-    /// [`Self::decode_again`], answering the decode it took as the placement
-    /// holds it: a pair's decode side copies that handle for its host, and
-    /// the public call copies none.
-    pub(crate) fn decode_taken(
+    /// [`Self::decode_again`], and beside its answer the routing key the
+    /// call's decision read, where the pair's first decision read another
+    /// key or none: the key its host counts the decode under from this
+    /// call on, in the place of [`Self::routing_key`], whether the decode
+    /// stands or moved. `None` where the call read the first call's key,
+    /// and where its request has no key that leaves in the clear: the
+    /// host's count stands as it is. The key is read off `request`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_again`].
+    pub fn decode_again_keyed<'k>(
         &mut self,
-        request: &PlaceRequest<'_>,
-    ) -> Result<&Arc<dyn Worker>, Unplaced> {
+        request: &PlaceRequest<'k>,
+    ) -> Result<Option<&'k str>, Unplaced> {
+        self.decode_taken(request).map(|(_, key)| key)
+    }
+
+    /// [`Self::decode_again_keyed`], answering the decode it took as the
+    /// placement holds it: a pair's decode side copies that handle for its
+    /// host, and the public calls copy none.
+    pub(crate) fn decode_taken<'k>(
+        &mut self,
+        request: &PlaceRequest<'k>,
+    ) -> Result<(&Arc<dyn Worker>, Option<&'k str>), Unplaced> {
         // An answer of which nothing is owed: a single request's, or a
         // pair's that holds no lease.
         let Some(held) = self.held.guard_mut() else {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        let decode = InProcess::decode_placed(held, request, self.named)?;
+        // The pair's decode session ahead of the call: a call that leaves
+        // another read another key than the pair's first decision read.
+        let first = held.decode_session();
+        let (decode, key) = InProcess::decode_placed(held, request, self.named)?;
+        let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row, and nothing here reads the
         // row of the decode taken: its end is told nobody, unless the
         // call's holder reads that row behind this (`Self::tells_decode`).
@@ -1075,7 +1109,7 @@ impl Placement<'_> {
         if let Some(tell) = self.encoders.tell() {
             tell.rows[1] = None;
         }
-        Ok(self.decode.insert(decode))
+        Ok((self.decode.insert(decode), key))
     }
 
     /// Asks the controller for the pair's decode again, behind its
@@ -1163,6 +1197,13 @@ impl Placement<'_> {
     /// row for, or has laid another object in the place of, is told
     /// nothing of. A placement whose prefill and first decode both read
     /// no row tells nothing, and this half reads no row for it either.
+    ///
+    /// **The key.** This half names no key. Where the host's own engine
+    /// took the decode under another routing key than the pair's first
+    /// decision read ([`Self::decode_again_keyed`]), a host that counts its
+    /// requests by key keeps the answer, whose second half moves the load
+    /// guard under that key
+    /// ([`Placed::decode_placed`](super::Placed::decode_placed)).
     ///
     /// # Errors
     ///
