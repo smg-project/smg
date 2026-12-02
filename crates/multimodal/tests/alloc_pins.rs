@@ -375,9 +375,12 @@ fn row_path() -> &'static str {
 const PINS: &[Pin] = &[
     Pin {
         class: "jpeg-large",
+        // With TurboJPEG loaded this stage makes no large buffer: the one it
+        // made belonged to the decoder the header read built, and the header
+        // walk builds none.
         decode_large: Frames {
             fallback: 1,
-            turbo: 1,
+            turbo: 0,
         },
         copy: (1, 1),
         preprocess_calls: Calls {
@@ -1010,6 +1013,19 @@ fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
     returned(of_spread);
 }
 
+/// The frame the gateway plans from a picture's bytes: its hash, its size and its
+/// orientation tag from the header, the pixels still encoded.
+fn planned(bytes: Bytes) -> Arc<ImageFrame> {
+    MediaConnector::decode_image(
+        bytes,
+        ImageDetail::Auto,
+        None,
+        TransparencyPolicy::CompositeOverWhite,
+        ImageSource::InlineBytes,
+    )
+    .expect("a frame")
+}
+
 /// Planning a JPEG picture (its hash, its size, its orientation tag) copies
 /// nothing of the file's size: the header is read from the part before the
 /// first scan. The `image` crate's JPEG decoder copies all it is handed before
@@ -1027,19 +1043,9 @@ fn a_jpeg_s_header_read_copies_no_file() {
     );
     let file = Bytes::from(fixture("large.jpg"));
     assert!(file.len() >= LARGE, "a large buffer: {} bytes", file.len());
-    let plan = |bytes: Bytes| {
-        MediaConnector::decode_image(
-            bytes,
-            ImageDetail::Auto,
-            None,
-            TransparencyPolicy::CompositeOverWhite,
-            ImageSource::InlineBytes,
-        )
-        .expect("a frame")
-    };
     // Warm: the first read pays for what the process keeps.
-    drop(plan(file.clone()));
-    let (frame, count) = counted(|| plan(file.clone()));
+    drop(planned(file.clone()));
+    let (frame, count) = counted(|| planned(file.clone()));
     assert_eq!(frame.raw_bytes().len(), file.len());
     assert_eq!(
         count.large, 0,
@@ -1049,6 +1055,39 @@ fn a_jpeg_s_header_read_copies_no_file() {
         count.bytes < file.len() / 8,
         "the header read of a JPEG allocates a fraction of the file: {count:?} for {} bytes",
         file.len()
+    );
+}
+
+/// The allocation calls of one planned JPEG whose header the walk reads: the
+/// same for every such file, where a built decoder adds its own.
+const JPEG_PLAN_CALLS: usize = 3;
+
+/// Planning a JPEG picture whose header keeps the rules of the `image` crate's
+/// decoder builds no decoder: the walk of the header states the size and the
+/// orientation tag, so the plan allocates for the frame alone, the same for a
+/// header of any length. That decoder, built for the same two answers, copies
+/// the header it is handed and allocates for the tables it parses.
+#[test]
+fn a_jpeg_s_header_read_builds_no_decoder() {
+    let _window = window();
+    // Every task on this thread: a window counts its own thread alone, so work handed to a
+    // pool thread would go uncounted and the pin would read low.
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let calls = ["small.jpg", "odd_dims.jpg", "large.jpg"].map(|name| {
+        let file = Bytes::from(fixture(name));
+        // Warm: the first read pays for what the process keeps.
+        drop(planned(file.clone()));
+        let (frame, count) = counted(|| planned(file.clone()));
+        assert_eq!(frame.raw_bytes().len(), file.len());
+        count.calls
+    });
+    assert_eq!(
+        calls, [JPEG_PLAN_CALLS; 3],
+        "the plan of a JPEG allocates for its frame alone, whatever its header holds"
     );
 }
 
