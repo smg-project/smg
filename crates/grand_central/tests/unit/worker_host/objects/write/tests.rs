@@ -1039,6 +1039,37 @@ fn a_write_that_states_another_engine_id_stands_and_carries_the_mark() {
     }
 }
 
+/// A health loop read a worker's engine id again, and no row states it
+/// yet. A write whose row states the id the object was built with, as a
+/// patch that read its row ahead of the loop's read does, or none, lays
+/// an object with the row's id in a state of its own. The id the loop
+/// read leaves with the object that stood, so the object laid is marked:
+/// its next probe that passes reads the engine again.
+#[test]
+fn a_write_over_an_untold_engine_id_leaves_the_engines_read_owed() {
+    for stated in [Some("engine-1"), None] {
+        let replica = Replica::new();
+        let registered = replica.upsert(engine_facts(Some("engine-1")));
+        registered.expect("registered");
+        let stood = standing(&replica);
+        // The loop's re-read completed: its id is in force and confirmed.
+        assert!(stood.refresh_kv_engine_id(Some("engine-2".to_owned())));
+        stood.set_kv_engine_id_confirmed(true);
+        let written = replica.upsert(WorkerFacts {
+            priority: 7,
+            ..engine_facts(stated)
+        });
+        assert!(written.is_some(), "{stated:?}: the store takes it");
+        let laid = standing(&replica);
+        assert!(!Arc::ptr_eq(&stood, &laid), "{stated:?}: another object");
+        assert_eq!(laid.kv_engine_id().as_deref(), stated, "its writer's word");
+        assert!(
+            !laid.kv_engine_id_confirmed(),
+            "{stated:?}: the read is owed"
+        );
+    }
+}
+
 /// Another writer of the registry sets the models of the object under
 /// `A` behind its build.
 pub(crate) fn refresh(replica: &Replica) {
