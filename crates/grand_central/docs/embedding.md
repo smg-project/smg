@@ -72,6 +72,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A host whose policies keep no such tree takes `engine::LentTrees` for them, over six answers of its own (`engine::TreeHost`). It hands the engine `engine::EngineCaches`, which lends a single request's two trees and its placement map, and each side of a pair a token tree of the side's own.
 - `LentTrees` keeps a side's trees in a map of their own in the model's store, made at the side's first ask. `TreeHost::hold_to_size` is called for the store's own map and for each side's map: a host that keeps a tree's size by its model's name reads the map called last.
 - `LentTrees` is made over the worker crate's registry (`WorkerRegistry`) alone: a host's own registry type does not build in. Such a registry's subscription can close while it stands, and the task that takes a lost worker out of the trees would end there.
+- `LentTrees` pages its token trees by the block size of the document in force. Hand `LentTrees::lend` the size the document's applied form answers (`AppliedSpec::block_size`): a follow reads the page from its document, and a retirement lets go of the stores of another page.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 

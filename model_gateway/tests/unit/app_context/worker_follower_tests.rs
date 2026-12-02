@@ -585,14 +585,14 @@ async fn a_pushed_spec_takes_the_three_steps_a_labels_spec_takes() {
 ///
 /// It can write a model's `index` entry anew. The store of trees its
 /// document names no more is let go with its timer, so a model whose entry
-/// reads its first numbers again starts from a tree made anew. And a spec
-/// that reads the trees can have another block size than they were made
-/// with. The trees keep their page and one warning says so. A push of the
-/// trees' own size says nothing. Neither does a push that reads no sent
-/// prefixes, whatever its block size: no tree is read under it.
+/// reads its first numbers again starts from a tree made anew. And it can
+/// state another block size. The lent trees take it: their page moves with
+/// the push, the model's next tree has the pushed page and holds no
+/// prompt, and no warning is said. A push that reads no sent prefixes
+/// moves the page as any other does: no tree is read under it.
 #[tracing_test::traced_test]
 #[tokio::test]
-async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_cannot_take() {
+async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_moves_their_page() {
     use std::collections::BTreeMap;
 
     use crate::config::types::PolicyConfig;
@@ -637,25 +637,38 @@ async fn a_pushed_spec_lets_go_of_the_trees_it_names_no_more_and_says_a_page_it_
     push(start + 1, cached(4096, 32));
     let trees = policies.lent_trees().expect("the pushed spec lent them");
     let first = trees.token_tree(MODEL);
+    assert_eq!(first.page_size(), 32, "the first push's block size");
     // The next push sizes the model's trees anew, and the one behind it
     // writes the first numbers again.
     push(start + 2, cached(8192, 32));
     push(start + 3, cached(4096, 32));
+    let again = trees.token_tree(MODEL);
     assert!(
-        !Arc::ptr_eq(&first, &trees.token_tree(MODEL)),
+        !Arc::ptr_eq(&first, &again),
         "the store the second document named no more was let go"
     );
-    let said = "block size is not the one the lent trees were made with";
-    assert!(!logs_contain(said), "the trees' own page");
+    assert_eq!(again.page_size(), 32, "the trees' own page");
 
     // The settings' spec for `round_robin` reads no sent prefixes, and its
-    // block size is not the trees' page.
+    // block size is not the trees' page: the page moves all the same.
     push(start + 4, PolicyConfig::RoundRobin);
-    assert!(!trees.pages_by(engine.spec().block_size()));
-    assert!(!logs_contain(said), "no tree is read under it");
+    assert_eq!(engine.spec().block_size(), 16);
+    assert!(trees.pages_by(16), "a push that reads none moves the page");
 
-    push(start + 5, cached(4096, 16));
-    assert!(logs_contain(said));
+    // A push of one size and one cadence, and then of another block size
+    // alone: the model's tree is one of the pushed page, with no prompt.
+    push(start + 5, cached(4096, 32));
+    let held = trees.token_tree(MODEL);
+    let prompt: Vec<u32> = (0..64).collect();
+    held.insert_tokens(&prompt, "http://holder:8000");
+    assert_eq!((held.page_size(), held.total_token_size()), (32, 64));
+    push(start + 6, cached(4096, 16));
+    assert!(trees.pages_by(engine.spec().block_size()));
+    let moved = trees.token_tree(MODEL);
+    assert!(!Arc::ptr_eq(&held, &moved), "the store of the page before");
+    assert_eq!((moved.page_size(), moved.total_token_size()), (16, 0));
+    let said = "block size is not the one the lent trees were made with";
+    assert!(!logs_contain(said), "no push is warned of its block size");
 }
 
 /// The retirement of the lent trees is the last step of a pushed spec's

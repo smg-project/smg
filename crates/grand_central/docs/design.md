@@ -4850,18 +4850,21 @@ worker alone. The shed word reaches no request today. Under a controller the gat
 load and builds a followed worker with no overload threshold, so it judges none overloaded, and
 the block's `enabled` has no reader there.
 
-A pushed document is not made from the gateway's own settings, and two things of it do
-not move the gateway yet. The trees the gateway lends its engine were made with one block
-size. A push of another size (`view.block_size`) leaves their page as it was. Where the pushed
-document reads those trees, the gateway says so in one warning at each such push. And a start
-refuses a shadow profile on a single request's binding whose match leaves the `single` phase
-out. A push holds no such refusal: that shadow is loaded and never runs.
+A pushed document is not made from the gateway's own settings, and one thing of it does
+not move the gateway yet. A start refuses a shadow profile on a single request's binding
+whose match leaves the `single` phase out. A push holds no such refusal: that shadow is
+loaded and never runs.
 
-Two things a label's document cannot do are met behind a push's apply. A push can write a
+Three things a label's document cannot do are met behind a push's apply. A push can write a
 model's `index` entry anew. The trees of a size and a cadence that the document names no more
 are let go, with their timers. Where another model still takes that size and cadence, its
 trees stay, and the trees of the model that left are emptied. A model that goes back to
-numbers it had starts from an empty tree. And a push can start a sample (`explain.sample`),
+numbers it had starts from an empty tree. A push can state another block size
+(`view.block_size`). The page of the trees the gateway lends its engine is the block size of
+the document in force, so it moves with such a push, whatever the document reads. The trees
+of the page before are let go whole, a model's token tree and its string tree, and each
+model starts from an empty tree of the pushed size. A spec of the size in force moves nothing.
+And a push can start a sample (`explain.sample`),
 and end one. A gateway under a controller restates a request's id on the request while the
 document in force keeps a sample, so a decision kept behind such a push stands under the id
 the response shows. While the document keeps none, a client's own value under that header
