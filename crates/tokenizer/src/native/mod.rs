@@ -339,8 +339,12 @@ const GROWN_SHARE_PART: usize = 4;
 /// pool's threads counted: four callers whose long texts a pool encoded, a
 /// fifth of the text new, 3.8 % fewer tokens a second). So two kinds of
 /// thread encode and are not counted. A caller whose every text the pool
-/// takes (two takers' bytes and more, `NativeEncoder::takers`) takes no piece
-/// cache of its own: the pool's threads take theirs. And a thread of any
+/// takes takes no piece cache of its own: the pool's threads take theirs
+/// (`NativeEncoder::takers`: the pool takes a text of `PARALLEL_MIN_BYTES`
+/// and more whose call is alone in the encoder, and one of two takers'
+/// bytes and more whose call finds another inside; a shorter one that
+/// finds another inside is encoded by its caller, who takes a piece cache
+/// then and is counted from then on). And a thread of any
 /// pool is left out, so the workers of a batch encode, each of which
 /// encodes whole inputs, are not counted. An encoder that only such
 /// callers and threads use shares nothing and is as it was, every thread
@@ -425,9 +429,11 @@ const LONG_PIECE_BYTES_TOTAL: usize = 128 << 20;
 const LONG_PIECE_ENTRY_BYTES: usize = size_of::<(Box<[u8]>, Box<[u32]>)>();
 
 /// Inputs shorter than this never go to the thread pool: they would spend
-/// more on the hand-offs than they save (see `worth_the_pool`). The plain
-/// encoder hands the pool a text of two takers' bytes and more, unit by unit
-/// (`NativeEncoder::takers`); a prefix cache miss, its segments from here on.
+/// more on the hand-offs than they save (see `worth_the_pool`). From here on
+/// the plain encoder hands the pool the units of a text whose call is alone
+/// in the encoder, and from two takers' bytes on those of one whose call
+/// finds another inside (`NativeEncoder::takers`); a prefix cache miss, its
+/// segments from here on.
 const PARALLEL_MIN_BYTES: usize = 64 << 10;
 /// A thread's first text at least this long has the merge table read before
 /// it (`NativeEncoder::piece_cache_for_text`): the read is half the time of
@@ -472,13 +478,20 @@ impl Drop for Inside<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+thread_local! {
+    /// Whether this thread is encoding one of the texts that one call hands
+    /// to the pool at once (`NativeEncoder::as_one_call`).
+    static ONE_OF_A_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// Who takes the units of one text (`NativeEncoder::takers`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Takers {
     /// The calling thread alone, with no pool.
     Caller,
     /// The whole pool, one callback a unit: the text of a call that found no
-    /// other call of a long text inside the encoder.
+    /// other call of a long text inside the encoder. A text of many small
+    /// units of two takers' bytes and more is read in runs by the jobs of
+    /// its size all the same (`NativeEncoder::encode_units`).
     Pool,
     /// So many threads of the pool, one job each: the text of a call that
     /// found another inside, so that texts at once queue behind fewer
@@ -1947,8 +1960,11 @@ pub(crate) struct NativeEncoder {
     /// that still normalizes or cuts its text or waits for the pool.
     inside: AtomicUsize,
     /// The calls of a text the pool may take ([`Self::worth_the_pool`]) that
-    /// are inside the encoder now, whoever encodes their units: a call that
-    /// finds none has the pool to itself ([`Self::takers`]).
+    /// are inside this encoder now, whoever encodes their units: a call that
+    /// finds none has the pool to itself ([`Self::takers`]). The count is
+    /// this encoder's, as `inside` is: a call inside another encoder of the
+    /// process (another tokenizer on the same pool) is not seen, so two such
+    /// calls at once each take the pool, as every long text did.
     standing: AtomicUsize,
 }
 
@@ -3202,10 +3218,20 @@ impl NativeEncoder {
     /// A call that finds no other inside has the pool to itself, as every
     /// long text had; one that finds another takes the takers of its size
     /// ([`Self::takers_at_once`]), so that texts at once do not each wake
-    /// the whole pool and queue behind each other.
+    /// the whole pool and queue behind each other. One of the texts of one
+    /// call ([`Self::as_one_call`]) takes no place either: it counts the
+    /// calls of other callers alone, never the other texts of its own call.
     fn takers(&self, text: &str) -> (Takers, Option<Inside<'_>>) {
         if !Self::worth_the_pool(text) {
             return (Takers::Caller, None);
+        }
+        if ONE_OF_A_CALL.with(std::cell::Cell::get) {
+            let takers = if self.standing.load(Ordering::Relaxed) == 0 {
+                Takers::Pool
+            } else {
+                Self::takers_at_once(text)
+            };
+            return (takers, None);
         }
         let others = self.standing.fetch_add(1, Ordering::Relaxed);
         let standing = Inside(&self.standing);
@@ -3215,6 +3241,36 @@ impl NativeEncoder {
             Self::takers_at_once(text)
         };
         (takers, Some(standing))
+    }
+
+    /// Runs `encode`, which encodes one of the texts that one call hands to
+    /// the pool at once (the segments of a prefix cache miss). They are one
+    /// caller's texts: none of them takes a place among the calls inside
+    /// (`Self::takers`), so they do not find each other there, and each has
+    /// the pool while no other caller's long text is inside, as a text
+    /// alone has it. A call of another caller that comes in meanwhile does
+    /// not find them either and has the pool to itself. Nor do the texts of
+    /// two such calls find each other (two requests that miss a prefix cache
+    /// at once): while no other caller's long text is inside, every long
+    /// text of both has the pool, as every long text had. The mark is the
+    /// thread's: a text this thread takes up while it waits inside `encode`
+    /// is read the same.
+    pub(crate) fn as_one_call<R>(encode: impl FnOnce() -> R) -> R {
+        struct Back(bool);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                ONE_OF_A_CALL.with(|one| one.set(self.0));
+            }
+        }
+        let _back = Back(ONE_OF_A_CALL.with(|one| one.replace(true)));
+        encode()
+    }
+
+    /// Whether this thread is inside [`Self::as_one_call`] now. The tests'
+    /// reader of the mark.
+    #[cfg(test)]
+    pub(crate) fn one_of_a_call() -> bool {
+        ONE_OF_A_CALL.with(std::cell::Cell::get)
     }
 
     /// The takers of a long `text` that shares the pool with other callers'

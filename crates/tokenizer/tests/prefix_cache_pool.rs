@@ -24,9 +24,11 @@ const TURN_END: &str = "<|im_end|>";
 /// the cases beside the cache hold its edge).
 const POOL_MIN_BYTES: usize = 64 << 10;
 
-/// The size from which the plain encoder itself takes the pool for one text:
-/// 192 KiB, the bytes of two of its takers (that rule is private to the
-/// crate too; the cases beside the encoder hold its edge).
+/// The size from which the plain encoder itself takes the pool for one text
+/// whether or not another call is inside it: 192 KiB, the bytes of two of
+/// its takers. A text whose call is alone in the encoder has the pool from
+/// 64 KiB (that rule is private to the crate too; the cases beside the
+/// encoder hold its edges).
 const ENCODER_POOL_MIN_BYTES: usize = 192 << 10;
 
 /// The words of a turn that alone passes [`ENCODER_POOL_MIN_BYTES`]: a word
@@ -146,10 +148,14 @@ fn a_miss_and_the_turns_behind_it_return_the_uncached_ids() {
 }
 
 /// A first request of two segments, one of which alone passes the size the
-/// encoder takes the pool at: the miss hands its segments to the pool, and
-/// inside that task the encoder takes the pool again for the long segment
-/// (two takers on the pool of two). Through one request, and through a
-/// batch, which hands each of its texts to the pool before the miss does.
+/// encoder takes the pool at. With the long segment first the miss hands
+/// its segments to the pool, and inside that task the encoder takes the
+/// pool again for the long segment. With it last it is the rest behind the
+/// last boundary, which the miss encodes on the calling thread: the encoder
+/// takes the pool for it with no task of the miss around it. Through one
+/// request, and through a batch, which hands each of its texts to the pool
+/// before the miss does, so there both long segments are encoded inside a
+/// task of the pool.
 #[test]
 fn a_miss_with_a_segment_of_the_pool_size_returns_the_uncached_ids() {
     on_a_pool_of_two(|| {

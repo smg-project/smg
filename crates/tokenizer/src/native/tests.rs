@@ -3195,6 +3195,57 @@ fn a_call_alone_has_the_pool_and_one_among_others_the_takers_of_its_size() {
     }
 }
 
+/// The texts one call hands to the pool at once (the segments of a prefix
+/// cache miss, each through `NativeEncoder::as_one_call`) are one caller's:
+/// none takes a place among the calls inside, so one of them has the pool
+/// whatever its neighbours do, and the takers of its size while another
+/// caller's text is inside. Behind the door a call takes its place again
+/// and finds that other caller.
+#[test]
+fn the_texts_of_one_call_do_not_count_each_other() {
+    const THREADS: usize = 8;
+    let mut state = 0x0BAD_CAFE_F00D_0007u64;
+    let shape = shapes().into_iter().next().expect("a shape");
+    let tokenizer = tokenizer_of(&shape, &mut state);
+    let native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(THREADS)
+        .build()
+        .expect("pool");
+    let inside = || native.standing.load(Ordering::Relaxed);
+    // Long enough for the pool, and under two takers' bytes: among other
+    // callers' texts it is the calling thread's alone.
+    let text = long_text(&mut state, &[], 3 * (TAKER_MIN_BYTES / 2));
+    pool.install(|| {
+        NativeEncoder::as_one_call(|| {
+            let (first, place) = native.takers(&text);
+            assert_eq!(first, Takers::Pool, "a text of one call");
+            assert!(place.is_none(), "a text of one call takes no place");
+            assert_eq!(native.takers(&text).0, Takers::Pool, "the next of them");
+            assert_eq!(inside(), 0, "no place is taken");
+        });
+        let (other, place) = native.takers(&text);
+        assert_eq!(other, Takers::Pool, "another caller's text stands alone");
+        assert_eq!(inside(), 1, "the other caller is inside");
+        NativeEncoder::as_one_call(|| {
+            let (among, none) = native.takers(&text);
+            assert_eq!(among, Takers::Caller, "another caller's text is inside");
+            assert!(none.is_none(), "a text of one call takes no place");
+            assert_eq!(inside(), 1, "the other caller alone is inside");
+        });
+        let (behind, next) = native.takers(&text);
+        assert_eq!(
+            behind,
+            Takers::Caller,
+            "a call behind the door finds the other"
+        );
+        assert_eq!(inside(), 2, "a call behind the door takes its place");
+        drop(next);
+        drop(place);
+        assert_eq!(inside(), 0, "every place is given up");
+    });
+}
+
 /// A text has no more takers than it has runs or units to take: a taker
 /// with none would be woken for nothing. A long text of added tokens alone
 /// holds no byte of text, so it is one run for one taker (an even share of
