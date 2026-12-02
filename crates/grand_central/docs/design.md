@@ -4766,6 +4766,12 @@ record that stands through it. The store's two entries for a watcher, a told cha
 first copy, have no caller in the product but that code. A told status goes by a door of its
 own, which the first entry hands it to and that code calls directly.
 
+**A record another gateway alone reaches [built].** A watch tells every record, also one that
+names another gateway as the one that dials it. A watcher on a link tells that code its
+gateway's own key first, from the session's welcome. Such a record then stays in the copy
+with no worker object in the gateway's registry, so the gateway's own engine places no
+request there.
+
 **An object's status leads [built].** On the replica that leads, a status is written on the
 worker object and the store is told it (the first part of step 3). A probe's outcome goes to
 the worker registry's own health machine, which moves the object. The code that keeps the

@@ -585,6 +585,49 @@ fn an_object_another_writer_left_under_a_rows_url_gives_way_to_the_rows() {
     assert_eq!(format!("{:?}", replica.objects), "Objects { held: 1, .. }");
 }
 
+/// Another writer takes a row's object out of the registry, and the
+/// registry forgets the id of its address with it. The row then moves
+/// and is laid again at that address. The id reserved for the lay stays
+/// through the end of the entry it replaces. So the entry and the
+/// object the registry takes stand under one id. A told status and the
+/// row's removal both reach that object.
+#[test]
+fn a_row_laid_again_behind_another_writers_removal_stands_under_one_id() {
+    let mut replica = Replica::new();
+    let row = replica.write(labelled(A, 1, "silver"));
+    replica.keep_rows();
+    let registry = Arc::clone(replica.objects.registry());
+    let first = replica.id(A);
+    let gone = registry.remove(&first);
+    assert!(gone.is_some(), "another writer's removal");
+    assert_eq!(replica.objects.object(row), Some(first.clone()));
+    assert_eq!(registry.get_id_by_url_or_reservation(A), None);
+    replica.told();
+
+    replica.patch_around(A, labels("gold"));
+    replica.lay_standing();
+    let (laid, worker) = (replica.id(A), replica.at(A));
+    assert_ne!(laid, first, "the address takes a new id");
+    assert_eq!(replica.objects.object(row), Some(laid.clone()), "one id");
+    let standing = replica.objects.standing(&laid).map(|standing| standing.row);
+    assert_eq!(standing, Some(row));
+    assert_eq!(replica.tier(A).as_deref(), Some("gold"));
+    assert_eq!(replica.told(), [("registered", laid.clone())]);
+
+    // A told status reaches the object, and so does the row's removal.
+    let (store, revision) = (Arc::clone(&replica.store), replica.row(A).revision);
+    let moved = store.set_status(row, WorkerStatus::Ready, revision);
+    assert!(moved.is_some(), "the status moved");
+    replica.objects.copy_status(&store, row);
+    assert_eq!(worker.status(), ObjectStatus::Ready);
+    assert_eq!(replica.told(), [("status", laid.clone())]);
+    replica.remove(A);
+    assert!(registry.get_by_url(A).is_none(), "the removal reaches it");
+    assert_eq!(registry.get_id_by_url_or_reservation(A), None);
+    assert_eq!(replica.told(), [("removed", laid)]);
+    assert!(replica.objects.is_empty());
+}
+
 /// Another store's cut can hold under one id and one revision a row of
 /// other facts: the row reads as the one held, and its facts tell it
 /// apart.

@@ -840,3 +840,92 @@ fn a_lay_again_keeps_a_standing_breaker_under_the_hosts_settings() {
     let open = replica.at(A).circuit_breaker_state();
     assert_eq!(open, CircuitState::Open, "over a second lay");
 }
+
+/// A host that follows a controller is told its own gateway. Its holder
+/// then puts a row that names another gateway as an entry alone. The
+/// registry holds no object of it, and one another writer left under
+/// the row's address leaves. The row stands among no engine's ranks and
+/// holds no lane in the host's KV tables.
+///
+/// The lay the overload switch orders goes through the same put, and
+/// leaves the entry alone. So does a cut that states the row again. A
+/// row that names the host gets its object, in a next life and in
+/// place, and one that turns away loses it. The row's removal leaves no
+/// id reserved for its address.
+#[test]
+fn a_row_that_names_another_gateway_is_put_alone_where_the_host_was_told_its_own() {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let tables = Arc::new(KvTables::default());
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    let objects = Objects::new(registry).with_overload_thresholds(defaults);
+    replica.objects = Arc::new(objects.with_kv_tables(Arc::clone(&tables)));
+    replica.objects.follow_as(GatewayId(9));
+    // A row that asks for cache events: one its host dials takes a lane.
+    let named = |only: u64, incarnation: u64| WorkerFacts {
+        reachable_from: Reachability::Gateway(GatewayId(only)),
+        signals: crate::store::Signals {
+            events: true,
+            ..crate::store::Signals::default()
+        },
+        incarnation,
+        ..rank_facts(A, C, 0)
+    };
+    // Whether the row's entry stands alone: under the id reserved for
+    // its address, with no object in the registry, among no engine's
+    // ranks and with no lane.
+    let alone = |replica: &Replica, row: WorkerId| {
+        let objects = &replica.objects;
+        let registry = objects.registry();
+        let reserved = registry.get_id_by_url_or_reservation(A);
+        assert_eq!(reserved, objects.object(row), "the id of its address");
+        let ranked = !objects.rank_rows(row).is_empty();
+        assert_eq!(tables.holds_lane(row, 0), ranked, "a lane with its rank");
+        assert_eq!(registry.get_by_url(A).is_some(), ranked);
+        !ranked
+    };
+
+    // An object another writer left under the address gives way to the
+    // row, as to any row: it leaves, and no object takes its place.
+    let foreign: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new(A).build());
+    let stranger = replica.objects.registry().register(foreign);
+    let stranger = stranger.expect("a free URL");
+    let row = replica.write(named(7, 1));
+    assert!(alone(&replica, row), "another gateway's row");
+    let told = replica.told();
+    assert_eq!(
+        told,
+        [("registered", stranger.clone()), ("removed", stranger)]
+    );
+
+    let store = Arc::clone(&replica.store);
+    let laid = replica
+        .objects
+        .state_overload_switch(&store, false, &|| true);
+    assert_eq!(laid, 1, "the row takes the host's default");
+    assert!(alone(&replica, row), "behind the switch's lay");
+
+    let own = replica.write(named(9, 2));
+    assert!(!alone(&replica, own), "a next life that names the host");
+    let away = replica.write(named(7, 3));
+    assert!(alone(&replica, away), "a next life that turned away");
+    assert_eq!(replica.write(named(9, 3)), away, "in place");
+    assert!(!alone(&replica, away), "the row names the host again");
+    assert_eq!(replica.write(named(7, 3)), away, "in place");
+    assert!(alone(&replica, away), "and turned away in place");
+
+    // A cut states the row again, from another maker's time: the entry
+    // takes the statement and stays alone.
+    let mut stated = replica.row(A);
+    stated.admitted_at += Duration::from_secs(1);
+    replica.objects.restate(&stated);
+    assert!(alone(&replica, away), "stated again by a cut");
+    assert_eq!(replica.row(A).admitted_at, stated.admitted_at);
+
+    replica.remove(A);
+    let reserved = replica.objects.registry().get_id_by_url_or_reservation(A);
+    assert_eq!(reserved, None, "the removal leaves no id reserved");
+}

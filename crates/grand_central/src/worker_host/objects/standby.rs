@@ -58,6 +58,12 @@
 //! kept. Where it kept none, nothing is filed and the key's session pins
 //! leave at once.
 //!
+//! A row that names another gateway than the one the holder was told its
+//! host is ([`Objects::follow_as`]) is put as an entry alone: the holder
+//! holds its row, as every row's, and the registry holds no object of it.
+//! A controller's holder is told no gateway, so a standby lays an object
+//! for every row.
+//!
 //! A gateway's watcher hands the holder the same two: each change of its
 //! watch's tail ([`Objects::follow_at`]), and the watch's snapshot at its
 //! last page ([`Objects::watch_from`]). The snapshot is laid as a restore

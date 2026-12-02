@@ -714,6 +714,8 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
 
 - `Watcher::new(store, objects)` takes the store and the host's `Objects`, and the watcher writes each row through them. So a change's worker object stands when the event that told it returns, and a snapshot's rows stand when its last page does.
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
+- A watch tells every row, also one that names another gateway as the one that dials it. A watcher opened on a link tells the holder its own gateway, so such a row gets no worker object in the host's registry. The row stays in the copy.
+- A watcher opened with `Watcher::open` tells the holder no gateway, and every row gets its worker object.
 - The watch opens within the same five-second bound as `Client::watch_workers`.
 - Once open, it has its own stream, so the link can answer asks and carry reports while the watch waits.
 - Use one link for the gateway id. A second session with that id takes the first one's place.

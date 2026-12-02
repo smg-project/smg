@@ -124,7 +124,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 ## Worker objects
 
-A host built with `worker-host` can keep a worker object for each membership row.
+A host built with `worker-host` can keep a worker object for each membership row. A host whose `Watcher` opened on a link keeps none for a row that names another gateway: see [Following a controller's workers](service.md#following-a-controllers-workers).
 
 - Make the holder with `Objects::new(registry)`.
 - A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
@@ -158,7 +158,7 @@ The crate defaults to `wasm`. Use `default-features = false` for the library wit
 | `wasm` | The WebAssembly plugin host. | |
 | `in-process` | `InProcess`, the engine over a host's worker objects. | |
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
-| `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. | |
+| `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. A host whose `Watcher` opened on a link keeps none for another gateway's row. | |
 | `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
 | `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
 | `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
