@@ -213,8 +213,10 @@ workflow change to review.
 The reusable GPU workflow accepts `resources` as JSON, for example
 `'{"nodes":1,"gpus_per_node":1}'`. A declaration selects the dedicated shared
 runner `SMG_RUNNER_AMD_SHARED_GPU_<count>` (fallback `<count>-gpu-mi300x-shared`).
-There is no additional enablement flag. The AMD one-GPU chat row is the first
-caller; existing AMD enablement gates and test selection still apply.
+There is no additional enablement flag. Declared resources are validated on a
+CPU runner before GPU scheduling; callers without resources skip this check.
+The AMD one-GPU chat row is the first caller; existing AMD enablement gates and
+test selection still apply.
 
 Add `"exclusive":true` to use the original `runner` and container options with
 whole-host exclusion. Without `resources`, existing behavior is unchanged.

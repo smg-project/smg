@@ -1,4 +1,4 @@
-"""The shared-runner device guard must survive Python optimization."""
+"""AMD resource admission, scheduling, and container contracts."""
 
 import json
 import os
@@ -41,13 +41,20 @@ def test_resources_select_shared_runner_without_a_second_switch():
         ({"gpus_per_node": 1, "exclusive": False}, True),
         ({"gpus_per_node": 1, "exclusive": "false"}, False),
         ({"gpus_per_node": True}, False),
+        ({"gpus_per_node": 0}, False),
+        ({"gpus_per_node": 65}, False),
+        ({"gpus_per_node": "1"}, False),
+        ({}, False),
+        ([], False),
         ({"nodes": 2, "gpus_per_node": 1}, False),
         ({"gpus_per_node": 1, "extra": 1}, False),
     ],
 )
 def test_resource_validation(resource_spec, ok):
     root = Path(__file__).resolve().parents[2]
-    job = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"]["run"]
+    job = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"][
+        "validate-resources"
+    ]
     guard = next(s for s in job["steps"] if s.get("name") == "Validate AMD resources")
     code = guard["run"].split("\n", 1)[1].rsplit("PY", 1)[0]
     result = subprocess.run(
@@ -85,3 +92,45 @@ def test_shared_device_count_guard(optimized, actual):
     assert result.returncode == (0 if actual == 1 else 1), result.stderr
     if actual != 1:
         assert "shared GPU device count mismatch" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "enabled,resources,result,cancelled,expected",
+    [
+        (True, "", "skipped", False, True),
+        (True, '{"gpus_per_node":1}', "success", False, True),
+        (True, '{"gpus_per_node":0}', "failure", False, False),
+        (True, '{"gpus_per_node":1}', "skipped", False, False),
+        (True, "", "failure", False, False),
+        (True, "", "skipped", True, False),
+        (False, "", "skipped", False, False),
+    ],
+)
+def test_gpu_job_waits_for_resource_validation(enabled, resources, result, cancelled, expected):
+    root = Path(__file__).resolve().parents[2]
+    jobs = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"]
+    validation = jobs["validate-resources"]
+    assert validation["runs-on"] == "ubuntu-latest"
+    assert validation["if"] == "${{ inputs.enabled && inputs.resources != '' }}"
+    assert jobs["run"]["needs"] == "validate-resources"
+    # Exercise the workflow condition, including a skipped optional prerequisite.
+    expression = jobs["run"]["if"][3:-2]
+    for name, value in {
+        "!cancelled()": not cancelled,
+        "inputs.enabled": enabled,
+        "inputs.resources": resources,
+        "needs.validate-resources.result": result,
+    }.items():
+        expression = expression.replace(name, repr(value))
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    assert eval(expression, {"__builtins__": {}}) is expected
+
+
+def test_shared_container_preserves_image_fallback_without_legacy_options():
+    root = Path(__file__).resolve().parents[2]
+    job = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"]["run"]
+    shared, legacy = job["container"].split(" || (inputs.container_image != ''", 1)
+    assert "toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE)" in shared
+    assert '"options"' not in shared
+    assert "toJSON(inputs.container_options)" in legacy
+    assert "|| vars.SMG_CI_GPU_CONTAINER_IMAGE" in legacy

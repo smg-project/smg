@@ -161,10 +161,38 @@ on:
         default: true
 
 jobs:
+  validate-resources:
+    if: ${{ inputs.enabled && inputs.resources != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Validate AMD resources
+        env:
+          RESOURCE_SPEC: ${{ inputs.resources }}
+          RESOURCE_VENDOR: ${{ inputs.gpu_vendor }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          r = json.loads(os.environ["RESOURCE_SPEC"])
+          if not isinstance(r, dict) or set(r) - {"nodes", "gpus_per_node", "exclusive"}:
+              raise SystemExit("resources supports nodes, gpus_per_node and exclusive")
+          if os.environ["RESOURCE_VENDOR"] != "amd":
+              raise SystemExit("resources requires an AMD job")
+          if type(r.get("nodes", 1)) is not int or r.get("nodes", 1) != 1:
+              raise SystemExit("Actions resources currently requires one node")
+          count = r.get("gpus_per_node")
+          if type(count) is not int or not 1 <= count <= 64:
+              raise SystemExit("gpus_per_node must be an integer from 1 to 64")
+          if type(r.get("exclusive", False)) is not bool:
+              raise SystemExit("exclusive must be a boolean")
+          PY
   run:
-    if: ${{ inputs.enabled }}
+    needs: validate-resources
+    # A skipped validator is expected for legacy callers without resources.
+    if: ${{ !cancelled() && inputs.enabled && (needs.validate-resources.result == 'success' || (inputs.resources == '' && needs.validate-resources.result == 'skipped')) }}
     runs-on: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (vars[format('SMG_RUNNER_AMD_SHARED_GPU_{0}', fromJSON(inputs.resources).gpus_per_node)] || format('{0}-gpu-mi300x-shared', fromJSON(inputs.resources).gpus_per_node)) || inputs.runner }}
-    container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0}}}', toJSON(inputs.container_image))) || (inputs.container_image != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image), toJSON(inputs.container_options))) || vars.SMG_CI_GPU_CONTAINER_IMAGE) }}
+    container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE))) || (inputs.container_image != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image), toJSON(inputs.container_options))) || vars.SMG_CI_GPU_CONTAINER_IMAGE) }}
     timeout-minutes: ${{ inputs.timeout }}
     permissions:
       contents: read
@@ -196,27 +224,6 @@ jobs:
       SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
       ROUTER_LOCAL_MODEL_PATH: /models
     steps:
-      - name: Validate AMD resources
-        if: inputs.resources != ''
-        env:
-          RESOURCE_SPEC: ${{ inputs.resources }}
-          RESOURCE_VENDOR: ${{ inputs.gpu_vendor }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          r = json.loads(os.environ["RESOURCE_SPEC"])
-          if not isinstance(r, dict) or set(r) - {"nodes", "gpus_per_node", "exclusive"}:
-              raise SystemExit("resources supports nodes, gpus_per_node and exclusive")
-          if os.environ["RESOURCE_VENDOR"] != "amd":
-              raise SystemExit("resources requires an AMD job")
-          if type(r.get("nodes", 1)) is not int or r.get("nodes", 1) != 1:
-              raise SystemExit("Actions resources currently requires one node")
-          count = r.get("gpus_per_node")
-          if type(count) is not int or not 1 <= count <= 64:
-              raise SystemExit("gpus_per_node must be an integer from 1 to 64")
-          if type(r.get("exclusive", False)) is not bool:
-              raise SystemExit("exclusive must be a boolean")
-          PY
       - name: Verify shared GPU admission
         if: (inputs.resources != '' && !fromJSON(inputs.resources).exclusive)
         env:
