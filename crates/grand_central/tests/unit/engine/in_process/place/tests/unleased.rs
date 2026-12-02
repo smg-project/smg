@@ -631,20 +631,23 @@ fn a_send_inside_a_lent_placement_map_counts_what_is_left_past_its_head() {
     }
 }
 
-/// Inside a lent placement map a pick states its holder's head where a
-/// count of the place credits a send's remainder: the count of the
-/// binding's own profile, or of its canary's. A canary decides every
-/// request here, under a copy of the binding's profile, and each of the
-/// two writes the uncached credit or leaves it out. Where either writes
-/// it, the canary's pick of the holder states the head
-/// ([`OverlapSource::Map`]). Each count of the document then books the
-/// two sends by its own rule: one that credits a remainder books the
-/// second as the prompt less the head, and one that credits none books
-/// both whole. Where neither writes it the pick states nothing, as it did.
+/// Inside a lent placement map a pick states its holder's head wherever a
+/// count of the document credits a send's remainder, whichever profile
+/// reads that count. A second profile, a copy of the binding's own, stands
+/// here as the binding's canary, which decides every request, and then as
+/// its shadow, which decides none. Each of the two profiles writes the
+/// uncached credit or leaves it out. Where either writes it, the pick of
+/// the holder states the head ([`OverlapSource::Map`]), and each count
+/// books the two sends by its own rule: one that credits a remainder
+/// books the second as the prompt less the head, and one that credits
+/// none books both whole. Where neither writes it the pick states
+/// nothing, as it did. A dispatch tells every count of the document, so
+/// the head is stated by the test the dispatch asks before it reads a
+/// holding.
 ///
 /// [`OverlapSource::Map`]: crate::engine::OverlapSource::Map
 #[test]
-fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profiles_count() {
+fn a_pick_inside_a_lent_placement_map_states_the_head_for_any_count_that_credits() {
     use super::prompt_entry::{stating, Entry};
     use crate::{
         document::spec::{CanarySpec, ScoreSpec},
@@ -662,7 +665,7 @@ fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profile
         source: OverlapSource::Map,
         margin_held: false,
     };
-    // The binding's own profile and its canary's, each with the credit or
+    // The binding's own profile and the second one, each with the credit or
     // without: what each count holds of the two sends, the lower first.
     let (whole, credited) = (2 * PROMPT, 2 * PROMPT - HEAD);
     let cases = [
@@ -671,7 +674,13 @@ fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profile
         (false, true, vec![credited, whole]),
         (true, true, vec![credited]),
     ];
-    for (own, next, counts) in cases {
+    for (canary, (own, next, counts)) in [true, false].into_iter().flat_map(|canary| {
+        let cases = cases
+            .iter()
+            .map(|(own, next, counts)| (*own, *next, counts));
+        cases.map(move |case| (canary, case))
+    }) {
+        let said_of = format!("canary {canary}, own {own}, second {next}");
         let mut document = hashed_document(None);
         let preset = document.profiles.get("cache_aware");
         let mut copy = preset.expect("the preset's profile").clone();
@@ -683,9 +692,15 @@ fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profile
         }
         document.profiles.insert("next".into(), copy);
         credit(&mut document, own);
-        let canary = r#"{ "profile": "next", "percent": 100 }"#;
-        let canary: CanarySpec = serde_json::from_str(canary).expect("a canary");
-        document.bindings[0].canary = Some(canary);
+        let decides = if canary {
+            let share = r#"{ "profile": "next", "percent": 100 }"#;
+            let share: CanarySpec = serde_json::from_str(share).expect("a canary");
+            document.bindings[0].canary = Some(share);
+            "next"
+        } else {
+            document.bindings[0].shadow = Some(ShadowSpec::Profile("next".into()));
+            "cache_aware"
+        };
         let engine = hosted(lending_under(&document).0);
         let members = PublishedList::new(pool(2));
         let entry = Entry::of(&tokens);
@@ -693,17 +708,17 @@ fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profile
         let send = || {
             let mut placement = engine.place(&request).expect("a placement");
             placement.sent(Side::Single);
-            assert_eq!(placement.profile, "next", "the canary decides");
+            assert_eq!(placement.profile, decides, "{said_of}: who decides");
             (placement.id(), placement.overlap)
         };
         // The prompt's first send is a miss: nobody is named.
         let (holder, said) = send();
-        assert_eq!(said, Overlap::NONE, "own {own}, canary {next}: a miss");
+        assert_eq!(said, Overlap::NONE, "{said_of}: a miss");
         // Its second is named the holder at the head of 256 tokens.
         let (again, said) = send();
         assert_eq!(again, holder, "the prompt goes back to its worker");
         let stated = if own || next { head } else { Overlap::NONE };
-        assert_eq!(said, stated, "own {own}, canary {next}: the holder's pick");
+        assert_eq!(said, stated, "{said_of}: the holder's pick");
         let row = Candidate {
             id: holder,
             ..Candidate::default()
@@ -713,6 +728,6 @@ fn a_canarys_pick_inside_a_lent_placement_map_states_the_head_for_either_profile
         let held = held.map(|count| count.pass(&RequestFacts::default()).of(&row).tokens);
         let mut held: Vec<u64> = held.collect();
         held.sort_unstable();
-        assert_eq!(held, counts, "own {own}, canary {next}: each count");
+        assert_eq!(&held, counts, "{said_of}: each count");
     }
 }

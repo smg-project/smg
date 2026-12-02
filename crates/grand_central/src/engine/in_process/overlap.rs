@@ -1264,15 +1264,15 @@ struct Table {
     /// [`Engine::profile_reads_affinity`]: crate::engine::Engine::profile_reads_affinity
     states: bool,
     /// The table took a placement map ([`Self::placed`]) for a profile
-    /// whose own stages read affinity, and a count of sends of the place
-    /// credits a send's remainder ([`Engine::place_credits_remainder`]):
-    /// its own profile's, or its binding's canary's. A pick of a worker
-    /// the request's head names states the head ([`OverlapSource::Map`]),
-    /// whichever of the two decided, and that count reads it at the
-    /// dispatch. No other pick inside the map states anything, and under
-    /// any other count none does.
+    /// whose own stages read affinity, and a count of sends of the engine
+    /// credits a send's remainder ([`Engine::credits_a_remainder`]),
+    /// whichever profile reads it. A pick of a worker the request's head
+    /// names states the head ([`OverlapSource::Map`]), and every count
+    /// that credits reads it at the dispatch. No other pick inside the
+    /// map states anything, and under a document of no such count none
+    /// does.
     ///
-    /// [`Engine::place_credits_remainder`]: crate::engine::Engine::place_credits_remainder
+    /// [`Engine::credits_a_remainder`]: crate::engine::Engine::credits_a_remainder
     /// [`OverlapSource::Map`]: crate::engine::OverlapSource::Map
     states_head: bool,
     /// One entry a worker of the list, in the list's order: its age at the
@@ -1605,8 +1605,7 @@ impl Table {
         // policy observes no match ratio under a hash index. Under a count
         // of sends that credits a send's remainder it states the head a
         // pick's worker holds, for that count and for no series.
-        table.states_head =
-            table.states && placed.is_some() && engine.place_credits_remainder(model, phase);
+        table.states_head = table.states && placed.is_some() && engine.credits_a_remainder();
         table.states &= placed.is_none();
         let index = lent
             .filter(|_| placed.is_none())

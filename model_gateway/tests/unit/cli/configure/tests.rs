@@ -319,7 +319,9 @@ const OTHERS: &[(&str, Verdict)] = &[
 
 /// The items whose document names a stage this build of the controller does
 /// not run yet, with the controller's word for it: the list of its own
-/// corpus test. The list is empty: the controller runs every item's document.
+/// corpus test. The list is empty: every item's document validates. A served
+/// controller still refuses the one that writes the uncached credit, by its
+/// own pass.
 const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {

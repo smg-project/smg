@@ -9511,28 +9511,24 @@ impl Engine {
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
     }
 
-    /// Whether a count of sends read by a profile that decides a request
-    /// of `model` at `phase` credits a send's remainder
-    /// ([`DispatchCredit::credits_remainder`]): the count of the profile
-    /// the place resolves to, or of its binding's canary's. `false` where
-    /// no binding matches, and for a profile none of whose stages reads a
-    /// count: such a profile builds none, whatever it writes. A single
+    /// Whether a count of sends of this engine credits a send's remainder
+    /// ([`DispatchCredit::credits_remainder`]): the test a dispatch asks
+    /// before it reads a holding ([`Self::dispatched_held`]). `false` for
+    /// a document none of whose profiles both writes the credit and reads
+    /// a count: such a profile builds none, whatever it writes. A single
     /// request decided inside a lent placement map states its pick's head
-    /// by this word ([`OverlapSource::Map`]), and by no other. Each count
-    /// of the document reads the statement by its own rule: one that
-    /// credits no remainder books the send whole.
+    /// by this word ([`OverlapSource::Map`]), and by no other. Every count
+    /// is told every dispatch, whichever profile reads it: a binding's
+    /// own, its canary's, its shadow's or another binding's. So the head
+    /// is stated wherever a count would read it, as a tree's match is, and
+    /// a count that credits no remainder books the send whole.
     ///
     /// [`OverlapSource::Map`]: super::decision::OverlapSource::Map
     #[cfg(feature = "in-process")]
-    pub(crate) fn place_credits_remainder(&self, model: &str, phase: Phase) -> bool {
-        let credits = |profile: usize| {
-            let count = self.sent_of.get(profile).copied().flatten();
-            count.is_some_and(|count| self.sent_credits[count].credits_remainder())
-        };
-        self.holders(model, phase).is_some_and(|(entry, index, _)| {
-            let canary = entry.canary.as_ref();
-            credits(usize::from(index)) || canary.is_some_and(|canary| credits(canary.at()))
-        })
+    pub(crate) fn credits_a_remainder(&self) -> bool {
+        self.sent_credits
+            .iter()
+            .any(|count| count.credits_remainder())
     }
 
     /// Whether the requests of `model` at `phase` are named their holders
