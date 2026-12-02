@@ -38,7 +38,8 @@ use crate::{
         execution::{scope as parallel_scope, task_count},
         preprocessor_config::PreProcessorConfig,
         processor::{
-            ModelSpecificValue, PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,
+            reserve_video_buffer, ModelSpecificValue, PreprocessedEncoderInputs, VideoBuffer,
+            VideoClipOptions, VisionPreProcessor,
         },
         rgb_runs,
         transforms::{
@@ -302,6 +303,18 @@ fn prepare_video_rgb_frame<'a>(
             height: frame.height as usize,
             data: Cow::Borrowed(frame.data),
         })
+    }
+}
+
+impl QwenVideoPlan {
+    fn reserve_buffers(&self) -> Result<(), TransformError> {
+        reserve_video_buffer(VideoBuffer::OutputElements(self.output_values))?;
+        if self.do_resize && self.original_size != (self.target_width, self.target_height) {
+            // Parallel temporal groups can hold resized RGB frames together. The
+            // patch count includes every padded RGB frame, bounding their bytes.
+            reserve_video_buffer(VideoBuffer::ScratchBytes(self.output_values))?;
+        }
+        Ok(())
     }
 }
 
@@ -1906,6 +1919,7 @@ impl VisionPreProcessor for QwenVLProcessorBase {
 
         let (width, height) = frames[0].dimensions();
         let plan = self.plan_video(frames.len(), width, height, clip)?;
+        plan.reserve_buffers()?;
         let shared = plan.shared_resize(frames.len(), width, height);
         let temporal_patch_size = self.config.temporal_patch_size;
         // A pooled buffer, written end to end by the chunks below.
@@ -1968,10 +1982,6 @@ impl VisionPreProcessor for QwenVLProcessorBase {
         TransformError::if_empty(frames)?;
 
         let plan = self.plan_video(frames.len(), frames[0].width, frames[0].height, clip)?;
-        let temporal_patch_size = self.config.temporal_patch_size;
-        // A pooled buffer, written end to end by the bands below.
-        let mut all_patches =
-            buffer_pool::try_take(plan.output_values).map_err(|error| self.refused(error))?;
         for frame in frames {
             let expected_len = (frame.width as usize)
                 .checked_mul(frame.height as usize)
@@ -1993,7 +2003,12 @@ impl VisionPreProcessor for QwenVLProcessorBase {
             }
         }
 
+        plan.reserve_buffers()?;
         let shared = plan.shared_resize(frames.len(), frames[0].width, frames[0].height);
+        let temporal_patch_size = self.config.temporal_patch_size;
+        // A pooled buffer, written end to end by the bands below.
+        let mut all_patches =
+            buffer_pool::try_take(plan.output_values).map_err(|error| self.refused(error))?;
         let values_per_group = plan.grid_h * plan.grid_w * plan.patch_features;
         // The temporal groups from `first_group` on, into `output_band`: the
         // work of one band, whether it runs here or on the pool.
@@ -2577,6 +2592,50 @@ mod tests {
         );
 
         rgb_video_path_matches_dynamic(&processor, &frames, "resized padded video");
+    }
+
+    #[test]
+    fn tiny_video_reserves_upsampled_patches_before_allocation() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        use crate::vision::processor::with_video_memory_reservation;
+
+        let side = 28 * 235;
+        let processor = QwenVLProcessorBase::new(QwenVLConfig {
+            video_min_pixels: 2 * side * side,
+            video_max_pixels: 2 * side * side,
+            ..create_test_config()
+        });
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let pixels = [0; 8 * 8 * 3];
+        let frame = RgbFrameRef {
+            width: 8,
+            height: 8,
+            data: &pixels,
+        };
+        let planned = processor
+            .plan_video(2, frame.width, frame.height, &clip)
+            .unwrap();
+        assert!(planned.output_values >= 240 * 1024 * 1024);
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        let budget_seen = Arc::clone(&seen);
+        let error = with_video_memory_reservation(
+            Some(Arc::new(move |buffer| {
+                let VideoBuffer::OutputElements(elements) = buffer else {
+                    panic!("expected the patch allocation");
+                };
+                budget_seen.store(elements, Ordering::Relaxed);
+                Err("test byte budget exhausted".into())
+            })),
+            || processor.preprocess_video_rgb(&[frame, frame], &clip),
+        )
+        .unwrap_err();
+        assert!(matches!(error, TransformError::CpuBudgetExhausted(_)));
+        assert_eq!(seen.load(Ordering::Relaxed), planned.output_values);
     }
 
     #[test]

@@ -45,7 +45,7 @@ const SHELF_FLOOR: usize = 1 << 20;
 
 /// The bytes of capacity the shelf keeps at most: the bound of the buffer
 /// pool beside it.
-const SHELF_BOUND: usize = buffer_pool::BOUND;
+pub(crate) const SHELF_BOUND: usize = buffer_pool::BOUND;
 
 /// Buffers given on a thread that keeps none, for the takes of the threads
 /// that do: one for the process, behind one lock held for a search over the

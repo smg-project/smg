@@ -279,6 +279,7 @@ pub(super) fn assemble_sglang_compact_batches(
     spec_name: &str,
     item_options: &[CompactItemOptions],
     max_artifact_bytes: usize,
+    admit_artifact: impl FnOnce(usize) -> Result<()>,
 ) -> Result<SglangCompactOutput> {
     anyhow::ensure!(
         matches!(dtype, "float32" | "bfloat16" | "float16"),
@@ -388,6 +389,7 @@ pub(super) fn assemble_sglang_compact_batches(
         "managed CPU artifact exceeds byte budget ({total_nbytes} > {max_artifact_bytes} bytes)"
     );
 
+    admit_artifact(total_nbytes)?;
     if total_nbytes >= EPD_SHM_MIN_BYTES && mm_shm_dev_writable() {
         match write_epd_shm_with(total_nbytes, |buf| {
             for (input, meta) in &prepared {
