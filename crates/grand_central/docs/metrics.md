@@ -77,6 +77,14 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
+| `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
+
+**`smg_worker_health_checks_total`.** This is the series a gateway publishes for its own probes, under the same name, description and labels.
+
+- Each replica counts the probes of the terms it leads. A standby's count stands still, so the sum over the replicas is the fleet's.
+- A worker type and a result appear at their first probe, as on a gateway. The load counters stand at 0 from the start.
+- A probe whose outcome comes back after its term ended is counted and moves no worker.
+- A probe is not counted when its worker left before the outcome came back. The count names a worker's type by the worker, and adds no label value a gateway does not write.
 
 **`smg_grand_central_decide_no_decision_total`.** Its `document_awaited` counts the requests of a controller that holds no spec.
 
@@ -137,7 +145,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
 | `smg_tenant_tokens_total`, `smg_tenant_token_usage_outcomes_total` | Same | Kept. Opt-in per-tenant HTTP token usage and outcome metrics (`--tenant-token-metrics-enabled`, regular HTTP workers, configured `tenant_api_keys` tenants). |
 | `smg_admission_inflight`, `smg_admission_queue_depth`, `smg_admission_queue_rejected_total`, `smg_scheduler_admit_total`, `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Same | Kept. Admission and scheduling. |
-| `smg_engine_running_requests`, `smg_engine_waiting_requests`, `smg_engine_token_usage`, `smg_engine_cache_hit_rate`, `smg_worker_health`, `smg_worker_cb_state`, `smg_worker_health_checks_total`, `smg_worker_retries_total`, `smg_worker_retries_exhausted_total` | Same | Kept. Worker reports and resilience. |
+| `smg_engine_running_requests`, `smg_engine_waiting_requests`, `smg_engine_token_usage`, `smg_engine_cache_hit_rate`, `smg_worker_health`, `smg_worker_cb_state`, `smg_worker_health_checks_total`, `smg_worker_retries_total`, `smg_worker_retries_exhausted_total` | Same | Kept. Worker reports and resilience. The stock controller serves `smg_worker_health_checks_total` too, for its own probes: see [The service's metrics](#the-services-metrics). |
 | `smg_kv_event_lag_seconds`, `smg_kv_event_gaps_total`, `smg_kv_event_resyncs_total`, `smg_kv_event_missed_batches_total`, `smg_kv_event_stream_errors_total`, `smg_kv_event_degraded_ranks`, `smg_kv_index_entries` | Same | Kept. Gateway cache event and index metrics. |
 | `smg_symphony_outputs_total`, `smg_symphony_malformed_total`, `smg_symphony_fallback_total`, `smg_symphony_refused_total`, `smg_symphony_calls_suppressed_total`, `smg_tokenizer_cache_lookups_total` | Same | Kept. Output parsing and tokenization. |
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |

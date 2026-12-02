@@ -1,19 +1,99 @@
-//! The health probes of the replica's workers while it leads.
+//! The health probes of the replica's workers while it leads, and the
+//! replica's count of them.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use smg_worker::{
-    health::manager::{WorkerManager, WorkerManagerConfig},
+    health::{
+        manager::{WorkerManager, WorkerManagerConfig},
+        port::{HealthSink, ProbeAnswer},
+    },
+    registry::{WorkerId as ObjectId, WorkerRegistry},
     settings::UnhealthyRemovalScope,
-    worker::HealthCheckConfig,
+    worker::{HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
 };
 use tokio::sync::watch;
 
 use super::{ElectedLead, WorkerObjects};
 use crate::{
-    service::elector::Fence,
+    service::{controller::metrics::ProbeTotals, elector::Fence},
     worker_host::{HealthAdapter, Lead, Members},
 };
+
+/// The probes that completed on this replica, by the worker type of the
+/// object probed and by result.
+///
+/// The worker crate's health loop counts each probe on the recorder of its
+/// process, and a controller installs none. So the prober counts each
+/// outcome its loops say, and the admin listener renders the count on the
+/// controller's own recorder, under the worker crate's name for it.
+#[derive(Debug, Default)]
+struct ProbeCounts {
+    /// In the order of [`ProbeTotals::TYPES`], then failed and passed.
+    counts: [[AtomicU64; 2]; 4],
+}
+
+impl ProbeCounts {
+    fn count(&self, worker_type: WorkerType, passed: bool) {
+        self.counts[ProbeTotals::slot(worker_type)][usize::from(passed)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn totals(&self) -> ProbeTotals {
+        ProbeTotals {
+            counts: self.counts.each_ref().map(|results| {
+                results
+                    .each_ref()
+                    .map(|count| count.load(Ordering::Relaxed))
+            }),
+        }
+    }
+}
+
+/// A term's sink behind the count. Each outcome the loop says is counted
+/// under the type of the object it names, then handed on unchanged.
+///
+/// The worker crate counts an outcome ahead of its sink's answer, so one
+/// that comes back behind its term's end counts here too. The loop names
+/// an object by its id alone: an outcome of an object that left the
+/// registry since its probe started has no type to read, and is not
+/// counted.
+struct Counted {
+    sink: Arc<HealthAdapter<Members>>,
+    registry: Arc<WorkerRegistry<Members>>,
+    counts: Arc<ProbeCounts>,
+}
+
+impl HealthSink for Counted {
+    fn probe_outcome(
+        &self,
+        worker_id: &ObjectId,
+        passed: bool,
+        revision: u64,
+        launched: ObjectStatus,
+    ) -> ProbeAnswer {
+        if let Some(worker) = self.registry.get(worker_id) {
+            self.counts.count(*worker.worker_type(), passed);
+        }
+        self.sink
+            .probe_outcome(worker_id, passed, revision, launched)
+    }
+
+    fn connected(
+        &self,
+        worker_id: &ObjectId,
+        revision: u64,
+    ) -> Option<(ObjectStatus, ObjectStatus)> {
+        self.sink.connected(worker_id, revision)
+    }
+
+    fn liveness_moved(&self, worker_id: &ObjectId, revision: u64) {
+        self.sink.liveness_moved(worker_id, revision);
+    }
+}
 
 /// The probes of the replica's workers while it leads: the worker crate's
 /// health loop over the holder's registry. Each outcome moves the
@@ -29,6 +109,8 @@ pub(crate) struct Prober {
     workers: Arc<WorkerObjects>,
     fence: Arc<Fence>,
     config: WorkerManagerConfig,
+    /// The probes that completed here, through every term.
+    counts: Arc<ProbeCounts>,
 }
 
 impl Prober {
@@ -44,7 +126,17 @@ impl Prober {
                 default_check_interval_secs: HealthCheckConfig::default().check_interval_secs,
                 remove_unhealthy: UnhealthyRemovalScope::Disabled,
             },
+            counts: Arc::default(),
         }
+    }
+
+    /// The reader of the probes that completed on this replica, for the
+    /// metrics render: by worker type and result, read at each call. The
+    /// count is the replica's: it grows through every term the replica
+    /// leads and stands still while it leads none.
+    pub(crate) fn counts(&self) -> impl Fn() -> ProbeTotals + Send + Sync + 'static {
+        let counts = Arc::clone(&self.counts);
+        move || counts.totals()
     }
 
     /// Runs one loop a term this replica leads and none while it leads
@@ -102,13 +194,22 @@ impl Prober {
     }
 
     /// Starts the loop of `term`: the worker crate's health loop over the
-    /// holder's registry, with the term's adapter as its sink. The loop
-    /// reads the registry as it stands and probes at once each object that
-    /// has no verdict yet.
+    /// holder's registry, with the term's adapter as its sink, behind the
+    /// count. The loop reads the registry as it stands and probes at once
+    /// each object that has no verdict yet.
     fn start(&self, lead: Arc<dyn Lead>, term: u64) -> WorkerManager {
-        let adapter = self.adapter(lead, term);
+        let sink = self.counted(lead, term);
         let registry = Arc::clone(self.workers.holder().registry());
-        WorkerManager::start_with_sink(registry, adapter, self.config.clone(), None)
+        WorkerManager::start_with_sink(registry, sink, self.config.clone(), None)
+    }
+
+    /// The sink of `term`'s loop: the term's adapter behind the count.
+    fn counted(&self, lead: Arc<dyn Lead>, term: u64) -> Arc<Counted> {
+        Arc::new(Counted {
+            sink: self.adapter(lead, term),
+            registry: Arc::clone(self.workers.holder().registry()),
+            counts: Arc::clone(&self.counts),
+        })
     }
 
     /// The health adapter of `term`: what writes an outcome judged under

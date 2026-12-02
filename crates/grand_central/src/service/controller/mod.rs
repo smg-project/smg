@@ -1063,8 +1063,16 @@ impl Controller {
             Ok(())
         });
         // The load monitor's counts are read where they are rendered: the
-        // reader is taken ahead of the monitor's task.
-        let loads = Arc::new(monitor.counts());
+        // reader is taken ahead of the monitor's task. The prober's count
+        // of its probes joins the same read, taken ahead of its task.
+        let loads = {
+            let (loads, probes) = (monitor.counts(), prober.counts());
+            Arc::new(move || {
+                let mut totals = loads();
+                totals.probes = probes();
+                totals
+            })
+        };
         if let Some(port) = follows {
             info!(
                 controller_id = %config.controller_id,
