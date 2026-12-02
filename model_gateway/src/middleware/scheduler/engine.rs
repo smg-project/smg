@@ -267,30 +267,30 @@ impl PriorityScheduler {
         }
 
         // Slow path: enqueue and wait. The waiter holds a child cancel
-        // token of the caller's `cancel` so the queue's
-        // `drop_cancelled_head` GC sees the cancellation regardless of
-        // which select arm fires below — client cancel propagates via
-        // the parent, queue timeout fires the child explicitly.
+        // token of the caller's `cancel`: a client cancel marks it at
+        // once, so the dispatcher's `drop_cancelled_head` can drop it at
+        // the head before the guard below takes it out with `leave`.
         let (tx, rx) = oneshot::channel::<SchedulerPermit>();
         let waiter_cancel = cancel.child_token();
         let waiter = Waiter::new(class, waiter_cancel.clone(), request_id, tx);
-        if self.class_queues[class as usize]
-            .try_enqueue(waiter)
-            .is_err()
-        {
+        let queue: &dyn ClassQueue = &*self.class_queues[class as usize];
+        let Ok(ticket) = queue.try_enqueue(waiter) else {
             return AdmitOutcome::Rejected(RejectionReason::QueueFull);
-        }
+        };
         let enqueued_at = Instant::now();
         // The client may go away while we are queued: nothing fires `cancel`
         // (the middleware cannot see a disconnect before the handler runs),
         // the response future is dropped and this future with it. The guard
         // records that exit (the wait, the `client_cancelled` outcome) and
-        // reaps the waiter; without it an abandoned wait left no trace in
-        // any counter, only in the queue-depth gauge until the dispatcher
-        // found the closed receiver.
+        // takes the waiter out of its queue; without it an abandoned wait
+        // left no trace in any counter, only in the queue-depth gauge until
+        // the dispatcher found the closed receiver.
         let mut queued = QueuedWait {
             class,
             enqueued_at,
+            queue,
+            ticket,
+            admitted: false,
             waiter_cancel: waiter_cancel.clone(),
             release_notify: Arc::clone(&self.release_notify),
             outcome_reached: false,
@@ -317,9 +317,11 @@ impl PriorityScheduler {
             () = cancel.cancelled() => AdmitOutcome::Rejected(RejectionReason::ClientCancelled),
         };
         queued.outcome_reached = true;
+        queued.admitted = matches!(outcome, AdmitOutcome::Admitted(_));
         super::metrics::record_queue_wait(class, enqueued_at.elapsed());
-        // The guard's drop marks the waiter cancelled and kicks the
-        // dispatcher, on this path as on the abandoned one.
+        // The guard's drop takes a waiter that was not admitted out of its
+        // queue, marks it cancelled and kicks the dispatcher, on this path
+        // as on the abandoned one.
         drop(queued);
         outcome
     }
@@ -765,28 +767,35 @@ impl PriorityScheduler {
     }
 }
 
-/// A queued admission's exit guard. On every exit it marks the waiter
-/// cancelled so the queue's `drop_cancelled_head` reaps it (harmless if the
-/// waiter was already popped: the token has no other readers) and kicks the
-/// dispatcher so head GC runs promptly (without this, a `queue_size = 1`
-/// queue could reject the *next* admit as QueueFull for up to one periodic
-/// tick even though the head waiter is gone). When no outcome was reached,
-/// the future was dropped while queued (the client disconnected): the wait
-/// and the `client_cancelled` outcome are recorded here, since the caller
-/// never sees a result to record.
-struct QueuedWait {
+/// A queued admission's exit guard. On every exit without an admission it
+/// takes the waiter out of its queue, wherever it stands, so the queue's
+/// depth, its limit check and its gauge stop counting it at once (a waiter
+/// that stayed counted until it reached the head let the queue reject the
+/// *next* admit as QueueFull against waiters that were gone). On every exit
+/// it also marks the waiter cancelled (harmless if the waiter was already
+/// popped: the token has no other readers) and kicks the dispatcher. When
+/// no outcome was reached, the future was dropped while queued (the client
+/// disconnected): the wait and the `client_cancelled` outcome are recorded
+/// here, since the caller never sees a result to record.
+struct QueuedWait<'a> {
     class: Class,
     enqueued_at: Instant,
+    queue: &'a dyn ClassQueue,
+    ticket: u64,
+    admitted: bool,
     waiter_cancel: CancellationToken,
     release_notify: Arc<Notify>,
     outcome_reached: bool,
 }
 
-impl Drop for QueuedWait {
+impl Drop for QueuedWait<'_> {
     fn drop(&mut self) {
         if !self.outcome_reached {
             super::metrics::record_queue_wait(self.class, self.enqueued_at.elapsed());
             super::metrics::record_admit(self.class, super::metrics::outcome::CLIENT_CANCELLED);
+        }
+        if !self.admitted {
+            self.queue.leave(self.ticket);
         }
         self.waiter_cancel.cancel();
         self.release_notify.notify_one();
