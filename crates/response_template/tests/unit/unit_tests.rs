@@ -12,7 +12,7 @@ use crate::{
     load_response_template, py,
     pyre::{
         self,
-        parse::{ReadError, Regex, NAME_STEPS, WALKED_NAMES},
+        parse::{ReadError, Regex, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
         Found, Match, Memo, Pattern, Role,
     },
     response_parser::{coerce, schema_types},
@@ -450,6 +450,32 @@ fn a_group_name_is_found_in_a_bounded_number_of_steps() {
             (lookups..=lookups * (WALKED_NAMES + 1)).contains(&steps),
             "{names} names: {steps} steps"
         );
+    }
+}
+
+/// A new group name takes the first group number above the count that
+/// holds no name. A branch-reset group sets the count back for every
+/// branch, so a new name finds the numbers named before it in its way: the
+/// reader moves past them by their run, in one search a name, however many
+/// branches the group holds. The numbers stay those of a walk: the first
+/// pattern fills the gap between two runs and then passes all three.
+#[test]
+fn a_new_group_name_is_numbered_in_one_search() {
+    let numbers = |source: &str| -> Vec<usize> {
+        let regex = Regex::parse(source).unwrap();
+        regex.names.iter().map(|&(_, group)| group).collect()
+    };
+    assert_eq!(
+        numbers("(?|(?P<a>x)(y)(?P<b>z)|(?P<c>w)|(?P<d>v))"),
+        [1, 3, 2, 4]
+    );
+    for branches in [16, 128, 1_024] {
+        let source: Vec<String> = (0..branches).map(|i| format!("(?P<g{i}>a)")).collect();
+        NUMBER_STEPS.with(|steps| steps.set(0));
+        let found = numbers(&format!("(?|{})", source.join("|")));
+        let steps = NUMBER_STEPS.with(std::cell::Cell::get);
+        assert_eq!(found, (1..=branches).collect::<Vec<_>>());
+        assert_eq!(steps, branches, "{branches} branches");
     }
 }
 
