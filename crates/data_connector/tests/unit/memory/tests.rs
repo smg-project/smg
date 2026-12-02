@@ -2034,3 +2034,22 @@ async fn a_short_list_is_walked_a_record_and_a_longer_one_once() {
         );
     }
 }
+
+/// A lookup copies its record behind the lock: the lock covers the lookup and
+/// one reference count, so a store does not wait for the copy of a record.
+#[tokio::test]
+async fn a_lookup_copies_its_record_behind_the_lock() {
+    let store = MemoryResponseStorage::new();
+    let response = StoredResponse::new(None);
+    let id = response.id.clone();
+    store.store_response(response).await.unwrap();
+
+    LOCK_FREE_AT_COPY.with(|free| free.set(None));
+    let found = store.get_response(&id).await.unwrap();
+    assert!(found.is_some(), "the record is answered");
+    assert_eq!(
+        LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
+        Some(true),
+        "the write lock is free while the record is copied"
+    );
+}

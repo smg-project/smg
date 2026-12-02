@@ -821,6 +821,13 @@ fn listed_ids_read() -> u64 {
     LISTED_IDS_READ.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether the store's write lock was free when this thread last copied a
+    /// record it looked up: what a unit test reads of the lock a lookup holds.
+    static LOCK_FREE_AT_COPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// In-memory implementation of response storage; bounded by the response
 /// count and the retention of its [`MemoryConfig`]. A background response
 /// still running (`queued` or `in_progress`) is not dropped by the count
@@ -1067,7 +1074,9 @@ impl ResponseStorage for MemoryResponseStorage {
             ))),
             Some(current) => {
                 // In place unless a chain handed out earlier still reads the
-                // record, which then keeps the object it was given.
+                // record, or a lookup is copying it behind the lock: the record
+                // is then copied here, and that reader keeps the object it was
+                // given.
                 Arc::make_mut(current).raw_response = raw_response;
                 Ok(ConditionalStore::Stored)
             }
@@ -1078,11 +1087,13 @@ impl ResponseStorage for MemoryResponseStorage {
         &self,
         response_id: &ResponseId,
     ) -> ResponseResult<Option<StoredResponse>> {
-        let store = self.store.read();
-        let result = store
-            .responses
-            .get(response_id)
-            .map(|response| StoredResponse::clone(response));
+        // The lock covers the lookup and one reference count: the copy of the
+        // record, its input and its response object whole, runs behind it, so
+        // a store does not wait for the copies in flight.
+        let shared = self.store.read().responses.get(response_id).cloned();
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.store.try_write().is_some())));
+        let result = shared.map(Arc::unwrap_or_clone);
         tracing::debug!(response_id = %response_id.0, found = result.is_some(), "Memory response lookup");
         Ok(result)
     }
