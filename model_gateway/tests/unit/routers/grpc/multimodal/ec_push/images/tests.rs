@@ -261,3 +261,61 @@ fn a_split_copies_each_image_once_and_the_rest_once_a_group() {
         "one split allocated {bytes} bytes"
     );
 }
+
+/// The key test of a merge takes one step a tensor key where the batched keys
+/// are many, so its steps grow with the keys alone; a short list is walked.
+/// Either way a tensor key that is not listed declines the merge.
+#[test]
+fn the_key_test_of_a_merge_grows_with_the_keys_alone() {
+    let (request, assignments) = fixture();
+    let answers = |keys: usize| {
+        let mut groups = split(&request, &assignments, 9).unwrap();
+        complete(&mut groups);
+        for group in &mut groups {
+            let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+                panic!()
+            };
+            let mm = child.mm_inputs.as_mut().unwrap();
+            let rows = mm.mm_hashes.len();
+            for key in 0..keys {
+                let key = format!("key{key}");
+                mm.batched_keys.push(key.clone());
+                mm.model_specific_tensors.insert(
+                    key,
+                    vllm::TensorData {
+                        shape: vec![rows as u32, 1],
+                        dtype: "int64".into(),
+                        payload: Some(vllm::tensor_data::Payload::Inline(vec![0; rows * 8].into())),
+                    },
+                );
+            }
+        }
+        groups
+    };
+    // One tensor key taken off the list declines the merge at the key test:
+    // of eight tensor keys the list is walked, of 65 it is read through the set.
+    let declined = |keys: usize| {
+        let mut groups = answers(keys);
+        for group in &mut groups {
+            let ProtoGenerateRequest::Vllm(child) = &mut group.request else {
+                panic!()
+            };
+            child.mm_inputs.as_mut().unwrap().batched_keys.pop();
+        }
+        KEY_TEST_STEPS.set(0);
+        merge(&request, &groups, Some(9)).is_none() && KEY_TEST_STEPS.get() > 0
+    };
+    assert_eq!((declined(7), declined(64)), (true, true));
+    let steps = |keys: usize| {
+        let groups = answers(keys);
+        KEY_TEST_STEPS.set(0);
+        assert!(merge(&request, &groups, Some(9)).is_some());
+        KEY_TEST_STEPS.get()
+    };
+    // The answers hold one key of their own beside the keys added here: up to
+    // 32 keys are walked, 33 and more take one step each.
+    assert_eq!(
+        (steps(7), steps(31), steps(32), steps(64), steps(512)),
+        (36, 528, 33, 65, 513)
+    );
+}
