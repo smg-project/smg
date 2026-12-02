@@ -1142,6 +1142,19 @@ impl MockScheduler {
         )
         .map_err(Status::failed_precondition)?;
         if let Some(answers) = scripted {
+            // What this call asked stays with its worker ([`script::asked`]).
+            script::note_asked(
+                &self.name,
+                script::Asked {
+                    request_id: input.request_id.clone(),
+                    prompt_ids: input.prompt_ids.clone(),
+                    choices: input.choices,
+                    max_new: input.max_new,
+                    stream: input.stream,
+                    logprobs: input.logprobs,
+                    score_ids: input.score_ids.clone(),
+                },
+            );
             // The request's limit ends each answer as it would an engine's,
             // and a count recorded on another wire reads as this wire's.
             let answers: Vec<Answer> = answers

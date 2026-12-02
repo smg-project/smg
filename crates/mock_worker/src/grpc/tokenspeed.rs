@@ -847,6 +847,7 @@ fn logprobs(logprobs: LogProbs) -> ts::OutputLogProbs {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::sync::watch;
     use tonic::Code;
 
@@ -924,6 +925,47 @@ mod tests {
             Err(status) => status,
             Ok(_) => panic!("the malformed media item was accepted"),
         }
+    }
+
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): a request that names no `n`
+    /// reads 0 there, and the top logprobs come from `return_logprob` with
+    /// `top_logprobs_num`; this proto has no ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = service(65_475);
+        script::enqueue(
+            &service.name,
+            vec![
+                script::Answer::parse(&json!({"output_ids": [21, 22], "logprobs": [-0.1, -0.2]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("ts-asked", &[3, 4, 5]);
+        req.return_logprob = true;
+        req.top_logprobs_num = 2;
+        let mut stream = service
+            .generate(Request::new(req))
+            .await
+            .expect("accepted")
+            .into_inner();
+        while let Some(frame) = stream.next().await {
+            frame.expect("a frame");
+        }
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "ts-asked",
+                "prompt_ids": [3, 4, 5],
+                "n": 0,
+                "max_new_tokens": 2,
+                "stream": true,
+                "logprobs": 2,
+                "score_ids": [],
+            })])
+        );
     }
 
     /// The prompt `[1, 9, 9, 2]`: one image under tokens 1..=2.

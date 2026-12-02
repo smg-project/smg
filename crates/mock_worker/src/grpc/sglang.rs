@@ -1222,6 +1222,44 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
+    /// A call that takes a scripted answer leaves what it asked under its
+    /// worker ([`script::asked`]): the request id, the prompt ids, the
+    /// choices as the request names them (none here: 0), the token limit,
+    /// the stream flag and the ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_473);
+        assert_eq!(script::asked(&service.name), Some(Vec::new()));
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_text": "", "token_id_logprobs": [-0.1, -2.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("sw-asked", &[1, 2, 3, 4], false);
+        req.sampling_params = Some(sg::SamplingParams {
+            max_new_tokens: Some(0),
+            ..Default::default()
+        });
+        req.return_logprob = true;
+        req.token_ids_logprob = vec![42, 5];
+        let frames = read_frames(&service, req).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+
+        let asked = script::asked(&service.name).expect("a registered worker");
+        let [call] = asked.as_slice() else {
+            panic!("one kept call, got {asked:?}");
+        };
+        assert_eq!(call["request_id"], "sw-asked");
+        assert_eq!(call["prompt_ids"], json!([1, 2, 3, 4]));
+        assert_eq!(call["n"], 0);
+        assert_eq!(call["max_new_tokens"], 0);
+        assert_eq!(call["stream"], false);
+        assert_eq!(call["score_ids"], json!([42, 5]));
+    }
+
     /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)
     /// reads a scripted answer's token-id logprobs as the one scores row of
     /// its completion, in the request's order; an answer that scores another

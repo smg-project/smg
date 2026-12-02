@@ -976,6 +976,46 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): the choices as the request names
+    /// them (`n`), its token limit (`max_tokens`), the stream flag and the
+    /// top logprobs (`logprobs`); this proto has no ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_474);
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_ids": [11], "logprobs": [-0.1]})).expect("an answer"),
+                Answer::parse(&json!({"output_ids": [12, 13], "logprobs": [-0.2, -0.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("vw-asked", &[7, 8], true);
+        req.sampling_params = Some(vllm::SamplingParams {
+            n: 2,
+            max_tokens: Some(4),
+            logprobs: Some(3),
+            ..Default::default()
+        });
+        let frames = read_frames(&service, req).await;
+        assert!(!frames.is_empty(), "the scripted answers stream");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "vw-asked",
+                "prompt_ids": [7, 8],
+                "n": 2,
+                "max_new_tokens": 4,
+                "stream": true,
+                "logprobs": 3,
+                "score_ids": [],
+            })])
+        );
+    }
+
     /// The canned ids come as they do on every wire; a text prompt is the
     /// one input this wire carries that the mock does not serve.
     #[tokio::test]

@@ -1080,6 +1080,36 @@ fn unread_fetch(call: &str, answer: &[u8]) -> Option<String> {
     None
 }
 
+/// How many calls that took a scripted answer a worker keeps for [`asked`]:
+/// the newest; the oldest leaves as another comes.
+const ASKED_KEPT: usize = 8;
+
+/// What a call that took a scripted answer asked, as [`asked`] reads it.
+#[derive(Default)]
+pub(crate) struct Asked {
+    pub(crate) request_id: String,
+    pub(crate) prompt_ids: Vec<u32>,
+    pub(crate) choices: usize,
+    pub(crate) max_new: Option<u32>,
+    pub(crate) stream: bool,
+    pub(crate) logprobs: Option<usize>,
+    pub(crate) score_ids: Vec<u32>,
+}
+
+impl Asked {
+    fn to_json(&self) -> Value {
+        json!({
+            "request_id": self.request_id,
+            "prompt_ids": self.prompt_ids,
+            "n": self.choices,
+            "max_new_tokens": self.max_new,
+            "stream": self.stream,
+            "logprobs": self.logprobs,
+            "score_ids": self.score_ids,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Store {
     /// Answers by key, from `--script` lines and keyed enqueues, with how
@@ -1113,6 +1143,9 @@ struct Store {
     /// The workers that started in this process, by name: what the admin
     /// routes accept besides [`ALL`].
     workers: HashSet<String>,
+    /// What the newest calls of each worker that took a scripted answer
+    /// asked, the oldest first, [`ASKED_KEPT`] at most ([`asked`]).
+    asked: HashMap<String, VecDeque<Asked>>,
 }
 
 impl Store {
@@ -1380,14 +1413,39 @@ impl Store {
     }
 
     /// A worker starts under `worker`: the name is known to the admin
-    /// routes, with nothing queued or filed for it and its counters at
-    /// zero, whatever a worker of that name left before.
+    /// routes, with nothing queued or filed for it, its counters at zero
+    /// and no call kept, whatever a worker of that name left before.
     fn start(&mut self, worker: &str) {
         self.queues.remove(worker);
         self.marked.remove(worker);
         self.hits.remove(worker);
         self.misses.remove(worker);
+        self.asked.remove(worker);
         self.workers.insert(worker.to_string());
+    }
+
+    /// Keep what a call of `worker` that took a scripted answer asked; the
+    /// oldest kept call leaves where [`ASKED_KEPT`] stand.
+    fn note_asked(&mut self, worker: &str, asked: Asked) {
+        match self.asked.get_mut(worker) {
+            Some(kept) => {
+                if kept.len() == ASKED_KEPT {
+                    kept.pop_front();
+                }
+                kept.push_back(asked);
+            }
+            None => {
+                self.asked
+                    .insert(worker.to_string(), VecDeque::from([asked]));
+            }
+        }
+    }
+
+    fn asked(&self, worker: &str) -> Vec<Value> {
+        self.asked
+            .get(worker)
+            .map(|kept| kept.iter().map(Asked::to_json).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -1823,6 +1881,25 @@ pub fn clear(worker: &str) -> Option<Value> {
     }
     store.clear(worker);
     Some(store.status(worker))
+}
+
+/// Keep what a call of `worker` that took a scripted answer asked.
+pub(crate) fn note_asked(worker: &str, asked: Asked) {
+    store().note_asked(worker, asked);
+}
+
+/// What the newest calls of the gRPC worker `worker` that took a scripted
+/// answer asked, the oldest first, eight at most: the request id
+/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the
+/// request names them (`n`: 0 where it names none, and one answer serves
+/// it), the token limit (`max_new_tokens`), the stream flag (`stream`), the
+/// top logprobs asked (`logprobs`) and the ids to score (`score_ids`). A
+/// call that found no scripted answer is not kept. A clear leaves the kept
+/// calls; a start of the worker drops them. [`ALL`] reads none: a call is
+/// kept under its worker. `None` for a name no worker of the process has.
+pub fn asked(worker: &str) -> Option<Vec<Value>> {
+    let store = store();
+    store.knows(worker).then(|| store.asked(worker))
 }
 
 #[cfg(test)]
@@ -3123,5 +3200,35 @@ mod tests {
         // recorded prompt reads as not recorded, though its line is held.
         store.recorded_prompts.clear();
         assert!(!miss(&store, 70));
+    }
+
+    /// A worker keeps its newest [`ASKED_KEPT`] calls that took a scripted
+    /// answer, the oldest first; a clear leaves them and a start drops them.
+    #[test]
+    fn a_worker_keeps_its_newest_scripted_calls() {
+        let mut store = Store::default();
+        for call in 0..=ASKED_KEPT {
+            store.note_asked(
+                "w",
+                Asked {
+                    request_id: call.to_string(),
+                    ..Asked::default()
+                },
+            );
+        }
+        let ids: Vec<Value> = store
+            .asked("w")
+            .iter()
+            .map(|call| call["request_id"].clone())
+            .collect();
+        let kept: Vec<Value> = (1..=ASKED_KEPT)
+            .map(|call| json!(call.to_string()))
+            .collect();
+        assert_eq!(ids, kept);
+        assert!(store.asked("other").is_empty());
+        store.clear("w");
+        assert_eq!(store.asked("w").len(), ASKED_KEPT);
+        store.start("w");
+        assert!(store.asked("w").is_empty());
     }
 }
