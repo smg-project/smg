@@ -974,9 +974,10 @@ pub trait Picker: Lifecycle + Debug {
     ///
     /// The engine reads it of every profile's picker once more at its
     /// build, bound or not. The call that places a request in a host's
-    /// own process holds a single request by that reading. So a picker
-    /// must answer the same for its life: one that answers another behind
-    /// the build is not heard there.
+    /// own process holds a single request by that reading, and a pair or
+    /// an encode request by the reading of its binding's two pickers. So a
+    /// picker must answer the same for its life: one that answers another
+    /// behind the build is not heard there.
     ///
     /// Under such a picker that call asks a single request's rule of
     /// every worker of its list ahead of the first decision, unless the
@@ -989,6 +990,19 @@ pub trait Picker: Lifecycle + Debug {
     /// whose first binding asks a fact of the request is the exception:
     /// the call holds none of its requests, and each decision asks the
     /// rule of its pick alone.
+    ///
+    /// A pair, and an encode request, is held where either picker of its
+    /// pair's binding takes turns: one decision of a pair turns both
+    /// lists. The call asks its rule of every prefill and then of every
+    /// decode ahead of the first decision, unless the request names its
+    /// worker. A list of which the rule refuses a worker and takes
+    /// another is decided whole among the workers it takes: the crate's
+    /// own rotation turns them by a rotation of their own, and a host's
+    /// own picker is asked for its pick among those workers alone. A
+    /// list of which it refuses none takes the turn a request with no
+    /// rule takes. Where the rule takes no worker of a list, or no
+    /// prefill that pairs with a decode, the call holds nothing: its
+    /// first decision is made over the lists whole.
     fn takes_turns(&self) -> bool {
         false
     }
@@ -9243,6 +9257,30 @@ impl Engine {
     #[inline]
     pub(crate) const fn some_take_turns(&self) -> bool {
         self.some_take_turns
+    }
+
+    /// Whether the picker of either profile of `model`'s pair binding takes
+    /// turns ([`Picker::takes_turns`]): its prefill profile's, or its decode
+    /// profile's, each by the build's reading, as [`Self::turns_for`] reads
+    /// one. `false` where no pair binding matches. One decision of a pair
+    /// turns both of its lists, so either side's word holds the two. The
+    /// call that places a request asks it of a pair and of an encode
+    /// request that state a route's rule and name no worker, once, ahead of
+    /// the first decision. Under a document none of whose pickers takes
+    /// turns it looks no binding up.
+    ///
+    /// A single request has an exception here that a pair needs no twin
+    /// of: a model whose first binding asks a fact of the request
+    /// ([`Self::turns_for`]). A document that matches by such a fact is
+    /// refused a plan of several sides, so no pair is bound under one.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pair_turns_for(&self, model: &str) -> bool {
+        self.some_take_turns
+            && self.pair_entry(model).is_some_and(|entry| {
+                let turns = |index: u16| self.takes_turns.get(usize::from(index)) == Some(&true);
+                live_sides(&entry.binding).into_iter().any(turns)
+            })
     }
 
     /// The test the standing pass of the decision's profile asks of a row

@@ -7,6 +7,7 @@ mod rows;
 mod ruled;
 mod sessions;
 mod trace_rows;
+mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -560,7 +561,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     };
     let lists = three.lists((&[PLAIN; 2], &[1]));
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -575,7 +576,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     // be sent to.
     trip(&three.workers[0][0]);
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -720,7 +721,7 @@ fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
         };
         trip(encoder);
         heard.lock().clear();
-        let asked = ask(
+        let asked = ask::<true>(
             engine.loaded(),
             &request,
             &lists,
@@ -787,7 +788,7 @@ fn a_call_takes_its_decisions_answer_on_each_of_five_encoders() {
     };
     let mut call = Call::default();
     let lent = &request.lists;
-    let asked = ask(engine.loaded(), &request, &lists, items, lent, &mut call);
+    let asked = ask::<true>(engine.loaded(), &request, &lists, items, lent, &mut call);
     let placement = asked.expect("a decision").expect("a placement");
     assert_eq!(three.places(&placement).2, vec![0, 1, 2, 3, 4]);
     assert!(call.missed.is_empty(), "{:?}", call.missed);

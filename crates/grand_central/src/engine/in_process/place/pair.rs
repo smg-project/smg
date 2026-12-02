@@ -35,6 +35,15 @@
 //! the call. Its wait goes to the rule. It is not asked that one decision
 //! more.
 //!
+//! Under a binding either of whose two pickers takes turns, the rule is
+//! asked of both lists ahead of the call's first decision ([`Ahead`]). A
+//! list of which it refuses a worker and takes another is lent with the
+//! rule's places from that decision on ([`held_first`]): the request's
+//! turn of that list goes among them. The routine behind an ask then
+//! reads lists held so, and asks the rule of the kept places alone. A
+//! request held so is answered by a decision among the rule's workers,
+//! one that states a hard demand too.
+//!
 //! Which workers pair is the caller's word: the classes its lists carry
 //! ([`PartnerClasses`](crate::engine::PartnerClasses)). A decision names no
 //! pair across them, and this walk tests no pair again.
@@ -42,8 +51,8 @@
 use std::{sync::Arc, time::Instant};
 
 use super::{
-    decide, hold_to_rule, raise, ready_by, sendable, walk_naming_side, Call, Made, PlaceRequest,
-    Sent, Sides, Unplaced,
+    decide, hold_to_rule, raise, ready, ready_by, sendable, taken_ahead, walk_naming_side, Call,
+    Made, PlaceRequest, Sent, Sides, Unplaced,
 };
 use crate::{
     engine::{
@@ -134,7 +143,11 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 /// answered for a pair is the engine's fault
 /// ([`DecisionRefused::Faulted`]): no ask after it would leave anything
 /// new out.
-pub(super) fn ask<'a>(
+///
+/// `RULE` says whether the request may state a rule, as a single
+/// request's ask is told ([`super::ask`]): the instance that asks none
+/// reads each side of a target by its state alone ([`sides`]).
+pub(super) fn ask<'a, const RULE: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
@@ -166,7 +179,7 @@ pub(super) fn ask<'a>(
         return Err(Unplaced::PrefillsFull);
     }
     let now = dated.unwrap_or_else(Instant::now);
-    let held = |target: &Target| sides(request, lists, target, &kept);
+    let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
     let unsent = Some(&mut call.unsent);
     // A pair's pick is leased wherever a count of sends takes a dispatch:
     // its placement owes no send of its own.
@@ -189,7 +202,11 @@ pub(super) fn ask<'a>(
 /// A worker the decision asked of is taken by the answer it was given
 /// there (`kept`: the prefills', then the decodes'), and read no second
 /// time: the request goes to the pair its prompt was stored for.
-pub(super) fn sides(
+///
+/// `RULE` says whether the request may state a rule ([`ask`]). The
+/// instance for a request that states none reads a side by its state
+/// alone ([`ready`]): such a request pays no test for a rule at a side.
+pub(super) fn sides<const RULE: bool>(
     request: &PlaceRequest<'_>,
     lists: &PairLists<'_>,
     target: &Target,
@@ -197,8 +214,13 @@ pub(super) fn sides(
 ) -> Result<Sides, [Option<WorkerId>; 2]> {
     let side = |list: LentList<'_>, place: u32, kept: &Sent| {
         let worker = list.workers.get(place as usize)?;
-        let sends = kept.answer(place);
-        let sends = sends.unwrap_or_else(|| sendable(request, worker.as_ref()));
+        let sends = kept.answer(place).unwrap_or_else(|| {
+            if RULE {
+                sendable(request, worker.as_ref())
+            } else {
+                ready(worker.as_ref())
+            }
+        });
         sends.then(|| Arc::clone(worker))
     };
     // A target with no decode side is no pair: it names nobody.
@@ -214,8 +236,17 @@ pub(super) fn sides(
     }
 }
 
-/// The asks of one call for a pair over `lists` ([`asks`]): the first is
-/// lent the request's own lists.
+/// The asks of one call for a pair over `lists` ([`asks`]), behind one
+/// test of whether the request states a route's rule
+/// ([`PlaceRequest::admits`]). A request that states none is asked by the
+/// instance that asks no rule, its first ask lent the request's own
+/// lists: this test stands in place of the two each target of its walk
+/// ran, a side each ([`sides`]). One that states a rule opens its call out
+/// of line ([`held_first`]), under a document one of whose pickers takes
+/// turns
+/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// Under any other no call is held ahead, and the request is asked at
+/// once by the instance that asks its rule.
 ///
 /// # Errors
 ///
@@ -230,7 +261,144 @@ pub(super) fn place<'a>(
     lists: &PairLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    asks(engine, request, lists, &request.lists, call)
+    if request.admits.is_some() {
+        // Under a document none of whose pickers takes turns no call is
+        // held ahead: one read of the build's mark, and the asks at once.
+        if engine.document.spec.engine().some_take_turns() {
+            return held_first(engine, request, lists, call);
+        }
+        return asks::<true>(engine, request, lists, &request.lists, call);
+    }
+    asks::<false>(engine, request, lists, &request.lists, call)
+}
+
+/// The asks of one call for a pair that states a route's rule
+/// ([`PlaceRequest::admits`]): [`asks`], behind the hold of a picker that
+/// takes turns ([`Ahead`]). A pair held to the worker it names does not
+/// come here: its asks are lent the places its name reached
+/// ([`target::pair`](super::target::pair)). Nor does one that names its
+/// worker where its number is not read: its count asked the rule.
+///
+/// Where the hold kept places of a list, every ask of the call is lent the
+/// request's lists with those places beside that list
+/// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): the
+/// first decision is made among the rule's workers, as the later ones
+/// were before. The call's routine behind an ask reads the same lists
+/// ([`again`]). So it asks the rule of the kept places alone, and acts on
+/// no word of a list that decision counted: the decision was handed a
+/// part. Where the hold kept none, the first ask is lent the request's own
+/// lists.
+///
+/// The hold is none of the call's asks ([`Call::again`]). The rule is
+/// asked of a target's two workers all the same, and its answer there
+/// decides. Out of line: a pair with no rule runs none of it.
+#[inline(never)]
+fn held_first<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &PairLists<'_>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    let ahead = Ahead::of(engine, request, lists);
+    let Some(held) = ahead.held(lists) else {
+        return asks::<true>(engine, request, lists, &request.lists, call);
+    };
+    let lent = match request.lists {
+        // Three lists with no item are decided as their pair, over the
+        // three: the encoders' list is lent as it stands.
+        WorkerLists::Encode(three) => WorkerLists::Encode(EncodeLists {
+            pair: held,
+            ..three
+        }),
+        _ => WorkerLists::Pair(held),
+    };
+    asks::<true>(engine, request, &held, &lent, call)
+}
+
+/// What a route's rule takes of a pair's two lists, asked ahead of the
+/// call's first ask: for a pair, and for an encode request over the
+/// pair's two of its three lists ([`super::encode`]), that states a rule,
+/// under a binding either of whose two pickers takes turns
+/// ([`Engine::pair_turns_for`](crate::engine::Engine::pair_turns_for)).
+/// One decision of a pair turns both lists, so either side's picker holds
+/// the two.
+///
+/// The rule is asked of the prefills, then of the decodes, among the
+/// places the caller states for each ([`taken_ahead`]): of every such
+/// worker once, ready or not. A list of which it refuses a worker and
+/// takes another has the places it takes kept here, beside the call's
+/// asks: the request's turn of that list goes among them, by their own
+/// rotation, and it takes no turn of the list whole. A list of which it
+/// refuses no worker keeps none and allocates nothing: the request takes
+/// that list's turn, as a pair with no rule does. The gateway's own pair
+/// selection narrows each side by the route's filter ahead of that side's
+/// policy (the `admitted` test of `pair_pass` in
+/// `model_gateway/src/routers/common/placement.rs`).
+///
+/// Where the rule takes no worker of a list, nothing is kept of either
+/// list, and the decodes are not asked behind such prefills. So it is
+/// where the prefills it takes pair with no decode ([`ruled`]): no
+/// decision among its workers can pair. The call
+/// goes on as under a picker that keeps no order: its first decision is
+/// made over the lists whole, the rule is asked of both again behind it,
+/// and the answer is that routine's ([`again`]). Such a request takes a
+/// turn of each whole list where that decision picks. That selection asks
+/// no policy for it.
+///
+/// Nothing is asked here over lists none of whose prefills pairs with a
+/// decode ([`nothing_pairs`]): no decision can pair there, whatever a rule
+/// takes, and the call's first decision refuses the request with no rule
+/// asked. Nor under a binding neither of whose pickers takes turns: the
+/// rule is then asked of a decision's targets, and of the two lists where
+/// no target holds ([`again`]).
+#[derive(Default)]
+pub(super) struct Ahead {
+    /// The places of the prefills the rule takes, where it refuses one.
+    prefills: Option<Vec<u32>>,
+    /// The places of the decodes the rule takes, where it refuses one.
+    decodes: Option<Vec<u32>>,
+}
+
+impl Ahead {
+    /// Asks `request`'s rule of `lists` ahead of its call's first ask,
+    /// under a pair binding one of whose pickers takes turns.
+    pub(super) fn of(
+        engine: Loaded<'_, '_>,
+        request: &PlaceRequest<'_>,
+        lists: &PairLists<'_>,
+    ) -> Self {
+        let spec = engine.document.spec.engine();
+        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+            return Self::default();
+        }
+        let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
+        // Of the prefills it takes, none pairs with a decode: so it is
+        // where it takes no prefill.
+        let pairs_nowhere = |taken: &[u32]| ruled(lists, taken).next().is_none();
+        if prefills.as_deref().is_some_and(pairs_nowhere) {
+            return Self::default();
+        }
+        let decodes = taken_ahead(request, lists.decode, lists.decode_places);
+        // A list of no place: the rule refuses a decode and takes none.
+        if decodes.as_deref().is_some_and(<[u32]>::is_empty) {
+            return Self::default();
+        }
+        Self { prefills, decodes }
+    }
+
+    /// `lists` with the places kept here beside each list the rule
+    /// narrowed, and a list it did not narrow as its caller lent it.
+    /// `None` where no places are kept: the request's own lists stand.
+    pub(super) fn held<'w>(&'w self, lists: &PairLists<'w>) -> Option<PairLists<'w>> {
+        if self.prefills.is_none() && self.decodes.is_none() {
+            return None;
+        }
+        Some(PairLists {
+            prefill_places: self.prefills.as_deref().or(lists.prefill_places),
+            decode_places: self.decodes.as_deref().or(lists.decode_places),
+            ..*lists
+        })
+    }
 }
 
 /// An ask of a call for a pair over `lists`, lent `lent` ([`ask`]), and
@@ -245,20 +413,29 @@ pub(super) fn place<'a>(
 /// ([`target::pair`](super::target::pair)): a rule the request states is
 /// then asked of that place alone. One held to the two workers it names
 /// is the call's one decision: no ask follows it ([`again`]).
-pub(super) fn asks<'a>(
+///
+/// A pair held ahead of its first ask to the workers its rule takes is
+/// asked so too, over its lists with the rule's places beside them
+/// ([`held_first`]): the routine behind an ask then asks the rule of those
+/// places alone, and acts on no word of a list that decision counted.
+///
+/// `RULE` is each ask's ([`ask`]): a request that may state a rule is
+/// asked by the instance that asks it.
+pub(super) fn asks<'a, const RULE: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let shed = match ask(engine, request, lists, lent, call) {
+    let shed = match ask::<RULE>(engine, request, lists, lent, call) {
         Ok(Some(placement)) => return Ok(placement),
         Ok(None) => None,
         Err(shed) if goes_to_the_rule(request, lists, call, &shed) => Some(shed),
         Err(unplaced) => return Err(unplaced),
     };
-    let next = |lent: &WorkerLists<'_>, call: &mut Call| asks(engine, request, lists, lent, call);
+    let next =
+        |lent: &WorkerLists<'_>, call: &mut Call| asks::<RULE>(engine, request, lists, lent, call);
     again(request, lists, lent, call, shed, &next)
 }
 

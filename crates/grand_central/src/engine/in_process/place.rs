@@ -566,6 +566,24 @@ pub struct PlaceRequest<'a> {
     /// binding asks a fact of the request is not held so, whatever its
     /// picker: its rule is asked of its picks.
     ///
+    /// Under a pair's binding either of whose two pickers takes turns,
+    /// the rule of a pair or of an encode request that names no worker
+    /// is asked of both of the pair's lists ahead of the call's first
+    /// decision. It is asked of every prefill and then of every decode,
+    /// among the places the caller states for each, ready or not, and of
+    /// each pick's two workers behind that. A list of which it refuses a
+    /// worker and takes another is decided among the workers it takes, at
+    /// every decision of the call: the request's turn of that list goes
+    /// among them. A list of which it refuses no worker takes the turn a
+    /// request with no rule takes. Behind a first decision that places
+    /// no pair the rule is asked a second time, of the workers it took.
+    /// Where it takes no worker of a list, or no prefill that pairs with
+    /// a decode, nothing is held and no request is shed ahead: the first
+    /// decision is made over the lists whole, and the rule is asked of
+    /// both lists again behind it. The time those calls take is counted
+    /// in no budget: each decision of a pair's call is given the
+    /// request's whole budget.
+    ///
     /// For a single request that names its
     /// worker ([`InProcess::place`]) it is asked ahead of the call's
     /// decision too, of each available worker the request's number counts.
@@ -2633,24 +2651,59 @@ fn hold_ahead(
     call: &mut Call,
     rotation: bool,
 ) -> Result<(), Unplaced> {
-    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
-    let mut asked = (0..).zip(&list.workers[..]);
-    // The first place the rule refuses: every place ahead of it is one
-    // the rule took.
-    let Some((refused, _)) = asked.by_ref().find(|(_, worker)| !takes(worker)) else {
+    let Some(places) = taken_ahead(request, list, None) else {
         return Ok(());
     };
-    // One worker is refused: the list less that one holds every place the
-    // rule can take, so no place kept grows it.
-    let mut places = Vec::with_capacity(list.workers.len() - 1);
-    places.extend(0..refused);
-    places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
     if places.is_empty() {
         return taken_by_none(engine, request, list);
     }
     call.admitted = Some(places);
     call.held_by_rotation = rotation;
     Ok(())
+}
+
+/// The places of `list` whose worker `request`'s rule takes, where the
+/// rule refuses a worker: the one read of a list ahead of a call's first
+/// ask, for a single request ([`hold_ahead`]) and for each of a pair's two
+/// lists ([`pair::Ahead`]). The rule is asked among the places `stated`
+/// for the list, in their order, and of every place for `None`: of each
+/// worker once, ready or not. `None` where it refuses none of them:
+/// nothing is allocated, and the list stands as it is lent. The places it
+/// takes are else kept in a list of their own, sized once for the places
+/// asked less the one refused and filled as the rule answers, and a list
+/// of no place says a rule that takes none. A stated place past the
+/// list's end names no worker: the rule is not asked of it, and it is no
+/// place the rule takes, as behind a first decision ([`hold_to_rule`]).
+///
+/// Inlined into each caller: a single request's hold then runs the scan
+/// as its own lines, with no stated place to test.
+#[inline(always)]
+fn taken_ahead(
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    stated: Option<&[u32]>,
+) -> Option<Vec<u32>> {
+    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
+    let Some(stated) = stated else {
+        let mut asked = (0..).zip(&list.workers[..]);
+        // The first place the rule refuses: every place ahead of it is
+        // one the rule took.
+        let (refused, _) = asked.by_ref().find(|(_, worker)| !takes(worker))?;
+        // One worker is refused: the list less that one holds every place
+        // the rule can take, so no place kept grows it.
+        let mut places = Vec::with_capacity(list.workers.len() - 1);
+        places.extend(0..refused);
+        places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
+        return Some(places);
+    };
+    let takes = |place: &&u32| list.workers.get(**place as usize).is_some_and(takes);
+    let mut asked = stated.iter();
+    let refused = asked.by_ref().position(|place| !takes(&place))?;
+    // The same bound over the places stated: one of them is refused.
+    let mut places = Vec::with_capacity(stated.len() - 1);
+    places.extend(stated.iter().take(refused));
+    places.extend(asked.filter(takes));
+    Some(places)
 }
 
 /// The answer of [`hold_ahead`] for a request whose rule takes no worker
@@ -3464,6 +3517,17 @@ impl InProcess {
     /// them. An encoder is read by its state alone:
     /// the route's rule is asked of the pair's two workers and of its two
     /// lists. With no item the three lists are placed as their pair.
+    ///
+    /// Under a pair's binding either of whose two pickers takes turns, a
+    /// pair or an encode request that states a rule and names no worker
+    /// is held ahead of its first decision ([`PlaceRequest::admits`]).
+    /// Where the rule refuses a worker of a list and takes another,
+    /// every decision of the call is made among the workers it takes on
+    /// that list, the first too: three decisions a call still. The first
+    /// then judges the lists among the rule's workers for every such
+    /// request. A first decision's shed with no endpoint answers a
+    /// request that states a hard demand, as under every document. For
+    /// a held request that decision judged the rule's workers alone.
     ///
     /// A single request may name its worker. Under a document whose
     /// binding names a target source
