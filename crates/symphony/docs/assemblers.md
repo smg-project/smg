@@ -500,6 +500,16 @@ What the syntax says, and what the assembler does with it:
   bound, and when it names an element further out; the call's own end closes no element so.
   Nothing is taken from a value: the template writes it directly between the tags, with no
   escaping.
+- **A key written again keeps its first value.** A tag that names a key its object already
+  holds (the arguments object, or an object nested in them; a list's items have no keys) opens
+  the model's second value of the member, and the first was streamed by then. So the second is
+  never written, and the arguments stay one value per key, the first, decided at that tag. One
+  `Malformed { KeyWrittenTwice }` event of no bytes says so. The element is read as any other,
+  so it ends where it would, and what it would have written leaves as its bytes,
+  `Dropped { MalformedCall }`, as they arrive. Nothing inside it is counted again or makes the
+  call less whole, and one the call's end finds open is dropped with it. A third value goes as
+  the second. The keys of the objects open are one list for the call, each object's run
+  walked at a tag and dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
   out (`for k, v in arguments.items() if v is not none`), so no output carries one; the
   parity test counts that as a corpus class.

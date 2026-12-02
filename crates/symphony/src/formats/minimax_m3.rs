@@ -1886,4 +1886,120 @@ mod tests {
         assert_eq!(blocks[0]["type"], "tool_use", "{blocks}");
         assert_eq!(blocks[0]["input"], serde_json::json!({}), "{blocks}");
     }
+
+    /// A parameter the model writes again keeps its first value: the first was streamed when
+    /// the second's tag came, so the second is never written, and the arguments stay a JSON
+    /// object with one value per key. One `Malformed { KeyWrittenTwice }` event of no bytes says
+    /// so at that tag, the second value's bytes leave dropped, and the call is whole. A member
+    /// after it is written, a third value is dropped as the second, and an object nested in the
+    /// arguments keeps its first value the same way; a list's items are no keys and all stay.
+    /// Read whole, one character at a time and at every two-way cut, each output says the same.
+    #[test]
+    fn a_parameter_written_again_keeps_its_first_value() {
+        let sep = SEPARATOR;
+        let declared = || {
+            declared(
+                "get_weather",
+                value!({"type": "object", "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "o": {"type": "object", "properties": {"k": {"type": "string"}}},
+                    "list": {"type": "array", "items": {"type": "string"}},
+                }}),
+            )
+        };
+        let read = |pieces: &[&str]| run_with(declared(), "", pieces);
+        let call = |body: &str| {
+            format!(
+                "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"get_weather\">{}{sep}</invoke>\n\
+                 {sep}</tool_call>",
+                body.replace('<', &format!("{sep}<"))
+            )
+        };
+        for (body, expected, repeats) in [
+            (
+                "<city>Seattle</city><city>NYC</city>",
+                value!({"city": "Seattle"}),
+                1,
+            ),
+            (
+                "<city>A</city><city>B</city><days>3</days><city>C</city>",
+                value!({"city": "A", "days": 3}),
+                2,
+            ),
+            ("<o><k>a</k><k>b</k></o>", value!({"o": {"k": "a"}}), 1),
+            (
+                "<o><k>a</k></o><o><k>b</k></o>",
+                value!({"o": {"k": "a"}}),
+                1,
+            ),
+            (
+                "<list><item>x</item><item>y</item></list>",
+                value!({"list": ["x", "y"]}),
+                0,
+            ),
+            // Left open at the invoke's close, the second value is dropped all the same.
+            ("<city>A</city><city>B", value!({"city": "A"}), 1),
+        ] {
+            let output = call(body);
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output, "{body}: every byte in one event");
+            assert_eq!(
+                said.calls,
+                [("get_weather".to_string(), arguments_of(&events, 0))],
+                "{body}"
+            );
+            assert_eq!(arguments(&events), expected, "{body}");
+            assert_eq!(endings(&events), [(0, CallEnd::Closed)], "{body}");
+            assert_eq!(
+                malformed(&events),
+                vec![(String::new(), MalformedReason::KeyWrittenTwice); repeats],
+                "{body}: only the repeat is counted"
+            );
+            let characters: Vec<&str> = output
+                .char_indices()
+                .map(|(at, character)| &output[at..at + character.len_utf8()])
+                .collect();
+            assert_eq!(
+                malformed(&read(&characters)),
+                malformed(&events),
+                "{body}: one character at a time"
+            );
+        }
+        // The first value streamed as it came: the second's tag adds nothing after it.
+        let events = read(&[&call("<city>Seattle</city><city>NYC</city>")]);
+        assert_eq!(
+            fragments_of(&events, 0),
+            [r#"{"city": ""#, "Seattle", "\"", "}"]
+        );
+    }
+
+    /// An object of more members than a list is walked for keeps finding a key written again:
+    /// past 64 keys its keys are in a set, an object nested in it keeps its own, and the set
+    /// stands after the nested object closes.
+    #[test]
+    fn a_key_written_again_is_found_in_an_object_of_many_members() {
+        let sep = SEPARATOR;
+        let mut body: String = (0..70).map(|at| format!("<k{at}>{at}</k{at}>")).collect();
+        body.push_str("<k0>again</k0><o><a>1</a><a>2</a><b>3</b></o><k69>again</k69><z>last</z>");
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"f\">{}{sep}</invoke>\n{sep}</tool_call>",
+            body.replace('<', &format!("{sep}<"))
+        );
+        let events = run_with(Declared::default(), "", &[&output]);
+        assert_eq!(bytes(&events), output);
+        let mut expected: serde_json::Map<String, serde_json::Value> =
+            (0..70).map(|at| (format!("k{at}"), value!(at))).collect();
+        expected.insert("o".to_string(), value!({"a": 1, "b": 3}));
+        expected.insert("z".to_string(), value!("last"));
+        assert_eq!(arguments(&events), serde_json::Value::Object(expected));
+        assert_eq!(
+            malformed(&events),
+            vec![(String::new(), MalformedReason::KeyWrittenTwice); 3]
+        );
+        let written = arguments_of(&events, 0);
+        assert_eq!(written.matches("\"k0\"").count(), 1, "{written}");
+        assert_eq!(written.matches("\"a\"").count(), 1, "{written}");
+    }
 }
