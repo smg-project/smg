@@ -1237,6 +1237,65 @@ impl Loaded<'_, '_> {
         };
         pick_alone_by(picker, &pool, workers, admits)
     }
+
+    /// The place of a plain keyed request that follows its key's pin with
+    /// no request made, at a place that lets it
+    /// ([`AloneAsks::SessionKeyOrPin`]): `made` is the request as the
+    /// engine's own call states it, `profile` its place's, and `members`
+    /// the engine's value of its list. The key is the one the maker's word
+    /// derived ahead of this ([`Made::followed_session`]), and the pin is
+    /// the first of its key's pins whose worker stands in the list and
+    /// reads eligible ([`Engine::follow_settled`]): the worker the keyed
+    /// entry follows for the request made ([`keys::decide`]).
+    ///
+    /// The place is answered as the short path's every place is
+    /// ([`single::alone`]): under a document whose session table alone
+    /// takes a word of a lease it is the request's whole answer where its
+    /// worker reads ready a second time. No request is made, no pick is
+    /// written and no lease is issued. The table is owed no word of a
+    /// followed pin whose key stands settled: its dispatch writes nothing
+    /// there. The placement names the key, as the request made names it
+    /// ([`Made::key`]). The follow reads the clock itself, for the key's
+    /// renewal: a place dates no decision.
+    ///
+    /// `None` under a document that keeps a sample, or one of whose stages
+    /// or counts of sends takes a word of a lease: its decision is kept or
+    /// told whole. `None` too where the key's pin does not stand so.
+    /// Nothing is written then, and the request is made and decided whole
+    /// at an instant of its own.
+    ///
+    /// Out of line: a request that states no key runs none of it.
+    #[inline(never)]
+    fn follow_ahead(
+        self,
+        made: &Made<'_, '_>,
+        profile: AloneProfile,
+        members: &PoolMembers,
+    ) -> Option<AlonePick> {
+        let document = self.document;
+        if document.samples || document.hears_leases_of(SessionVerdict::None) {
+            return None;
+        }
+        let spec = &document.spec;
+        let key = made.followed_session(spec)?;
+        let workers = members.workers();
+        let records = members.records(spec, &self.clock);
+        let fit = |pin: WorkerId| {
+            let place = records.place_of(pin)?;
+            let worker = workers.get(place as usize)?;
+            worker.routing_state().eligible().then_some(place)
+        };
+        let now_micros = self.clock.micros(Instant::now());
+        let place = spec
+            .engine()
+            .follow_settled(made.model(), key, now_micros, fit)?;
+        made.names_followed_key();
+        Some(AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
+        })
+    }
 }
 
 /// Hands a pool's rotation back the turn that a pick alone took and kept
@@ -1908,7 +1967,11 @@ impl Loaded<'_, '_> {
                 // The engine's own value of the list, asked of its cell.
                 let members = self.members_of(lent);
                 asked = Some((lent.cell, members));
-                match single::alone(self, maker, plain, members) {
+                // A request that states a key of its place's rule follows
+                // its key's pin there where the engine's own call states
+                // it (`late`): a host's own maker hands no key ahead of a
+                // making.
+                match single::alone(self, maker, plain, members, late) {
                     single::Ahead::Place(pick) => Some((pick, members, plain)),
                     // No pick decides the place, and its whole decision
                     // reads of a request its seed and the instant alone. A

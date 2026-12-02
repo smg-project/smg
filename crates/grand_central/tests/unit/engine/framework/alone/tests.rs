@@ -1,5 +1,7 @@
 use super::*;
 use crate::document::spec::{PolicySpec, ProfileSpec, ShadowSpec};
+#[cfg(feature = "in-process")]
+use crate::engine::sticky_sessions::SessionVerdict;
 
 const MODEL: &str = "model-a";
 
@@ -306,6 +308,11 @@ fn manual_under(assignment: Assignment) -> PolicySpec {
 /// alone cannot say whether a request states a key: both of its answers
 /// name the picker, as they did. A place nothing stands in the way of is
 /// every request's one pick.
+///
+/// The preset's rule holds no cap, so the place says one thing more: a
+/// request that states a key follows its key's pin on the short path
+/// while that pin stands. Under a rule that holds a cap the place says no
+/// such thing: the rule counts a key's requests, and each is made.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
@@ -328,8 +335,12 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
         .not_alone()
         .map(|place| (place.phase, place.in_the_way));
     assert_eq!(named, Some((Phase::Single, in_the_way)));
-    let asked = Some((AloneProfile(1), AloneAsks::SessionKey));
+    let asked = Some((AloneProfile(1), AloneAsks::SessionKeyOrPin));
     assert_eq!(short_path(&document), asked);
+    let rule = document.bindings[0].sessions.as_mut();
+    rule.expect("the preset's rule").inflight_cap = 4;
+    let capped = Some((AloneProfile(1), AloneAsks::SessionKey));
+    assert_eq!(short_path(&document), capped);
 
     for every in ["round_robin", "random", "passthrough", "bucket"] {
         let alone = short_path(&preset(every));
@@ -719,4 +730,45 @@ fn no_other_place_is_decided_with_no_request_made() {
         };
         assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
     }
+}
+
+/// The follow of a settled key ahead of a request's making, by the engine
+/// alone. The first of the key's pins that its caller finds fit is
+/// followed, at the place the caller names, and the key is renewed. Where
+/// a claim stands on the key, or none of its pins is fit, the follow
+/// answers none and writes nothing: the request is the whole pass's.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
+    let engine = engine_of(&preset("manual"));
+    let binding = engine.binding_at(0).expect("the preset's binding");
+    let rule = binding.sessions.as_ref().expect("the preset's rule");
+    let (key, id, table) = (Session::from_raw(7), WorkerId, &engine.sessions);
+    let seen = table.lookup(key, 10, rule);
+    let _ = table.claim(key, seen, id(2), 10);
+    let stood = table.held(key);
+    let followed = engine.follow_settled(MODEL, key, 20, |_| Some(0));
+    assert_eq!(followed, None, "a claim stands on the key");
+    assert_eq!(table.held(key), stood, "nothing is written");
+    table.dispatched(key, SessionVerdict::Claimed(id(2)), id(2), 10);
+    let stood = table.held(key);
+    assert_eq!(engine.follow_settled(MODEL, key, 20, |_| None), None);
+    assert_eq!(table.held(key), stood, "no pin is fit: nothing is written");
+    // An hour on the key's end stands a sweep behind: the follow moves it.
+    let later = 3_600_000_000;
+    let fit = |pin| (pin == id(2)).then_some(5);
+    assert_eq!(engine.follow_settled(MODEL, key, later, fit), Some(5));
+    assert_ne!(table.held(key), stood, "the follow renews the key");
+    // A second pin joins: the pins are asked in their order.
+    table.dispatched(key, SessionVerdict::Pinned, id(3), later);
+    let pins = table.pins(key).expect("the key's pins");
+    assert!(pins.contains(&id(2)) && pins.contains(&id(3)), "{pins:?}");
+    let placed = |pin| {
+        pins.iter()
+            .position(|held| *held == pin)
+            .map(|at| at as u32)
+    };
+    assert_eq!(engine.follow_settled(MODEL, key, later, placed), Some(0));
+    let second = |pin| placed(pin).filter(|&at| at == 1);
+    assert_eq!(engine.follow_settled(MODEL, key, later, second), Some(1));
 }

@@ -566,6 +566,15 @@ impl Entry {
         }
     }
 
+    /// Whether the key holds a pin, no claim stands on it and none is tied
+    /// to another ([`Over::None`]). A dispatch on a pin of such a key
+    /// writes nothing ([`SessionTable::dispatched`]): it finds no claim to
+    /// confirm or withdraw, and the worker it names is held.
+    #[cfg(feature = "in-process")]
+    fn settled(&self) -> bool {
+        self.claim == WorkerId(0) && self.over == Over::None && self.pins != [WorkerId(0); 2]
+    }
+
     /// A dispatch to `worker` confirms the claim on it: the mark goes and
     /// its pin stands, a pin the key was served on.
     fn confirm_claim(&mut self, worker: WorkerId) {
@@ -1996,6 +2005,49 @@ impl SessionTable {
                 entry.pins
             }
             _ => [WorkerId(0); 2],
+        }
+    }
+
+    /// The pins of `key` as a decision at `now_micros` finds them where the
+    /// key stands settled ([`Entry::settled`]), with nothing written, as at
+    /// [`Self::pins_at`]. A key that is not settled, or is past its end,
+    /// reads as no pins. A decision that follows one of these pins is
+    /// issued no lease under a document whose session table alone takes a
+    /// word of one: its dispatch would write nothing here.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pins_settled_at(&self, key: Session, now_micros: u64) -> SessionPins {
+        let key = key.get();
+        match self.shard(key).lock().get(&key) {
+            Some(entry) if entry.expires_at_micros > now_micros && entry.settled() => entry.pins,
+            _ => [WorkerId(0); 2],
+        }
+    }
+
+    /// Renews `key` for a decision at `now_micros` that follows one of the
+    /// pins `seen`, which it read settled ([`Self::pins_settled_at`]): the
+    /// key is touched as [`Self::pins_renewed`] touches it. `false`, with
+    /// nothing written, where the key no longer stands settled with those
+    /// pins or is past its end: another call wrote it between the two
+    /// reads, and the decision is the whole pass's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn renew_followed(
+        &self,
+        key: Session,
+        now_micros: u64,
+        rule: &SessionRule,
+        seen: SessionPins,
+    ) -> bool {
+        let key = key.get();
+        match self.shard(key).lock().get_mut(&key) {
+            Some(entry)
+                if entry.expires_at_micros > now_micros
+                    && entry.settled()
+                    && entry.pins == seen =>
+            {
+                entry.touch(now_micros, rule);
+                true
+            }
+            _ => false,
         }
     }
 

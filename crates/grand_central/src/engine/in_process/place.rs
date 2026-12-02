@@ -147,7 +147,8 @@ use crate::{
         },
         records::worker_id,
         view::{
-            Constraints, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
+            Constraints, Header, Identity, MediaCounts, Phase, RequestFacts, Session, WireModes,
+            WorkerId,
         },
     },
     fresh_seed,
@@ -931,8 +932,40 @@ impl<'r, 'a> Made<'r, 'a> {
     /// The request's routing value in the clear, where a making derived
     /// one that leaves so: what the request's placement names. None ahead
     /// of a making, and for a request a place answers, which is not made.
+    /// A request that followed its key's pin to its place is not made
+    /// either, and names the key its word derived
+    /// ([`Self::names_followed_key`]).
     pub(super) fn key(&self) -> Option<&'a str> {
         self.key.get()
+    }
+
+    /// The session a plain single request states by the key its word
+    /// derived under `spec` ([`RequestMaker::states_session_key`]), as the
+    /// request made would state it ([`RequestFacts::session`]): the short
+    /// path follows that key's pin with no request made
+    /// ([`Loaded::follow_ahead`](super::Loaded::follow_ahead)). `None`
+    /// where the word derived no key under this document. What the word
+    /// found is left where it stands: a making behind this read derives
+    /// nothing a second time.
+    pub(super) fn followed_session(&self, spec: &AppliedSpec) -> Option<Session> {
+        let said = self.said_under.get() == Some(spec.generation());
+        let (derived, _) = self.said.get().filter(|_| said)?;
+        let facts = RequestFacts {
+            model: self.request.model,
+            phase: Phase::Single,
+            session_key: derived.key,
+            ..RequestFacts::default()
+        };
+        Some(facts.session()).filter(|session| *session != Session::NONE)
+    }
+
+    /// Names the routing value of a request that followed its key's pin
+    /// with no request made, as its making names it ([`Self::key`]): the
+    /// key its word derived, where that key leaves in the clear.
+    pub(super) fn names_followed_key(&self) {
+        if let Some((derived, _)) = self.said.get() {
+            self.key.set(derived.key.plain);
+        }
     }
 
     /// What a request that the crate's own rotation held ahead of its
@@ -3180,13 +3213,15 @@ fn place_ahead<'a>(
     let began = (request.budget_micros != 0).then(Instant::now);
     let pick = engine.caught(|| {
         let members = engine.members_of(list);
-        // No place of such a document asks a key: the word is not asked.
+        // No place of such a document asks a key: the word is not asked,
+        // and no key's pin is followed.
         Ok(super::single::alone_by(
             engine,
             request.model,
             plain,
             members,
             |_, _| true,
+            |_| None,
         ))
     });
     let Ahead::Place(pick) = pick.map_err(Unplaced::Refused)? else {
@@ -3361,9 +3396,9 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
     match alone {
         // The engine picked the place on the read of the worker that
         // found it eligible, and under a document whose session table
-        // alone takes a word on a lease read it ready a second time: the
-        // worker is not read again here, and its route's rule is asked of
-        // it.
+        // alone takes a word on a lease read it ready a second time, a
+        // key's pin followed to its place among them. The worker is not
+        // read again here, and its route's rule is asked of it.
         Some(pick) => {
             let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
             if RULE && !admitted(request, worker.as_ref()) {

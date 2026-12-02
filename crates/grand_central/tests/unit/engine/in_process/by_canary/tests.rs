@@ -422,7 +422,10 @@ fn a_canary_takes_the_one_pick_of_a_request_with_no_key_away() {
         let spec = AppliedSpec::validate(document).expect("the document validates");
         spec.engine().alone_for(MODEL, Phase::Single)
     };
-    assert!(matches!(alone(&document), Some((_, AloneAsks::SessionKey))));
+    assert!(matches!(
+        alone(&document),
+        Some((_, AloneAsks::SessionKeyOrPin))
+    ));
     let twin = document.profiles.values().next().expect("its profile");
     let twin = twin.clone();
     document.profiles.insert("next".into(), twin);

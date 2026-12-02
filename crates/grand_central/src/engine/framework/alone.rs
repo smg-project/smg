@@ -20,6 +20,8 @@
 use std::fmt;
 
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
+#[cfg(feature = "in-process")]
+use crate::engine::view::{Session, WorkerId};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
@@ -200,6 +202,11 @@ pub(crate) enum AloneAsks {
     /// a request its seed and the instant alone, so that decision may run
     /// over the bare facts of a plain request, with no request made.
     Bare,
+    /// [`Self::SessionKey`], at a place where a request that states a key
+    /// is the short path's too while its key's pin stands
+    /// ([`Engine::follow_settled`]): the rule holds no cap of a key's
+    /// requests.
+    SessionKeyOrPin,
 }
 
 /// One place a binding names: the binding with its position in the
@@ -332,6 +339,15 @@ impl Engine {
     /// whole decision stays what decides it. That path makes no request
     /// for it.
     ///
+    /// The first kind of place says one thing more where its rule holds
+    /// no cap of a key's requests ([`AloneAsks::SessionKeyOrPin`]): a
+    /// request that states a key is then the short path's too while its
+    /// key's pin stands ([`Self::follow_settled`]). A followed pin there
+    /// owes its decision nothing but the pin. No count of the key's
+    /// requests is read. Nothing is kept of where its prompt went either:
+    /// the picker of such a place runs no scorer, so none of its stages
+    /// reads who holds a prompt.
+    ///
     /// A place where the binding's labels alone stand in the way, under
     /// one of the crate's own pickers that pick among a part of a list
     /// ([`OnePick::Labelled`]), is answered apart
@@ -343,7 +359,19 @@ impl Engine {
         let profile = AloneProfile(place.index);
         match self.one_pick(place) {
             OnePick::Every => Some((profile, AloneAsks::Nothing)),
-            OnePick::NoKey(_) => Some((profile, AloneAsks::SessionKey)),
+            OnePick::NoKey(_) => {
+                debug_assert!(
+                    !self.needs_for(model, phase).affinity,
+                    "a picker that leaves the placement to a rule runs no scorer"
+                );
+                let rule = place.binding.sessions.as_ref();
+                let asks = if rule.is_some_and(|rule| rule.inflight_cap == 0) {
+                    AloneAsks::SessionKeyOrPin
+                } else {
+                    AloneAsks::SessionKey
+                };
+                Some((profile, asks))
+            }
             OnePick::NoKeyByPicker(_) => Some((profile, AloneAsks::SessionKeyByPicker)),
             OnePick::NoRingKey(_) => Some((profile, AloneAsks::RingKey)),
             OnePick::Unread(_) => Some((profile, AloneAsks::Bare)),
@@ -377,6 +405,53 @@ impl Engine {
         let by = self.own_picker(place.index)?;
         let at = self.mask_place(self.labels_at(place.at));
         Some((AloneProfile(place.index), u8::try_from(at).ok()?, by))
+    }
+
+    /// The place in its list of the worker a plain keyed request of `model`
+    /// follows with no request made, at a place that says so
+    /// ([`AloneAsks::SessionKeyOrPin`]): the first of the pins of `key`
+    /// that `eligible` finds in the list and fit to route to, where the key
+    /// stands settled at `now_micros` ([`SessionTable::pins_settled_at`]).
+    /// It is the pin the keyed entry follows for the request made
+    /// ([`Self::decide_keyed`]): no filter of such a place asks more of a
+    /// row than a worker's own test for routing, the pins are read in one
+    /// order, and the rule holds no cap.
+    ///
+    /// The key is renewed where a pin is followed, and nowhere else, as
+    /// that entry renews it ([`SessionTable::renew_followed`]), and the
+    /// sweep that read owes runs behind it. Nothing else is written: a
+    /// dispatch on a pin of a settled key writes nothing in the table, so
+    /// the follow asks no lease of a document whose session table alone
+    /// takes a word of one.
+    ///
+    /// `None` where the key is not settled, none of its pins is fit, or
+    /// another call wrote the key between the two reads: nothing is
+    /// written, and the request is made and decided whole.
+    ///
+    /// [`SessionTable::pins_settled_at`]: crate::engine::sticky_sessions::SessionTable::pins_settled_at
+    /// [`SessionTable::renew_followed`]: crate::engine::sticky_sessions::SessionTable::renew_followed
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn follow_settled(
+        &self,
+        model: &str,
+        key: Session,
+        now_micros: u64,
+        eligible: impl Fn(WorkerId) -> Option<u32>,
+    ) -> Option<u32> {
+        let at = self.binding_position(model, Phase::Single)?;
+        let rule = self.binding_at(at)?.sessions.as_ref()?;
+        debug_assert_eq!(rule.inflight_cap, 0, "a rule that holds a cap counts a key");
+        let pins = self.sessions.pins_settled_at(key, now_micros);
+        let place = pins
+            .iter()
+            .filter(|pin| **pin != WorkerId(0))
+            .find_map(|pin| eligible(*pin))?;
+        if !self.sessions.renew_followed(key, now_micros, rule, pins) {
+            return None;
+        }
+        self.sessions.sweep_owed(now_micros);
+        Some(place)
     }
 
     /// The picker of the assignment `random`: a sessions rule of that

@@ -72,7 +72,7 @@ pub(super) fn six() -> Arc<[Arc<dyn Worker>]> {
 
 /// The engine of `document` under a host that holds a binding's labels
 /// and hands the engine the profile a request names, as its catalog says.
-fn holding(document: &PolicySpec) -> &'static InProcess {
+pub(super) fn holding(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin().holding_labels().naming_profiles();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))

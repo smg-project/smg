@@ -8,6 +8,7 @@ mod by_answer;
 mod drawn;
 mod encode;
 mod first_ask;
+mod followed_pin;
 mod kept_names;
 mod lent_ring;
 mod lent_ring_shadows;

@@ -101,13 +101,17 @@ use std::{
 
 use kv_index::TokenTree;
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
+    document::{
+        AppliedSpec, Assignment, ConnectionModeSetting, ModeSettings, PolicySettings, PolicySpec,
+        RoutingSettings, RulePlaced, ShadowSpec,
+    },
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
         PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, Request, RequestMaker,
         ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
     },
+    policies::consistent_hashing::LentRing,
     store::GatewayId,
     tracking::{DecisionGuard, Outcome, Side, TransportClass},
 };
@@ -121,7 +125,7 @@ use tokio::runtime::Builder;
 
 use super::{
     conversations, encode, handed, measure, mix, place, plain, preset, published, reports, ruled,
-    signals, stretch, Cell, Host, Run, Shadowed, Stated, CALLER_WARM, MODEL,
+    signals, stretch, Cell, Host, ListOrder, Run, Shadowed, Stated, CALLER_WARM, MODEL,
 };
 
 /// The word of `--entry` that asks the one call with a pair's request
@@ -153,6 +157,46 @@ pub(super) fn word() -> Option<&'static str> {
 /// The pair document of the preset `name` on both sides.
 pub(super) fn of(name: &str) -> PolicySpec {
     PolicySpec::pair_presets(name, name).expect("a preset's name")
+}
+
+/// The `pair_manual` cell's document: what a pair gateway's settings mean
+/// under the `manual` policy, with the numbers of a configuration that
+/// names the policy and nothing more: a sweep each minute, a key let go
+/// after four idle hours, a new key placed at random. The crate's own
+/// translation writes it ([`RoutingSettings::policy_document`]), as it
+/// writes such a gateway's: a change of the translation moves this cell
+/// with the gateway's.
+pub(super) fn manual() -> PolicySpec {
+    let settings = RoutingSettings {
+        mode: ModeSettings::PrefillDecode {
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        policy: PolicySettings::Manual {
+            eviction_interval_secs: 60,
+            max_idle_secs: 4 * 3_600,
+            assignment_mode: Assignment::Random,
+        },
+        connection_mode: ConnectionModeSetting::Grpc,
+        ..RoutingSettings::default()
+    };
+    let document = settings.policy_document();
+    document.expect("the settings have a document")
+}
+
+/// Whether the run's cell lends one ring of both its sides with each
+/// request by the one call ([`lends_ring`]).
+static LENDS_RING: AtomicBool = AtomicBool::new(false);
+
+/// What the `pair_prefix_hash` cell makes behind its engine: the word that
+/// its host lends one ring with each request by the one call, as a gateway
+/// lends its model's ring to every pair. The ring is a stand-in
+/// ([`ListOrder`]) that holds both sides' workers by turns, a prefill and
+/// then a decode: a side that walks it passes over the other side's
+/// workers, as it does on a ring a gateway keeps of a model's workers.
+/// The cells that stood before this one lend none, and count as they did.
+pub(super) fn lends_ring(_: &InProcess) {
+    LENDS_RING.store(true, Ordering::Relaxed);
 }
 
 /// A pair's request of the plain request's size, stated for the prefill
@@ -426,6 +470,9 @@ struct Decodes {
     /// Whether the run's rule takes the prefills behind the first alone
     /// ([`ruled::ALONE`]): each request is then shed behind the rule.
     alone: bool,
+    /// The ring the host lends with each request by the one call, where
+    /// the cell lends one ([`lends_ring`]).
+    ring: Option<&'static dyn LentRing>,
 }
 
 /// One turn's pair request as its host states it: the request of
@@ -495,13 +542,24 @@ impl Decodes {
     ///
     /// Under `HANDED` the placement that owes them is moved instead, into
     /// its two sides, and let go on another thread ([`handed::over`]).
-    /// Every other run's turn is compiled without it.
-    fn called<const HANDED: bool>(&self, host: &Host, rule: bool, named: bool) -> Option<u32> {
+    /// Every other run's turn is compiled without it. Under `RINGED` the
+    /// request lends the run's ring ([`lends_ring`]): the turn of a cell
+    /// that lends none is compiled without that too, and counts as it did
+    /// before a cell lent one.
+    fn called<const HANDED: bool, const RINGED: bool>(
+        &self,
+        host: &Host,
+        rule: bool,
+        named: bool,
+    ) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, self.lists(host));
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
         request.admits = ruled::admits(rule);
         request.demands = self.demands;
+        if RINGED {
+            request.ring = self.ring;
+        }
         if named {
             request.headers = &NUMBER;
         }
@@ -918,6 +976,16 @@ pub(super) fn runs(run: &Run) -> bool {
             Duration::from_secs(ends + 1)
         }),
         alone,
+        // One ring of both sides, a prefill and then a decode by turns,
+        // made once where the cell lends one.
+        ring: LENDS_RING.load(Ordering::Relaxed).then(|| {
+            let by_turns = prefills.iter().zip(decodes.iter());
+            let by_turns: Vec<Arc<dyn Worker>> = by_turns
+                .flat_map(|(prefill, decode)| [Arc::clone(prefill), Arc::clone(decode)])
+                .collect();
+            let ring: &'static dyn LentRing = Box::leak(Box::new(ListOrder::of(&by_turns)));
+            ring
+        }),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);
@@ -975,13 +1043,24 @@ pub(super) fn runs(run: &Run) -> bool {
         NAMES.store(named, Ordering::Relaxed);
         let publish = || feed.publish(&loads);
         if handed::stated(run) {
+            assert!(
+                decode_side.ring.is_none(),
+                "a cell that lends a ring hands no side on"
+            );
             measure(run, &host, upkeep, publish, converted, |_| {
-                decode_side.called::<true>(&host, rule, named)
+                decode_side.called::<true, false>(&host, rule, named)
+            });
+            return true;
+        }
+        // Chosen ahead of the run: a turn of either kind holds no test of it.
+        if decode_side.ring.is_some() {
+            measure(run, &host, upkeep, publish, converted, |_| {
+                decode_side.called::<false, true>(&host, rule, named)
             });
             return true;
         }
         measure(run, &host, upkeep, publish, converted, |_| {
-            decode_side.called::<false>(&host, rule, named)
+            decode_side.called::<false, false>(&host, rule, named)
         });
         return true;
     }
