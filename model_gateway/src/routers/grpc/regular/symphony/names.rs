@@ -457,9 +457,9 @@ fn selected_under_the_legacy_parsers(names: &Names) -> Selection {
 /// registry does not know `model`, a reasoning name in force that does not give way, or no
 /// reasoning name and no alias the model is served under with a table ([`by_alias`]). Never
 /// a model whose cards mark a table. No table gave a JSON answer a tag in these cells, and
-/// preparation gives such an answer none (`stages::reading::prepare`): it asks for that
-/// answer alone, by the names and not by the table that reads, so the kept variants of a
-/// table ([`asked`]) have no part in the answer.
+/// preparation gives such an answer none where the table that reads writes the answer where
+/// its output starts (`stages::reading::prepare`): it asks for that answer alone, by the
+/// names and, of the format that reads, by where it writes its answer.
 pub(crate) fn stands_for_the_legacy_parsers(names: &ModelNames<'_>, model: &str) -> bool {
     if names.labels.table.is_some() {
         return false;

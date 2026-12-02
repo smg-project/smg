@@ -180,9 +180,12 @@ pub(crate) fn prepare(
         // answer no tag, as none had one under those parsers: wherever a
         // worker's engine starts its grammar, the request's own schema goes
         // out as where no table reads. Asked by the names, for that answer
-        // alone.
+        // alone. A table that writes the answer in a region of its own keeps
+        // its tag: the schema alone leads no way into the region, and the
+        // answer those parsers handed on as content would not come back as
+        // one.
         if asks.answers_in_json(tools)
-            && matches!(read, Reading::Table(..))
+            && matches!(read, Reading::Table(format, _) if !format.answers_in_a_region())
             && symphony::stands_for_the_legacy_parsers(&names, model)
         {
             return Ok(symphony::Prepared::None);
@@ -2814,15 +2817,16 @@ mod tests {
         }
     }
 
-    /// A JSON answer takes no tag wherever a table reads in the place of the legacy parsers,
-    /// beside a reasoning name read alone: under `passthrough`, as the tool-call name or alone
-    /// as the reasoning name; under a reasoning name over a served name a part of which marks
-    /// a table whole or marks no row; under no name over a served name a part marks, and over
-    /// one nothing marks; under a tool-call name no table answered to. The request's own
-    /// schema goes out in each, wherever a worker's engine starts its grammar, whatever the
-    /// prompt holds and whatever the request's thinking switch says.
+    /// A JSON answer takes no tag where a table that writes the answer where its output
+    /// starts reads in the place of the legacy parsers, beside a reasoning name read alone:
+    /// under `passthrough`, as the tool-call name or alone as the reasoning name; under a
+    /// reasoning name over a served name a part of which marks a table whole or marks no
+    /// row; under no name over a served name a part marks, and over one nothing marks; under
+    /// a tool-call name no table answered to. The request's own schema goes out in each,
+    /// wherever a worker's engine starts its grammar, whatever the prompt holds and whatever
+    /// the request's thinking switch says.
     #[test]
-    fn a_json_answer_takes_no_tag_where_a_table_stands_for_the_legacy_parsers() {
+    fn a_json_answer_takes_no_tag_where_the_table_for_the_legacy_parsers_answers_at_its_start() {
         const PART: &str = "acme/minimax-text";
         const NO_ROW: &str = "acme/sarashina2-7b";
         let tokenizer = hiding(&["<think>", "</think>"]);
@@ -2892,6 +2896,162 @@ mod tests {
                             matches!(prepared.constraint, Ok(symphony::Prepared::None)),
                             "{model}, {tool:?}, {reasoning:?}, {start:?}, {switch}, {prompt:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A JSON answer keeps the tag of a table that writes the answer in a region of its own,
+    /// also where that table reads in the place of the legacy parsers: the request's own
+    /// schema leads no way into the region, so one such table hands the bare JSON on as
+    /// nothing and another reads it as the thought a prompt left open. Under `passthrough`,
+    /// as the tool-call name beside the table's reasoning name or over a listed model, and
+    /// alone as the reasoning name over one; under no name and under a reasoning name read
+    /// alone over a served name a part of which marks such a table. The answer written under
+    /// the tag comes back as content. A table that writes the answer where its output starts
+    /// keeps the request's own schema, and the bare JSON comes back as content: a reasoning
+    /// name read alone, and a table read without its calls whose answer then starts the
+    /// output. Wherever a worker's engine starts its grammar and whatever the request's
+    /// thinking switch says.
+    #[test]
+    fn a_json_answer_keeps_the_tag_of_a_table_that_writes_it_in_a_region_of_its_own() {
+        use ::symphony::{adapt::chat, Parser as _};
+
+        const LISTED: &str = "moonshotai/Kimi-K3.1-Pro";
+        const PART: &str = "acme/kimi-k3-tune";
+        const INKLING: &str = "thinkingmachines/Inkling-NVFP4";
+        const PASSTHROUGH: Option<&str> = Some("passthrough");
+        const BARE: &str = r#"{"city":"Paris"}"#;
+        const FRAMED: &str = concat!(
+            "<|open|>response<|sep|>",
+            r#"{"city":"Paris"}"#,
+            "<|close|>response<|sep|><|close|>message<|sep|>"
+        );
+        // Each table under its own prompts, the one that leaves no thought open last.
+        const KIMI: &[&str] = &[
+            "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>",
+            "<|open|>message role=\"assistant\"<|sep|>",
+        ];
+        const INK: &[&str] = &["<|message_model|>"];
+        const MUSE: &[&str] =
+            &["<|start|>user<|message|>Weather in Paris?<|eot|><|start|>assistant"];
+        const THINK: &[&str] = &[
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+        ];
+        // An output read back under the last prompt, and the content it comes back as: the
+        // answer written under the tag, the bare JSON a table hands on as nothing, and the
+        // bare JSON where it is the answer.
+        let framed = Some((FRAMED, Some(BARE)));
+        let lost = Some((BARE, None));
+        let bare = Some((BARE, Some(BARE)));
+        // The model, its names, its prompts, whether the answer takes the table's tag, and
+        // what is read back.
+        let cells = [
+            (SERVED, PASSTHROUGH, Some("kimi_k3"), KIMI, true, framed),
+            (LISTED, PASSTHROUGH, None, KIMI, true, framed),
+            (LISTED, None, PASSTHROUGH, KIMI, true, framed),
+            (PART, None, None, KIMI, true, framed),
+            (PART, None, Some("deepseek_r1"), KIMI, true, None),
+            (SERVED, PASSTHROUGH, Some("muse_spark"), MUSE, true, lost),
+            ("acme/inkling-ft", None, None, INK, true, None),
+            (INKLING, None, PASSTHROUGH, INK, true, None),
+            (INKLING, PASSTHROUGH, None, INK, false, bare),
+            (SERVED, None, Some("base"), THINK, false, bare),
+            (SERVED, None, Some("deepseek_r1"), THINK, false, bare),
+        ];
+        let tokenizer = hiding(&["<|open|>", "<|close|>", "<|sep|>"]);
+        for (model, tool, reasoning, prompts, tagged, read_back) in cells {
+            for start in [Some("first_token"), None] {
+                for prompt in prompts.iter().copied() {
+                    for switch in [false, true] {
+                        let chat: Arc<ChatCompletionRequest> = Arc::new(
+                            serde_json::from_value(json!({
+                                "model": model,
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "response_format": {"type": "json_schema", "json_schema": {
+                                    "name": "city",
+                                    "schema": {"type": "object",
+                                        "properties": {"city": {"type": "string"}},
+                                        "required": ["city"]},
+                                }},
+                            }))
+                            .expect("chat request"),
+                        );
+                        let card = ModelCard::new(model);
+                        let card = match tool {
+                            Some(tool) => card.with_tool_parser(tool),
+                            None => card,
+                        };
+                        let card = match reasoning {
+                            Some(reasoning) => card.with_reasoning_parser(reasoning),
+                            None => card,
+                        };
+                        let labels = start.map(|start| (WorkerGrammarStart::LABEL, start));
+                        let mut ctx = RequestContext::for_chat(
+                            Arc::clone(&chat),
+                            None,
+                            model.into(),
+                            pool_of(card, labels.as_slice()),
+                        );
+                        ctx.state.parser = Some(ParserChoice::Symphony);
+                        ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+                        let prepared = prepare(
+                            &ctx,
+                            Asks::Chat(&chat),
+                            &[],
+                            None,
+                            prompt,
+                            switch,
+                            &tokenizer,
+                            "test",
+                        )
+                        .map_err(|response| response.status())
+                        .expect("nothing refused");
+                        let row = format!(
+                            "{model}, {tool:?}, {reasoning:?}, {start:?}, {switch}, {prompt:?}"
+                        );
+                        let kept = match &prepared.constraint {
+                            Ok(symphony::Prepared::Answer(_)) => Some(true),
+                            Ok(symphony::Prepared::None) => Some(false),
+                            _ => None,
+                        };
+                        assert_eq!(kept, Some(tagged), "{row}");
+                        let Some((output, content)) = read_back else {
+                            continue;
+                        };
+                        if prompts.last() != Some(&prompt) {
+                            continue;
+                        }
+                        let Some(Reading::Table(format, _)) = &prepared.reading else {
+                            panic!("{row}: a table reads the response");
+                        };
+                        let mut engine = ::symphony::Engine::shared(
+                            Arc::clone(format),
+                            ::symphony::Declared::default(),
+                        )
+                        .reads_json_answer();
+                        let mut events = ::symphony::Events::new();
+                        let inputs = [
+                            ::symphony::Input::Prompt {
+                                token_ids: &[],
+                                text: prompt,
+                            },
+                            ::symphony::Input::Delta {
+                                token_ids: &[],
+                                text: output,
+                                spans: &[],
+                            },
+                            ::symphony::Input::End {
+                                finish: ::symphony::EngineFinish::Stop,
+                            },
+                        ];
+                        for input in inputs {
+                            engine.feed(input, &mut events).expect("read");
+                        }
+                        let message = chat::message(0, &events).message;
+                        assert_eq!(message.content.as_deref(), content, "{row}: {output:?}");
                     }
                 }
             }

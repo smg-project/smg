@@ -2096,7 +2096,9 @@ class TestParserNames:
         assert "qwen_xml" in get_available_reasoning_parsers()
         assert "minimax" in get_available_tool_call_parsers()
         assert "pythonic" in get_available_tool_call_parsers()
-        assert "pythonic" not in get_available_reasoning_parsers()
+        assert "pythonic" in get_available_reasoning_parsers()
+        assert "sarashina" in get_available_tool_call_parsers()
+        assert "sarashina" not in get_available_reasoning_parsers()
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser)
         args = RouterArgs.from_cli_args(

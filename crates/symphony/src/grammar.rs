@@ -1301,6 +1301,15 @@ impl Format {
         end
     }
 
+    /// Whether the table writes the answer in a region of its own and not in the turn's own
+    /// state (Kimi K3's response, Inkling's text message): a JSON answer then takes the way
+    /// into the region with its schema ([`Self::answer_grammar`]), which a schema applied
+    /// alone does not write. `false` for a table whose answer is written where its output
+    /// starts and for one with no answer state.
+    pub fn answers_in_a_region(&self) -> bool {
+        self.answer_state().is_some_and(|answer| answer != 0)
+    }
+
     /// Whether `prompt` opened the answer itself and leaves the model inside it: the table writes
     /// the answer in a region of its own (not the turn's own state), and the prompt's replay ends
     /// there, as where a template writes the region's opener for a request with thinking off
